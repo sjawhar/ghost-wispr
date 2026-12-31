@@ -697,35 +697,22 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		c.sendQueue()
 	}
 	if heard != "" {
-		c.presentedBy(heard, toldAt)
+		c.presentedBy(heard, first, toldAt)
 	}
 }
 
-// presentedBy takes a speech Sami heard as the voice presenting the one ask
-// it names best: two content words or more of its title and question, more
-// than any other ask's.
-func (c *Call) presentedBy(text string, at time.Time) {
-	said := contentWords(text)
-	best, bestN, tie := "", 0, false
-	for id, names := range c.cfg.Functions.AskNames() {
-		n := 0
-		for w := range contentWords(names) {
-			if said[w] {
-				n++
-			}
-		}
-		switch {
-		case n > bestN:
-			best, bestN, tie = id, n, false
-		case n == bestN:
-			tie = true
-		}
-	}
-	if bestN < 2 || tie {
+// presentedBy takes words of a speech Sami heard, whose first words came
+// at began and last at at, as the voice presenting the ask they carry
+// (Functions.Heard): the ask they name best, or the one a read_ask read
+// before the speech began. A read counts as told to Sami from then on, not
+// when it returned, and "approve it" acts on that ask.
+func (c *Call) presentedBy(text string, began, at time.Time) {
+	id := c.cfg.Functions.Heard(text, began)
+	if id == "" {
 		return
 	}
 	c.mu.Lock()
-	c.presented, c.presentedAt = best, at
+	c.presented, c.presentedAt = id, at
 	c.mu.Unlock()
 }
 
@@ -759,7 +746,7 @@ func (c *Call) writeAllowed() bool {
 // turnLocked is the turn a write in Sami's current words is bound to. c.mu
 // is held.
 func (c *Call) turnLocked() Turn {
-	t := Turn{Words: c.heard}
+	t := Turn{Words: c.heard, Since: c.heardAt}
 	for i := len(c.confirmed) - 1; i >= 0; i-- {
 		if c.confirmed[i].at.Before(c.heardAt) {
 			t.Proposal = c.confirmed[i].text
@@ -803,13 +790,8 @@ func (c *Call) runCall(call *tools.Call) {
 		c.mu.Unlock()
 	}
 	r := c.fc.Run(c.ctx, call)
-	if call.Name == "read_ask" && r.Status == tools.StatusOK {
-		if ask := c.cfg.Functions.AskOf(call, r); ask != "" {
-			c.mu.Lock()
-			c.presented, c.presentedAt = ask, time.Now()
-			c.mu.Unlock()
-		}
-	}
+	// A read_ask read presents its ask only once Sami has heard the speech
+	// that carries it (presentedBy), not when it returns.
 	var recheck []uint64
 	if writes {
 		a := turnAct{act: actOf(r), kind: call.Name, ask: c.cfg.Functions.AskOf(call, r)}

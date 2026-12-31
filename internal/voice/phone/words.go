@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // norm is text as the claim check and the echo count compare it: lower
@@ -255,18 +256,26 @@ func echoOf(heard, said string) (echo bool, share float64) {
 // targetInfo is what a write acts on, as intent holds it against Sami's
 // words.
 type targetInfo struct {
-	// Presented is set when the voice last presented this ask (read_ask,
-	// or a speech about it) before Sami's words began.
+	// Presented is set when the voice last presented this ask (a speech
+	// Sami heard about it, or one that carried its read_ask) before Sami's
+	// words began.
 	Presented bool
-	// Names are the ask's issue title and question; for a comment or a
-	// message, those of the asks on its issue or by its session.
+	// Names are what the target is named by: the ask's issue title,
+	// question and documents; for a comment or a message, those of the asks
+	// on its issue or by its session.
 	Names []string
+	// Others are the names of each other target a write of the kind could
+	// have: Sami's words must name the target better than every one.
+	Others [][]string
 	// Options are the options an answer chooses.
 	Options []chosenOption
+	// Text is what a comment or a message sends: it must be Sami's own
+	// words for it, or a read-back of it he heard and said yes to.
+	Text string
 	// Proposal is the voice's last speech before Sami's words that he heard
 	// to its end: what a "yes" agrees to.
 	Proposal string
-	// Any skips the target check: undo takes back Sami's own last write.
+	// Any skips the target check: undo resolves its own (Authorize).
 	Any bool
 }
 
@@ -298,13 +307,46 @@ var determiners = map[string]bool{"the": true, "a": true, "an": true, "this": tr
 	"its": true, "his": true, "her": true, "their": true, "my": true, "your": true, "which": true, "what": true, "each": true,
 	"every": true, "any": true, "some": true, "no": true, "of": true}
 
-// questionStarts begin a question that asks for information, not a write:
-// "what does option two do?", "is it approved?".
-var questionStarts = map[string]bool{"what": true, "whats": true, "which": true, "why": true, "how": true, "hows": true, "who": true,
-	"whos": true, "whom": true, "whose": true, "when": true, "where": true, "wheres": true}
+// questionOpeners begin a clause that asks, with or without a question mark
+// in the transcript: "what does option two do", "can you tell me what the
+// agent said", "could you approve it", "is it approved". A question asks
+// for information or for the voice's view, never for a write: the voice
+// asks back, and Sami's yes to that is the request.
+var questionOpeners = map[string]bool{"what": true, "whats": true, "which": true, "why": true, "how": true, "hows": true, "who": true,
+	"whos": true, "whom": true, "whose": true, "when": true, "where": true, "wheres": true, "whether": true,
+	"can": true, "could": true, "would": true, "will": true, "should": true, "shall": true, "may": true, "might": true, "must": true,
+	"does": true, "did": true, "is": true, "are": true, "was": true, "were": true, "am": true, "has": true, "have": true, "had": true,
+	"cant": true, "couldnt": true, "wouldnt": true, "shouldnt": true, "isnt": true, "arent": true, "wasnt": true, "werent": true,
+	"hasnt": true, "havent": true, "doesnt": true, "didnt": true}
 
-var auxiliaries = map[string]bool{"is": true, "are": true, "was": true, "were": true, "does": true, "do": true, "did": true,
-	"has": true, "have": true, "had": true}
+// doAsks are the words after "do" that make it a question ("do you think
+// so", "do the checks pass"), not a request ("do it", "do approve it").
+var doAsks = map[string]bool{"you": true, "we": true, "i": true, "they": true, "he": true, "she": true, "the": true, "a": true,
+	"an": true, "any": true, "these": true, "those": true, "our": true, "my": true, "your": true, "their": true, "its": true}
+
+// leadWords are words a clause can begin with before what it says: "so
+// can you approve it", "okay, what's next".
+var leadWords = map[string]bool{"so": true, "and": true, "ok": true, "okay": true, "um": true, "uh": true, "hmm": true, "oh": true,
+	"well": true, "hey": true, "wispr": true, "please": true, "actually": true, "also": true, "then": true, "now": true,
+	"alright": true, "right": true, "yeah": true, "yes": true, "sorry": true}
+
+// asks reports whether a clause of words, cut at mark, asks a question.
+func asks(words []string, mark rune) bool {
+	if mark == '?' {
+		return true
+	}
+	i := 0
+	for i < len(words)-1 && leadWords[words[i]] {
+		i++
+	}
+	if i >= len(words) {
+		return false
+	}
+	if words[i] == "do" {
+		return i+1 < len(words) && doAsks[words[i+1]]
+	}
+	return questionOpeners[words[i]]
+}
 
 var confirmation = regexp.MustCompile(`\b(?:yes|yeah|yep|yup|do it|go ahead|sure|please)\b`)
 
@@ -341,71 +383,264 @@ func contentWords(text string) map[string]bool {
 	return out
 }
 
-// clause is one clause of Sami's words, normalized, and whether it asks
-// for information.
+// stem is a normalized word without the endings that do not change what it
+// names: "rollouts" is "rollout", "released" and "releases" are "release".
+func stem(w string) string {
+	switch {
+	case len(w) > 4 && strings.HasSuffix(w, "ies"):
+		w = w[:len(w)-3] + "y"
+	case len(w) > 5 && strings.HasSuffix(w, "ing"):
+		w = w[:len(w)-3]
+	case len(w) > 4 && strings.HasSuffix(w, "ed"):
+		w = w[:len(w)-2]
+	case len(w) > 3 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss"):
+		w = w[:len(w)-1]
+	}
+	if len(w) > 3 && strings.HasSuffix(w, "e") {
+		w = w[:len(w)-1]
+	}
+	return w
+}
+
+// nameStems are the stems of text's words that can name a thing
+// (contentWords).
+func nameStems(text string) map[string]bool {
+	out := map[string]bool{}
+	for w := range contentWords(text) {
+		out[stem(w)] = true
+	}
+	return out
+}
+
+// nameScore is how many of the stems of names said holds.
+func nameScore(said map[string]bool, names []string) int {
+	n := 0
+	for w := range nameStems(strings.Join(names, " ")) {
+		if said[w] {
+			n++
+		}
+	}
+	return n
+}
+
+// distinct reports whether text names a target by its names: by two of
+// their words or more, and by more than it names any target of others (ok);
+// whether it names one of others so instead (other); and whether it names
+// any of them at all (named). One word never names a target.
+func distinct(text string, names []string, others [][]string) (ok, other, named bool) {
+	said := nameStems(text)
+	n, best := nameScore(said, names), 0
+	for _, o := range others {
+		best = max(best, nameScore(said, o))
+	}
+	return n >= 2 && n > best, best >= 2 && best > n, n > 0 || best > 0
+}
+
+// clause is one clause of Sami's words: its words normalized, where they
+// begin in the clauses joined (joinClauses), and whether it asks a
+// question.
 type clause struct {
 	text     string
+	start    int
 	question bool
 }
+
+// clauseMarks end a clause: "approve it… no wait, cancel that" is three.
+const clauseMarks = ".,;:!?…—–"
+
+// clauseJoin joins clauses: no name or phrase runs across it.
+const clauseJoin = " . "
 
 // clauses cuts text at its marks and at "but".
 func clauses(text string) []clause {
 	var out []clause
+	at := 0
 	add := func(raw string, mark rune) {
 		for _, part := range strings.Split(" "+strings.ToLower(raw)+" ", " but ") {
 			t := norm(part)
 			if t == "" {
 				continue
 			}
-			first, _, _ := strings.Cut(t, " ")
-			out = append(out, clause{text: t, question: questionStarts[first] || mark == '?' && auxiliaries[first]})
+			out = append(out, clause{text: t, start: at, question: asks(strings.Fields(t), mark)})
+			at += len(t) + len(clauseJoin)
 		}
 	}
 	start := 0
 	for i, r := range text {
-		if strings.ContainsRune(".,;:!?", r) {
+		if strings.ContainsRune(clauseMarks, r) {
 			add(text[start:i], r)
-			start = i + 1
+			start = i + utf8.RuneLen(r)
 		}
 	}
 	add(text[start:], 0)
 	return out
 }
 
-// findAction reports whether the clauses hold an action word of kind that
-// no negation before it in its clause turns around (found), and whether
-// they hold one that one does (negated). A question for information holds
-// none, unless questions count (a proposal: "Shall I approve it?").
-func findAction(cs []clause, re *regexp.Regexp, extra []string, questions bool) (found, negated bool) {
-	for _, c := range cs {
-		if c.question && !questions {
+// joinClauses is the clauses' words joined, each where its start says.
+func joinClauses(cs []clause) string {
+	parts := make([]string, len(cs))
+	for i := range cs {
+		parts[i] = cs[i].text
+	}
+	return strings.Join(parts, clauseJoin)
+}
+
+// retractCore are the words that take back what came before them, as a
+// clause of their own: "no", "wait", "never mind", "actually, don't",
+// "hold on", "cancel that". retractWords go with them in such a clause.
+var retractCore = map[string]bool{"no": true, "nope": true, "wait": true, "dont": true, "not": true, "never": true, "nevermind": true,
+	"mind": true, "cancel": true, "scratch": true, "forget": true, "hold": true, "hang": true, "stop": true, "undo": true}
+
+var retractWords = map[string]bool{"that": true, "it": true, "this": true, "on": true, "off": true, "about": true, "back": true,
+	"take": true, "actually": true, "sorry": true, "oh": true, "um": true, "uh": true, "hmm": true, "please": true, "do": true,
+	"yet": true, "now": true, "a": true, "minute": true, "sec": true, "moment": true, "ok": true, "okay": true, "so": true,
+	"well": true, "i": true, "changed": true, "my": true, "lets": true, "let": true, "us": true, "keep": true, "leave": true,
+	"as": true, "is": true, "go": true}
+
+// retracts reports whether a clause of words takes back what came before
+// it: each is a retraction's word or goes with one, and one takes back.
+func retracts(words []string) bool {
+	core := false
+	for _, w := range words {
+		switch {
+		case retractCore[w]:
+			core = true
+		case !retractWords[w]:
+			return false
+		}
+	}
+	return core
+}
+
+// retractPhrase takes back what came before it within a clause, for a
+// write that sends no words of Sami's (an answer's choice, a verdict):
+// "approve it no wait cancel that".
+var retractPhrase = regexp.MustCompile(`\b(?:no wait|wait no|never ?mind|cancel (?:that|it|this)|scratch that|forget (?:it|that)|hold on|hang on|actually (?:no|dont|not)|on second thought|changed my mind|dont do (?:it|that))\b`)
+
+// event is a place in Sami's words that asks for a write of a kind (yes)
+// or takes it back (not yes): from at to end in the joined clauses.
+type event struct {
+	at, end int
+	yes     bool
+}
+
+// mentions are the places in clause c where an action word of kind ak (re,
+// or one of extra) asks for its write, each with whether a negation before
+// it in the clause turns it around. A noun ("the note") is none, nor, for
+// Sami's words (not proposal), a message word asked of the voice ("tell
+// me").
+func mentions(c *clause, ak string, re *regexp.Regexp, extra []string, proposal bool) (spans [][]int, negated []bool) {
+	found := re.FindAllStringIndex(c.text, -1)
+	padded := " " + c.text + " "
+	for _, e := range extra {
+		if e == "" {
 			continue
 		}
-		var spans [][]int
-		spans = append(spans, re.FindAllStringIndex(c.text, -1)...)
-		padded := " " + c.text + " "
-		for _, e := range extra {
-			if i := strings.Index(padded, " "+e+" "); e != "" && i >= 0 {
-				spans = append(spans, []int{i, i + len(e)})
+		for from := 0; ; {
+			j := strings.Index(padded[from:], " "+e+" ")
+			if j < 0 {
+				break
+			}
+			found = append(found, []int{from + j, from + j + len(e)})
+			from += j + 1
+		}
+	}
+	for _, s := range found {
+		before := strings.Fields(c.text[:s[0]])
+		if n := len(before); n > 0 && determiners[before[n-1]] {
+			continue // a noun: "the ask", "a note"
+		}
+		if ak == "message" && !proposal && toSelf(c.text[s[0]:s[1]], c.text[s[1]:]) {
+			continue // "tell me", "let me know": asked of the voice
+		}
+		neg := false
+		for _, w := range before {
+			neg = neg || actNegations[w]
+		}
+		spans, negated = append(spans, s), append(negated, neg)
+	}
+	return spans, negated
+}
+
+// events are, in order, the places in clauses cs that ask for a write of
+// kind ak, by its action words re and extra (an answer's option names), or
+// that take it back: an action word with a negation before it in its
+// clause, a clause of retraction words, and for a write that sends no
+// words of Sami's a retraction phrase. A question asks for no write, but a
+// negation or a retraction in it still takes back. For proposal, the
+// voice's own words, a question asks ("Shall I approve it?") and nothing
+// takes back.
+func events(cs []clause, ak string, re *regexp.Regexp, extra []string, proposal bool) []event {
+	var out []event
+	for i := range cs {
+		c := &cs[i]
+		spans, negated := mentions(c, ak, re, extra, proposal)
+		for k, s := range spans {
+			switch {
+			case negated[k]:
+				out = append(out, event{at: c.start + s[0], end: c.start + s[1]})
+			case !c.question || proposal:
+				out = append(out, event{at: c.start + s[0], end: c.start + s[1], yes: true})
 			}
 		}
-		for _, s := range spans {
-			before := strings.Fields(c.text[:s[0]])
-			if n := len(before); n > 0 && determiners[before[n-1]] {
-				continue // a noun: "the ask", "a note"
-			}
-			neg := false
-			for _, w := range before {
-				neg = neg || actNegations[w]
-			}
-			if neg {
-				negated = true
-			} else {
-				found = true
+		if proposal {
+			continue
+		}
+		if len(spans) == 0 && retracts(strings.Fields(c.text)) && (!sendsWords(ak) || takesBack(cs, i)) {
+			out = append(out, event{at: c.start, end: c.start + len(c.text)})
+		}
+		if !sendsWords(ak) && ak != "undo" {
+			for _, s := range retractPhrase.FindAllStringIndex(c.text, -1) {
+				out = append(out, event{at: c.start + s[0], end: c.start + s[1]})
 			}
 		}
 	}
-	return found, negated
+	slices.SortStableFunc(out, func(a, b event) int { return a.at - b.at })
+	return out
+}
+
+// sendsWords reports whether a write of kind ak sends Sami's own words, in
+// which "no" can be what he says: a comment or a message.
+func sendsWords(ak string) bool { return ak == "comment" || ak == "message" }
+
+// takesBack reports whether retraction clause cs[i], among words a comment
+// or a message sends, takes back what came before it: nothing but
+// retractions follow it, or a request for a write does ("no wait, tell it
+// to rebase"). Else it is part of the text ("tell the agent: no, don't
+// merge").
+func takesBack(cs []clause, i int) bool {
+	trailing := true
+	for j := i + 1; j < len(cs); j++ {
+		c := &cs[j]
+		for _, k := range otherWrites {
+			if _, negated := mentions(c, k, actionWords[k], nil, false); !c.question && slices.Contains(negated, false) {
+				return true
+			}
+		}
+		trailing = trailing && retracts(strings.Fields(c.text))
+	}
+	return trailing
+}
+
+// toSelf reports whether a message's action word, with the words after it,
+// asks something of the voice, not of an agent: "tell me", "ask us", "let
+// me know".
+func toSelf(word, after string) bool {
+	if f := strings.Fields(word); len(f) > 1 && f[0] == "let" {
+		return f[1] == "me" || f[1] == "us"
+	}
+	next, _, _ := strings.Cut(strings.TrimSpace(after), " ")
+	return next == "me" || next == "us"
+}
+
+// proposes reports whether the voice's words propose a write of kind ak.
+func proposes(text, ak string, re *regexp.Regexp) bool {
+	for _, e := range events(clauses(text), ak, re, nil, true) {
+		if e.yes {
+			return true
+		}
+	}
+	return false
 }
 
 // actionKind is the kind of action word a write needs: the function, and
@@ -427,13 +662,21 @@ func actionKind(kind, decision string) string {
 	return kind
 }
 
+// whyUnbound is intent's refusal of a comment or a message whose text is
+// not Sami's: the voice is told to read it back to him.
+const whyUnbound = "the text is not Sami's own words for it, and he has not said yes to it read back to him word for word"
+
 // intent says whether Sami's own words of this turn ask for this write:
-// kind is the function, decision a review's decision. The words must hold
-// an action word for it with no negation before it in its clause, or be a
-// short confirmation ("yes") of the voice's last proposal he heard to its
-// end, which holds one. They must name the target, or it must be the ask
-// the voice last presented before them; an answer's options must be named
-// by number or by a word of their label.
+// kind is the function, decision a review's decision. His last words about
+// it decide: an action word for it with no negation before it, not in a
+// question, and nothing after it that takes it back ("actually, don't",
+// "no wait, cancel that", "never mind"); or, with no such word, a short
+// confirmation ("yes") of the voice's last proposal he heard to its end,
+// which proposes it. His words must name the target by two words or more,
+// better than any other target, or it must be the ask the voice last
+// presented before them, and name no other; an answer's options must be
+// named; and a comment's or a message's text must be his own words for it,
+// or the voice's read-back of it that he said yes to.
 func intent(kind, decision, words string, target *targetInfo) (ok bool, why string) {
 	ak := actionKind(kind, decision)
 	re := actionWords[ak]
@@ -446,49 +689,67 @@ func intent(kind, decision, words string, target *targetInfo) (ok bool, why stri
 			labels = append(labels, optionNames(o, target.Names)...)
 		}
 	}
-	said := clauses(words)
-	found, negated := findAction(said, re, labels, false)
-	named := words
+	cs := clauses(words)
+	evs := events(cs, ak, re, labels, false)
+	joined := joinClauses(cs)
+	// rest is what Sami said after his last words against the write: it
+	// says what the write is on, and what it says.
+	rest := joined
+	for i := len(evs) - 1; i >= 0; i-- {
+		if !evs[i].yes {
+			rest = joined[evs[i].end:]
+			break
+		}
+	}
+	padded := " " + norm(words) + " "
+	yes := confirmation.MatchString(padded) && proposes(target.Proposal, ak, re)
 	switch {
-	case found:
-	case negated:
-		return false, "Sami's words say not to do it"
+	case len(evs) > 0 && evs[len(evs)-1].yes:
+	case len(evs) > 0:
+		return false, "Sami's last words about it take it back, or say not to do it"
 	default:
-		t := " " + norm(words) + " "
 		for w := range actNegations {
-			if strings.Contains(t, " "+w+" ") {
+			if strings.Contains(padded, " "+w+" ") {
 				return false, "Sami's words hold a no, not a yes"
 			}
 		}
-		if strings.Contains(t, " wait ") || !confirmation.MatchString(t) {
+		question := false
+		for i := range cs {
+			question = question || cs[i].question
+		}
+		if question || strings.Contains(padded, " wait ") || !confirmation.MatchString(padded) {
 			return false, "Sami's words do not ask for this write"
 		}
-		if proposed, _ := findAction(clauses(target.Proposal), re, nil, true); !proposed {
+		if !yes {
 			return false, "Sami said yes, but the voice's last words he heard did not propose this write"
 		}
-		named = words + " " + target.Proposal
 	}
-	mine := contentWords(named)
-	if !target.Any && !target.Presented {
-		shared := false
-		for _, n := range target.Names {
-			for w := range contentWords(n) {
-				shared = shared || mine[w]
-			}
+	said, all := rest, joined
+	if yes {
+		proposal := clauseJoin + joinClauses(clauses(target.Proposal))
+		said, all = said+proposal, all+proposal
+	}
+	if !target.Any {
+		hit, other, named := distinct(said, target.Names, target.Others)
+		if !named {
+			// His last words name nothing: his earlier ones may.
+			hit, other, _ = distinct(all, target.Names, target.Others)
 		}
-		if !shared {
-			return false, "Sami's words do not name what it acts on, and it is not the ask the voice last presented to him"
+		switch {
+		case other:
+			return false, "Sami's words name another ask than the one this write acts on"
+		case hit, target.Presented:
+		default:
+			return false, "Sami's words do not name what it acts on by two words or more that no other ask holds as well, and it is not the ask the voice last presented to him"
 		}
 	}
-	padded := " " + norm(named) + " "
 	for _, o := range target.Options {
-		hit := false
-		for _, n := range optionNames(o, target.Names) {
-			hit = hit || strings.Contains(padded, " "+n+" ")
-		}
-		if !hit {
+		if !optionNamed(said, o, target.Names) {
 			return false, "Sami's words do not name the option " + strconv.Itoa(o.Number) + ", " + o.Label
 		}
+	}
+	if target.Text != "" && !boundText(target.Text, rest, target.Proposal, ak, re) {
+		return false, whyUnbound
 	}
 	return true, ""
 }
@@ -511,4 +772,147 @@ func optionNames(o chosenOption, names []string) []string {
 		}
 	}
 	return out
+}
+
+// numberLeads are the words before a number that make it an option's:
+// "option two", "the second", "go with two"; "." is a clause's start.
+var numberLeads = map[string]bool{"option": true, "number": true, "choice": true, "the": true, "pick": true, "choose": true,
+	"select": true, "answer": true, "with": true, "take": true, ".": true}
+
+// optionNamed reports whether text, normalized clauses, names option o of
+// an ask named names: by its label, by a word of it the ask's names do not
+// hold, or by its number after a word that makes it an option's, or alone
+// ("Two."). "the hosted query one" names no option one.
+func optionNamed(text string, o chosenOption, names []string) bool {
+	padded := " " + text + " "
+	toks := strings.Fields(clauseJoin + text + clauseJoin)
+	for _, n := range optionNames(o, names) {
+		if !slices.Contains(numberNames[o.Number], n) {
+			if strings.Contains(padded, " "+n+" ") {
+				return true
+			}
+			continue
+		}
+		for i := 1; i+1 < len(toks); i++ {
+			prev, next := toks[i-1], toks[i+1]
+			if toks[i] == n && numberLeads[prev] && (prev != "." || next == "." || next == "please") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// textFillers are words a comment or a message may hold that Sami need not
+// have said: articles, pronouns, the words that carry a message ("tell",
+// "say") and politeness.
+var textFillers = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`the a an and or but to of for in on at by with from about into onto as so if then than also
+		just too very this that these those it its is are was were be been being am im i me my mine you your youre yours we our us
+		he him his she her they them their there here please thanks thank hi hello hey sami agent wispr can could would should will
+		shall may might must do does did have has had say says said tell told ask asked asks let lets know ok okay yes sure what
+		which who when where why how all any some one ive id ill hes shes theyre whats thats theres go get got`) {
+		m[w] = true
+	}
+	return m
+}()
+
+// negations turn words around: a text holds one exactly when Sami's words
+// for it do.
+var negations = map[string]bool{"no": true, "not": true, "never": true, "dont": true, "doesnt": true, "didnt": true, "wont": true,
+	"cant": true, "cannot": true, "shouldnt": true, "isnt": true, "arent": true, "wasnt": true, "werent": true, "without": true,
+	"nothing": true, "none": true, "neither": true, "nor": true}
+
+// numberDigits are number words as digits: Sami says "seven", a text "7".
+var numberDigits = map[string]string{"zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+	"seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+	"fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19", "twenty": "20", "thirty": "30",
+	"forty": "40", "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90", "hundred": "100"}
+
+// canon is a normalized word as boundText compares it: a number as
+// digits, else its stem.
+func canon(w string) string {
+	if d, ok := numberDigits[w]; ok {
+		return d
+	}
+	return stem(w)
+}
+
+// boundText reports whether text, what a comment or a message of kind ak
+// sends, is Sami's: the voice read it back to him word for word in its
+// last words he heard, which proposed the write (he has said yes to it, or
+// asked for it, after them); or each of its words but fillers is one of
+// his (a word's ending and a number's form aside) and it holds a negation
+// exactly when his words do.
+func boundText(text, words, proposal, ak string, re *regexp.Regexp) bool {
+	t := norm(text)
+	if t == "" {
+		return true
+	}
+	if strings.Contains(" "+norm(proposal)+" ", " "+t+" ") && proposes(proposal, ak, re) {
+		return true
+	}
+	his, hisNeg := map[string]bool{}, false
+	for _, w := range strings.Fields(norm(words)) {
+		his[canon(w)] = true
+		hisNeg = hisNeg || negations[w]
+	}
+	neg := false
+	for _, w := range strings.Fields(t) {
+		switch {
+		case negations[w]:
+			neg = true
+		case textFillers[w]:
+		case !his[canon(w)]:
+			return false
+		}
+	}
+	return neg == hisNeg
+}
+
+// actNoun names a kind of write as a noun after a determiner: "the
+// answer", "my comment", "that last message".
+var actNoun = regexp.MustCompile(`\b(?:the|that|this|my|your|last|latest|those|these)\s+(?:last\s+|latest\s+)?(answer|choice|approval|review|verdict|decline|comment|note|message)s?\b`)
+
+// nounKinds are the writes' kinds (the function that queued a write, or a
+// comment's or a message's act kind) each noun of actNoun names.
+var nounKinds = map[string]string{"answer": "answer_ask", "choice": "answer_ask", "approval": "review", "review": "review",
+	"verdict": "review", "decline": "decline_ask", "comment": "comment", "note": "comment", "message": "message"}
+
+// actKinds are the kinds of write Sami's words name as nouns.
+func actKinds(words string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range actNoun.FindAllStringSubmatch(norm(words), -1) {
+		out[nounKinds[m[1]]] = true
+	}
+	return out
+}
+
+// otherWrites are the kinds of action word of every write but undo.
+var otherWrites = []string{"approve", "request_changes", "answer", "decline", "comment", "message"}
+
+// asksBeforeUndo reports whether Sami's words ask for a write of another
+// kind before they first ask for an undo: "approve it… no wait, cancel
+// that" takes back the approval it began with.
+func asksBeforeUndo(words string) bool {
+	cs := clauses(words)
+	first := -1
+	for _, e := range events(cs, "undo", actionWords["undo"], nil, false) {
+		if e.yes {
+			first = e.at
+			break
+		}
+	}
+	if first < 0 {
+		return false
+	}
+	for _, k := range otherWrites {
+		for _, e := range events(cs, k, actionWords[k], nil, false) {
+			if e.yes && e.at < first {
+				return true
+			}
+		}
+	}
+	return false
 }

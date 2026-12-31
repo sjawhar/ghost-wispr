@@ -72,12 +72,27 @@ type askSnap struct {
 	// Docs is each document an approval asks to approve, at the version
 	// asked when it was read.
 	Docs []ApprovalDoc
-	// Full is set by read_ask: Sami was told the whole ask, an approval's
-	// documents and what changed.
+	// Full is set once Sami has heard the speech that carried read_ask's
+	// read of the whole ask, an approval's documents and what changed in
+	// each (Heard): a review is bound to the document versions of that
+	// read. A read he has not heard yet leaves it unset.
 	Full bool
+	// ReadAt is when read_ask read the ask, until a speech Sami heard
+	// carried that read (Heard).
+	ReadAt time.Time
 	// Title, Question, IssueKey and Session (its author's) are what Sami's
 	// words can name the ask by (intent).
 	Title, Question, IssueKey, Session string
+}
+
+// names are what Sami's words, and the voice's, name the ask by: its
+// issue's title, its question and its documents.
+func (s *askSnap) names() []string {
+	out := []string{s.Title, s.Question}
+	for i := range s.Docs {
+		out = append(out, s.Docs[i].Name)
+	}
+	return out
 }
 
 // sameDocs holds when a and b ask to approve the same documents at the
@@ -209,6 +224,13 @@ type Functions struct {
 	nListen   int
 	ctx       context.Context
 	stop      context.CancelFunc
+	// used is each write an utterance of Sami's authorized, by utterance,
+	// action and target, and when (Authorize): it authorizes no other.
+	used map[string]time.Time
+	// undoTo is the write each authorized undo call takes back, as
+	// Authorize resolved it from Sami's words: the call's own act is never
+	// taken on its word.
+	undoTo map[*tools.Call]string
 }
 
 // NewFunctions returns the phone's functions.
@@ -308,7 +330,7 @@ func (f *Functions) register() {
 	}
 	if f.cfg.Dispatch != nil {
 		add("inbox", "List the asks that wait on Sami in his Dispatch Inbox, most urgent first. Each ask has a ref (a1, a2, …) for the other functions; never say a ref, an id or a link aloud. An ask marked changed_since_read changed since it was read to Sami: call read_ask and tell him what it says now before he decides on it.", json.RawMessage(noArgs), false, f.inbox)
-		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval every document it asks to approve with its version, and what changed since the version Sami approved.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
+		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval every document it asks to approve, each with its version and what changed in it since the version Sami approved, or else since the version before, or that what changed cannot be told. Tell Sami all of it: an approval counts as told only once he has heard you say it.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
 		add("answer_ask", "Answer a question ask with Sami's choice. option is the exact label of the option he chose, or its number; text is his own words when he gave any; one of the two is needed. The answer is queued and sent "+f.queue.Wait().String()+" after you finish saying what you queued; undo until then cancels it. After the call, say in one short sentence what you queued on which ask, and that it leaves in a few seconds unless he says undo: never that it is answered or sent.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"option":{"type":"string","description":"The chosen option's exact label or number; separate several with |"},"text":{"type":"string","description":"Sami's own words for the answer, if he gave any"}`, `"ask"`), true, f.answerAsk)
 		add("review", "Approve an approval ask (decision approve), or request changes to it (decision request_changes, with reason: what Sami wants changed, in his words). The verdict is on every document the ask holds: name them all to Sami first (read_ask). The review is queued and sent "+f.queue.Wait().String()+" after you finish saying what you queued; undo until then cancels it. Say that it is queued, never that it is approved or sent.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"decision":{"type":"string","description":"approve or request_changes"},"reason":{"type":"string","description":"Sami's words; required to request changes"}`, `"ask","decision"`), true, f.review)
 		if f.cfg.Decline {
@@ -318,11 +340,11 @@ func (f *Functions) register() {
 			// send Sami to Dispatch.
 			add("decline_ask", "Declines are made in Dispatch, not by voice: this declines nothing, and tells you what to say when Sami asks to decline an ask.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"note":{"type":"string","description":"Sami's words, if any"}`, `"ask"`), false, f.declineAsk)
 		}
-		add("comment", "Write a comment on an issue as Sami, at once. body is what he asked to say, in plain words. Say after the call that it is posted; undo deletes it.", schema(`"issue":{"type":"string","description":"The issue key, from read_ask's issue_key"},"body":{"type":"string"}`, `"issue","body"`), true, f.comment)
-		add("ask_agent", "Ask an agent session a question as Sami, at once: a side question; its reply comes later as a note. target is the session id, from read_ask's asked_by_session. Undo deletes the message.", schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.askAgent)
-		add("tell_agent", "Tell an agent session to do something, as Sami, at once: it steers the session's work. target is the session id, from read_ask's asked_by_session. Undo deletes the message.", schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.tellAgent)
+		add("comment", "Write a comment on an issue as Sami, at once. body is what he asked to say, in his own words: a body with words he did not say is refused until you read it to him word for word and he says yes. Say after the call that it is posted; undo deletes it.", schema(`"issue":{"type":"string","description":"The issue key, from read_ask's issue_key"},"body":{"type":"string"}`, `"issue","body"`), true, f.comment)
+		add("ask_agent", "Ask an agent session a question as Sami, at once: a side question; its reply comes later as a note. target is the session id, from read_ask's asked_by_session. text is Sami's own words: text with words he did not say is refused until you read it to him word for word and he says yes. Undo deletes the message.", schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.askAgent)
+		add("tell_agent", "Tell an agent session to do something, as Sami, at once: it steers the session's work. target is the session id, from read_ask's asked_by_session. text is Sami's own words: text with words he did not say is refused until you read it to him word for word and he says yes. Undo deletes the message.", schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.tellAgent)
 		add("agent_replies", "Read the replies agents sent to the messages Sami sent from this voice.", json.RawMessage(noArgs), false, f.agentReplies)
-		add("undo", "Take back Sami's last write, or the one act names: q1 and so on for a queued answer, review or decline (cancelled before it is sent), c1 for a comment (deleted), m1 for a message (deleted or withdrawn).", schema(`"act":{"type":"string","description":"The act from the write's result; empty for the last write"}`, ``), true, f.undo)
+		add("undo", "Take back the write Sami's words name, or else his newest: a queued answer, review or decline is cancelled before it is sent, a comment deleted, a message deleted or withdrawn. Sami's words decide which: act, the write's act from its result (q1, c1, m1), is followed only when his words name that write; leave it empty for the newest.", schema(`"act":{"type":"string","description":"The act from the write's result, when Sami names that write; empty for the newest"}`, ``), true, f.undo)
 	}
 	if f.cfg.GitHub != nil {
 		add("github_pull", "Read a GitHub pull request: title, state, body, each reviewer's latest verdict and words, and its checks with the failing ones. repo is owner/name.", schema(`"repo":{"type":"string"},"number":{"type":"integer","minimum":1}`, `"repo","number"`), false, f.githubPull)
@@ -369,17 +391,51 @@ func (f *Functions) Labels() map[string][]string {
 	return out
 }
 
-// AskNames is each ask read to the model, by id: its issue title and its
-// question, the words a speech about it says.
-func (f *Functions) AskNames() map[string]string {
+// Heard takes words of the voice that Sami heard to their end, of a speech
+// whose first words came at began, as the voice presenting an ask, and
+// returns that ask's id, or "". The ask they name best, by two words or
+// more of its title, question and documents and more than any other, is
+// the one presented. A read_ask read counts as told to Sami only now: when
+// a speech that began after the read, and that he heard, speaks of that
+// ask (a word of its names) and names no other better. From then on a
+// review is bound to the document versions of that read (askSnap.Full).
+func (f *Functions) Heard(text string, began time.Time) string {
+	said := nameStems(text)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make(map[string]string, len(f.snaps))
+	scores := make(map[string]int, len(f.snaps))
+	best, bestN, tie := "", 0, false
 	for id := range f.snaps {
 		s := f.snaps[id]
-		out[id] = s.Title + " " + s.Question
+		n := nameScore(said, s.names())
+		scores[id] = n
+		switch {
+		case n > bestN:
+			best, bestN, tie = id, n, false
+		case n == bestN:
+			tie = true
+		}
 	}
-	return out
+	named := ""
+	if bestN >= 2 && !tie {
+		named = best
+	}
+	read, readAt := "", time.Time{}
+	for id := range f.snaps {
+		s := f.snaps[id]
+		if s.ReadAt.IsZero() || began.Before(s.ReadAt) || scores[id] == 0 || named != "" && named != id {
+			continue
+		}
+		if read == "" || s.ReadAt.After(readAt) {
+			read, readAt = id, s.ReadAt
+		}
+		s.Full, s.ReadAt = true, time.Time{}
+		f.snaps[id] = s
+	}
+	if named != "" {
+		return named
+	}
+	return read
 }
 
 // AskOf is the id of the ask a write call acted on, or "" for a write on no
@@ -701,25 +757,33 @@ func (f *Functions) Close() {
 }
 
 // Turn is what a write is bound to in Sami's current turn: his own words
-// since the voice last spoke (none judged echo), the voice's last proposal
-// he heard to its end before them, and the ask the voice last presented
-// before them.
+// since the voice last spoke (none judged echo) and when they began, the
+// voice's last proposal he heard to its end before them, and the ask the
+// voice last presented before them.
 type Turn struct {
 	Words, Proposal, Presented string
+	// Since is when his words began: the utterance whose authorizations
+	// are used once (Authorize). Zero takes Words for the utterance.
+	Since time.Time
 }
 
+// usedFor is how long Authorize keeps an utterance's authorizations.
+const usedFor = time.Hour
+
 // Authorize says why Sami's words of turn t do not ask for write call, and
-// what the voice should ask him, or "" when they do (intent).
+// what the voice should ask him, or "" when they do (intent). His words
+// authorize one write of an action on a target: a second call on them is
+// refused. An undo is bound to the write his words take back.
 func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 	var args struct {
-		Ask, Option, Decision, Issue, Target string
+		Ask, Option, Decision, Issue, Target, Act, Body, Text string
 	}
 	_ = decode(call, &args)
-	f.mu.Lock()
-	presented, hasPresented := f.snaps[t.Presented]
-	f.mu.Unlock()
+	if call.Name == "undo" {
+		return f.authorizeUndo(call, args.Act, t)
+	}
 	target := targetInfo{Proposal: t.Proposal}
-	title := ""
+	key, title := "", ""
 	switch call.Name {
 	case "answer_ask", "review", "decline_ask":
 		id, err := f.askID(args.Ask)
@@ -730,9 +794,9 @@ func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 		if !ok {
 			return "Read the ask to Sami first (inbox or read_ask): a write is bound to what he heard.", ""
 		}
-		title = snap.Title
+		key, title = id, snap.Title
 		target.Presented = id == t.Presented
-		target.Names = []string{snap.Title, snap.Question}
+		target.Names, target.Others = f.targetNames(id, func(id string, _ *askSnap) string { return id })
 		if call.Name == "answer_ask" {
 			options := make([]Option, len(snap.Labels))
 			for i, l := range snap.Labels {
@@ -745,27 +809,45 @@ func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 			}
 		}
 	case "comment", "ask_agent", "tell_agent":
+		// A comment acts on an issue, a message on a session: named by the
+		// asks on it, or by it.
+		by := func(_ string, s *askSnap) string { return s.Session }
+		key, target.Text = strings.TrimSpace(args.Target), args.Text
+		if call.Name == "comment" {
+			by = func(_ string, s *askSnap) string { return strings.ToUpper(s.IssueKey) }
+			key, target.Text = strings.ToUpper(strings.TrimSpace(args.Issue)), args.Body
+		}
+		target.Names, target.Others = f.targetNames(key, by)
 		f.mu.Lock()
 		for id := range f.snaps {
-			s := f.snaps[id]
-			if call.Name == "comment" && strings.EqualFold(s.IssueKey, strings.TrimSpace(args.Issue)) ||
-				call.Name != "comment" && s.Session != "" && s.Session == strings.TrimSpace(args.Target) {
-				target.Names = append(target.Names, s.Title, s.Question)
+			if s := f.snaps[id]; key != "" && by(id, &s) == key {
 				title = s.Title
 			}
 		}
-		f.mu.Unlock()
-		if hasPresented {
-			target.Presented = call.Name == "comment" && strings.EqualFold(presented.IssueKey, strings.TrimSpace(args.Issue)) ||
-				call.Name != "comment" && presented.Session != "" && presented.Session == strings.TrimSpace(args.Target)
+		if s, ok := f.snaps[t.Presented]; ok && key != "" {
+			target.Presented = by(t.Presented, &s) == key
 		}
+		f.mu.Unlock()
 	default:
 		target.Any = true
 	}
-	ok, why := intent(call.Name, args.Decision, t.Words, &target)
-	if ok {
-		return "", ""
+	kind := actionKind(call.Name, args.Decision)
+	if ok, refusal := intent(call.Name, args.Decision, t.Words, &target); !ok {
+		if refusal == whyUnbound {
+			return "Not done: " + refusal + ".", readBack(call.Name, target.Text)
+		}
+		return "Not done: " + refusal + ".", plainly(kind, title)
 	}
+	if !f.use(t, kind, key) {
+		return "Not done: Sami's words already made this write once; one request makes one write.",
+			"Nothing more was written. Ask Sami whether he wants it done again, and act when he says so."
+	}
+	return "", ""
+}
+
+// plainly is what the voice is told to ask Sami when his words do not ask
+// for a write of kind (actionKind) on title.
+func plainly(kind, title string) string {
 	if title == "" {
 		title = "the ask"
 	}
@@ -778,8 +860,207 @@ func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 		"comment":         "comment on " + title + " that …",
 		"message":         "tell the agent on " + title + " to …",
 		"undo":            "undo that",
-	}[actionKind(call.Name, args.Decision)]
-	return "Not done: " + why + ".", "Nothing was written. Ask Sami to say plainly what to do, such as \"" + example + "\", and act only when he says it."
+	}[kind]
+	return "Nothing was written. Ask Sami to say plainly what to do, such as \"" + example + "\", and act only when he says it."
+}
+
+// readBack is what the voice is told when the text of comment or message
+// call name is not Sami's words: read it to him, and send it on his yes.
+func readBack(name, text string) string {
+	ask := "Shall I tell the agent: "
+	switch name {
+	case "comment":
+		ask = "Shall I post this comment: "
+	case "ask_agent":
+		ask = "Shall I ask the agent: "
+	}
+	return "Nothing was sent. Read Sami the exact text word for word, as a question such as \"" + ask + cut(Plain(text), 400) +
+		"\", and make the call again with that same text only after he says yes."
+}
+
+// targetNames are the names of target key and of every other target, the
+// asks read to the model grouped by by: an ask by its id, a comment's
+// target by its issue, a message's by its session.
+func (f *Functions) targetNames(key string, by func(id string, s *askSnap) string) (names []string, others [][]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	groups := map[string][]string{}
+	for id := range f.snaps {
+		s := f.snaps[id]
+		if k := by(id, &s); k != "" {
+			groups[k] = append(groups[k], s.names()...)
+		}
+	}
+	for k, n := range groups {
+		if k == key {
+			names = n
+		} else {
+			others = append(others, n)
+		}
+	}
+	return names, others
+}
+
+// use takes the authorization Sami's words of turn t give a write of
+// action kind on target key: it reports false when they gave it before.
+func (f *Functions) use(t Turn, kind, key string) bool {
+	turn := t.Words
+	if !t.Since.IsZero() {
+		turn = strconv.FormatInt(t.Since.UnixNano(), 10)
+	}
+	k := turn + "\x00" + kind + "\x00" + key
+	now := time.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.used == nil {
+		f.used = map[string]time.Time{}
+	}
+	for u, at := range f.used {
+		if now.Sub(at) > usedFor {
+			delete(f.used, u)
+		}
+	}
+	if _, done := f.used[k]; done {
+		return false
+	}
+	f.used[k] = now
+	return true
+}
+
+// authorizeUndo is Authorize for undo: Sami's words must ask to take a
+// write back, and decide which (resolveUndo). The call is bound to that
+// write, and undo takes back no other.
+func (f *Functions) authorizeUndo(call *tools.Call, act string, t Turn) (why, say string) {
+	if ok, refusal := intent("undo", "", t.Words, &targetInfo{Proposal: t.Proposal, Any: true}); !ok {
+		return "Not done: " + refusal + ".", plainly("undo", "")
+	}
+	resolved, ref, refusal := f.resolveUndo(act, t)
+	if refusal != "" {
+		return "Not done: " + refusal + ".", "Nothing was taken back. Tell Sami what his newest write from this voice is, and ask him which write he wants taken back."
+	}
+	if !f.use(t, "undo", ref) {
+		return "Not done: Sami's words already took a write back; one request takes back one.",
+			"Nothing more was taken back. Ask Sami whether he wants another write taken back, and which."
+	}
+	f.mu.Lock()
+	if f.undoTo == nil {
+		f.undoTo = map[*tools.Call]string{}
+	}
+	f.undoTo[call] = resolved
+	f.mu.Unlock()
+	return "", ""
+}
+
+// undoable is a write undo can take back: a queued write still queued, or a
+// comment or a message not taken back. names are what Sami's words name
+// it by.
+type undoable struct {
+	act, kind string
+	names     []string
+	at        time.Time
+}
+
+// undoables are the writes undo can take back, oldest first.
+func (f *Functions) undoables() []*undoable {
+	items := f.queue.Items()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*undoable
+	for i := range items {
+		p := &items[i]
+		if p.State != StateQueued {
+			continue
+		}
+		u := &undoable{act: p.Act, kind: p.Kind, names: []string{p.Title, p.Summary}, at: p.At}
+		if s, ok := f.snaps[p.AskID]; ok {
+			u.names = append(u.names, s.names()...)
+		}
+		out = append(out, u)
+	}
+	for _, a := range f.acts {
+		if a.Undone || a.undoing {
+			continue
+		}
+		text, _, _ := strings.Cut(a.Text, "\n\n(Sami, by voice") // its words, without its mark
+		u := &undoable{act: a.ID, kind: a.Kind, names: []string{text}, at: a.At}
+		for id := range f.snaps {
+			s := f.snaps[id]
+			if a.Kind == "comment" && strings.EqualFold(s.IssueKey, a.Target) || a.Kind == "message" && s.Session != "" && s.Session == a.Session {
+				u.names = append(u.names, s.names()...)
+			}
+		}
+		out = append(out, u)
+	}
+	slices.SortStableFunc(out, func(a, b *undoable) int { return a.at.Compare(b.at) })
+	return out
+}
+
+// resolveUndo is the write Sami's words of turn t take back, the reference
+// they make to it (its act, or "newest"), or why they take back none.
+// Words that name a write, by what it is ("the comment") or by two words
+// or more of what it is on, better than any other write, take back that
+// one; else "undo", "undo the last one" take back the newest. act, the
+// call's own, is followed only when it is the write so resolved. Words
+// that first asked for another write ("approve it… no wait, cancel that")
+// take back no write made before them.
+func (f *Functions) resolveUndo(act string, t Turn) (resolved, ref, why string) {
+	all := f.undoables()
+	if len(all) == 0 {
+		return "", "", "nothing written from this voice can be taken back"
+	}
+	act = strings.ToLower(strings.TrimSpace(act))
+	named, why := identifyAct(t.Words, all)
+	if why != "" {
+		return "", "", why
+	}
+	u, ref := all[len(all)-1], "newest"
+	if named != nil {
+		u, ref = named, named.act
+	}
+	switch {
+	case act != "" && act != u.act && named != nil:
+		return "", "", "Sami's words name another write than the act the call gives"
+	case act != "" && act != u.act:
+		return "", "", "Sami's words do not name the write the call gives: they take back the newest, or the one they name"
+	case !t.Since.IsZero() && u.at.Before(t.Since) && asksBeforeUndo(t.Words):
+		return "", "", "Sami's words took back what they had just asked for, which was never made, not a write made before them"
+	}
+	return u.act, ref, ""
+}
+
+// identifyAct is the write of all that Sami's words name, or nil; why is
+// set when they name a kind no write is, or two writes as well.
+func identifyAct(words string, all []*undoable) (named *undoable, why string) {
+	kinds := actKinds(words)
+	var cands []*undoable
+	for _, u := range all {
+		if len(kinds) == 0 || kinds[u.kind] {
+			cands = append(cands, u)
+		}
+	}
+	if len(cands) == 0 {
+		return nil, "Sami's words name a kind of write that no write from this voice is"
+	}
+	said := nameStems(words)
+	var best *undoable
+	bestN, tie := 0, false
+	for _, u := range cands {
+		switch n := nameScore(said, u.names); {
+		case n > bestN:
+			best, bestN, tie = u, n, false
+		case n == bestN:
+			tie = true
+		}
+	}
+	switch {
+	case bestN >= 2 && !tie:
+		return best, ""
+	case bestN >= 2:
+		return nil, "Sami's words name more than one write as well"
+	case len(kinds) > 0:
+		return cands[len(cands)-1], "" // the newest of the kind he names
+	}
+	return nil, ""
 }
 
 func (f *Functions) queueDone(p *Pending) {
@@ -961,13 +1242,15 @@ func askedBy(a *Ask) string {
 }
 
 // brief is ask a as the model reads it, and keeps a's snapshot: what Sami
-// is told. full (read_ask) always takes the ask as it reads now. An Inbox
+// is told. full (read_ask) always takes the ask as it reads now, and marks
+// it read: it counts as told to Sami once he has heard a speech that
+// carries it (Heard), unless it reads as what he heard already. An Inbox
 // read never replaces a snapshot the ask changed from: a write stays bound
 // to what Sami heard, and is refused until read_ask reads the ask again.
 func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	f.mu.Lock()
 	ref := f.refOfLocked(a.ID)
-	snap := askSnap{EditedAt: a.EditedAt, Full: full, Title: Plain(a.Title()), Question: Plain(a.Question), IssueKey: strings.ToUpper(a.IssueKey), Session: a.AuthorSession()}
+	snap := askSnap{EditedAt: a.EditedAt, Title: Plain(a.Title()), Question: Plain(a.Question), IssueKey: strings.ToUpper(a.IssueKey), Session: a.AuthorSession()}
 	for _, o := range a.Options {
 		snap.Labels = append(snap.Labels, o.Label)
 	}
@@ -987,12 +1270,16 @@ func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	}
 	changed := false
 	switch {
-	case full || !had:
+	case full:
+		snap.ReadAt = time.Now()
+		snap.Full = had && old.Full && changedSince(&old, a) == ""
+		f.snaps[a.ID] = snap
+	case !had:
 		f.snaps[a.ID] = snap
 	case changedSince(&old, a) != "":
 		changed = true
 	default:
-		snap.Full = old.Full
+		snap.Full, snap.ReadAt = old.Full, old.ReadAt
 		f.snaps[a.ID] = snap
 	}
 	f.mu.Unlock()
@@ -1040,14 +1327,67 @@ type approvalOut struct {
 	Document         string `json:"document"`
 	RequestedVersion int    `json:"requested_version"`
 	ApprovedVersion  int    `json:"approved_version,omitempty"`
-	Changes          string `json:"changes_since_approved,omitempty"`
-	// Documents is every document the verdict is on, the first above too.
+	// Documents is every document the verdict is on, the first above too,
+	// each with what changed in it.
 	Documents []docOut `json:"documents"`
+	// Say is what the voice must tell Sami of them.
+	Say string `json:"say"`
 }
 
+// docOut is one document of an approval as read_ask tells it.
 type docOut struct {
 	Name    string `json:"name"`
 	Version int    `json:"version"`
+	// ComparedWith is the version Changes tells the document against: the
+	// one Sami approved, for the primary document when Dispatch gives it,
+	// else the one before.
+	ComparedWith int    `json:"compared_with,omitempty"`
+	Changes      string `json:"changes,omitempty"`
+	// FirstVersion marks a document with no version before it.
+	FirstVersion bool `json:"first_version,omitempty"`
+	// Unavailable says why what changed in it cannot be told.
+	Unavailable string `json:"changes_unavailable,omitempty"`
+}
+
+// docChanges is document doc of an approval as read_ask tells it: its
+// version, and what changed in it since approved (the version Sami
+// approved; 0 when Dispatch does not give it) or else since the version
+// before, or why that cannot be told.
+func (f *Functions) docChanges(ctx context.Context, doc *ApprovalDoc, approved int) docOut {
+	out := docOut{Name: Plain(doc.Name), Version: doc.RequestedVersion}
+	since := doc.RequestedVersion - 1
+	if approved > 0 {
+		since = approved
+	}
+	switch {
+	case doc.RequestedVersion <= 0:
+		out.Unavailable = "Dispatch gives no version of it"
+		return out
+	case since == doc.RequestedVersion:
+		out.ComparedWith, out.Changes = since, "none: it is the version Sami approved"
+		return out
+	case since <= 0:
+		out.FirstVersion = true
+		return out
+	}
+	before, err := f.cfg.Dispatch.VersionText(ctx, doc.ArtifactID, since)
+	if err != nil {
+		out.Unavailable = "its version " + strconv.Itoa(since) + " could not be read"
+		return out
+	}
+	after, err := f.cfg.Dispatch.VersionText(ctx, doc.ArtifactID, doc.RequestedVersion)
+	if err != nil {
+		out.Unavailable = "its version " + strconv.Itoa(doc.RequestedVersion) + " could not be read"
+		return out
+	}
+	// Each version is made fit for the ear first, so the diff's + and -
+	// marks stay.
+	out.ComparedWith = since
+	out.Changes = cut(lineDiff(Plain(before), Plain(after)), 3000)
+	if strings.TrimSpace(out.Changes) == "" {
+		out.Changes = "no line changed"
+	}
+	return out
 }
 
 type askFull struct {
@@ -1096,19 +1436,17 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 		}
 	}
 	if ap := a.Approval; ap != nil {
-		out := &approvalOut{Document: Plain(ap.Name), RequestedVersion: ap.RequestedVersion}
-		for _, doc := range ap.Docs() {
-			out.Documents = append(out.Documents, docOut{Name: Plain(doc.Name), Version: doc.RequestedVersion})
-		}
+		out := &approvalOut{Document: Plain(ap.Name), RequestedVersion: ap.RequestedVersion,
+			Say: "Tell Sami every document, its version and what changed in it. For a document with changes_unavailable, say that what changed in it cannot be told, and why; for one with first_version, that it is new."}
 		if ap.Approved != nil {
 			out.ApprovedVersion = ap.Approved.Version
 		}
-		if out.ApprovedVersion > 0 && out.ApprovedVersion != ap.RequestedVersion {
-			before, errBefore := f.cfg.Dispatch.VersionText(ctx, ap.ArtifactID, out.ApprovedVersion)
-			after, errAfter := f.cfg.Dispatch.VersionText(ctx, ap.ArtifactID, ap.RequestedVersion)
-			if errBefore == nil && errAfter == nil {
-				out.Changes = cut(Plain(lineDiff(before, after)), 6000)
+		for _, doc := range ap.Docs() {
+			approved := 0
+			if doc.ArtifactID == ap.ArtifactID {
+				approved = out.ApprovedVersion
 			}
+			out.Documents = append(out.Documents, f.docChanges(ctx, &doc, approved))
 		}
 		full.Approval = out
 	}
@@ -1240,6 +1578,27 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	return f.queued(&p, map[string]any{"options": labels})
 }
 
+// versionsMoved says how the documents an approval holds now differ from
+// those at the versions Sami heard, or "": a review is bound to the
+// versions he heard.
+func versionsMoved(heard, now []ApprovalDoc) string {
+	for i := range now {
+		n := &now[i]
+		j := slices.IndexFunc(heard, func(h ApprovalDoc) bool { return h.ArtifactID == n.ArtifactID })
+		switch {
+		case j < 0:
+			return Plain(n.Name) + " was added to the approval since Sami heard it. Call read_ask and tell him what it asks now before he decides."
+		case heard[j].RequestedVersion != n.RequestedVersion:
+			return fmt.Sprintf("%s is at version %d now, and Sami heard version %d. Call read_ask and tell him what changed before he decides.",
+				Plain(n.Name), n.RequestedVersion, heard[j].RequestedVersion)
+		}
+	}
+	if len(heard) != len(now) {
+		return "A document was taken out of the approval since Sami heard it. Call read_ask and tell him what it asks now before he decides."
+	}
+	return ""
+}
+
 // verdictLabel is the label of the approval ask's option for verdict
 // (approve, changes), as the ask lists it, else Dispatch's own.
 func verdictLabel(labels []string, changes bool) string {
@@ -1280,8 +1639,13 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	if changes && reason == "" {
 		return refused("Ask Sami what he wants changed: request_changes needs his reason.")
 	}
+	// The review is bound to the document versions of the read Sami heard
+	// (Heard), not to a read he has not heard yet.
 	snap, ok := f.snapshot(id)
-	if !ok || !snap.Full || snap.RequestedVersion <= 0 {
+	switch {
+	case ok && !snap.Full && !snap.ReadAt.IsZero():
+		return refused("Sami has not heard this ask read yet: tell him each document, its version and what changed in it, and act when he decides after hearing it.")
+	case !ok || !snap.Full || snap.RequestedVersion <= 0:
 		return refused("Call read_ask first and tell Sami each document and version he approves and what changed: a review is bound to what he heard.")
 	}
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
@@ -1290,6 +1654,12 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	}
 	if a.Kind != "approval" || a.Approval == nil || a.Approval.ArtifactID == "" || a.Approval.RequestedVersion <= 0 {
 		return refused("This ask is not an approval: use answer_ask.")
+	}
+	// Refused here, before anything leaves, when a document is at another
+	// version than Sami heard; Dispatch's expected_edited_at check is the
+	// last guard.
+	if why := versionsMoved(snap.Docs, a.Approval.Docs()); why != "" {
+		return refused(why)
 	}
 	if why := changedSince(&snap, &a); why != "" {
 		return refused(why)
@@ -1518,16 +1888,23 @@ func (f *Functions) agentReplies(context.Context, *tools.Call) tools.Result {
 	return jsonOut(tools.StatusOK, map[string]any{"replies": replies})
 }
 
+// undo takes back the write Authorize resolved from Sami's words for this
+// call. A call no words were authorized for (Functions.Run) takes back the
+// newest write, and the act it gives only when that is the newest: the
+// act a call gives is never taken back on its own word.
 func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	var args struct {
 		Act string `json:"act"`
 	}
 	_ = decode(call, &args)
-	target := strings.ToLower(strings.TrimSpace(args.Act))
-	if target == "" {
-		target = f.lastAct()
-		if target == "" {
-			return refused("Nothing written from this voice can be taken back.")
+	f.mu.Lock()
+	target, bound := f.undoTo[call]
+	delete(f.undoTo, call)
+	f.mu.Unlock()
+	if !bound {
+		var why string
+		if target, _, why = f.resolveUndo(args.Act, Turn{}); why != "" {
+			return refused("Nothing was taken back: " + why + ".")
 		}
 	}
 	if f.queue.Holds(target) {
@@ -1584,26 +1961,6 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	}
 	f.cfg.Audit.Write(call.ID, "undone", map[string]any{"act": a.ID, "kind": a.Kind, "target": a.Target})
 	return jsonOut(tools.StatusOK, map[string]any{"undone": true, "act": a.ID})
-}
-
-// lastAct is the newest write that undo could take back, by when it was
-// made: a queued write still queued, or a comment or message not undone.
-func (f *Functions) lastAct() string {
-	items := f.queue.Items()
-	newest, at := "", time.Time{}
-	for i := range items {
-		if p := &items[i]; p.State == StateQueued && !p.At.Before(at) {
-			newest, at = p.Act, p.At
-		}
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, a := range f.acts {
-		if !a.Undone && !a.undoing && !a.At.Before(at) {
-			newest, at = a.ID, a.At
-		}
-	}
-	return newest
 }
 
 func (f *Functions) githubPull(ctx context.Context, call *tools.Call) tools.Result {

@@ -419,6 +419,8 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 			t.Errorf("read_ask leaves out %s: %s", want, r.Output)
 		}
 	}
+	// The read counts as told once Sami has heard the speech that carries it.
+	f.Heard("The spec asks you to approve spec.md at version 4 and verification.md at version 2.", time.Now())
 	r = run(t, f, "c4", "review", `{"ask":"a3","decision":"approve"}`)
 	if r.Status != tools.StatusOK || !strings.Contains(r.Output, "spec.md version 4") || !strings.Contains(r.Output, "verification.md version 2") {
 		t.Fatalf("review = %+v; want it queued, naming both documents", r)
