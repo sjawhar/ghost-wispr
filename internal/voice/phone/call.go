@@ -858,11 +858,10 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	}
 	paused := c.speaker.Paused()
 	c.mu.Lock()
-	// The engine cut the speech playing (engineCuts), and the page paused
-	// for Sami holds the mixer in a Write, away from the engine's cancel,
-	// unless the Speaker knows of the cut: a Cut lets that Write go now,
-	// and the Drop the engine's cancel brings follows (the end-to-end run
-	// int-3: with the stall alone, old audio played 600 ms past the cut).
+	// The engine cut the speech playing (engineCuts) while the page paused
+	// for Sami: the engine's cancel interrupts the Speaker's waiting Write
+	// (the Output's InterruptiblePlaybackStream), and the call records the
+	// cut here for the echo check and the audit.
 	engineCut := c.engineCuts && e.Outcome == voice.OutcomeUnknown && paused &&
 		e.Speech != 0 && c.speaking && e.Speech == c.speech && c.cutSpeech != e.Speech
 	if engineCut {
@@ -883,7 +882,6 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	text := strings.Join(texts, "")
 	c.mu.Unlock()
 	if engineCut {
-		c.speaker.Cut()
 		c.cfg.Audit.Write("", "engine_cut", map[string]any{"speech": e.Speech, "why": "the engine reported the speech playing unknown while the page paused for Sami"})
 	}
 	c.page(&pageMessage{Type: "delivered", Fragments: frags, Outcome: outcome, Speech: e.Speech})
