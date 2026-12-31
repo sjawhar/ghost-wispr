@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -81,6 +82,60 @@ func TestAKeptRecordingIsOwedARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			}
 			if resume != want {
 				t.Errorf("after the recording kept for session %s the row has refinement_resume %q; want %q", id, resume, want)
+			}
+		})
+	}
+}
+
+// TestARawRecordingSavedForASessionIsOwedARefinementOnlyWhenTheUnitRefines
+// is TestAKeptRecordingIsOwedARefinementOnlyWhenTheUnitRefines for the pass's
+// other write: the session kept only its raw recording, which the pass saves
+// and makes the session's recording (keptRecordings.save). That write leaves
+// the refinement pending as the other does, and the pass refines only after
+// it commits, so it must mark the refinement owed where this unit refines a
+// recording, and only there. The recorder saves the raw recording as MP3, or
+// as WAV where no MP3 encoder runs, so it needs no ffmpeg. It breaks if the
+// save stops passing the option, or marks without the refiner.
+func TestARawRecordingSavedForASessionIsOwedARefinementOnlyWhenTheUnitRefines(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		marked bool
+	}{
+		{name: "the unit refines recordings", marked: true},
+		{name: "no batch transcription"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openKeptStore(t)
+			audioDir := t.TempDir()
+			const id = "20261106140930"
+			keptSession(t, store, audioDir, id, 1)
+			var refiner keptRecordingRefiner
+			if tc.marked {
+				refiner = refinerFunc(func(context.Context, string, string, time.Time) {})
+			} else {
+				refiner = unrefiningUnit{}
+			}
+
+			newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, refiner).run(context.Background())
+
+			sess, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved := []string{filepath.Join(audioDir, id+".mp3"), filepath.Join(audioDir, id+".wav")}; !slices.Contains(saved, sess.AudioPath) {
+				t.Fatalf("control: the session names recording %q, want one of %q, saved from its raw recording", sess.AudioPath, saved)
+			}
+			var resume string
+			if err := store.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&resume); err != nil {
+				t.Fatalf("read refinement_resume: %v", err)
+			}
+			want := ""
+			if tc.marked {
+				want = "seal_wait"
+			}
+			if resume != want {
+				t.Errorf("after the raw recording kept for session %s was saved, the row has refinement_resume %q; want %q", id, resume, want)
 			}
 		})
 	}
