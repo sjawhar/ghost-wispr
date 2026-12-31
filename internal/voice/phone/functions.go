@@ -535,14 +535,16 @@ func (f *Functions) run(ctx context.Context, conv string, call *tools.Call) tool
 	}
 	defer f.finish(conv, call.ID)
 	var r tools.Result
-	// A write runs only with every outcome line made (FunctionsConfig.Outcomes).
-	if h, ok := f.handlers[call.Name]; ok && h.function.Writes && f.cfg.Outcomes.Off() != "" {
+	h, ok := f.handlers[call.Name]
+	switch {
+	case ok && h.function.Writes && f.cfg.Outcomes.Off() != "":
+		// A write runs only with every outcome line made (FunctionsConfig.Outcomes).
 		r = writesOff()
-	} else if ok {
+	case ok:
 		r = h.run(ctx, call)
-	} else if f.cfg.Set != nil {
+	case f.cfg.Set != nil:
 		r = f.cfg.Set.Run(ctx, *call)
-	} else {
+	default:
 		r = jsonOut(tools.StatusError, map[string]string{"error": "no function " + call.Name})
 	}
 	f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": cut(r.Output, 4000)})
