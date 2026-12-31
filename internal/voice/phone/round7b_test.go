@@ -249,32 +249,42 @@ func TestADropOrUndoSamiHeardIsSaidAfterADisconnect(t *testing.T) {
 // the echo record, so their echo counts as Sami's words (Sol's sixth
 // review, medium). The engine confirms them only when their audio settled,
 // longer than the echo window after their words came: the window runs from
-// the confirmation. The control: the same words with unknown delivery are
-// not compared, since no start places what of them played.
+// the confirmation. The controls: the same words with unknown delivery are
+// not compared, since no start places what of them played; and confirmed
+// words of a speech with no start that came while no speech played joined
+// no audio, so they are not compared either (a request of Sami's that
+// repeats them is his).
 func TestAnEchoOfAContinuationsConfirmedWordsIsTheVoices(t *testing.T) {
 	const continued = "The rollback plan waits for your review."
 	for _, tc := range []struct {
 		name    string
 		outcome voice.Outcome
+		playing bool // a speech plays as the continuation's words come
 		echo    bool
 	}{
-		{"confirmed", voice.OutcomeConfirmed, true},
-		{"control: unknown", voice.OutcomeUnknown, false},
+		{"confirmed", voice.OutcomeConfirmed, true, true},
+		{"control: unknown", voice.OutcomeUnknown, true, false},
+		{"control: confirmed, joined no speech", voice.OutcomeConfirmed, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c, conv, _ := rcptCall(t, 5*time.Second)
-			playStart(t, c, conv, 1)
-			rcptSaid(conv, 1, "1.0", "Here is what I found.")
+			if tc.playing {
+				playStart(t, c, conv, 1)
+				rcptSaid(conv, 1, "1.0", "Here is what I found.")
+			}
 			// The continuation's words: no start of their own.
 			rcptSaid(conv, 2, "2.0", continued)
 			// The joined audio plays, then ends, then settles.
 			time.Sleep(echoWindow + 500*time.Millisecond)
-			conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
-			rcptDelivered(conv, 1, tc.outcome, "1.0")
+			if tc.playing {
+				conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+				rcptDelivered(conv, 1, tc.outcome, "1.0")
+			}
 			rcptDelivered(conv, 2, tc.outcome, "2.0")
 			if got := rcptEchoed(t, c, conv, continued); got != tc.echo {
-				t.Errorf("%q heard after the continuation that said it was delivered %v: echo %t, want %t", continued, tc.outcome, got, tc.echo)
+				t.Errorf("%q heard after the continuation that said it was delivered %v (a speech playing: %t): echo %t, want %t",
+					continued, tc.outcome, tc.playing, got, tc.echo)
 			}
 		})
 	}
