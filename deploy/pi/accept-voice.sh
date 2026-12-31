@@ -165,12 +165,16 @@ Steps:
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask and undo through the loopback.
-                      Needs --project and --script; writes only to a scratch project. UNKNOWN when
-                      Dispatch's people directory does not list the ask's recipient, or its scratch
-                      issue is created with an assignee or a route; the filed issue must have neither.
-                      It deletes its test session and recording on exit. With --keep, it first saves
-                      the finished session and voice-record JSON. If it cannot save valid JSON, it
-                      leaves the test session and prints the command to delete it after recovery.
+                      Needs --script, and --project: a scratch project, the only one its clips may
+                      name. UNKNOWN when Dispatch's people directory does not list the ask's
+                      recipient, or its scratch issue is created with an assignee or a route; the
+                      filed issue must have neither. On exit it closes every issue the session's
+                      record says the unit filed, in whatever project, and names each. More than one
+                      file_issue call is a FAIL, wherever the step ended. It then deletes its test
+                      session and recording, or keeps them when it cannot read that record. With
+                      --keep, it first saves the finished session and voice-record JSON. If it cannot
+                      save valid JSON, it leaves the test session and prints the command to delete it
+                      after recovery.
   write-title         one spoken request that names a project and a title and nothing more must file
                       the issue by itself. The step plays that one clip and no other, so a voice
                       that answers it with a question instead of filing cannot pass. Needs
@@ -180,10 +184,8 @@ Steps:
                       that the session's voice record holds one ok file_issue row and no second
                       one, and reads the filed issue back from Dispatch: created by the unit's own
                       Envoy session after the request, holding the spoken title, with no assignee,
-                      no route and a description, which the unit writes when the room gives none. On
-                      exit it closes every issue the session's record says the unit filed, in
-                      whatever project, names each it could not close, and deletes its test session.
-                      It keeps the session when it cannot read that record.
+                      no route and a description, which the unit writes when the room gives none. Its
+                      exit is write-acts' exit.
   follow-up           GPT-Live's first audio and its exchange's 10 s window, four rounds for each
                       --engine (gptlive, dgagent; default gptlive) on the loopback: --question, then,
                       without waiting for voice_spoken, --follow-up 7 s, 11 s, 7 s and 11 s after the

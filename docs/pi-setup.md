@@ -2360,20 +2360,21 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `write-title` plays one request that names a project and a title and says nothing more, and never
    a second clip: the voice must file the issue without asking for a description. The clip,
-   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. Once the exchange has ended,
-   the session's record must hold one `file_issue` row, `ok`, and no second one. The issue, read back
-   from Dispatch, must be the unit's own, hold the spoken title and a description, and have no
-   assignee and no route. A voice that answered the request and filed nothing fails the step, which
-   quotes what it said: that is the regression this step is for. `UNKNOWN` there means the record
-   holds no words of the voice either, which is the rig, the vendor or the unit, not the filing.
-   That `FAIL` line quotes what the voice said in the room, which no other step's output holds: read
-   it before you paste a failed run anywhere outside the Pi, and take the quotation out. The exit
-   closes each issue that the session's record says the voice filed, in whatever project, names each
-   one, then deletes the test session. More than one is a `FAIL`, whichever line the step ended on.
-   A `FAIL` line names each issue it could not close, and tells you where to look when a call ended
-   without one. If the exit cannot read the record, it keeps the session and prints how to finish by
-   hand. It first gives a call that is still out about a minute to settle, and ignores Ctrl-C while
-   it does.
+   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. Once the exchange has
+   ended, the session's record must hold one `file_issue` row, `ok`, and no second one. The issue,
+   read back from Dispatch, must be the unit's own, hold the spoken title and a description, and
+   have no assignee and no route. A voice that answered the request and filed nothing fails the
+   step, which quotes what it said: that is the regression this step is for. `UNKNOWN` there means
+   the record holds no words of the voice either, which is the rig, the vendor or the unit, not the
+   filing. That `FAIL` line quotes what the voice said in the room, which no other step's output
+   holds: read it before you paste a failed run anywhere outside the Pi, and take the quotation out.
+
+   The exit of `write-acts` and of `write-title` closes each issue that the session's record says
+   the voice filed, in whatever project, names each one, then deletes the test session. More than
+   one `file_issue` call is a `FAIL`, whichever line the step ended on. A `FAIL` line names each
+   issue it could not close, and tells you where to look when a call ended without one. If the exit
+   cannot read the record, it keeps the session and prints how to finish by hand. It first gives a
+   call that is still out about a minute to settle, and ignores Ctrl-C while it does.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2393,8 +2394,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      that question. The step opens its own test agent, checks the message and reply, LED 2 and
      answer sound, then checks an unsolicited message from the test agent;
    - for `write-acts`, a scratch Dispatch project (`--project KEY`) and its JSON fixture of spoken
-     clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
-     fields;
+     clips (`--script FILE`), which may name no other project; `--help` gives the fixture's fields;
    - for `write-title`, the project its clip names, as its fixture says (`--project SMOKE` for the
      clip the copy block brings): with another, the step ends `UNKNOWN` before it plays anything.
      `--script FILE` takes another fixture, for a clip that names another project.
