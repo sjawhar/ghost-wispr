@@ -475,8 +475,9 @@ func linkSettings(pi *linkPi, md *linkMetadata) settings {
 	return settings{PiAddress: pi.addr(), PiName: linkPiName, PiAudience: linkAudience, MetadataURL: md.srv.URL}
 }
 
-// runLink runs l's dial loop until the test ends.
-func runLink(t *testing.T, l *linkClient) {
+// runLink runs l's dial loop until stop, which waits for the loop's end and
+// which the test's end calls too.
+func runLink(t *testing.T, l *linkClient) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -484,10 +485,12 @@ func runLink(t *testing.T, l *linkClient) {
 		defer close(done)
 		l.run(ctx)
 	}()
-	t.Cleanup(func() {
+	stop = func() {
 		cancel()
 		clockRecv(t, done, clockWaitLimit, "the link's dial loop to end with its context")
-	})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 // startTestLink makes the link to m's Pi, with the CA's roots, and runs it:
@@ -1027,6 +1030,17 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 			return bridge, nil
 		}
 	}
+	// A Pi that takes the connection and the TLS handshake, after before, and
+	// then reads and answers nothing.
+	muteAfterTLS := func(t *testing.T, l *linkClient, before func()) {
+		ca := newLinkCA(t)
+		cert := ca.leaf(t, linkPiName)
+		l.pi.roots = ca.roots
+		mute(l, func(pi net.Conn) {
+			before()
+			_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
+		})
+	}
 	for _, tc := range []struct {
 		name, step string
 		limit      time.Duration
@@ -1037,22 +1051,9 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 		}},
 		{"no connection", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) { l.pi.netDial = newSilent(t) }},
 		{"no TLS handshake", "dial", 3 * time.Second, func(_ *testing.T, l *linkClient) { mute(l, func(net.Conn) {}) }},
-		{"no upgrade", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) {
-			ca := newLinkCA(t)
-			cert := ca.leaf(t, linkPiName)
-			l.pi.roots = ca.roots
-			mute(l, func(pi net.Conn) {
-				_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
-			})
-		}},
+		{"no upgrade", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) { muteAfterTLS(t, l, func() {}) }},
 		{"no upgrade, after 1 s for the connection and 1 s for the TLS handshake", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) {
-			ca := newLinkCA(t)
-			cert := ca.leaf(t, linkPiName)
-			l.pi.roots = ca.roots
-			mute(l, func(pi net.Conn) {
-				time.Sleep(time.Second)
-				_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
-			})
+			muteAfterTLS(t, l, func() { time.Sleep(time.Second) })
 			connect := l.pi.netDial
 			l.pi.netDial = func(ctx context.Context, network, address string) (net.Conn, error) {
 				time.Sleep(time.Second)
@@ -1124,19 +1125,12 @@ func TestTheBridgeThatStopsClosesItsLinkAsGoingAway(t *testing.T) {
 		m := startMemLink(t)
 		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
 		m.join(l)
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			l.run(ctx)
-		}()
+		stop := runLink(t, l)
 
 		c := m.pi.next(t)
 		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
 		linkRecvHello(t, l)
 		stop()
-		clockRecv(t, stopped, clockWaitLimit, "the link's dial loop to end with its context")
 		_ = c.ws.SetReadDeadline(time.Now().Add(clockWaitLimit))
 		if _, data, err := c.ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
 			t.Fatalf("after the bridge stopped the Pi read %q, %v; want the close 1001", data, err)
@@ -1152,13 +1146,7 @@ func TestAPiThatTakesNothingHoldsTheBridgesStopFor1s(t *testing.T) {
 		m := startMemLink(t)
 		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
 		m.joinDirect(l)
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			l.run(ctx)
-		}()
+		stop := runLink(t, l)
 
 		c := m.pi.next(t)
 		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
@@ -1166,7 +1154,6 @@ func TestAPiThatTakesNothingHoldsTheBridgesStopFor1s(t *testing.T) {
 		clockLimit(t, time.Second, func(ctx context.Context) error {
 			defer context.AfterFunc(ctx, func() { closeSocket(c.ws) })() // the end of a close message with no limit
 			stop()
-			<-stopped
 			_, _, err := c.ws.ReadMessage()
 			return err
 		})

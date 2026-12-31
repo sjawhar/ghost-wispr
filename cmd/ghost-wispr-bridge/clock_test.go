@@ -30,20 +30,31 @@ const clockWaitLimit = 10 * time.Second
 
 func newFakeClock(now time.Time) *fakeClock { return &fakeClock{now: now} }
 
-// clockLimit fails the test unless call, which nothing answers, ends with an
-// error exactly limit after it began. Call it in a testing/synctest bubble. On
-// that clock a limit far too short still lets through every call that gets its
-// answer, so no other test would see it.
-func clockLimit(t *testing.T, limit time.Duration, call func(ctx context.Context) error) {
+// clockTakes fails the test unless do, which nothing answers, ends exactly
+// limit after it began. Call it in a testing/synctest bubble. On that clock a
+// limit far too short still lets through every call that gets its answer, so
+// no other test would see it.
+func clockTakes(t *testing.T, limit time.Duration, do func(ctx context.Context)) {
 	t.Helper()
 	// The test's own end, for a call with no limit.
 	ctx, cancel := context.WithTimeout(t.Context(), limit+time.Minute)
 	defer cancel()
 	began := time.Now()
-	err := call(ctx)
-	if took := time.Since(began); err == nil || took != limit {
-		t.Fatalf("a call that gets no answer ended after %v with the error %v; want an error after %v", took, err, limit)
+	do(ctx)
+	if took := time.Since(began); took != limit {
+		t.Fatalf("a call that gets no answer ended after %v; want %v", took, limit)
 	}
+}
+
+// clockLimit is clockTakes for a call that ends with an error, which it must.
+func clockLimit(t *testing.T, limit time.Duration, call func(ctx context.Context) error) {
+	t.Helper()
+	began := time.Now()
+	clockTakes(t, limit, func(ctx context.Context) {
+		if err := call(ctx); err == nil {
+			t.Fatalf("a call that gets no answer ended with no error %v after it began; want an error after %v", time.Since(began), limit)
+		}
+	})
 }
 
 func (c *fakeClock) Now() time.Time {

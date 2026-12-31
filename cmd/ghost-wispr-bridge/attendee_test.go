@@ -470,8 +470,7 @@ func TestTheAttendeeClientReachesAttendeeOnASocket(t *testing.T) {
 // Attendee never answers 15 s, no more and no less.
 func TestARequestToAttendeeEndsAfter15s(t *testing.T) {
 	bubble(t, func(t *testing.T) {
-		c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
-		c.http.Transport = watchRoundTrip(noAnswer)
+		c := silentAttendee()
 		clockLimit(t, 15*time.Second, func(ctx context.Context) error {
 			_, err := c.Bot(ctx, "bot_1")
 			return err
@@ -483,6 +482,14 @@ func TestARequestToAttendeeEndsAfter15s(t *testing.T) {
 func noAnswer(r *http.Request) (*http.Response, error) {
 	<-r.Context().Done()
 	return nil, r.Context().Err()
+}
+
+// silentAttendee is the bridge's client of an Attendee that never answers:
+// each call on it ends with its context alone.
+func silentAttendee() *attendeeClient {
+	c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
+	c.http.Transport = watchRoundTrip(noAnswer)
+	return c
 }
 
 // TestTheAttendeeClientReadsTheJoinsAndLeaves holds that ParticipantEvents

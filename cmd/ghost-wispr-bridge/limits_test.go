@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -94,19 +93,16 @@ func TestEachCallOfTheBridgeEndsAtItsLimit(t *testing.T) {
 			h, _ := joinOneBot(t)
 			h.inCall()
 			if tc.silent == attendee {
-				c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
-				c.http.Transport = watchRoundTrip(noAnswer)
-				h.b.api = c
+				h.b.api = silentAttendee()
 			} else {
 				h.b.cal = silentCalendar{}
 			}
-			clockLimit(t, tc.limit, func(ctx context.Context) error {
+			clockTakes(t, tc.limit, func(ctx context.Context) {
 				tc.do(ctx, h.b)
 				h.settle()
 				if n := botFailureLines(t, h, tc.line); n != 1 {
 					t.Errorf("%s lines = %d, want 1; log %q", tc.line, n, h.logs.messages(t))
 				}
-				return errors.New(tc.silent + " did not answer")
 			})
 		})
 	}

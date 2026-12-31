@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"slices"
@@ -344,12 +343,11 @@ func TestTheWriteOfALeavesReasonHoldsTheLoopFor2s(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		h, _ := joinOneBot(t)
 		h.b.cal = &chatcheckCalendar{fakeCalendar: h.cal, writes: &chatcheckStall{on: true, clock: h.clk}}
-		clockLimit(t, 2*time.Second, func(ctx context.Context) error {
+		clockTakes(t, 2*time.Second, func(ctx context.Context) {
 			h.b.leave(ctx, calendar.EndLeaveRule)
 			if n := botFailureLines(t, h, "PENDING-WRITE-FAILED event=ev1"); n != 1 {
 				t.Errorf("PENDING-WRITE-FAILED lines = %d, want 1", n)
 			}
-			return errors.New("the reason is not on record")
 		})
 		if n := len(h.api.callsOf("Leave")); n != 0 {
 			t.Fatalf("Leave calls = %d before the reason is on record, want 0", n)

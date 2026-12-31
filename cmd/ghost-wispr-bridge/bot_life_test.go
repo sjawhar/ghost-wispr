@@ -226,11 +226,10 @@ func botLifeMetadata(t *testing.T, instance string) string {
 func TestTheReadOfTheInstancesIDEndsAfter5s(t *testing.T) {
 	useDefaultTransport(t, watchRoundTrip(noAnswer))
 	bubble(t, func(t *testing.T) {
-		clockLimit(t, 5*time.Second, func(ctx context.Context) error {
+		clockTakes(t, 5*time.Second, func(ctx context.Context) {
 			if id := instanceID(ctx, "http://metadata.invalid", slog.New(slog.DiscardHandler)); id != "unknown" {
 				t.Errorf("the instance's id is %q, want unknown", id)
 			}
-			return errors.New("the id is unknown")
 		})
 	})
 }

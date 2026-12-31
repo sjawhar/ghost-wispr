@@ -440,12 +440,11 @@ func TestAPassEndsAfter25s(t *testing.T) {
 			if source == "pool" {
 				deps.Calendar = &watchCalendar{t: t}
 			}
-			clockLimit(t, 25*time.Second, func(ctx context.Context) error {
+			clockTakes(t, 25*time.Second, func(ctx context.Context) {
 				(&watcher{deps: &deps}).pass(ctx)
 				if got, want := logs.messages(t, ""), []string{"WATCHER-READ-FAILED source=" + source + " status=none"}; !slices.Equal(got, want) {
 					t.Errorf("the pass logged %q, want %q", got, want)
 				}
-				return errors.New("the pass read nothing")
 			})
 		})
 	}

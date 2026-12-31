@@ -248,16 +248,13 @@ func TestDeleteDataComesBy60sWhenTheDoneWriteFails(t *testing.T) {
 func TestDeleteDataIsTriedFor10Minutes(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		h, id := joinOneBot(t)
-		c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
-		c.http.Transport = watchRoundTrip(noAnswer)
-		h.b.api = c
-		clockLimit(t, 10*time.Minute, func(ctx context.Context) error {
+		h.b.api = silentAttendee()
+		clockTakes(t, 10*time.Minute, func(ctx context.Context) {
 			h.b.deleteData(ctx, id)
 			h.b.bg.Wait()
 			if n := botFailureLines(t, h, "DELETE-DATA-FAILED bot="+id); n != 1 {
 				t.Errorf("DELETE-DATA-FAILED lines = %d, want 1", n)
 			}
-			return errors.New("the data is not deleted")
 		})
 	})
 }
