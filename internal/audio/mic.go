@@ -53,8 +53,8 @@ func WriteCaptured(w io.Writer, p []byte, captured time.Time) (int, error) {
 	return w.Write(p)
 }
 
-// inputStream is the part of a PortAudio capture stream a Mic uses.
-type inputStream interface {
+// InputStream is the part of a PortAudio capture stream a Mic uses.
+type InputStream interface {
 	Start() error
 	Stop() error
 	Close() error
@@ -66,6 +66,17 @@ type inputStream interface {
 // (openInputStream), that reads into *window: each Read reads len(*window)
 // frames into it.
 var openInputStreamFn = openInputStream
+
+// UseInputStreams makes each Mic that opens from now on, until the function
+// it returns runs, read from the capture stream open gives it, in place of a
+// device: for a test that runs a Mic, and what reads it, on a capture stream
+// of its own (audiotest.Capture). Each Read reads len(*window) frames into
+// *window. No other test may open a Mic meanwhile.
+func UseInputStreams(open func(window *[]int16) InputStream) (restore func()) {
+	original := openInputStreamFn
+	openInputStreamFn = func(_ string, _, _ int, window *[]int16) (InputStream, error) { return open(window), nil }
+	return func() { openInputStreamFn = original }
+}
 
 // Mic is a PortAudio capture stream that delivers buffers of framesPerBuffer
 // frames. Stream never waits inside PortAudio for frames to come: it reads
@@ -80,7 +91,7 @@ var openInputStreamFn = openInputStream
 // a write of its audio, so a write that does not return keeps no device open.
 type Mic struct {
 	mu       sync.Mutex
-	stream   inputStream   // nil while closed
+	stream   InputStream   // nil while closed
 	reading  chan struct{} // closed once the Stream under way returns; nil while none runs
 	stopping chan struct{} // closed by Close to end the Stream under way; nil once closed
 	// pa is held, as a one-slot channel, through each PortAudio call on the
@@ -112,7 +123,7 @@ func NewMic(device string, sampleRate, framesPerBuffer int) (*Mic, error) {
 	return m, nil
 }
 
-func (m *Mic) current() inputStream {
+func (m *Mic) current() InputStream {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.stream
@@ -367,13 +378,13 @@ func (m *Mic) SampleRate() int {
 // of an input is a microphone, so a test binary refuses it (realDevice).
 var (
 	paInputDevices = portaudio.Devices
-	paOpenInput    = func(params portaudio.StreamParameters, window *[]int16) (inputStream, error) {
+	paOpenInput    = func(params portaudio.StreamParameters, window *[]int16) (InputStream, error) {
 		if err := realDevice("PortAudio input " + inputName(params)); err != nil {
 			return nil, err
 		}
 		return portaudio.OpenStream(params, window)
 	}
-	paOpenDefaultInput = func(sampleRate, framesPerBuffer int, window *[]int16) (inputStream, error) {
+	paOpenDefaultInput = func(sampleRate, framesPerBuffer int, window *[]int16) (InputStream, error) {
 		if err := realDevice("PortAudio's default input"); err != nil {
 			return nil, err
 		}
@@ -393,7 +404,7 @@ func inputName(params portaudio.StreamParameters) string {
 // setting, it opens the input of the sound card device names, and no other
 // (openNamedInput). Empty, it opens PortAudio's default input, else the
 // first input device that opens.
-func openInputStream(device string, sampleRate, framesPerBuffer int, window *[]int16) (inputStream, error) {
+func openInputStream(device string, sampleRate, framesPerBuffer int, window *[]int16) (InputStream, error) {
 	if device != "" {
 		return openNamedInput(device, sampleRate, framesPerBuffer, window)
 	}
@@ -441,7 +452,7 @@ func openInputStream(device string, sampleRate, framesPerBuffer int, window *[]i
 // 16000 Hz assumption downstream would be wrong. It falls back to no other
 // input, which could record from a card nobody chose, such as an ALSA
 // loopback, with the light red.
-func openNamedInput(device string, sampleRate, framesPerBuffer int, window *[]int16) (inputStream, error) {
+func openNamedInput(device string, sampleRate, framesPerBuffer int, window *[]int16) (InputStream, error) {
 	card, _, dev, cards, found := findCard(device, "c")
 	if !found {
 		return nil, fmt.Errorf("mic_device %q: no sound card with a capture device matches it (cards: %s)", device, strings.Join(cards, ", "))

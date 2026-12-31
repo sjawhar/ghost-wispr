@@ -158,7 +158,7 @@ func TestMicIsOpenUntilItsCaptureStreamHasClosed(t *testing.T) {
 			original := openInputStreamFn
 			t.Cleanup(func() { openInputStreamFn = original })
 			s := &slowCloseStream{blockStop: tc.blockStop, entered: make(chan struct{}), release: make(chan struct{})}
-			openInputStreamFn = func(_ string, _, _ int, _ *[]int16) (inputStream, error) { return s, nil }
+			openInputStreamFn = func(_ string, _, _ int, _ *[]int16) (InputStream, error) { return s, nil }
 			mic, err := NewMic("", 16000, 4000)
 			if err != nil {
 				t.Fatal(err)

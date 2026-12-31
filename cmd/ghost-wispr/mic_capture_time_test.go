@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/dvonthenen/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/audio/audiotest"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -200,12 +202,109 @@ func TestTheLiveTranscriptionTimesEachBufferHeldUpByItsCapture(t *testing.T) {
 // and the voice lost the 250 ms after the wake word (INFRA-9984).
 func TestTheVoiceHearsFromTheWakeWordAfterAHold(t *testing.T) {
 	runParallel(t)
+	capture := newCaptureGate(nil, nil, nil)
+	holdTheFirstWrite(capture)
+	rig := startHearingRig(t, capture)
+
+	// Buffer 0 is on time; the light's read holds its write up while
+	// buffers 1 to 3 wait in the device. "Wispr" starts 230 ms into buffer
+	// 2, held up behind buffer 1, with buffer 3 held up behind it.
+	mic := newHeldUpMic(4)
+	startHeldUpMicLoop(t, capture, mic, rig.rc, rig.tap)
+	wake := 2*heldUpFrames + 230*16000/1000 // the wake word's first sample in the microphone's stream
+	got := rig.hearFromWake(t, wake, 4*heldUpFrames)
+
+	var want []int16
+	for k := wake; k < 4*heldUpFrames; k++ {
+		want = append(want, int16(k+1))
+	}
+	if !slices.Equal(got, want) {
+		lost, before := heardFrom(got, wake, 4*heldUpFrames)
+		t.Errorf("the voice heard %d samples, from the stream's sample %d: %v of the audio from the wake word on lost, and %v from before it; want the %d from sample %d (%v)",
+			len(got), firstOr(got)-1, samplesTime(lost), samplesTime(before), len(want), wake, samplesTime(len(want)))
+	}
+}
+
+// TestTheVoiceHearsFromTheWakeWordAfterAHoldOfTheMicrophone fails if, with the
+// unit's own microphone code (audio.Mic, which times each buffer by its
+// capture) in front of the mic loop, the voice loses more than a few ms of
+// the room's audio from the wake word on, or gets any from before it, after
+// a hold of the mic loop's write: whether the capture stream counts each
+// frame as it comes or only whole 250 ms periods, as ALSA's rate converter
+// does. The rest is TestTheVoiceHearsFromTheWakeWordAfterAHold's: the real
+// mic loop, capture gate, live transcription and tap, and the voice's loop.
+// Timed by the stream's count alone, a buffer held up on a stream that counts
+// whole periods seemed captured as late as its read, up to a period late: its
+// time overlapped the next buffer's, and the voice lost up to 205 ms after
+// the wake word.
+func TestTheVoiceHearsFromTheWakeWordAfterAHoldOfTheMicrophone(t *testing.T) {
+	const (
+		buffers = 5
+		few     = 5 * time.Millisecond
+	)
+	for _, c := range []struct {
+		hold       time.Duration
+		buffer, at int // the wake word starts at ms of buffer
+	}{
+		{300 * time.Millisecond, 1, 220}, // in the one buffer held up, near its end
+		{450 * time.Millisecond, 1, 100},
+		{700 * time.Millisecond, 2, 100}, // in the second of two held up
+	} {
+		for _, count := range []struct {
+			name string
+			step int
+		}{{"each frame", 1}, {"whole periods", heldUpFrames}} {
+			t.Run(fmt.Sprintf("held %v, the wake word %d ms into buffer %d, a stream that counts %s", c.hold, c.at, c.buffer, count.name), func(t *testing.T) {
+				device := audiotest.NewCapture(16000, count.step, buffers*heldUpFrames)
+				device.Use(t) // before the mic: its end restores the devices after the mic closes
+				capture := newCaptureGate(nil, nil, nil)
+				var hold sync.Once
+				capture.checkLight = func() { hold.Do(func() { time.Sleep(c.hold) }) }
+				rig := startHearingRig(t, capture)
+				mic, err := audio.NewMic("", 16000, heldUpFrames)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mic.Start(); err != nil {
+					t.Fatal(err)
+				}
+				ctx, stop := context.WithCancel(t.Context())
+				var loops sync.WaitGroup
+				t.Cleanup(func() {
+					stop()
+					_ = mic.Close()
+					if !joinMicLoops(&loops, testWait) {
+						t.Error("mic loop not joined after the test")
+					}
+				})
+				startMicMonitoring(ctx, &loops, capture, orderedMic{micStreamer: mic, device: newCaptureDevice(capture.IsPaused)}, audio.NewRecorder(t.TempDir()), rig.rc, rig.tap, func(time.Duration) {}, nopLogf, nil)
+
+				wake := c.buffer*heldUpFrames + c.at*16000/1000 // the wake word's first sample in the microphone's stream
+				lost, before := heardFrom(rig.hearFromWake(t, wake, buffers*heldUpFrames), wake, buffers*heldUpFrames)
+				t.Logf("the voice lost %v of the audio from the wake word on, and got %v from before it", samplesTime(lost), samplesTime(before))
+				if samplesTime(lost) > few || before > 0 {
+					t.Errorf("the voice lost %v of the audio from the wake word on, want at most %v, and got %v from before it, want none", samplesTime(lost), few, samplesTime(before))
+				}
+			})
+		}
+	}
+}
+
+// hearingRig is the voice's loop, with a hearingVoice, and the voice's tap,
+// and the live transcription on a test Deepgram, wired behind a capture gate
+// as main wires them (startVoice, newLiveTranscription).
+type hearingRig struct {
+	rc     *transcribe.ResilientClient
+	socket *listenedConn
+	tap    *voice.Tap
+	heard  hearingVoice
+}
+
+func startHearingRig(t *testing.T, capture *captureGate) hearingRig {
+	t.Helper()
 	peer, host := startListeningDeepgram(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-
-	capture := newCaptureGate(nil, nil, nil)
-	holdTheFirstWrite(capture)
 	tap := voice.NewTap()
 	output := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	t.Cleanup(func() { _ = output.Close() })
@@ -230,55 +329,51 @@ func TestTheVoiceHearsFromTheWakeWordAfterAHold(t *testing.T) {
 		transcriptCallback{voice: &link, stamp: capture.voiceStamp}, newWarningsRegistry(), nil, nopLogf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitUntil(t, "a socket", func() bool { return rc.IsConnected() && peer.latest() != nil })
-	socket := peer.latest()
+	return hearingRig{rc: rc, socket: peer.latest(), tap: tap, heard: heard}
+}
 
-	// Buffer 0 is on time; the light's read holds its write up while
-	// buffers 1 to 3 wait in the device. "Wispr" starts 230 ms into buffer
-	// 2, held up behind buffer 1, with buffer 3 held up behind it.
-	mic := newHeldUpMic(4)
-	startHeldUpMicLoop(t, capture, mic, rc, tap)
-	waitUntil(t, "every buffer at the socket", func() bool { return socket.streamSeconds() >= 4*heldUpBuffer.Seconds() })
-	wake := 2*heldUpFrames + 230*16000/1000 // the wake word's first sample in the microphone's stream
-	at, ok := socket.heardAt(uint16(wake + 1))
+// hearFromWake waits until the test Deepgram has the microphone's stream up
+// to its sample end, gives the voice's loop Deepgram's final of a wake phrase
+// said from the stream's sample wake to end, and returns the room audio the
+// voice it wakes gets.
+func (r hearingRig) hearFromWake(t *testing.T, wake, end int) []int16 {
+	t.Helper()
+	waitUntil(t, "the stream at the socket", func() bool { return r.socket.streamSeconds() >= samplesTime(end).Seconds() })
+	at, ok := r.socket.heardAt(uint16(wake + 1))
 	if !ok {
 		t.Fatal("control: the socket did not get the wake word's audio")
 	}
 	from := int(math.Round(at * 16000)) // the wake word's first sample in the socket's stream
-	question := 4*heldUpFrames - wake   // from the wake word to the end of the audio
-	if err := socket.conn.WriteMessage(websocket.TextMessage, finalOf("Wispr, what is new?", from, from+question)); err != nil {
+	if err := r.socket.conn.WriteMessage(websocket.TextMessage, finalOf("Wispr, what is new?", from, from+end-wake)); err != nil {
 		t.Fatalf("send the wake's result: %v", err)
 	}
 	var c *hearingConversation
 	select {
-	case c = <-heard.opened:
+	case c = <-r.heard.opened:
 	case <-time.After(testWait):
 		t.Fatal("control: the wake opened no conversation of the voice")
 	}
 	waitUntil(t, "the replay at the voice", func() bool { return len(c.samples()) > 0 })
 	time.Sleep(200 * time.Millisecond) // anything more the replay would bring
+	return c.samples()
+}
 
-	var want []int16
-	for k := wake; k < 4*heldUpFrames; k++ {
-		want = append(want, int16(k+1))
-	}
-	got := c.samples()
-	if !slices.Equal(got, want) {
-		before, kept := 0, map[int16]bool{}
-		for _, s := range got {
-			if int(s) <= wake {
-				before++
-			}
-			kept[s] = true
+// heardFrom is how many of the stream's samples from wake to end are not in
+// got (lost), and how many of got are from before wake (before).
+func heardFrom(got []int16, wake, end int) (lost, before int) {
+	kept := map[int16]bool{}
+	for _, s := range got {
+		if int(s) <= wake {
+			before++
 		}
-		lost := 0
-		for _, s := range want {
-			if !kept[s] {
-				lost++
-			}
-		}
-		t.Errorf("the voice heard %d samples, from the stream's sample %d: %v of the audio from the wake word on lost, and %v from before it; want the %d from sample %d (%v)",
-			len(got), firstOr(got)-1, samplesTime(lost), samplesTime(before), len(want), wake, samplesTime(len(want)))
+		kept[s] = true
 	}
+	for k := wake; k < end; k++ {
+		if !kept[int16(k+1)] {
+			lost++
+		}
+	}
+	return lost, before
 }
 
 // samplesTime is how long n samples at 16 kHz last.
