@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -143,6 +144,42 @@ func TestTheLiveTranscriptionLogsThroughTheRedactor(t *testing.T) {
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
+	}
+	// The control that the port stays the test's: a listener on it, the
+	// loopback's or every address's, would answer the replay's dial. One
+	// took it in CI run 53013681092 before the replay dialled, and the
+	// replay logged no reconnect line.
+	for _, addr := range []string{":" + port, "127.0.0.1:" + port} {
+		other, err := net.Listen("tcp", addr)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Errorf("a listener on %s got %v, want EADDRINUSE: another socket can take the port the replay dials", addr, err)
+		}
+		if err != nil {
+			continue
+		}
+		if addr == ":"+port {
+			_ = other.Close()
+			continue
+		}
+		// It answers the replay's dial as a websocket listener of another
+		// process did in that run.
+		upgrader := websocket.Upgrader{}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = ws.Close() }()
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}))
+		_ = srv.Listener.Close()
+		srv.Listener = other
+		srv.Start()
+		t.Cleanup(srv.Close)
 	}
 	configPath := replayUnitAt(t, fakeURLs{deepgram: "http://127.0.0.1:" + port}, playUnit)
 	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", port)
