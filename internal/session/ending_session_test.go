@@ -206,12 +206,25 @@ func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 		t.Errorf("the package declares the phases %v; the phases list and Phase.String name %v (phase.go): a phase in neither is checked against no reader", want, listed)
 	}
 
-	findings, switches := phaseSwitches(fset, appFiles(t, fset), want)
+	app := appFiles(t, fset)
+	findings, switches := phaseSwitches(fset, app, want)
 	for _, finding := range findings {
 		t.Error(finding)
 	}
 	if switches < 2 {
 		t.Fatalf("control: %d switch(es) over the meeting's phase were read; the app has more", switches)
+	}
+	// This package's own readers write a bare PhaseX, which is the phase
+	// only here (phaseScope.bare): each must still be read as a switch.
+	readers := []string{"noSessionTakesWordsLocked", "flushBuffer", "String", "MeetingPhase"}
+	var own []*ast.File
+	for _, file := range app {
+		if strings.Contains(filepath.ToSlash(phaseFile(fset, file)), "/internal/session/") {
+			own = append(own, file)
+		}
+	}
+	if _, ownSwitches := phaseSwitches(fset, own, want); ownSwitches < len(readers) {
+		t.Errorf("control: %d switch(es) over the meeting's phase were read in the %d file(s) of this package, where %d readers switch over it: a bare PhaseX here must name the phase", ownSwitches, len(own), len(readers))
 	}
 
 	// The control for a reader outside this package, which names the phases
@@ -244,7 +257,7 @@ func readsOnePhase(phase session.Phase) bool {
 	// one of them leaves it deciding by something else (a merge with pull
 	// request #347 resolves noSessionTakesWordsLocked to a boolean
 	// expression, which compiles and passes every other test).
-	for _, reader := range []string{"noSessionTakesWordsLocked", "flushBuffer", "String", "MeetingPhase"} {
+	for _, reader := range readers {
 		if !switchesOnAPhase(files, reader, want) {
 			t.Errorf("%s decides by the meeting's phase, and no switch in it names one: a reader that stopped switching over the phase decides every phase the same way", reader)
 		}
@@ -323,6 +336,34 @@ func holdsAPhase(phase meeting.Phase) meeting.Phase { return phase }
 	}
 	if len(siblingFindings) != 1 {
 		t.Errorf("control: a switch that names one phase of %d, beside a file of the same package that renames the import, was read as %v; want one finding, that it leaves the others out", len(want), siblingFindings)
+	}
+
+	// The control for a reader outside this package that declares a
+	// constant of its own under a phase's name: outside this package, and
+	// without a dot import, a bare PhaseX is that package's own name, and
+	// names a phase only when declared from one.
+	shadow := parsePhaseFile(t, fset, "outside_with_a_phase_name_of_its_own.go", `package other
+
+import "github.com/sjawhar/ghost-wispr/internal/session"
+
+const PhaseEnding session.Phase = 42
+
+const PhaseOfThisPackage = session.PhaseStarting
+
+func readsFivePhasesAndAConstantOfItsOwn(phase session.Phase) bool {
+	switch phase {
+	case session.PhaseNone, PhaseOfThisPackage, session.PhaseRecording, session.PhaseEndFailedRecording, session.PhaseEndFailedSealed, PhaseEnding:
+		return true
+	}
+	return false
+}
+`)
+	shadowFindings, shadowSwitches := phaseSwitches(fset, []*ast.File{shadow}, want)
+	if shadowSwitches != 1 {
+		t.Errorf("control: a switch outside the package on five phases and a constant of its own named PhaseEnding was read as %d switch(es) over the meeting's phase", shadowSwitches)
+	}
+	if len(shadowFindings) != 1 || !strings.Contains(strings.Join(shadowFindings, " "), "names [PhaseEndFailedRecording PhaseEndFailedSealed PhaseNone PhaseRecording PhaseStarting]") {
+		t.Errorf("control: a switch outside the package on five phases (one through a Phase-named constant declared from PhaseStarting) and a constant of its own named PhaseEnding, which is not the phase, was read as %v; want one finding, that it names the five and leaves PhaseEnding out", shadowFindings)
 	}
 }
 
@@ -415,21 +456,28 @@ func switchesOnAPhase(files []*ast.File, name string, want []string) bool {
 
 // phaseScope is what one file calls the phases it reads: the name that file
 // gives this package in its own imports, which a renamed import changes
-// (import meeting ".../internal/session"), and the constants of its package
-// declared from a phase.
+// (import meeting ".../internal/session"), whether a bare PhaseX names this
+// package's phase there, and the constants of its package declared from a
+// phase.
 type phaseScope struct {
-	pkg     string
+	pkg string
+	// bare is a file of this package, or one that imports it with a dot:
+	// only there is a bare PhaseX the phase of that name. Anywhere else it
+	// is that package's own name, a phase only when declared from one.
+	bare    bool
 	aliases map[string]string
 }
 
 // phaseName is the name of the phase expr names, as a reader writes it:
-// PhaseX in this package, meeting.PhaseX in a package that imports this one
-// under the name meeting, or the name of a constant declared from one of
-// those (scope.aliases), which names the phase without writing its name.
+// PhaseX in this package (or through a dot import), meeting.PhaseX in a
+// package that imports this one under the name meeting, or the name of a
+// constant declared from one of those (scope.aliases), which names the
+// phase without writing its name, whatever that name is. A nil scope is
+// this package's own.
 func phaseName(expr ast.Expr, scope *phaseScope) (string, bool) {
 	switch named := expr.(type) {
 	case *ast.Ident:
-		if strings.HasPrefix(named.Name, "Phase") {
+		if strings.HasPrefix(named.Name, "Phase") && (scope == nil || scope.bare) {
 			return named.Name, true
 		}
 		if scope == nil {
@@ -466,13 +514,14 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 		if aliases[dir] == nil {
 			aliases[dir] = map[string]string{}
 		}
-		scope := &phaseScope{aliases: aliases[dir]}
+		scope := &phaseScope{bare: phaseInThisPackage(dir), aliases: aliases[dir]}
 		for _, imported := range file.Imports {
 			if imported.Path == nil || imported.Path.Value != path {
 				continue
 			}
 			if imported.Name != nil {
 				scope.pkg = imported.Name.Name
+				scope.bare = scope.bare || imported.Name.Name == "."
 				continue
 			}
 			scope.pkg = "session"
@@ -494,7 +543,7 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 						continue
 					}
 					for i, name := range value.Names {
-						if strings.HasPrefix(name.Name, "Phase") {
+						if scope.bare && strings.HasPrefix(name.Name, "Phase") {
 							continue
 						}
 						phase, ok := phaseName(value.Values[i], scope)
@@ -514,6 +563,12 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 // phaseDir is the directory of file, which is its package's.
 func phaseDir(fset *token.FileSet, file *ast.File) string {
 	return filepath.Dir(fset.Position(file.Pos()).Filename)
+}
+
+// phaseInThisPackage is whether dir, a file's directory, is this package's:
+// internal/session, as appFiles reads it from the module's root.
+func phaseInThisPackage(dir string) bool {
+	return filepath.Base(dir) == "session" && filepath.Base(filepath.Dir(dir)) == "internal"
 }
 
 // phaseFile is the name of file, which keys the scope it reads phases in.
