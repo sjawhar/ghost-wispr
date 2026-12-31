@@ -2323,6 +2323,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    ```bash
    bash accept-voice.sh --step late-answer --question weather.wav --go-ahead go-ahead.wav
+   bash accept-voice.sh --step wake-text --question weather.wav --go-ahead go-ahead.wav
    bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
    ```
 
@@ -2335,6 +2336,29 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    answer. If the backend answered inside the exchange and held no answer within
    `--answer-timeout`, the step reports `UNKNOWN`: run it again. A second question in the same
    recording session could meet the first one's answer, arriving after its deadline.
+
+   `wake-text` reads what the unit told the voice at a wake, from the `wake_told` line the unit
+   writes for every wake it told (README, "wake_told"). It runs one recording session for each of
+   the three states, on GPT-Live: a new session, whose wake finds nothing held; the web question
+   again, whose late answer it waits for until the record holds it under `held` and decided, and
+   then `--go-ahead`; and the same question again, with `--go-ahead` as soon as the record holds
+   the answer under `uncertain` and pending, which cuts it. In each state it reads the lines of that
+   state's session from the start of the clip that woke the voice: `voice_wake` is stamped as the
+   unit broadcasts it and the line as the telling ends, so neither is reliably the older. The line
+   must name `gptlive` and the text the state calls for (`nothing-held`, `held`, `held`: the cut
+   answer is still a held result to the unit, though the page shows it under `uncertain`). Its count
+   must be 0 in the new session and 1 where the answer waits; 0, more than the rows of words in the
+   record, or no count fails there. A wake with no line fails, also when the journal holds no timing
+   line at all. The step prints that text and that count, and no word of the room. It reports
+   `UNKNOWN`, and says to run it again, where it cannot judge: no late answer came, a state went on
+   in the session before it, the answer came inside the exchange, the record held words in the new
+   session or another result beside the answer, the cut answer was decided at the first read that
+   held it or at the first read begun after its wake, a second wake came after the clip, the
+   journal dropped lines, or the line's count is above 1 and not above the rows of words. The voice
+   can give one answer as several speeches, each a held result of its own, and the record does not
+   say which speech a row is of. It resumes capture as test spans, so its sessions never leave the
+   unit, and its exit deletes them; it refuses a build without test sessions before it changes
+   anything.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
