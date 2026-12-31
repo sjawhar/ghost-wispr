@@ -446,7 +446,6 @@ func (m *Manager) flushBuffer() error {
 	// never open a session after the resume.
 	m.mu.Lock()
 	phase := m.phaseLocked()
-	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
 	// What this phase does with the words heard now: a switch over every
 	// phase, with no default, so a phase added later is decided here
 	// (phase.go). Each case says whether the session takes the words: a
@@ -464,7 +463,7 @@ func (m *Manager) flushBuffer() error {
 		// the session's recording may be closed already: the words captured
 		// after it wait for the next session, which this end opens
 		// (endCurrentSession), and whose recording holds them (holdPreroll).
-		if sealed {
+		if m.sealedSession == m.currentSessionID {
 			m.mu.Unlock()
 			return nil
 		}
@@ -1232,10 +1231,7 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 		return fmt.Errorf("refine session %s: %w", sessionID, storage.ErrTestSession)
 	}
 
-	m.mu.Lock()
-	batchTranscriber := m.batchTranscriber
-	m.mu.Unlock()
-	if batchTranscriber == nil {
+	if !m.RefinesRecordings() {
 		return fmt.Errorf("batch transcription not configured")
 	}
 
@@ -1687,10 +1683,8 @@ const (
 func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string) bool {
 	wait := sealRetryFirst
 	for {
-		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			// An end's wait runs on the background context, which only the
 			// stop ends; RefineSession's also ends with its caller's (Run).
 			if stopping.CutOff(ctx) {
@@ -1699,7 +1693,7 @@ func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation s
 				m.batchLogger.Info("batch refinement not started: its caller's context ended while it waited for the session's lines to be sealed", "operation", operation, "session_id", sessionID, "error", context.Cause(ctx))
 			}
 			return false
-		case <-timer.C:
+		case <-time.After(wait):
 		}
 		err := m.runSessionSealedHook(sessionID)
 		if err == nil {
