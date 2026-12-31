@@ -37,16 +37,18 @@ const (
 )
 
 // sentLines is a sent write's line, by its kind; a review's by its kind and
-// verdict.
+// verdict. The answer's line names what was sent: Deepgram heard the one
+// word "Sent." as "Set." on a live call, and a person on a loudspeaker may
+// too. The deletion's and withdrawal's lines name theirs to match.
 var sentLines = map[string]string{
-	"answer_ask":               "Sent.",
+	"answer_ask":               "Answer sent.",
 	"review/" + verdictApprove: "Approved.",
 	"review/" + verdictChanges: "Changes requested.",
 	"comment":                  "Comment posted.",
 	"ask_agent":                "Message sent.",
 	"tell_agent":               "Message sent.",
-	kindDelete:                 "Deleted.",
-	kindWithdraw:               "Withdrawn.",
+	kindDelete:                 "Comment deleted.",
+	kindWithdraw:               "Message withdrawn.",
 	"decline_ask":              "Declined.",
 }
 
