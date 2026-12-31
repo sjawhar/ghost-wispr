@@ -3019,8 +3019,9 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 			}
 		}
 		// A session with no close time and no recording on disk, raw or
-		// saved, left nothing of a meeting behind: retired as discarded when
-		// it has no line either.
+		// saved, as a read of the whole audio directory shows
+		// (hasRecordingFiles), left nothing of a meeting behind: retired as
+		// discarded when it has no line either.
 		if err := s.endStaleSession(sess.id, endedAt, queueEvent, !known && !hasRecordingFiles(audioDir, sess.id)); err != nil {
 			return nil, err
 		}
@@ -3070,16 +3071,29 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 	return nil
 }
 
-// hasRecordingFiles reports whether audioDir holds a file named for session
-// sessionID's recording, raw or saved (sessionID.pcm, .mp3, .wav): a saved
-// recording no session names yet is given to its session by the kept
-// recordings pass, so its session is a meeting.
+// hasRecordingFiles reports whether audioDir may hold a file named for
+// session sessionID's recording, raw or saved (sessionID.pcm, .mp3, .wav): a
+// saved recording no session names yet is given to its session by the kept
+// recordings pass, so its session is a meeting. It reports false only once it
+// has read the whole directory and found none: a directory it cannot read
+// (no permission, an I/O error) or that is not there (a recording drive that
+// is not mounted) can hold one, and a session discarded for a recording it
+// could not see is one the kept recordings pass never gives it to.
 func hasRecordingFiles(audioDir, sessionID string) bool {
 	if strings.TrimSpace(audioDir) == "" {
 		return false
 	}
-	matches, err := filepath.Glob(filepath.Join(audioDir, sessionID+".*"))
-	return err != nil || len(matches) > 0
+	entries, err := os.ReadDir(audioDir)
+	if err != nil {
+		slog.Warn("the audio directory could not be read, so the session is ended as a meeting, not discarded", "session_id", sessionID, "audio_dir", audioDir, "error", err)
+		return true
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), sessionID+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // lastRawWrite returns when session sessionID's raw recording in audioDir was
