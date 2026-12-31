@@ -80,11 +80,27 @@ func TestADeletionRecoveryWhoseReadFailsLeavesTheDeletionToTheNextStart(t *testi
 	if _, err := store.GetSession(id); err == nil {
 		t.Fatal("UNKNOWN: the session reads although its start was made unreadable; the read error is not injected")
 	}
+	attemptBefore, _, _, _ := deletionRefinementRow(t, store, id)
 	first := recoveryRunner(store, dir, nil, refine)
 	outcomes, err := first.recoverPendingSplices(t.Context(), nil)
 	t.Logf("first start: recovery error %v, outcomes %+v", err, outcomes)
 	if got := ran(); len(got) != 0 {
 		t.Fatalf("UNKNOWN: the first start refined %v although the session could not be read", got)
+	}
+	// Which order ran (R12Reviewer D10-2): (a) the read failed before any
+	// start, so the refinement attempt did not move; (b) the start ran
+	// before the failed read, and took a new attempt. In (b) the first start
+	// must commit no failure: the deletion stays owed only while the row's
+	// refinement is not failed.
+	attempt, resume, status, reason := deletionRefinementRow(t, store, id)
+	order := "(a) the read failed before any start"
+	if attempt != attemptBefore {
+		order = "(b) the start ran before the failed read"
+	}
+	t.Logf("after the first start: refinement_attempt %d -> %d, refinement_resume %q, refinement_status %q, refinement_error %q: order %s",
+		attemptBefore, attempt, resume, status, reason, order)
+	if attempt != attemptBefore && (status == storage.RefinementFailed || reason != "") {
+		t.Errorf("order (b): the first start recorded a failure (refinement_status %q, refinement_error %q) for a read error; the deletion's refinement must stay owed", status, reason)
 	}
 
 	// The read error passes; the app stops and starts again.
@@ -118,4 +134,20 @@ func deletionNextStart(ctx context.Context, t *testing.T, store *storage.SQLiteS
 	if _, err := runner.recoverPendingSplices(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// deletionRefinementRow is the session's refinement attempt, mark, status and
+// stored reason, read without GetSession (the test makes the row unreadable
+// to it). Before the plan's refinement_error column the reason is "".
+func deletionRefinementRow(t *testing.T, store *storage.SQLiteStore, id string) (attempt int, resume, status, reason string) {
+	t.Helper()
+	if err := store.DB().QueryRow(`SELECT refinement_attempt, refinement_resume, refinement_status FROM sessions WHERE id = ?`, id).Scan(&attempt, &resume, &status); err != nil {
+		t.Fatal(err)
+	}
+	if hasRefinementErrorColumn(t, store) {
+		if err := store.DB().QueryRow(`SELECT refinement_error FROM sessions WHERE id = ?`, id).Scan(&reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return attempt, resume, status, reason
 }

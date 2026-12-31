@@ -68,6 +68,13 @@ func TestEachRefinementWarningHasThePlansText(t *testing.T) {
 			want: "Session retry-cut-off is not refined: its automatic retry was cut off" + pressRetry},
 		{id: "cut-off-other-error", refine: storage.RefinementFailed, resume: "exhausted", reason: timedOut, at: onUnit,
 			want: "Session cut-off-other-error is not refined: " + timedOut + pressRetry},
+		// A no_audio row whose automatic retry was cut off, with no stored
+		// reason (R12Reviewer D3-1 (iii)): the exhausted text, then the tail
+		// of the check Retry runs.
+		{id: "no-audio-cut-off", refine: storage.RefinementNoAudio, resume: "exhausted", at: onDrive,
+			want: "Session no-audio-cut-off is not refined: its automatic retry was cut off" + pressRetry},
+		{id: "no-audio-cut-off-gone", refine: storage.RefinementNoAudio, resume: "exhausted", at: removedFolderDeleted,
+			want: "Session no-audio-cut-off-gone is not refined: its automatic retry was cut off. It cannot be refined again: the recording was removed from this unit and its Drive folder is deleted."},
 		{id: "failed-on-drive", refine: storage.RefinementFailed, reason: timedOut, at: onDrive,
 			want: "Session failed-on-drive is not refined: " + timedOut + pressRetry},
 		{id: "removed-no-folder", refine: storage.RefinementFailed, reason: timedOut, at: removedNoFolder,

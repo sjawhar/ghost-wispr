@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -118,6 +122,15 @@ func summaryStartFixtureAt(t *testing.T, dbPath string) (*storage.SQLiteStore, s
 	t.Cleanup(func() { _ = store.Close() })
 	const id = "summary-start"
 	started := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	addSummaryStartSession(t, store, id, started)
+	return store, id, started
+}
+
+// addSummaryStartSession adds the fixture's session as id, started at
+// started: ended, with words, its last summary failed after an earlier one
+// was stored.
+func addSummaryStartSession(t *testing.T, store *storage.SQLiteStore, id string, started time.Time) {
+	t.Helper()
 	if err := store.CreateSession(id, started); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +146,6 @@ func summaryStartFixtureAt(t *testing.T, dbPath string) (*storage.SQLiteStore, s
 		storage.SummaryFailed, id); err != nil {
 		t.Fatal(err)
 	}
-	return store, id, started
 }
 
 // failSummaryStarts makes every summary start of the store fail: a start is
@@ -144,6 +156,111 @@ func failSummaryStarts(t *testing.T, store *storage.SQLiteStore) {
 		WHEN NEW.summary_attempt > OLD.summary_attempt
 		BEGIN SELECT RAISE(ABORT, '` + startFailure + `'); END`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// failSummaryStartsOf is failSummaryStarts for session id only.
+func failSummaryStartsOf(t *testing.T, store *storage.SQLiteStore, id string) {
+	t.Helper()
+	if _, err := store.DB().Exec(`CREATE TRIGGER planted_summary_start_failure_of BEFORE UPDATE OF summary_attempt ON sessions
+		WHEN NEW.summary_attempt > OLD.summary_attempt AND NEW.id = '` + id + `'
+		BEGIN SELECT RAISE(ABORT, '` + startFailure + `'); END`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAFailedBatchStartSendsAndWritesNothingForItsSession: a summary batch
+// job starts each session's summary before it sends it. When one session's
+// start fails with a store error (decision D5 = A, R12Reviewer D5-1),
+// nothing of that session is sent to the provider, its row is unchanged, and
+// a log line or the submit's error names the session and the start's error.
+// Another session, listed first, starts; whether the job then goes on
+// without the failed session the plan does not rule, so its fate is only
+// logged. The control runs the same submit with every start working: both
+// sessions are sent, and the second one's row changes.
+func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
+	// Not parallel: the log is read from slog's default logger.
+	for _, startFails := range []bool{true, false} {
+		name := "start-fails"
+		if !startFails {
+			name = "control-start-works"
+		}
+		t.Run(name, func(t *testing.T) {
+			url, sent := geminiBatchSubmits(t)
+			store, first, started := summaryStartFixtureAt(t, filepath.Join(t.TempDir(), "batch-start.db"))
+			const failing = "batch-start-fails"
+			addSummaryStartSession(t, store, failing, started.Add(time.Hour))
+			if startFails {
+				failSummaryStartsOf(t, store, failing)
+			}
+			cfg := config.Config{
+				Providers:    map[string]config.Provider{"gemini": {API: config.APIGemini, URL: url, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: exampleGeminiKeyEnv}}},
+				ProviderKeys: map[string]string{exampleGeminiKeyEnv: "gk-1"},
+				Summarization: config.Summarization{
+					Model: "gemini/gemini-x", MinSummaryWords: 1, BatchJobs: true,
+					Presets: map[string]config.Preset{"default": {Description: "Summary", UserTemplate: "{{transcript}}"}},
+				},
+			}
+			held := &heldConfig{cfg: cfg}
+			summaries := newSummarizers(summaryClients(held), func(error) {})
+			if summaries.apply(&cfg) == nil {
+				t.Fatal("UNKNOWN: the test config cannot summarize")
+			}
+			logs := captureDefaultLog(t)
+			before, firstBefore := summaryRow(t, store, failing), summaryRow(t, store, first)
+			batch, count, err := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held)(t.Context(), []string{first, failing})
+			after, firstAfter := summaryRow(t, store, failing), summaryRow(t, store, first)
+			bodies := sent()
+			sentFirst, sentFailing := false, false
+			for _, b := range bodies {
+				sentFirst = sentFirst || strings.Contains(b, first)
+				sentFailing = sentFailing || strings.Contains(b, failing)
+			}
+			t.Logf("submit = %q, %d sessions, %v; %d jobs sent (session %s in one: %v); %s row %q -> %q", batch, count, err, len(bodies), first, sentFirst, first, firstBefore, firstAfter)
+			if !startFails {
+				if !sentFirst || !sentFailing || after == before {
+					t.Fatalf("control: with every start working the job sent %s: %v, %s: %v, and %s's row went %q -> %q; want both sent and a change", first, sentFirst, failing, sentFailing, failing, before, after)
+				}
+				return
+			}
+			if sentFailing {
+				t.Errorf("session %s was sent to the provider after its start failed", failing)
+			}
+			if after != before {
+				t.Errorf("session %s's row changed after its start failed: %q -> %q", failing, before, after)
+			}
+			named := err != nil && strings.Contains(err.Error(), failing) && strings.Contains(err.Error(), startFailure)
+			if !named && !logs.has(failing, startFailure) {
+				t.Errorf("neither the submit's error (%v) nor a log line names session %s and the start's error %q; the log:\n%s", err, failing, startFailure, logs.String())
+			}
+		})
+	}
+}
+
+// geminiBatchSubmits is the Gemini API's batch submit as a test sees it: a
+// batchGenerateContent takes the job as batches/b-1, still pending. sent
+// returns the body of every job sent so far.
+func geminiBatchSubmits(t *testing.T) (url string, sent func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":batchGenerateContent") {
+			mu.Lock()
+			bodies = append(bodies, string(body))
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"name":"batches/b-1","metadata":{"name":"batches/b-1","state":"BATCH_STATE_PENDING"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(bodies)
 	}
 }
 

@@ -87,8 +87,12 @@ func TestSol2SupersededSummaryDoesNotReleaseNewOwnersStatus(t *testing.T) {
 	t.Logf("older error=%v; newer owns and waits: summary before=%s after=%s; backfill candidates=%v", oldErr, before.SummaryStatus, after.SummaryStatus, backlog)
 	cancel()
 	<-newer
-	if !errors.Is(oldErr, ErrRefinementSuperseded) {
-		t.Errorf("control: old error=%v", oldErr)
+	// Control: the older attempt reached its summary and was overtaken there.
+	// It committed its refinement before the newer press, so it may return
+	// nil for its completed refinement (I7) or report that it was
+	// superseded; either way its summary must not be stored.
+	if calls := sums.calls.Load(); calls < 1 || strings.Contains(after.Summary, "OLD SUMMARY:") {
+		t.Errorf("control: the older attempt was not overtaken at its summary (summarizer calls %d, stored summary %q)", calls, after.Summary)
 	}
 	if after.SummaryStatus != before.SummaryStatus {
 		t.Error("superseded summary wrote pending after a newer refinement began")
