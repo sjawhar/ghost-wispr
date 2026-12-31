@@ -674,14 +674,18 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 // recorder): a clock set back, as a Pi's is before its clock is synchronized,
 // can name a new session as an earlier one. It takes the next id instead
 // (nextSessionID), up to maxSessionIDAttempts in a row. Any other failure
-// starts no session.
+// starts no session. It creates the session as one whose recording is still
+// to start (storage.RecordingToStart), and records that it started once it
+// has (RecordingStarted): a failed start whose discard the store refused
+// leaves a row the next start discards whatever files are on disk
+// (storage.SQLiteStore.RecoverStaleSessions), so no join is bound to it.
 func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool) (string, error) {
 	create := m.store.CreateSession
 	if test {
 		create = m.store.CreateTestSession
 	}
 	for attempt := 1; ; attempt++ {
-		err := create(sessionID, startedAt)
+		err := create(sessionID, startedAt, storage.RecordingToStart)
 		if err != nil && !errors.Is(err, storage.ErrSessionExists) {
 			return "", fmt.Errorf("create session: %w", err)
 		}
@@ -708,6 +712,9 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			}
 		}
 		if err == nil {
+			if markErr := m.store.RecordingStarted(sessionID); markErr != nil {
+				m.logger.Warn("could not record that the session's recording started; its end records it", "operation", "start_session", "session_id", sessionID, "error", markErr)
+			}
 			return sessionID, nil
 		}
 		if attempt == maxSessionIDAttempts {

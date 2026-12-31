@@ -83,7 +83,7 @@ func newStoreMock() *storeMock {
 	}
 }
 
-func (s *storeMock) CreateSession(id string, startedAt time.Time) error {
+func (s *storeMock) CreateSession(id string, startedAt time.Time, _ ...storage.CreateOption) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[id] = startedAt
@@ -94,8 +94,8 @@ func (s *storeMock) CreateSession(id string, startedAt time.Time) error {
 
 // CreateTestSession is CreateSession for a test session, as the store makes
 // one.
-func (s *storeMock) CreateTestSession(id string, startedAt time.Time) error {
-	if err := s.CreateSession(id, startedAt); err != nil {
+func (s *storeMock) CreateTestSession(id string, startedAt time.Time, opts ...storage.CreateOption) error {
+	if err := s.CreateSession(id, startedAt, opts...); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -103,6 +103,9 @@ func (s *storeMock) CreateTestSession(id string, startedAt time.Time) error {
 	s.test[id] = true
 	return nil
 }
+
+// RecordingStarted keeps nothing: these tests read no recovery.
+func (*storeMock) RecordingStarted(string) error { return nil }
 
 func (s *storeMock) TestSession(id string) (bool, error) {
 	s.mu.Lock()
