@@ -233,7 +233,11 @@ func TestACutDropsAWriteThatWouldWaitAndCountsIt(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 	}
 	_ = s.Close()
-	<-again
+	select {
+	case <-again:
+	case <-time.After(time.Second):
+		t.Fatal("a Write held by the paused page did not return when the Speaker closed")
+	}
 }
 
 // TestACutFreesAWriteHeldByAPausedPage fails if, through the Output's own
