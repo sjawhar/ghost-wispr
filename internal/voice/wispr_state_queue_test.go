@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -62,6 +64,21 @@ func stateRig(t *testing.T) (*loopRig, *fakeTalk, *watchedTools) {
 		cfg.Tools = functions
 	})
 	return r, c, functions
+}
+
+// toldByWake says "Wispr, go ahead" to c, which keeps its session, in a
+// testing/synctest bubble, and returns what the wake told it.
+func toldByWake(t *testing.T, r *loopRig, c *fakeTalk) *wakeTold {
+	t.Helper()
+	from := len(c.contextsNow())
+	r.hear("Wispr, go ahead", true)
+	synctest.Wait()
+	told := &wakeTold{by: c}
+	if i := slices.IndexFunc(c.contextsNow()[from:], func(s string) bool { return s != heldAnswerContext }); i >= 0 {
+		told.text = c.contextsNow()[from+i]
+	}
+	told.read(t)
+	return told
 }
 
 // askState has c call wispr_state, in the exchange open now.
@@ -329,34 +346,7 @@ func TestWisprStateListsWhatAWakeWouldTell(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r, c, _ := stateRig(t)
-				keys := sayUndecided(t, c, 735, "Posted", " XYZ")
-				c.barrier(t)
-				from := len(c.contextsNow())
-				r.hear("Wispr, go ahead", true)
-				synctest.Wait() // the wake has written "Posted XYZ" and told the voice
-				told := &wakeTold{by: c}
-				if i := slices.IndexFunc(c.contextsNow()[from:], func(s string) bool { return s != heldAnswerContext }); i >= 0 {
-					told.text = c.contextsNow()[from+i]
-				}
-				told.read(t)
-				told.is(t, []string{"Posted XYZ"}, true) // control
-				send := func(ev TalkEvent) {
-					t.Helper()
-					if !c.send(ev) {
-						t.Fatalf("control: the loop did not take %+v", ev)
-					}
-				}
-				const reply = 800 // the voice's reply to the wake, in exchange 2
-				send(TalkEvent{Kind: SpeechStarted, Speech: reply, At: r.clock.Now()})
-				owner := uint64(0)
-				if moves {
-					owner = reply
-				}
-				send(TalkEvent{Kind: Delivered, Speech: owner, Fragments: keys[:1], Outcome: OutcomeConfirmed})
-				r.clock.Advance(100 * time.Millisecond)
-				send(TalkEvent{Kind: Delivered, Fragments: keys[1:], Outcome: OutcomeUnknown})
-				r.clock.Advance(loopSaidSettle - 100*time.Millisecond) // the reply's exchange writes "Posted"; " XYZ" waits 100 ms more
-				synctest.Wait()
+				toTheGapOfAMove(t, r, c, moves)
 				if held := storage.HeldResultTexts(r.rec.all()); (len(held) == 0) != moves {
 					t.Fatalf("control: the record holds the results %q before the call; between the two writes of a move it holds none", held)
 				}
@@ -367,6 +357,160 @@ func TestWisprStateListsWhatAWakeWouldTell(t *testing.T) {
 					t.Fatalf("wispr_state lists the held results %q, want the record before both writes %q or after both %q", held, before, after)
 				}
 			})
+		})
+	}
+}
+
+// toTheGapOfAMove has c say a late answer in two pieces, "Posted" and " XYZ",
+// which a wake tells it, undecided, and then decide them: when moves, the first
+// as heard in the voice's reply to the wake, which moves it to the reply's
+// exchange, and the second unknown 100 ms later. It returns when the reply's
+// exchange has written "Posted" and " XYZ" waits 100 ms more for its settle: a
+// record between the two writes of a split row, which holds no held result.
+func toTheGapOfAMove(t *testing.T, r *loopRig, c *fakeTalk, moves bool) {
+	t.Helper()
+	keys := sayUndecided(t, c, 735, "Posted", " XYZ")
+	c.barrier(t)
+	toldByWake(t, r, c).is(t, []string{"Posted XYZ"}, true) // control
+	send := func(ev TalkEvent) {
+		t.Helper()
+		if !c.send(ev) {
+			t.Fatalf("control: the loop did not take %+v", ev)
+		}
+	}
+	const reply = 800 // the voice's reply to the wake, in exchange 2
+	send(TalkEvent{Kind: SpeechStarted, Speech: reply, At: r.clock.Now()})
+	owner := uint64(0)
+	if moves {
+		owner = reply
+	}
+	send(TalkEvent{Kind: Delivered, Speech: owner, Fragments: keys[:1], Outcome: OutcomeConfirmed})
+	r.clock.Advance(100 * time.Millisecond)
+	send(TalkEvent{Kind: Delivered, Fragments: keys[1:], Outcome: OutcomeUnknown})
+	r.clock.Advance(loopSaidSettle - 100*time.Millisecond)
+	synctest.Wait()
+}
+
+// unitDecisions is what the unit decided of the voice's words and did with
+// them: the said rows of the record (exchange, speech, text, held, status), its
+// held results, each answer ready with its answer sound (signalHeldLocked's
+// answer_ready), LED 2's calls, and what the next "go ahead" told the voice,
+// with whether it may have been in the middle of its last answer.
+type unitDecisions struct {
+	said, held, light, told []string
+	ready                   int
+	middle                  bool
+}
+
+// decisionsOf reads r's unitDecisions, the wake included, once the record has
+// settled.
+func decisionsOf(t *testing.T, r *loopRig, c *fakeTalk, light *fakeWaitingLight) unitDecisions {
+	t.Helper()
+	r.clock.Advance(loopSaidSettle)
+	synctest.Wait()
+	var d unitDecisions
+	items := r.rec.all()
+	for i := range items {
+		if it := &items[i]; it.Kind == "said" {
+			d.said = append(d.said, fmt.Sprintf("exchange %d speech %d %q held %v %s", it.Exchange, it.Speech, it.Text, it.Held, it.Status))
+		}
+	}
+	slices.Sort(d.said) // the call's write can give a row an earlier ID; the order of exchanges is what the record reads
+	d.held = storage.HeldResultTexts(items)
+	d.ready = r.count("answer_ready")
+	d.light = light.callsCopy()
+	told := toldByWake(t, r, c)
+	d.told, d.middle = told.results, told.unfinished
+	return d
+}
+
+// TestAWisprStateCallChangesNothingTheUnitDecides fails if a wispr_state call,
+// which first writes what the exchanges hold and have not written, changes what
+// the unit decides of the voice's words or does with them (unitDecisions), from
+// the same words with no call: a call while a late answer's pieces still come,
+// before each way that answer is decided (it waits, the room heard it, unknown,
+// or not at all, so that the next wake finds it undecided), and a call between
+// the two writes of a row that a decision split. Each case logs how many more
+// voice_record_updated notices the call made. Its controls are breaks of the
+// call's read that settle the voice's words or announce a held result
+// (controls/make_overlays.py, M10 and M11).
+func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
+	runParallel(t)
+	type scene func(t *testing.T, r *loopRig, c *fakeTalk, call func())
+	piecesThen := func(outcome Outcome) scene {
+		return func(t *testing.T, r *loopRig, c *fakeTalk, call func()) {
+			keys := sayUndecided(t, c, 734, "Posted:", " XYZ-three")
+			synctest.Wait()
+			call()
+			r.clock.Advance(100 * time.Millisecond)
+			key := "undecided-734-last"
+			if !c.send(TalkEvent{Kind: Said, Speech: 734, Fragment: key, Text: " seven."}) {
+				t.Fatal("the loop did not take the last piece")
+			}
+			if outcome == 0 {
+				return
+			}
+			for _, key := range append(keys, key) {
+				if !c.send(TalkEvent{Kind: Delivered, Fragments: []string{key}, Outcome: outcome}) {
+					t.Fatalf("the loop did not take the decision on %q", key)
+				}
+			}
+		}
+	}
+	inTheGapOfAMove := func(moves bool) scene {
+		return func(t *testing.T, r *loopRig, c *fakeTalk, call func()) {
+			toTheGapOfAMove(t, r, c, moves)
+			call()
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		do   scene
+	}{
+		{"the pieces still come; then the answer waits", piecesThen(OutcomeHeld)},
+		{"the pieces still come; then the room heard them", piecesThen(OutcomeConfirmed)},
+		{"the pieces still come; then unknown", piecesThen(OutcomeUnknown)},
+		{"the pieces still come; undecided at the next wake", piecesThen(0)},
+		{"between the two writes of a split row", inTheGapOfAMove(true)},
+		{"a decision that moves no word", inTheGapOfAMove(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decided [2]unitDecisions
+			var notices [2]int
+			for i, call := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					r, c, functions := stateRig(t)
+					light, ok := r.l.cfg.Waiting.(*fakeWaitingLight)
+					if !ok {
+						t.Fatalf("control: LED 2 is %T, want the fake", r.l.cfg.Waiting)
+					}
+					tc.do(t, r, c, func() {
+						if !call {
+							return
+						}
+						askState(t, c, "state")
+						synctest.Wait()
+						select {
+						case id := <-functions.returned:
+							if id != "state" {
+								t.Fatalf("control: call %s returned, want the wispr_state call", id)
+							}
+						default:
+							t.Fatal("control: the wispr_state call has not returned")
+						}
+					})
+					decided[i] = decisionsOf(t, r, c, light)
+					for _, note := range r.notesNow() {
+						if strings.HasPrefix(note, EventRecordUpdated+":") {
+							notices[i]++
+						}
+					}
+				})
+			}
+			if !reflect.DeepEqual(decided[0], decided[1]) {
+				t.Fatalf("a wispr_state call changed what the unit decided:\nwith no call %+v\nwith a call  %+v", decided[0], decided[1])
+			}
+			t.Logf("voice_record_updated notices, the next wake's included: %d with no call, %d with a call (its own row and status are two)", notices[0], notices[1])
 		})
 	}
 }
