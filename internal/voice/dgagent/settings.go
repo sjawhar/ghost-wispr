@@ -111,7 +111,7 @@ var noParameters = json.RawMessage(`{"type":"object","properties":{}}`)
 // settings is s's Settings, or an error when a function's parameters hold
 // what a think entry cannot carry (thinkEntry).
 func (a *Agent) settings(s *voice.Start) (settings, error) {
-	prompt, messages := seeded(s)
+	prompt, messages := seeded(s, a.cfg.Instructions)
 	functions := make([]functionEntry, len(s.Functions))
 	for i := range s.Functions {
 		f := &s.Functions[i]
@@ -306,12 +306,15 @@ const noteRole = "system"
 // routes to the functions the session was given and what it cannot do yet
 // (tools.Routing, as GPT-Live's prompt has them), and where a question that
 // needs the web goes, since this voice has no web search (R16).
-func instructions(functions []tools.Function) string {
+func instructions(standing string, functions []tools.Function) string {
 	lines := tools.Routing(functions)
 	if handOff := tools.HandOff(functions); handOff != "" {
 		lines = append(lines, "For a question that needs the web, use "+handOff+".")
 	}
-	return standingInstructions + "\n\n" + strings.Join(lines, "\n")
+	if strings.TrimSpace(standing) == "" {
+		standing = standingInstructions
+	}
+	return standing + "\n\n" + strings.Join(lines, "\n")
 }
 
 // seedItem is a saved turn, a held result, a note or a line of the room's
@@ -344,8 +347,8 @@ func (it *seedItem) joins() int {
 // maxContext (maxContext-updateRoom) in all, the oldest words go first: the
 // instructions and the held results stay, and an item cut to fit keeps its
 // newest words.
-func seeded(s *voice.Start) (string, []history) {
-	prompt := instructions(s.Functions)
+func seeded(s *voice.Start, standing string) (string, []history) {
+	prompt := instructions(standing, s.Functions)
 	room := maxContext - updateRoom - utf8.RuneCountInString(prompt)
 	var held []seedItem
 	for i := range s.Seed.Held {

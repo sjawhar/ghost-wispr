@@ -32,6 +32,25 @@ func backendInstructions(functions []tools.Function) string {
 	return strings.Join(append(lines, tools.Routing(functions)...), "\n")
 }
 
+// liveInstructionsOr is set, or liveInstructions when set is blank
+// (Config.Instructions).
+func liveInstructionsOr(set string) string {
+	if strings.TrimSpace(set) == "" {
+		return liveInstructions
+	}
+	return set
+}
+
+// backendInstructionsWith is backendInstructions with its fixed lines
+// replaced by fixed, unless fixed is blank (Config.BackendInstructions); the
+// routes to the functions follow either.
+func backendInstructionsWith(fixed string, functions []tools.Function) string {
+	if strings.TrimSpace(fixed) == "" {
+		return backendInstructions(functions)
+	}
+	return strings.Join(append([]string{fixed}, tools.Routing(functions)...), "\n")
+}
+
 // seedInput is a session's input: its saved conversation and the room's last
 // words. Its held results are not in it: as assistant messages they read as
 // words the room heard, and "Wispr, go ahead" then repeated those. The loop

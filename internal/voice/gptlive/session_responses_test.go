@@ -191,6 +191,58 @@ func TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier(t *testin
 	}
 }
 
+// TestTheSessionStartCarriesConfiguredInstructions fails if session.start
+// does not carry Config.Instructions as GPT-Live's instructions, and
+// Config.BackendInstructions in place of the backend's fixed lines with the
+// routes to the functions after them; or if, with either unset or blank, the
+// meeting voice's own are not there.
+func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
+	gptlive.RunParallel(t)
+	const live, backend = "PHONE-LIVE You are on a call with one person.", "PHONE-BACKEND You are the call's backend."
+	functions := []tools.Function{function("comment")}
+	routes := tools.Routing(functions)
+	if len(routes) == 0 {
+		t.Fatal("control: tools.Routing gives no line for comment, so the routes cannot be checked")
+	}
+	for _, tc := range []struct {
+		name, live, backend string
+		configured          bool
+	}{
+		{"configured", live, backend, true},
+		{"unset", "", "", false},
+		{"blank", " \n", "\t", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newFixture(t)
+			start := &voice.Start{SessionID: "recording-1", Functions: functions, Audio: make(chan audio.Frame), Out: fixture.output}
+			cfg := &gptlive.Config{Model: "gpt-live-1.1", BackendModel: "gpt-5.2", Instructions: tc.live, BackendInstructions: tc.backend}
+			conversation, _, sent := openWithConfig(t, fixture, context.Background(), cfg, start)
+			defer closeConversation(t, conversation)
+			gotLive, gotBackend := sent.Session.Instructions, sent.Session.Delegation.Responses.Instructions
+			if tc.configured {
+				if gotLive != live {
+					t.Errorf("GPT-Live's instructions = %q, want the configured %q", gotLive, live)
+				}
+				if !strings.HasPrefix(gotBackend, backend+"\n") || strings.Contains(gotBackend, "office meeting") {
+					t.Errorf("the backend's instructions do not start with the configured lines in place of the meeting's:\n%s", gotBackend)
+				}
+			} else {
+				if !strings.Contains(gotLive, "in an office meeting") {
+					t.Errorf("GPT-Live's instructions are not the meeting voice's:\n%s", gotLive)
+				}
+				if !strings.HasPrefix(gotBackend, "You are Wispr's backend for an office meeting.\n") {
+					t.Errorf("the backend's instructions are not the meeting voice's:\n%s", gotBackend)
+				}
+			}
+			for _, line := range routes {
+				if !strings.Contains(gotBackend, line) {
+					t.Errorf("the backend's instructions lack the route %q:\n%s", line, gotBackend)
+				}
+			}
+		})
+	}
+}
+
 func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 	gptlive.RunParallel(t)
 	conversation, _, start, _ := open(t, function("file_issue"), function("comment"), function("ask_person"), function("put_notes"))

@@ -102,6 +102,13 @@ type Config struct {
 	ReasoningEffort string
 	ServiceTier     string
 	Token           func(context.Context) (string, error)
+	// Instructions and BackendInstructions, unless blank, replace the
+	// meeting voice's standing instructions to GPT-Live (liveInstructions)
+	// and the fixed lines of its backend's (backendInstructions), for a
+	// voice that is not in a meeting, such as a phone call. The backend's
+	// routes to the functions follow either. The unit sets neither.
+	Instructions        string
+	BackendInstructions string
 	// Trace, when set, is given each output audio delta and each output
 	// transcript delta that holds text, and every other server event, as
 	// the reader takes them, in the order they came, and each firing of G-b,
@@ -235,11 +242,11 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: liveInstructions,
+			Instructions: liveInstructionsOr(v.cfg.Instructions),
 			Store:        false,
 			Delegation: delegation{Type: "responses", Responses: responses{
 				Model:             v.cfg.BackendModel,
-				Instructions:      backendInstructions(start.Functions),
+				Instructions:      backendInstructionsWith(v.cfg.BackendInstructions, start.Functions),
 				Tools:             delegationTools(start.Functions),
 				ToolChoice:        "auto",
 				ParallelToolCalls: true,
