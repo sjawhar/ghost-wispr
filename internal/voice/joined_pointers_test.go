@@ -70,6 +70,10 @@ func TestAJoinWhileNothingRecordsAndAsAReplyIsAJoin(t *testing.T) {
 			m := joinMessage()
 			if asReply {
 				m.InReplyTo = "ask-1"
+			} else {
+				// The recorder holds no session, so this JOIN meets the
+				// voice's no-recording rule, which it must pass.
+				loop.setSession("")
 			}
 
 			if err := loop.l.Deliver(context.Background(), m); err != nil {
