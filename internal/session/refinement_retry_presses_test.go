@@ -82,3 +82,61 @@ func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
 		t.Errorf("control: the refinement is %q with %q; want it completed with the refined line", session.RefinementStatus, session.RefinedTranscript)
 	}
 }
+
+// TestARetryThatOvertakesAnAttemptBetweenItsSealAndItsClaimRunsOnce fails if
+// an attempt whose sealed hook has reported the lines sealed, and which a
+// newer attempt overtakes before its claim, still claims and refines: the
+// session would be refined twice. The wait gives way only before a call of
+// the hook (awaitSessionSealed), so here the claim's own check
+// (runBatchRefinement) is all that stops the older attempt. The first Retry
+// is held in the call of the hook that reports the lines sealed; a second
+// Retry begins, refines and returns; then the first goes on, and must give
+// way. The second Retry's one refinement is the control that the session
+// is refined.
+func TestARetryThatOvertakesAnAttemptBetweenItsSealAndItsClaimRunsOnce(t *testing.T) {
+	db := openStore(t, "overtaken-at-claim.db")
+	const id = "20261120080131"
+	audio := endedWithRecording(t, db, id)
+	manager := NewManager(db, nil, nil, nil, NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	refining := make(chan string, 2)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	held, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	manager.SetSessionSealedHook(func(string) error {
+		if calls.Add(1) == 1 {
+			close(held)
+			<-release
+		}
+		return nil
+	})
+
+	first := make(chan error, 1)
+	go func() { first <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	waitR3(t, held, "the first Retry's refinement did not call the sealed hook")
+	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
+		t.Fatalf("the second Retry's refinement: %v", err)
+	}
+	if got := len(refining); got != 1 {
+		t.Fatalf("control: the second Retry, the newest attempt, ran %d refinements; want one", got)
+	}
+	close(release)
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("the first Retry's refinement: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first Retry's refinement did not return once its sealed hook reported the lines sealed")
+	}
+	if got := len(refining); got != 1 {
+		t.Errorf("a Retry overtaken between its sealed hook and its claim refined the session too: %d refinements; want one, the newer Retry's", got)
+	}
+	session, err := db.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.RefinementStatus != storage.RefinementCompleted || session.RefinedTranscript != "the refined line" {
+		t.Errorf("control: the refinement is %q with %q; want it completed with the refined line", session.RefinementStatus, session.RefinedTranscript)
+	}
+}
