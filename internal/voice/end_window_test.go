@@ -457,6 +457,11 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 				case ownFinal:
 					w.hear(wake...)
 					w.hear(tail)
+					// The conversation's own seed is read on another goroutine,
+					// which can come before the tail; this read comes after it.
+					if seedHas(w.seed(ended), tail.text) {
+						t.Errorf("a new conversation of %s would be seeded with a word the next meeting stores: %+v", ended, w.seed(ended).Recent)
+					}
 				default:
 					w.hear(append(wake, heardWord{"OLD-TAIL", 3.75, 3.95})...)
 					tail = heardWord{"LATER", 5.3, 5.7}
