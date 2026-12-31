@@ -517,8 +517,8 @@ func TestCloseEndsTheSessionWhileALostTeardownIsHeld(t *testing.T) {
 					continue
 				}
 				fragments++
-				if events[i].Outcome != voice.OutcomeUnknown {
-					t.Errorf("the reply's fragment is %v, want unknown: no AgentAudioDone sealed it", events[i].Outcome)
+				if events[i].Outcome != voice.OutcomeUnknown || !events[i].AtClose {
+					t.Errorf("the reply's fragment is %v, by the close: %v, want unknown by the close: no AgentAudioDone sealed it", events[i].Outcome, events[i].AtClose)
 				}
 			}
 		}
