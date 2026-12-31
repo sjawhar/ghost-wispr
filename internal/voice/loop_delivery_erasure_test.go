@@ -122,6 +122,8 @@ func TestHeldContextAfterSegmentDeletion(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
 			c := r.wake("first question")
+			c.barrier(t) // wake returns before the loop has the conversation
+			c.toldAtOpen(t)
 			c.setPending(1)
 			r.l.mu.Lock()
 			tk := r.l.ex.talk

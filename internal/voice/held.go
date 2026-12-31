@@ -8,7 +8,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -35,8 +34,10 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		}
 	}()
 	unlock := func() { locked = false; l.heldMu.Unlock() }
+	// heldMu lets one delivery run at a time, so the sessions changed before
+	// this one began concern no delivery any more.
 	l.mu.Lock()
-	epoch := l.heldEpoch
+	l.heldChanged = nil
 	l.mu.Unlock()
 
 	rec := l.cfg.Recorder
@@ -49,7 +50,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			return fmt.Errorf("voice: find delivered reply: %w", err)
 		}
 		if found {
-			if err := l.announceReply(&existing, epoch); err != nil {
+			if err := l.announceReply(&existing); err != nil {
 				return err
 			}
 			unlock()
@@ -153,7 +154,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 				return errors.New("voice: stored reply disappeared")
 			}
 			item = persisted
-			if err := l.announceReply(&item, epoch); err != nil {
+			if err := l.announceReply(&item); err != nil {
 				return err
 			}
 		}
@@ -172,7 +173,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		if !found {
 			return errors.New("voice: stored reply disappeared")
 		}
-		if err := l.announceReply(&existing, epoch); err != nil {
+		if err := l.announceReply(&existing); err != nil {
 			return err
 		}
 		unlock()
@@ -273,11 +274,23 @@ type pendingReplyAnnouncement struct {
 	at        time.Time
 }
 
+// heldChangedLocked notes that each of ids ended or was deleted, so the
+// delivery under way, which read its reply before, announces nothing of it
+// (announceReply).
+func (l *Loop) heldChangedLocked(ids ...string) {
+	if l.heldChanged == nil {
+		l.heldChanged = make(map[string]bool)
+	}
+	for _, id := range ids {
+		l.heldChanged[id] = true
+	}
+}
+
 // announceReply schedules the notification before persisting its marker, so
 // consent never waits on storage. A failed marker write is retried without a
 // second notification in this process; a crash before that write can repeat it.
 // The caller holds heldMu, which serializes delivery of replies in this loop.
-func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
+func (l *Loop) announceReply(item *storage.VoiceItem) error {
 	l.mu.Lock()
 	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
 	if !alreadyScheduled {
@@ -285,7 +298,7 @@ func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
 			l.unlock()
 			return nil
 		}
-		if l.heldEpoch != epoch {
+		if l.heldChanged[item.SessionID] {
 			l.unlock()
 			return errors.New("voice: meeting changed while reading the held reply")
 		}
@@ -322,16 +335,8 @@ func (l *Loop) cancelHeldSessionLocked(sessionID string) {
 	if l.heldFor == sessionID {
 		l.clearHeldLightLocked()
 	}
-	cancelled := false
-	for sound := range l.sounds {
-		if sound.sessionID == sessionID && sessionID != "" {
-			sound.cancel()
-			delete(l.sounds, sound)
-			cancelled = true
-		}
-	}
-	if cancelled && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if sessionID != "" {
+		l.cutSoundsLocked(func(s *loopSound) bool { return s.sessionID == sessionID })
 	}
 }
 
