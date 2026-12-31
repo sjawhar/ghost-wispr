@@ -60,7 +60,9 @@ const sessionsDeletedUnsweptKey = "sessions_deleted_unswept_v2"
 // the refused cuts and summary requests that name one, once they have gone
 // (clearSessionsDeleted). Once the delete commits, it erases it from the
 // write-ahead log and the pre-migration backup, as a segment deletion does
-// (eraseAfterSessionDeletion).
+// (eraseAfterSessionDeletion), and writes the journal line of each session
+// row it removed (logSessionsDeleted), which says what went; the caller
+// writes the line that says who asked (LogSessionDeletedBy).
 func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -160,10 +162,8 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	}); err != nil {
 		return "", fmt.Errorf("delete session %s: %w", id, err)
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM raw_erase_reservations WHERE session_id IN (SELECT id FROM doomed)`, id); err != nil {
+	doomedList, doomedArgs := placeholderList(deletedIDs)
+	if _, err := tx.Exec(`DELETE FROM raw_erase_reservations WHERE session_id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return "", fmt.Errorf("clear raw erase reservations for session %s: %w", id, err)
 	}
 	if err := dropSessionSetEvents(tx, id); err != nil {
@@ -173,10 +173,11 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("delete session %s: %w", id, err)
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM sessions WHERE id IN (SELECT id FROM doomed)`, id); err != nil {
+	deleted, err := deletedSessionsOf(tx, deletedIDs)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return "", fmt.Errorf("delete session %s and its merged sources: %w", id, err)
 	}
 	if err := rebuildSearchIndex(tx); err != nil {
@@ -188,6 +189,7 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("commit deleting session %s: %w", id, err)
 	}
+	logSessionsDeleted(deleted)
 	s.eraseAfterSessionDeletion(owed, earlierOwed, deletedIDs)
 	return audioPath, nil
 }
@@ -406,8 +408,11 @@ func (s *SQLiteStore) eraseAfterSessionDeletion(owed string, earlierOwed bool, s
 // replacement, has an owed Drive folder, or has a folder whose documents
 // still need refresh. Once the
 // delete commits, it is erased from the write-ahead log and the pre-migration
-// backup, as a person's delete is (eraseAfterSessionDeletion). It returns
-// the deleted session IDs so GC can erase each now-redundant raw capture.
+// backup, as a person's delete is (eraseAfterSessionDeletion), and the
+// journal line of each session row it removed is written
+// (logSessionsDeleted), as a person's delete writes it. It returns the
+// deleted session IDs so GC can erase each now-redundant raw capture, and
+// name them in the line that says who asked (LogSessionDeletedBy).
 func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir string) ([]string, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -509,10 +514,12 @@ func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir strin
 	if err != nil {
 		return nil, false, fmt.Errorf("GC deletion of session %s: %w", id, err)
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM sessions WHERE id IN (SELECT id FROM doomed)`, id); err != nil {
+	deleted, err := deletedSessionsOf(tx, deletedIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	doomedList, doomedArgs := placeholderList(deletedIDs)
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return nil, false, fmt.Errorf("delete session %s and its sources for GC: %w", id, err)
 	}
 	if err := rebuildSearchIndex(tx); err != nil {
@@ -524,6 +531,7 @@ func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir strin
 	if err := tx.Commit(); err != nil {
 		return nil, false, fmt.Errorf("commit GC deletion of session %s and its sources: %w", id, err)
 	}
+	logSessionsDeleted(deleted)
 	s.eraseAfterSessionDeletion(owed, earlierOwed, deletedIDs)
 	return deletedIDs, true, nil
 }
