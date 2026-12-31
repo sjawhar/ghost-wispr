@@ -44,7 +44,8 @@ type Pending struct {
 	Call    string // the function call that queued it
 	At      time.Time
 	// Due is when it is sent: QueueWait after the voice finished the speech
-	// that told Sami of it (Arm), or the fallback after At.
+	// that told Sami of it (Arm), or the fallback after At, or, while that
+	// speech still holds it then, one QueueWait after the fallback.
 	Due   time.Time
 	State string
 	Err   error
@@ -53,7 +54,7 @@ type Pending struct {
 	gen   int  // the timer's generation: a timer of an older one does nothing
 	armed bool // Arm started its wait: it is never started again
 	held  bool // a speech that tells of it plays (Hold): the fallback waits
-	late  bool // the fallback came while held: it fires on Release
+	late  bool // the fallback came while held: it fires on Release, or one QueueWait later
 	key   string
 }
 
@@ -169,7 +170,8 @@ func (q *Queue) Arm(act string) {
 }
 
 // Hold keeps act's fallback from sending it while a speech that tells Sami
-// of it plays: a fallback that comes meanwhile sends it on Release.
+// of it plays: a fallback that comes meanwhile waits for Release, Arm, or
+// one more QueueWait (fire), whichever comes first.
 func (q *Queue) Hold(act string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -178,8 +180,8 @@ func (q *Queue) Hold(act string) {
 	}
 }
 
-// Release ends Hold: the speech was cut, or the call ended. A fallback that
-// came meanwhile sends it now.
+// Release ends Hold: the speech was cut, ended with no word of its
+// delivery, or the call ended. A fallback that came meanwhile sends it now.
 func (q *Queue) Release(act string) {
 	q.mu.Lock()
 	p := q.find(act)
@@ -196,8 +198,10 @@ func (q *Queue) Release(act string) {
 }
 
 // fire sends p, once, if its timer of generation gen is still its own. A
-// fallback that comes while a speech that tells of it plays waits for
-// Release.
+// fallback that comes while a speech that tells of it plays (Hold) waits
+// for Release or Arm, but for one QueueWait at most: an engine that says
+// the receipt and then never says whether it was heard holds no write past
+// the fallback and one wait (28 s for 8 s) after it was queued.
 func (q *Queue) fire(p *Pending, gen int, fallback bool) {
 	q.mu.Lock()
 	if p.State != StateQueued || gen != p.gen {
@@ -206,6 +210,7 @@ func (q *Queue) fire(p *Pending, gen int, fallback bool) {
 	}
 	if fallback && p.held {
 		p.late = true
+		q.startTimer(p, q.wait, false)
 		q.mu.Unlock()
 		return
 	}

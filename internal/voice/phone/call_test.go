@@ -171,8 +171,13 @@ func TestAQueuedWriteIsNeverSaidToBeSent(t *testing.T) {
 	conv.answer(t, "c1")
 	conv.hear("Option two on the hosted query one.")
 	conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
-	if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
+	r := conv.answer(t, "c2")
+	if r.Status != tools.StatusOK {
 		t.Fatalf("answer_ask = %+v", r)
+	}
+	var result struct{ Receipt string }
+	if err := json.Unmarshal([]byte(r.Output), &result); err != nil || result.Receipt == "" {
+		t.Fatalf("answer_ask gives no receipt (%v): %s", err, r.Output)
 	}
 	at := f.Queue().Items()[0].At
 	// The fallback's send time, as Add set it (Add reads the clock again
@@ -195,8 +200,8 @@ func TestAQueuedWriteIsNeverSaidToBeSent(t *testing.T) {
 	if !due().Equal(fallback) {
 		t.Errorf("a cut receipt or a speech that is none moved the send to %v after it was queued, want the fallback", due().Sub(at))
 	}
-	// The receipt, heard to its end: the undo time starts.
-	conv.say(3, "It is queued: it leaves in eight seconds unless you say undo.", voice.OutcomeConfirmed)
+	// Its receipt, heard to its end: the undo time starts.
+	conv.say(3, result.Receipt, voice.OutcomeConfirmed)
 	waitFor(t, "the undo time to start", func() bool { return due().Before(fallback) })
 	armed := due()
 	// A later receipt does not start it again.
