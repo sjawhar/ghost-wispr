@@ -7591,13 +7591,13 @@ done
 
 # The time scale is the Pi's own pace, 1, when GHOST_WISPR_TIME_SCALE is unset, as it is on a Pi; set,
 # it is that scale. Each reading runs both ways, so that the unset one is shown able to fail: the
-# driver's clock (mono_py's), its sleep 1 and its wall clock (wall_s), from the lines between its
-# time-scale markers, and the fake Pi's clock (now_ms). The sleep is judged by the command it runs, and
-# its time only by the least it can be: that time holds bash's own start too, which a loaded machine
-# can stretch past any bound.
+# driver's clock (mono_py's), its sleep (of 1 s and of 0.5 s) and its wall clock (wall_s), from the
+# lines between its time-scale markers, and the fake Pi's clock (now_ms). The sleep is judged by the
+# commands it runs, each through the builtin command, and its time only by the least it can be: that
+# time holds bash's own start too, which a loaded machine can stretch past any bound.
 time_scale_lines=$(sed -n '/^# time-scale:start$/,/^# time-scale:end$/p' "$driver")
 driver_clock=$(awk '/^read -r -d .. mono_py <<.EOF.$/ { on = 1; next } on && /^EOF$/ { exit } on' "$driver")
-# time_scale_readings SCALE: "driver-clock BEFORE READ AFTER" (µs), "driver-sleep LENGTH COMMAND" (µs),
+# time_scale_readings SCALE: "driver-clock BEFORE READ AFTER" (µs), "driver-sleep LENGTH COMMANDS" (µs),
 # "driver-wall BEFORE READ AFTER" (s, between two reads of the wall clock) and "fake-clock BEFORE READ
 # AFTER" (ms), the readings with GHOST_WISPR_TIME_SCALE=SCALE, or unset for -, each clock's between two
 # reads of CLOCK_MONOTONIC but for the wall clock's. wall_s reads the driver's clock through now_ms,
@@ -7617,7 +7617,7 @@ before, read, after = bracket([sys.executable, "-c", clock_code, "clock"], input
 print("driver-clock", before, read, after)
 before = time.monotonic_ns() // 1000
 ran = subprocess.run(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines +
-                      '\ncommand() { printf "%s\\n" "$*"; builtin command "$@"; }\nsleep 1'], env=env, capture_output=True, text=True).stdout.split()
+                      '\ncommand() { printf "%s\\n" "$*"; builtin command "$@"; }\nsleep 1\nsleep 0.5'], env=env, capture_output=True, text=True).stdout.split()
 print("driver-sleep", time.monotonic_ns() // 1000 - before, *ran)
 env["DRIVER_CLOCK"] = clock_code
 before = int(time.time())
@@ -7638,15 +7638,15 @@ for scale in - 0.25; do
       case $what in
         *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((before <= read && read <= after)) \
           || check_failed "time scale unset: the $what read $read, not the real clock, which read $before before it and $after after" ;;
-        driver-sleep) [[ "$read $after" == 'sleep 1' ]] && ((before >= 1000000)) \
-          || check_failed "time scale unset: the driver's sleep 1 ran \"$read $after\" and took $before us, not \"sleep 1\" and 1 s or more" ;;
+        driver-sleep) [[ "$read $after" == 'sleep 1 sleep 0.5' ]] && ((before >= 1500000)) \
+          || check_failed "time scale unset: the driver's sleep 1 and sleep 0.5 ran \"$read $after\" and took $before us, not those two commands and 1.5 s or more" ;;
       esac
     else
       case $what in
         *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((read > after)) \
           || check_failed "time scale 0.25: the $what read $read, not ahead of the real clock, which read $after just after" ;;
-        driver-sleep) [[ "$read $after" == 'sleep 0.250000' ]] && ((before >= 250000)) \
-          || check_failed "time scale 0.25: the driver's sleep 1 ran \"$read $after\" and took $before us, not \"sleep 0.250000\" and 0.25 s or more" ;;
+        driver-sleep) [[ "$read $after" == 'sleep 0.250000 sleep 0.125000' ]] && ((before >= 375000)) \
+          || check_failed "time scale 0.25: the driver's sleep 1 and sleep 0.5 ran \"$read $after\" and took $before us, not \"sleep 0.250000 sleep 0.125000\" and 0.375 s or more" ;;
       esac
     fi
   done < <(time_scale_readings "$scale")
