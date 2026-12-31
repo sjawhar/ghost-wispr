@@ -885,6 +885,12 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 			}
 		}
 		if err := retryRefinement(ctx, sessionID); err != nil {
+			if errors.Is(err, session.ErrRefinementSuperseded) {
+				// A newer attempt at the refinement began while this one
+				// failed: its outcome stands, and it makes the summary.
+				slog.Info("merged refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
+				return
+			}
 			recordRefinementFailure(ctx, sessionID, err)
 			if err := summarize(ctx, sessionID, merged.StartedAt); err != nil {
 				slog.Warn("summarize failed merged session", "session_id", sessionID, "error", err)
