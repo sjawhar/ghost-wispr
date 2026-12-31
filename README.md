@@ -853,10 +853,11 @@ barge-in drops no audio, so words up to the stop confirm. A timeline reset makes
 session's words unknown. A word still undecided 10 minutes after its audio could start is
 unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
 makes every pending row of that meeting written so far "not confirmed heard" (in a merged
-session, of the meeting the words were recorded in), and so does a restart of the service for
-every pending row; each row keeps the words it already had. An old
-held row whose recording session ended before delivery status was recorded cannot be
-distinguished from a heard row and still reads as said.
+session, of each source meeting the store names: for a line with no recording time, the source
+whose words it held; for a cut, every source), and so does a restart of the service for every
+pending row; each row keeps the words it already had. An old held row whose recording session
+ended before delivery status was recorded cannot be distinguished from a heard row and still
+reads as said.
 
 What the voice hears, and where the room's words go:
 

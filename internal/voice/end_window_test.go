@@ -413,17 +413,19 @@ func TestAWakeAfterAClosedRecordingBindsTheMeetingThatStoresIt(t *testing.T) {
 }
 
 // TestAWordPlacedInAMeetingThatEndedSinceIsNotKept fails if the loop keeps a
-// final, or binds the exchange a wake opens, with a meeting the session
-// manager placed the words in but whose end came after the placement, and
-// whose end's hook ran before the loop read the final: no later end drops the
-// words, and the exchange lives on in a meeting that has ended. The control is
-// the same placement read while the meeting is current.
+// final, or opens an exchange on a wake, that the session manager placed in
+// a meeting whose end came after the placement, and whose end's hook ran
+// before the loop read the final: no later end drops the words, and an
+// exchange then lives on in a meeting that has ended, or holds its words in
+// the next one. The controls are the same placement read while the meeting
+// is current, and a wake placed in the next meeting, whose exchange takes
+// that meeting.
 func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, true, nil)
-	placed := func(text string) *Transcript {
+	placed := func(text, session string) *Transcript {
 		tr := r.result(text, true)
-		tr.Placement = &Placement{Split: len(tr.Words), Session: "sess-1", Starts: 1}
+		tr.Placement = &Placement{Split: len(tr.Words), Session: session, Starts: 1}
 		return tr
 	}
 	kept := func(prefix string) bool {
@@ -431,26 +433,30 @@ func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 		defer r.l.mu.Unlock()
 		return slices.ContainsFunc(r.l.recent, func(turn recentTurn) bool { return strings.HasPrefix(turn.Text, prefix) })
 	}
-	r.l.OnTranscript(placed("CONTROL-WORD the room says while sess-1 records."))
+	r.l.OnTranscript(placed("CONTROL-WORD the room says while sess-1 records.", "sess-1"))
 	if !kept("CONTROL-WORD") {
 		t.Fatal("control: the loop did not keep a word placed in the current meeting")
 	}
 	r.endSession()
-	r.l.OnTranscript(placed("LATE-WORD the manager placed in sess-1 before its end."))
+	r.l.OnTranscript(placed("LATE-WORD the manager placed in sess-1 before its end.", "sess-1"))
 	if kept("LATE-WORD") {
 		t.Error("the loop kept a word placed in sess-1, read after sess-1's end")
 	}
-	r.l.OnTranscript(placed("Wispr, what was said?"))
+	r.l.OnTranscript(placed("Wispr, OLD-WAKE what was said?", "sess-1"))
+	if r.exchangeOpen() {
+		t.Fatal("a wake placed in sess-1, read after sess-1's end, opened an exchange")
+	}
+	r.l.OnTranscript(placed("Wispr, NEXT-WAKE what is next?", ""))
 	r.waitOpen()
 	r.startSession("sess-2")
 	r.l.mu.Lock()
 	defer r.l.mu.Unlock()
 	ex := r.l.ex
 	if ex == nil {
-		t.Fatal("the wake opened no exchange")
+		t.Fatal("control: the wake placed in the next meeting opened no exchange")
 	}
 	if ex.sessionID != "sess-2" {
-		t.Errorf("the exchange of a wake placed in sess-1, read after sess-1's end, is bound to %q; want sess-2, the next meeting", ex.sessionID)
+		t.Errorf("control: the exchange of a wake placed in the next meeting is bound to %q; want sess-2", ex.sessionID)
 	}
 }
 
@@ -470,7 +476,7 @@ func TestAResultPlacedInAnExchangesMeetingDoesNotEndIt(t *testing.T) {
 			runParallel(t)
 			r := newLoopRig(t, false, nil)
 			r.startSession("sess-1")
-			r.wake("Wispr, OLD-MEETING question")
+			r.wake("OLD-MEETING question")
 			eventually(t, "the conversation to open", func() bool {
 				r.l.mu.Lock()
 				defer r.l.mu.Unlock()
@@ -499,6 +505,65 @@ func TestAResultPlacedInAnExchangesMeetingDoesNotEndIt(t *testing.T) {
 			}
 			if placedIn == "sess-2" && !ex.ended {
 				t.Error("control: a result placed in sess-2 left sess-1's exchange open")
+			}
+		})
+	}
+}
+
+// TestALastFinalReadAfterItsMeetingStoppedIsHeardOnlyWhenPlaced fails if a
+// final of the open exchange's meeting, read once the session manager names
+// no session and before that meeting's end reached the loop, is handled
+// otherwise than the PR's limit says. With no placement the loop cannot tell
+// it from the next meeting's first words, so it ends the exchange, and the
+// final is not in that meeting's voice record. With the placement the session
+// manager gives it, the exchange stays open and its record holds the final.
+func TestALastFinalReadAfterItsMeetingStoppedIsHeardOnlyWhenPlaced(t *testing.T) {
+	for _, placed := range []bool{false, true} {
+		name := "no placement"
+		if placed {
+			name = "control: placed in its meeting"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newLoopRig(t, false, nil)
+			r.startSession("sess-1")
+			r.wake("OLD-MEETING question")
+			eventually(t, "the conversation to open", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
+			})
+			r.l.mu.Lock()
+			ex := r.l.ex
+			r.l.mu.Unlock()
+			r.mu.Lock()
+			starts := r.seq
+			r.mu.Unlock()
+			r.setSession("")
+			tr := r.result("A-LAST words of the meeting.", true)
+			if placed {
+				tr.Placement = &Placement{Split: len(tr.Words), Session: "sess-1", Starts: starts}
+			}
+			r.l.OnTranscript(tr)
+			r.l.mu.Lock()
+			ended := ex.ended
+			r.l.mu.Unlock()
+			if placed == ended {
+				t.Fatalf("the exchange ended=%v, want %v", ended, !placed)
+			}
+			r.l.SessionEnded("sess-1")
+			drainRecord(t, r)
+			var heard []string
+			for _, item := range r.rec.rows("heard") {
+				if item.SessionID == "sess-1" {
+					heard = append(heard, item.Text)
+				}
+			}
+			if len(heard) != 1 || !strings.Contains(heard[0], "OLD-MEETING") {
+				t.Fatalf("control: sess-1's heard rows are %q, want one with its question", heard)
+			}
+			if has := strings.Contains(heard[0], "A-LAST"); has != placed {
+				t.Errorf("sess-1's voice record %q holds its last final: %v, want %v", heard[0], has, placed)
 			}
 		})
 	}

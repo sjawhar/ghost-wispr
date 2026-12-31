@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -110,10 +111,13 @@ func TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate(t *testing.T) {
 
 // TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne fails if an old meeting's
 // end or delete, reaching the loop after the next meeting started, cuts the
-// current meeting's sound along with the old meeting's own. Both sounds have
-// begun and wait for the speaker to open, as with a slow device, so neither
-// has played when the old meeting's event comes. The control ends both meetings, and the
-// speaker then plays nothing.
+// current meeting's sound, or leaves the old meeting's own to play. Both
+// sounds have begun and wait for the speaker to open, as with a slow device,
+// so neither has played when the old meeting's event comes. The old
+// meeting's sound is loud and positive and the current one's weaker and
+// negative, so the speaker tells which played, also when both play at once
+// (oldLevel). The control ends both meetings, and the speaker then plays
+// nothing.
 func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 	for _, event := range []string{"the old meeting's end", "the old meeting's delete", "control: both meetings' ends"} {
 		t.Run(event, func(t *testing.T) {
@@ -132,7 +136,7 @@ func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 			})
 			r.l.mu.Lock()
 			r.l.cfg.Output = out
-			r.l.playWhenLocked(AnswerChime(), func(monoclock.Stamp) {}, nil, "sess-1")
+			r.l.playWhenLocked(signedTone(oldLevel), func(monoclock.Stamp) {}, nil, "sess-1")
 			r.l.mu.Unlock()
 			waitFor(t, opening, "the old meeting's sound opening the speaker")
 			r.startSession("sess-2")
@@ -141,7 +145,7 @@ func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 			begun := make(chan struct{})
 			var begunOnce sync.Once
 			r.l.mu.Lock()
-			r.l.playWhenLocked(AnswerChime(), func(monoclock.Stamp) {}, func() bool {
+			r.l.playWhenLocked(signedTone(currentLevel), func(monoclock.Stamp) {}, func() bool {
 				begunOnce.Do(func() { close(begun) })
 				return true
 			}, "sess-2")
@@ -162,39 +166,67 @@ func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 				defer r.l.mu.Unlock()
 				return len(r.l.sounds) == 0
 			})
-			played := dev.loudSamples() > 0
-			if want := !strings.HasPrefix(event, "control"); played != want {
-				t.Errorf("after %s the speaker played a sound: %v, want %v", event, played, want)
+			old, current := dev.levels()
+			if old != 0 {
+				t.Errorf("after %s the speaker played %d samples of the old meeting's sound, want none", event, old)
+			}
+			control := strings.HasPrefix(event, "control")
+			if control && current != 0 {
+				t.Errorf("after %s the speaker played %d samples of the current meeting's sound, want none", event, current)
+			}
+			if !control && current == 0 {
+				t.Errorf("after %s the speaker played none of the current meeting's sound", event)
 			}
 		})
 	}
 }
 
-// loudDevice tells whether a sound played: a cut sound leaves the speaker
-// only silence.
+// oldLevel and currentLevel are the levels of the old and the current
+// meeting's sounds in TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne. Only
+// the old sound, alone or mixed with the current one, gets past half of
+// oldLevel, and only the current one past half of currentLevel: the
+// resampler's ringing at a sound's edges stays well short of both.
+const oldLevel, currentLevel int16 = 12000, -4000
+
+// loudDevice counts the samples a speaker played past half of oldLevel and
+// past half of currentLevel: a cut sound leaves it only silence.
 type loudDevice struct {
 	pacedDevice
-	mu   sync.Mutex
-	loud int
+	mu           sync.Mutex
+	old, current int
 }
 
 func (d *loudDevice) Write(frame []int16) error {
-	n := 0
+	old, current := 0, 0
 	for _, s := range frame {
-		if s != 0 {
-			n++
+		switch {
+		case s > oldLevel/2:
+			old++
+		case s < currentLevel/2:
+			current++
 		}
 	}
 	d.mu.Lock()
-	d.loud += n
+	d.old += old
+	d.current += current
 	d.mu.Unlock()
 	return d.pacedDevice.Write(frame)
 }
 
-func (d *loudDevice) loudSamples() int {
+func (d *loudDevice) levels() (old, current int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.loud
+	return d.old, d.current
+}
+
+// signedTone is a fifth of a second of sound, every sample at level, PCM16 LE
+// in ChimeFormat.
+func signedTone(level int16) []byte {
+	pcm := make([]byte, 2*ChimeFormat.SampleRate/5)
+	for i := 0; i < len(pcm); i += 2 {
+		binary.LittleEndian.PutUint16(pcm[i:], uint16(level))
+	}
+	return pcm
 }
 
 // TestADeleteBeforeItsStartReachesTheLoopDropsTheWordsHeardInIt fails if a
@@ -250,47 +282,6 @@ func TestADeleteBeforeItsStartReachesTheLoopDropsTheWordsHeardInIt(t *testing.T)
 				t.Errorf("after the meeting's delete the exchange is not marked deleted, so its rows can still be written")
 			}
 		})
-	}
-}
-
-// TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart fails if a word
-// heard before its meeting's start settled loses that meeting once the start
-// record forgot the start: another meeting's end drops it, its own meeting's
-// seed lacks it, or its own meeting's end keeps it. Words keep coming while
-// meetings start, and the next meeting's word pins the earlier one. The
-// control is the next meeting's word, which sess-2's end keeps.
-func TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart(t *testing.T) {
-	runParallel(t)
-	r := newLoopRig(t, true, nil)
-	kept := func(prefix string) bool {
-		r.l.mu.Lock()
-		defer r.l.mu.Unlock()
-		return slices.ContainsFunc(r.l.recent, func(turn recentTurn) bool { return strings.HasPrefix(turn.Text, prefix) })
-	}
-	r.setSession("")
-	r.hear("BEFORE-START the room talks as the recording starts.", true)
-	r.setSession("sess-2")
-	r.setSession("sess-3")
-	r.hear("NEXT-MEETING the room talks on.", true)
-	r.mu.Lock()
-	delete(r.starts, 2)
-	r.mu.Unlock()
-	r.l.SessionEnded("sess-1")
-	if !kept("BEFORE-START") {
-		t.Fatal("another meeting's end dropped the word said waiting for sess-2, after the start record forgot sess-2's start")
-	}
-	r.l.mu.Lock()
-	seed := r.l.seedLocked("sess-2")
-	r.l.mu.Unlock()
-	if !seedHas(seed, "BEFORE-START") {
-		t.Errorf("the seed of sess-2 lacks the word said waiting for its start: %+v", seed.Recent)
-	}
-	r.l.SessionEnded("sess-2")
-	if !kept("NEXT-MEETING") {
-		t.Fatal("control: the end of sess-2 dropped the next meeting's word")
-	}
-	if kept("BEFORE-START") {
-		t.Error("the end of sess-2, after the start record forgot its start, kept the word said waiting for it")
 	}
 }
 
@@ -352,36 +343,6 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 	}
 }
 
-// TestAWordWhoseStartTheRecordForgotGoesInNoSeed fails if a word heard
-// before a start settled, never pinned to that start's meeting before the
-// start record forgot it, goes in a later meeting's seed. Its meeting is one
-// no event can name any more. The control is the same word with the start
-// still known, which the meeting's end drops.
-func TestAWordWhoseStartTheRecordForgotGoesInNoSeed(t *testing.T) {
-	for _, forgotten := range []bool{true, false} {
-		t.Run(fmt.Sprintf("forgotten_%v", forgotten), func(t *testing.T) {
-			r := newLoopRig(t, true, nil)
-			r.setSession("")
-			r.hear("BEFORE-START the room talks as the recording starts.", true)
-			r.setSession("sess-2")
-			r.setSession("sess-3")
-			if forgotten {
-				r.mu.Lock()
-				delete(r.starts, 2)
-				r.mu.Unlock()
-			} else {
-				r.l.SessionEnded("sess-2")
-			}
-			r.l.mu.Lock()
-			seed := r.l.seedLocked("sess-3")
-			r.l.mu.Unlock()
-			if seedHas(seed, "BEFORE-START") {
-				t.Errorf("the seed of sess-3 holds a word of an earlier meeting: %+v", seed.Recent)
-			}
-		})
-	}
-}
-
 // TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion fails if a
 // conversation whose wake came before its meeting's start settled, and whose
 // open waited past that start for a closing conversation to save its turns,
@@ -427,31 +388,43 @@ func TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion(t *testing.T
 // TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted fails
 // if a meeting's delete answers a call that waits for that meeting's start
 // although the voice withdrew it: nothing answers a withdrawn call. The
-// control is a call it did not withdraw, which the delete refuses.
+// control is a call it did not withdraw, which the delete refuses, also in a
+// conversation that is not kept, which the delete closes at once.
 func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *testing.T) {
-	for _, withdrawn := range []bool{true, false} {
-		t.Run(fmt.Sprintf("withdrawn=%v", withdrawn), func(t *testing.T) {
-			r := newLoopRig(t, true, nil)
-			r.setSession("")
-			c := r.wake("a question before the start")
-			c.toldAtOpen(t)
-			c.call(t, "waiting", r.clock.Now())
-			if withdrawn {
-				c.send(TalkEvent{Kind: Cancelled, CallID: "waiting"})
-			}
-			c.quietBarrier(t)
-			r.setSession("sess-2")
-			r.l.SessionsDeleted([]string{"sess-2"})
-			c.barrier(t)
-			if withdrawn {
-				never(t, "the withdrawn call was answered", 100*time.Millisecond, func() bool { return len(c.answersNow()) > 0 })
-				return
-			}
-			eventually(t, "the delete to refuse the waiting call", func() bool { return len(c.answersNow()) > 0 })
-			if a := c.answersNow(); len(a) != 1 || a[0].callID != "waiting" || a[0].result != Refusal(refusedDeleted) {
-				t.Errorf("the delete answered %+v, want the waiting call refused as deleted", a)
-			}
-		})
+	for _, keeps := range []bool{true, false} {
+		for _, withdrawn := range []bool{true, false} {
+			t.Run(fmt.Sprintf("kept=%v/withdrawn=%v", keeps, withdrawn), func(t *testing.T) {
+				r := newLoopRig(t, keeps, nil)
+				r.setSession("")
+				c := r.wake("a question before the start")
+				if keeps {
+					c.toldAtOpen(t)
+				}
+				eventually(t, "the conversation to open", func() bool {
+					r.l.mu.Lock()
+					defer r.l.mu.Unlock()
+					return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
+				})
+				c.call(t, "waiting", r.clock.Now())
+				if withdrawn {
+					c.send(TalkEvent{Kind: Cancelled, CallID: "waiting"})
+				}
+				c.quietBarrier(t)
+				r.setSession("sess-2")
+				r.l.SessionsDeleted([]string{"sess-2"})
+				if keeps {
+					c.barrier(t)
+				}
+				if withdrawn {
+					never(t, "the withdrawn call was answered", 100*time.Millisecond, func() bool { return len(c.answersNow()) > 0 })
+					return
+				}
+				eventually(t, "the delete to refuse the waiting call", func() bool { return len(c.answersNow()) > 0 })
+				if a := c.answersNow(); len(a) != 1 || a[0].callID != "waiting" || a[0].result != Refusal(refusedDeleted) {
+					t.Errorf("the delete answered %+v, want the waiting call refused as deleted", a)
+				}
+			})
+		}
 	}
 }
 
@@ -466,8 +439,8 @@ func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *test
 // both hooks" the session manager settled the next meeting on its first words,
 // which reach the loop before either hook does; in the two interim orders
 // the next meeting's interim came while no meeting was current, before the
-// final that settled it, and either that final or the start hook ends the old
-// exchange. The control is the end in order.
+// final that settled it, and ends the old exchange, whose meeting the
+// session manager no longer names. The control is the end in order.
 func TestAnExchangeOfAMeetingWhoseEndIsLateHearsNoneOfTheNextMeeting(t *testing.T) {
 	for _, keeps := range []bool{true, false} {
 		for _, order := range []string{"the next start came first", "the end came before its own start", "opened in its meeting", "the words came before both hooks", "an interim of the next meeting came before its first final", "an interim of the next meeting came before its start hook", "control: the end in order"} {
@@ -489,7 +462,7 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	} else {
 		r.setSession("")
 	}
-	c := r.wake("Wispr, OLD-MEETING question")
+	c := r.wake("OLD-MEETING question")
 	if keeps {
 		c.toldAtOpen(t)
 	}

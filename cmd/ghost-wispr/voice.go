@@ -546,9 +546,10 @@ func wireVoiceSessionHooks(manager interface {
 
 // wireVoiceRecordErased tells every web client and the voice which meetings
 // a segment delete or cut removed words from, once it commits: the session it
-// was in and, in a merged session, the sources the words came from. The voice
-// forgets those meetings' recent transcript and pending rows, and keeps every
-// other meeting's.
+// was in and, in a merged session, the sources the store names, which for a
+// line with no recording time is the source whose words it held, and for any
+// other line or a cut, every source. The voice forgets those meetings' recent
+// transcript and pending rows, and keeps every other meeting's.
 func wireVoiceRecordErased(store interface{ SetVoiceRecordErased(func(string)) }, hub interface{ BroadcastVoiceEvent(kind, sessionID string) }, link *voiceLink) {
 	store.SetVoiceRecordErased(func(sessionID string) {
 		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
