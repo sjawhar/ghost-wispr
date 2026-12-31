@@ -525,9 +525,9 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard []heardSpee
 // heardRows is how many of rows, the rows of one answer that wait in their
 // order, the room heard: the first ones whose content the words in heard hold
 // (holdsContent), of the speeches whose voice can have said them. A voice says
-// what it was told: of an answer that a read told it (told) before it began a
-// speech, the speech can end the words that the last such read told, and none
-// that the answer's own voice said later. A voice that no read told any word of
+// what it was told: of an answer that it was told (told) before it began a
+// speech, the speech can end the words that the last such telling had, and none
+// that the answer's own voice said later. A voice that was not told any word of
 // answer can give the same answer by itself: its speech can end the rows that
 // came before its first word after the answer began. The words that one speech
 // can end are judged together: most of them end them all.
@@ -579,8 +579,8 @@ func heardRows(rows, answer []*storage.VoiceItem, heard []heardSpeech, told []*t
 }
 
 // canEnd reports which rows of answer, which began at began, the speech can end
-// when the room hears it: what its voice was told of answer by the last read in
-// told before the speech, or else what came before its first word after began.
+// when the room hears it: what its voice was told of answer by the last telling
+// before the speech, or else what came before its first word after began.
 func (speech *heardSpeech) canEnd(answer []*storage.VoiceItem, began time.Time, told []*telling) func(row *storage.VoiceItem) bool {
 	for _, read := range slices.Backward(told) {
 		if read.at.After(speech.began) {

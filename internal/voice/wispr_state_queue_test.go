@@ -292,11 +292,11 @@ func TestACallsReadThatDidNotRunIsAnError(t *testing.T) {
 	defer release()
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
-	if items, err := r.l.recordOfCall(tk, "sess-1")(ended); err == nil {
+	if items, err := r.l.recordOfCall(&loopCall{talk: tk}, "sess-1")(ended); err == nil {
 		t.Fatalf("a call's read that the held queue did not reach gave %d rows and no error", len(items))
 	}
 	release()
-	items, err := r.l.recordOfCall(tk, "sess-1")(context.Background())
+	items, err := r.l.recordOfCall(&loopCall{talk: tk}, "sess-1")(context.Background())
 	if held := storage.HeldResultTexts(items); err != nil || !slices.Equal(held, []string{answer}) {
 		t.Fatalf("control: the read once the queue runs gave the results %q and the error %v, want %q and none", held, err, answer)
 	}
@@ -410,12 +410,19 @@ func decisionsOf(t *testing.T, r *loopRig, c *fakeTalk, light *fakeWaitingLight)
 	synctest.Wait()
 	var d unitDecisions
 	items := r.rec.all()
+	SortVoiceItems(items)
+	// Words that come after a call has read the record get a row of their own, so
+	// the rows of one speech that were decided alike are one here.
+	words := make(map[string]string)
 	for i := range items {
 		if it := &items[i]; it.Kind == "said" {
-			d.said = append(d.said, fmt.Sprintf("exchange %d speech %d %q held %v %s", it.Exchange, it.Speech, it.Text, it.Held, it.Status))
+			words[fmt.Sprintf("exchange %d speech %d held %v %s", it.Exchange, it.Speech, it.Held, it.Status)] += it.Text
 		}
 	}
-	slices.Sort(d.said) // the call's write can give a row an earlier ID; the order of exchanges is what the record reads
+	for decided, text := range words {
+		d.said = append(d.said, fmt.Sprintf("%s: %q", decided, text))
+	}
+	slices.Sort(d.said)
 	d.held = storage.HeldResultTexts(items)
 	d.ready = r.count("answer_ready")
 	d.light = light.callsCopy()

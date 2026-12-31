@@ -1,9 +1,11 @@
 package voice
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -381,6 +383,132 @@ func TestWordsThatNoReadToldWaitThoughTheirRowGrows(t *testing.T) {
 					}
 					if !slices.Equal(next.results, want) {
 						t.Fatalf("the next wake told the voice the results %q, want %q", next.results, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+// troubledRecorder is the record of a store in trouble: the inserts of a said row
+// fail while down is set, and the next insert of a call row waits until gate
+// closes, and with it all that the loop queued after it.
+type troubledRecorder struct {
+	*heldRecorder
+	down atomic.Bool
+	gate chan struct{} // set before the loop writes the call's row
+}
+
+//nolint:gocritic // hugeParam: voice.Recorder passes the item by value
+func (r *troubledRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	switch {
+	case item.Kind == "said" && r.down.Load():
+		return 0, false, errors.New("store unavailable")
+	case item.Kind == "call" && r.gate != nil:
+		<-r.gate
+	}
+	return r.heldRecorder.AddVoiceItem(item)
+}
+
+// TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt fails if a read of the record
+// that the voice did not get before it began to speak counts as told. A wake told
+// that voice the start of a late answer. The rest comes, and the unit reads it
+// for the voice, which then says the start. When the read failed, since another
+// answer could not be stored, or the voice did not take the wake's text, or got
+// the call's answer only once it spoke, the rest waits and the next wake tells
+// it. In the controls the voice got the read, so most of what it was told, the
+// start, ends the rest too; and with no read the rest waits.
+func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
+	runParallel(t)
+	const start, rest, other = "Bridge seventeen reopens beside the northern harbor today.", " Ferries resume tomorrow.", "Gate charlie closed."
+	waits := []string{strings.TrimSpace(rest)}
+	for _, tc := range []struct {
+		read, trouble string
+		keeps         []bool
+		want          []string
+	}{
+		{"none", "", []bool{true, false}, waits},
+		{"wake", "", []bool{true}, nil},
+		{"wake", "the read fails", []bool{true}, append(waits, other)},
+		{"wake", "the voice does not take it", []bool{true}, waits},
+		{"call", "", []bool{true, false}, nil},
+		{"call", "the read fails", []bool{true, false}, append(waits, other)},
+		{"call", "the voice speaks before it", []bool{true, false}, waits},
+	} {
+		for _, keeps := range tc.keeps {
+			t.Run(fmt.Sprintf("%s/%s/keeps its session %v", tc.read, tc.trouble, keeps), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					store := &troubledRecorder{}
+					r, _, old := lateAnswerRigWith(t, false, func(cfg *LoopConfig, r *loopRig, rec *heldRecorder) {
+						r.syncJournal = true
+						store.heldRecorder = rec
+						cfg.Recorder, cfg.Tools = store, newWatchedTools(store)
+					})
+					late := func(speech uint64, text string) {
+						t.Helper()
+						if !old.send(TalkEvent{Kind: Said, Speech: speech, Fragment: text, Text: text}) {
+							t.Fatalf("the loop did not take %q", text)
+						}
+						r.clock.Advance(loopSaidSettle)
+						synctest.Wait()
+					}
+					late(976, start)
+					next := openAnother(t, r, keeps)
+					next.is(t, []string{start}, true)
+					r.clock.Advance(10 * time.Millisecond)
+					late(976, rest)
+					if tc.trouble == "the read fails" {
+						store.down.Store(true)
+						late(977, other)
+					}
+					switch tc.read {
+					case "wake":
+						if tc.trouble == "the voice does not take it" {
+							next.by.mu.Lock()
+							next.by.contextError = strings.TrimSpace(rest)
+							next.by.mu.Unlock()
+						}
+						next.by.setPending(0)
+						r.quiet()
+						synctest.Wait()
+						next = toldByWake(t, r, next.by) // the fake lists a text that it did not take too
+						next.by.mu.Lock()
+						toFail := next.by.contextError
+						next.by.mu.Unlock()
+						if got := strings.Contains(next.text, waits[0]); got != (tc.trouble != "the read fails") || toFail != "" {
+							t.Fatalf("control: the wake gave the voice %q, and is still to fail one with %q", next.text, toFail)
+						}
+					case "call":
+						if tc.trouble == "the voice speaks before it" {
+							store.gate = make(chan struct{})
+						}
+						askState(t, next.by, "state")
+						synctest.Wait()
+						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble == "") {
+							t.Fatalf("control: wispr_state said %q", a.Output)
+						}
+					}
+					r.clock.Advance(10 * time.Millisecond)
+					next.by.say(t, start)
+					r.clock.Advance(10 * time.Millisecond)
+					if store.gate != nil {
+						close(store.gate)
+						synctest.Wait()
+						if a, _ := answerTo(next.by, "state"); !strings.Contains(a.Output, waits[0]) {
+							t.Fatalf("control: wispr_state said %q, without the rest", a.Output)
+						}
+					}
+					store.down.Store(false)
+					next.by.setPending(0)
+					r.quiet()
+					synctest.Wait()
+					if keeps {
+						next = toldByWake(t, r, next.by)
+					} else {
+						next = goAhead(t, r, nil, false)
+					}
+					if !slices.Equal(next.results, tc.want) {
+						t.Fatalf("the next wake told the voice the results %q, want %q", next.results, tc.want)
 					}
 				})
 			})

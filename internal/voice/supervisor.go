@@ -383,6 +383,7 @@ type loopCall struct {
 	queued    bool // accepted by the operation queue, still withdrawable
 	cancelled bool
 	result    tools.Result
+	read      *recordRead // the record that result lists, if it read one
 }
 
 // loopRow is a record row's id, which the effects queue sets once it added
@@ -1332,6 +1333,9 @@ wait:
 		return
 	}
 	tk.conv = conv
+	if !tk.keeps { // a kept session is told by tellHeldLocked
+		l.toldLocked(tk, record)
+	}
 	conv.HoldAudio(tk.held || tk.closing)
 	if tk.closing {
 		// Closed while it opened, and opened all the same: it said nothing to
@@ -1843,14 +1847,19 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	}
 }
 
-// writeDecidedLocked writes the words of ex whose decision no settle wrote yet,
-// as if it had: those that wait, wait on, and those the room heard stay in the
-// record. What is undecided stays as it is.
+// writeDecidedLocked writes the words of ex that were decided to wait and whose
+// decision no settle wrote yet: they wait as those written before. With them it
+// writes what else was decided, since the decision can have split them from a row
+// that they shared.
 func (l *Loop) writeDecidedLocked(ex *loopExchange) {
 	all := ex.said
-	ex.said = slices.DeleteFunc(slices.Clone(all), func(said *loopSaid) bool {
+	decided := slices.DeleteFunc(slices.Clone(all), func(said *loopSaid) bool {
 		return said.status == storage.VoiceDeliveryPending
 	})
+	if !slices.ContainsFunc(decided, func(said *loopSaid) bool { waits, _ := said.waits(); return waits }) {
+		return
+	}
+	ex.said = decided
 	l.flushSaidLocked(ex)
 	ex.said = all
 }
@@ -2155,21 +2164,24 @@ type exchangeKey struct {
 	n         int
 }
 
-// tellings are the reads of the record for one conversation's voice, in their
-// order. They outlive the conversation: a later decision can judge what the room
-// heard of it from its rows (endHeard).
+// tellings are the reads of the record that one conversation's voice got, in
+// their order. They outlive the conversation: a later decision can judge what the
+// room heard of it from its rows (endHeard).
 type tellings struct{ reads []*telling }
 
-// telling is one read of the record for a conversation's voice
-// (readRecordLocked): when it was, and the rows that waited, by ID, each with
-// when the voice said the last word that the read told of it. A decision can
-// split a row later: the parts it told are the ones that began by then. The time
-// is zero for a row that lacked words that waited, since a write of its text
-// failed: they can come into the row later, and no part of it counts as told.
+// telling is one read of the record that a conversation's voice got (toldLocked):
+// when it got it, and the rows that waited in it.
 type telling struct {
 	at   time.Time
-	rows map[int64]time.Time // nil until the read is done
+	rows waitingRows
 }
+
+// waitingRows are the rows that waited in a read of the record, by ID, each with
+// when the voice said the last word that the read has of it. A decision can split
+// a row later: the parts that the read has are the ones that began by then. The
+// time is zero for a row that lacked words that waited, since a write of its text
+// failed: they can come into the row later, and no part of it counts as told.
+type waitingRows map[int64]time.Time
 
 // waitingRun is a run that waits as the record is read: its row, its text, and
 // when the voice said its last word.
@@ -2179,24 +2191,36 @@ type waitingRun struct {
 	last time.Time
 }
 
-// tell notes that the read told items, as the runs in waiting waited.
-func (read *telling) tell(items []storage.VoiceItem, waiting []waitingRun) {
-	read.rows = make(map[int64]time.Time)
+// waitingIn are the rows of items that wait, as the runs in waiting waited when
+// they were read.
+func waitingIn(items []storage.VoiceItem, waiting []waitingRun) waitingRows {
+	rows := make(waitingRows)
 	texts := make(map[int64]string)
 	for i := range items {
 		if item := &items[i]; storage.HeldResult(item) {
-			read.rows[item.ID], texts[item.ID] = item.At, item.Text
+			rows[item.ID], texts[item.ID] = item.At, item.Text
 		}
 	}
 	for _, run := range waiting {
 		id := run.row.id.Load()
-		if _, told := read.rows[id]; !told {
+		if _, waits := rows[id]; !waits {
 			continue
 		}
-		read.rows[id] = run.last
+		rows[id] = run.last
 		if !strings.Contains(texts[id], run.text) {
-			read.rows[id] = time.Time{}
+			rows[id] = time.Time{}
 		}
+	}
+	return rows
+}
+
+// toldLocked notes that tk's voice got read just now. What the room hears that
+// voice say in a later speech can end the rows that read told it, and no other
+// (heardRows). A read that the voice did not get tells it nothing: one that
+// failed, or whose words did not reach the voice.
+func (l *Loop) toldLocked(tk *talk, read *recordRead) {
+	if read.rows != nil {
+		tk.tellings.reads = append(tk.tellings.reads, &telling{l.now(), read.rows})
 	}
 }
 
@@ -2212,6 +2236,7 @@ func (read *telling) told(answer []*storage.VoiceItem, row *storage.VoiceItem) b
 type recordRead struct {
 	done  chan struct{} // closes once it is done
 	items []storage.VoiceItem
+	rows  waitingRows // what a voice that gets the read is told (toldLocked); nil with no rows read
 	err   error
 }
 
@@ -2238,9 +2263,9 @@ var errHeldUnstored = errors.New("a result that waits could not be stored")
 // read. Else the open exchange is written when it ends, as before. An exchange
 // with no recorder session yet still writes nothing.
 //
-// The read is a telling of tk's voice: what the room hears that voice say later
-// can end the rows that it told, and no later one (heardRows). So the runs that
-// wait are closed, and a word that comes after the read gets another row.
+// The runs that wait are closed, and a word that comes after the read gets
+// another row, since the read can tell tk's voice the rows as they are now
+// (toldLocked).
 func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []storage.VoiceItem)) *recordRead {
 	var waiting []waitingRun
 	for _, t := range l.talks {
@@ -2271,8 +2296,6 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 		close(read.done)
 		return read
 	}
-	told := &telling{at: l.now()}
-	tk.tellings.reads = append(tk.tellings.reads, told)
 	l.effects.push(func() {
 		defer close(read.done)
 		l.storeOwed()
@@ -2284,7 +2307,7 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		told.tell(read.items, waiting)
+		read.rows = waitingIn(read.items, waiting)
 		if look != nil {
 			look(read.items)
 		}
@@ -2351,6 +2374,7 @@ func (l *Loop) tellHeldLocked(tk *talk, ex *loopExchange) (told <-chan struct{})
 			return
 		}
 		l.mu.Lock()
+		l.toldLocked(tk, record)
 		for _, f := range named {
 			f.told = true
 		}
@@ -2943,7 +2967,7 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
 	if l.cfg.Recorder != nil {
-		c.call.Record = l.recordOfCall(c.talk, ex.sessionID)
+		c.call.Record = l.recordOfCall(c, ex.sessionID)
 	}
 	c.row = &loopRow{}
 	status := rowRunning
@@ -2970,35 +2994,40 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	})
 }
 
-// recordOfCall is a function call's read of the rows of recorder session
-// sessionID (tools.Call.Record), for tk's voice. It reads them as a wake reads
-// what it tells the voice (readRecordLocked): it first queues the writes of what
-// the exchanges of tk's recorder session hold and have not written, the pieces
-// that wait for loopSaidSettle and both parts of a row that a decision split,
-// and then reads in the write queue, after them. So wispr_state lists what the
-// record holds once those writes are in, and not a record between the two
-// writes of a split. It does not split a run as a wake does (talkForLocked): a
-// run of words from before and after its exchange ended is written as one that
-// does not wait until a wake or a decision splits it, so wispr_state does not
-// list its late words before then. Nor does it list words that the voice said
-// in an exchange still open and that the room did not hear: they wait once that
-// exchange ends (readRecordLocked).
+// recordOfCall is c's read of the rows of recorder session sessionID
+// (tools.Call.Record). Its voice is told them once it gets c's answer
+// (answerLocked). It reads them as a wake reads what it tells the voice
+// (readRecordLocked): it first queues the writes of what the exchanges of the
+// voice's recorder session hold and have not written, the pieces that wait for
+// loopSaidSettle and both parts of a row that a decision split, and then reads
+// in the write queue, after them. So wispr_state lists what the record holds
+// once those writes are in, and not a record between the two writes of a split.
+// It does not split a run as a wake does (talkForLocked): a run of words from
+// before and after its exchange ended is written as one that does not wait until
+// a wake or a decision splits it, so wispr_state does not list its late words
+// before then. Nor does it list words that the voice said in an exchange still
+// open and that the room did not hear: they wait once that exchange ends
+// (readRecordLocked).
 //
 // It waits until the read is done or ctx ends. So a queue that a slow store
 // holds still keeps the call only while the call runs, and a read that did not
 // run gives ctx's error, not an empty record. A read that lacks an answer that
-// waits is an error too (errHeldUnstored). It holds l.mu only to queue the
-// writes and the read, and waits with no lock held; the read in the queue takes
-// no lock. It runs on the call's own goroutine (startCallLocked): under l.mu it
-// would never get the lock, and on the queue it would wait for itself until ctx
-// ends.
-func (l *Loop) recordOfCall(tk *talk, sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
+// waits is an error too (errHeldUnstored). It holds l.mu to queue the writes and
+// the read, and waits with no lock held. It runs on the call's own goroutine
+// (startCallLocked): under l.mu it would never get the lock, and on the queue it
+// would wait for itself until ctx ends.
+func (l *Loop) recordOfCall(c *loopCall, sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
 	return func(ctx context.Context) ([]storage.VoiceItem, error) {
 		l.mu.Lock()
-		read := l.readRecordLocked(tk, sessionID, nil)
+		read := l.readRecordLocked(c.talk, sessionID, nil)
 		l.unlock()
 		select {
 		case <-read.done:
+			if read.err == nil {
+				l.mu.Lock()
+				c.read = read
+				l.mu.Unlock()
+			}
 			return read.items, read.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -3057,6 +3086,8 @@ func (l *Loop) answerLocked(c *loopCall) {
 		}
 		if err != nil {
 			l.logf("voice: answer a function call: %v", err)
+		} else if c.read != nil {
+			l.toldLocked(tk, c.read)
 		}
 		if !tk.inExchange && !tk.closing {
 			l.checkSoonLocked(tk)

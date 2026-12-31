@@ -323,8 +323,10 @@ func TestADeletedLineKeepsBothPartsOfAnAnswer(t *testing.T) {
 			store.down.Store(false)
 			openAnother(t, r, true).is(t, []string{strings.TrimSpace(waits)}, false)
 			drainRecord(t, r)
-			want := []string{fmt.Sprintf("%q  waits false", heard), fmt.Sprintf("%q %s waits true", waits, storage.VoiceDeliveryHeld)}
-			if rows := store.saidRows(t); !slices.Equal(rows, want) {
+			rows := store.saidRows(t)
+			slices.Sort(rows) // the test clock gives both parts one time, so their order in the record is open
+			want := []string{fmt.Sprintf("%q %s waits true", waits, storage.VoiceDeliveryHeld), fmt.Sprintf("%q  waits false", heard)}
+			if !slices.Equal(rows, want) {
 				t.Fatalf("the record's said rows are %q, want %q", rows, want)
 			}
 		})
