@@ -256,12 +256,11 @@ type ControlHooks struct {
 	OnSessionsMerged func(sessionIDs []string)
 	OnSessionMerged  func(ctx context.Context, sessionID string)
 	// RefinesRecordings reports whether this unit refines a recording it
-	// keeps (session.Manager.RefinesRecordings). A route whose write leaves
-	// a session's refinement pending reads it to say whether that
-	// refinement is owed to the next start (storage.OwesRefinement): a
-	// merge, and the recording kept for a session that ended without one.
-	// nil refines nothing, and such a refinement stays pending with no
-	// retry owed.
+	// keeps (session.Manager.RefinesRecordings). The two merges, the merge
+	// route and the automatic merge, read it: their write leaves the merged
+	// session's refinement pending, and it says whether that refinement is
+	// owed to the next start (storage.OwesRefinement). nil refines nothing,
+	// and such a refinement stays pending with no retry owed.
 	RefinesRecordings       func() bool
 	EndSession              func(ctx context.Context) error
 	StartSession            func(ctx context.Context, titleHint string) (string, error)
