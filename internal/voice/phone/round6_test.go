@@ -59,13 +59,14 @@ func r6Piece(t *testing.T, c *Call, conv *fakeConv, text string) {
 }
 
 // r6Play has the voice play a speech of one fragment to its end on the
-// speaker: it began, its words came, it was confirmed played, and it ended.
-// Its words are then the voice's, for the echo check, for the echo window.
+// speaker: it began, its words came, it was confirmed played (at the time
+// the engine stamps), and it ended. Its words are then the voice's, for
+// the echo check, for the echo window.
 func r6Play(conv *fakeConv, speech uint64, text string) {
 	frag := fmt.Sprint("r", speech)
 	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
 	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
 	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
 }
 
@@ -306,14 +307,15 @@ func TestAProposalIsDroppedWhenTheVoiceSpeaksAgain(t *testing.T) {
 
 // TestTwoAsksOnOneIssueNeverSoundTheSame fails if the answers Yes to two
 // asks on one issue with the same options sound the same (Sol's fifth
-// review: the sentence named the issue's title only), or if a proposal
-// that would sound the same as another of the last half hour while it does
-// something else is made instead of refused. The control: the same answer
-// on the same ask again is proposed.
+// review: the sentence named the issue's title only), or if an answer on
+// an ask whose question is the same as another's on its issue is proposed
+// instead of refused: no words of a proposal could tell Sami which of the
+// two it is on (Sol's sixth review: the first of the two was proposed).
+// The controls: the same answer on the same ask again is proposed, and so
+// is the ask whose question differs.
 func TestTwoAsksOnOneIssueNeverSoundTheSame(t *testing.T) {
 	s := newPropStandIn()
-	r6Asks(s, r6YesNo("ask-freeze-api", "Freeze the payments API tonight?"), r6YesNo("ask-freeze-ledger", "Freeze the ledger tonight?"),
-		r6YesNo("ask-freeze-again", "Freeze the payments API tonight?"))
+	r6Asks(s, r6YesNo("ask-freeze-api", "Freeze the payments API tonight?"), r6YesNo("ask-freeze-ledger", "Freeze the ledger tonight?"))
 	f := testFunctionsMode(t, s, PostConfirm, propWait)
 	run(t, f, "c1", "inbox", `{}`)
 	api := propSentence(run(t, f, "c2", "answer_ask", `{"ask":"a5","option":"1"}`))
@@ -321,12 +323,21 @@ func TestTwoAsksOnOneIssueNeverSoundTheSame(t *testing.T) {
 	if api == "" || slices.Equal(r6Content(api), r6Content(ledger)) {
 		t.Errorf("the answers Yes to two asks on one issue sound the same: %q and %q", api, ledger)
 	}
-	again := run(t, f, "c4", "answer_ask", `{"ask":"a7","option":"1"}`)
-	if again.Status == tools.StatusOK || propSentence(again) != "" || !strings.Contains(again.Output, "Dispatch") {
-		t.Errorf("an answer that sounds the same as another ask's = %+v; want it refused, sending Sami to Dispatch", again)
-	}
 	if same := run(t, f, "c5", "answer_ask", `{"ask":"a5","option":"1"}`); same.Status != tools.StatusOK || propSentence(same) == "" {
 		t.Errorf("control: the same answer on the same ask again = %+v, want it proposed", same)
+	}
+	twice := newPropStandIn()
+	r6Asks(twice, r6YesNo("ask-freeze-api", "Freeze the payments API tonight?"), r6YesNo("ask-freeze-ledger", "Freeze the ledger tonight?"),
+		r6YesNo("ask-freeze-again", "Freeze the payments API tonight?"))
+	g := testFunctionsMode(t, twice, PostConfirm, propWait)
+	run(t, g, "c1", "inbox", `{}`)
+	for _, ref := range []string{"a5", "a7"} {
+		if r := run(t, g, "c2"+ref, "answer_ask", `{"ask":"`+ref+`","option":"1"}`); r.Status == tools.StatusOK || propSentence(r) != "" || !strings.Contains(r.Output, "Dispatch") {
+			t.Errorf("an answer on %s, whose question another ask on its issue has too = %+v; want it refused, sending Sami to Dispatch", ref, r)
+		}
+	}
+	if r := run(t, g, "c3", "answer_ask", `{"ask":"a6","option":"1"}`); propSentence(r) == "" {
+		t.Errorf("control: the answer on the ask whose question differs = %+v, want it proposed", r)
 	}
 }
 

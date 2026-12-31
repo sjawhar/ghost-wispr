@@ -331,7 +331,7 @@ func TestAYesBeforeTheProposalsEndIsHeardCommitsNothing(t *testing.T) {
 		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: frag, Text: text}
 	}
 	confirmed := func(conv *fakeConv, frag string) {
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
 	}
 	committed := func(t *testing.T, s *propStandIn) {
 		t.Helper()
@@ -766,7 +766,7 @@ func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 		frag := fmt.Sprint("p", speech)
 		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
 		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
 		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
 	}
 	t.Run("the voice said yes", func(t *testing.T) {
