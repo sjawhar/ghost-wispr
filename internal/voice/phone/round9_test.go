@@ -20,12 +20,14 @@ import (
 // the billing exporter rollout (w1) and then one on the nightly rollout
 // checklist (w2) waiting in their undo time, the voice's undo call takes
 // back a write Sami's words set aside ("not the nightly one", "but the
-// nightly one"), or one of two writes he named in one turn ("the billing
-// one, no, the nightly one"), which may be a correction or a contrast (Sol's
-// eighth review, high: the write whose own word he said last was taken,
-// and its "not" ignored). The controls: "Undo the nightly one." and "No,
-// undo the nightly one." take back w2, and "Undo the billing answer, not
-// the nightly one." with the call naming w1 takes back w1 alone.
+// nightly one"), or one of two writes he named in one request ("the
+// billing one, no, the nightly one"), which may be a correction or a
+// contrast (Sol's eighth review, high: the write whose own word he said
+// last was taken, and its "not" ignored). "Undo the nightly answer, not
+// the billing one." takes back w2 alone (by voice only the newest queued
+// write is cancelled). The controls: "Undo the nightly one.", "No, undo
+// the nightly one." and two requests in a row whose last names w2 take
+// back w2.
 func TestAnUndoThatSetsAWriteAsideNeverTakesItBack(t *testing.T) {
 	for _, tc := range []struct {
 		name, said string
@@ -37,9 +39,10 @@ func TestAnUndoThatSetsAWriteAsideNeverTakesItBack(t *testing.T) {
 		{"kept", "Undo the billing answer and keep the nightly one.", false, ""},
 		{"two named", "Take back the billing one, no, the nightly one.", false, ""},
 		{"two named, the call naming the older", "Take back the billing one, no, the nightly one.", true, ""},
-		{"the one not set aside", "Undo the billing answer, not the nightly one.", true, "w1"},
+		{"the one not set aside", "Undo the nightly answer, not the billing one.", false, "w2"},
 		{"control: named", "Undo the nightly one.", false, "w2"},
 		{"control: named after a no", "No, undo the nightly one.", false, "w2"},
+		{"control: the last of two requests", "Take back the billing one. Take back the nightly one.", false, "w2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -327,6 +327,25 @@ func undoRequest(heard string) (asked, negated bool) {
 // undoClause splits an undo request into its clauses, at punctuation.
 var undoClause = regexp.MustCompile(`[,.;:!?]+`)
 
+// undoSentence splits Sami's words since the voice last spoke into his
+// sentences.
+var undoSentence = regexp.MustCompile(`[.!?]+`)
+
+// undoScope is the part of heard that his last undo request holds: from
+// the last sentence that asks for an undo (undoRequest) to the end. Words
+// since the voice last spoke can hold more than one request ("Take back the
+// billing one. Take back the nightly one."), and the last one is what he
+// asks now; heard holds none of his sentences that ask, it is all of heard.
+func undoScope(heard string) string {
+	parts := undoSentence.Split(heard, -1)
+	for i := len(parts) - 1; i >= 0; i-- {
+		if asked, _ := undoRequest(parts[i]); asked {
+			return strings.Join(parts[i:], ". ")
+		}
+	}
+	return heard
+}
+
 // nameNegations are the words that set aside what their clause names after
 // them: "not the nightly one", "everything but the nightly one", "keep the
 // nightly one".

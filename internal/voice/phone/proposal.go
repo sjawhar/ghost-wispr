@@ -1657,8 +1657,9 @@ func (f *Functions) undoTargetLocked(w *act, heard string) string {
 		}
 	}
 	// The writes Sami's words name by words no other such write holds, as
-	// his undo request takes them or sets them aside (undoNames).
-	saidNamed, saidAside := undoNames(heard)
+	// his last undo request takes them or sets them aside (undoScope,
+	// undoNames).
+	saidNamed, saidAside := undoNames(undoScope(heard))
 	var named, aside []*act
 	for i, a := range live {
 		in, out := false, false
