@@ -15,10 +15,11 @@ import (
 // midSpeech is one meeting on a real store with the fake keeping voice,
 // whose speech the test sends event by event.
 type midSpeech struct {
-	t     *testing.T
-	store *storage.SQLiteStore
-	r     *loopRig
-	c     *fakeTalk
+	t       *testing.T
+	store   *storage.SQLiteStore
+	r       *loopRig
+	c       *fakeTalk
+	started map[uint64]bool // the speeches say has started
 }
 
 func newMidSpeech(t *testing.T) *midSpeech {
@@ -111,14 +112,13 @@ func (m *midSpeech) end(how string) (owed, record []string) {
 // an agent whose held message came while the voice was talking, and which
 // the voice then said in that same speech, is told that nobody heard it.
 // The words of a speech the voice has not decided yet share one said row,
-// which takes the time of its first words, and the end counts only the rows
-// that began after the message (internal/storage, queueUnheardNotices): the
-// words that say the message must begin a row of their own. GPT-Live
-// decides no word of a speech before 2 s of quiet, and the Deepgram voice
-// none of a reply before all of it played, so a meeting that ends while the
-// voice talks, or soon after, finds them undecided, or decides them all
-// unknown together as it closes the voice. This holds too for a speech that
-// began at the very instant the message came.
+// which takes the time of its first words, so the loop counts each word by
+// its own time (heardFragment), not its row's. GPT-Live decides no word of a
+// speech before 2 s of quiet, and the Deepgram voice none of a reply before
+// all of it played, so a meeting that ends while the voice talks, or soon
+// after, finds them undecided, or decides them all unknown together as it
+// closes the voice. This holds too for a speech that began at the very
+// instant the message came.
 //
 // The controls: the message said in a speech of its own; the speech's first
 // words decided before it came, which split the row; the words decided heard
@@ -250,55 +250,5 @@ func TestAMessageTheVoiceSaidInTheSpeechUnderWayWhenItCameGetsNoNotice(t *testin
 				}
 			})
 		}
-	}
-}
-
-// TestAWordAtTheInstantAHeldMessageCameStaysInTheRowUnderWay fails if the
-// voice's word at the very instant a held message is stored begins a said row
-// of its own. The loop begins a new row only at the voice's first word after
-// that instant (saidLocked): the words up to it stay in the row under way, so
-// the page shows no line for that word alone, and the message, said after the
-// instant, begins the next row and owes no notice. The control has no word at
-// that instant.
-func TestAWordAtTheInstantAHeldMessageCameStaysInTheRowUnderWay(t *testing.T) {
-	const speech = 902
-	for _, atInstant := range []bool{true, false} {
-		name := "a word at the instant the message came"
-		if !atInstant {
-			name = "control: no word at that instant"
-		}
-		t.Run(name, func(t *testing.T) {
-			runParallel(t)
-			m := newMidSpeech(t)
-			began := m.r.clock.Now()
-			m.c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
-			m.said(speech, "moment", "One moment, ")
-			m.c.barrier(t)
-			m.r.clock.Advance(time.Second)
-			m.deliver("evt-1", "agent-1", "The bridge is ready.")
-			if atInstant {
-				m.said(speech, "look", "let me look. ")
-				m.c.barrier(t)
-			}
-			m.r.clock.Advance(time.Second)
-			answered := m.r.clock.Now()
-			m.said(speech, "answer", "The bridge is ready.")
-			m.c.barrier(t)
-			drainRecord(t, m.r)
-			owed, record := m.end("end with the gate open")
-			t.Logf("the store owes notices to %q; the record holds %q", owed, record)
-			var starts []string
-			for _, row := range record {
-				if fields := strings.Fields(row); len(fields) > 1 && fields[1] == "said" {
-					starts = append(starts, fields[0])
-				}
-			}
-			if want := []string{began.Format("15:04:05"), answered.Format("15:04:05")}; !slices.Equal(starts, want) {
-				t.Errorf("the said rows begin at %q, want %q: the row under way, and the row the message's words begin", starts, want)
-			}
-			if len(owed) != 0 {
-				t.Errorf("the store owes notices to %q, want none", owed)
-			}
-		})
 	}
 }

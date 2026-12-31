@@ -2,7 +2,6 @@ package voice_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -198,40 +197,9 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	})
 }
 
-// SplitSaidRow writes a split's rows as the store does, one after another,
-// and meets an erasure as the store does: a fake's writes have no other
-// writer between them.
-//
-//nolint:gocritic // hugeParam: Recorder's contract passes the change by value.
-func (r *liveHeldRecord) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (storage.SplitSaidRowResult, error) {
-	result := storage.SplitSaidRowResult{Changed: true}
-	if change.Decide {
-		changed, err := r.SetVoiceDelivery(change.ID, change.Text, change.Status, change.Held, change.Exchange, change.Speech, change.From, change.To)
-		if errors.Is(err, storage.ErrVoiceItemErased) {
-			// As the store: unknown at the row's origin.
-			changed, result.Undecided = false, true
-			if _, err = r.SetVoiceDelivery(change.ID, change.Text, storage.VoiceDeliveryUnknown, false,
-				change.Origin.Exchange, change.Origin.Speech, change.Origin.From, change.Origin.To); errors.Is(err, storage.ErrVoiceItemErased) {
-				err = nil
-			}
-		}
-		if err != nil {
-			return storage.SplitSaidRowResult{}, err
-		}
-		result.Changed = changed
-	} else if err := r.SetVoiceItemText(change.ID, change.Text); err != nil {
-		return storage.SplitSaidRowResult{}, err
-	}
-	for i := range rest {
-		id, inserted, addErr := r.AddVoiceItem(rest[i])
-		if errors.Is(addErr, storage.ErrVoiceItemErased) {
-			// As the store: a rest row an erasure covers is not stored.
-			id, inserted, addErr = 0, false, nil
-		}
-		if addErr != nil {
-			return storage.SplitSaidRowResult{}, addErr
-		}
-		result.Rest = append(result.Rest, storage.VoiceItemInsert{ID: id, Inserted: inserted})
-	}
-	return result, nil
-}
+// HeldReplies lists none: a notice needs the store's end write, so no test
+// that reads notices uses this fake.
+func (r *liveHeldRecord) HeldReplies(string) ([]storage.HeldReply, error) { return nil, nil }
+
+// SetHeldSaid keeps no mark, as HeldReplies lists no message.
+func (r *liveHeldRecord) SetHeldSaid(string, []int64) error { return nil }
