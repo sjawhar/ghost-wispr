@@ -761,10 +761,10 @@ def record(path, anchors, pidfile, root):
 
     def follow():
         """Read every 0.5 s until arecord has ended. It is a function of its own so that a SIGTERM at any
-        point of it reaches the except below. Where a loop's body ends in an `if`, CPython 3.13.5 and
-        3.14.4 compile a jump back to its next pass outside the exception table of the try around it,
-        and Python can run a signal's handler at that jump. A call is in the table, wherever the
-        function it calls is stopped."""
+        point of it reaches the except below. CPython compiles a loop's jump back to its next pass
+        outside the exception table of the try around it where the loop's body ends in an `if` (3.13.5
+        and 3.14.4), and on 3.13.5 in each `while` that has a test. Python can run a signal's handler
+        at that jump. A call is in the table, wherever the function it calls is stopped."""
         while alive(pid):
             nap(0.5)
             before = us()
