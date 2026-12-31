@@ -2906,7 +2906,8 @@ func (l *Loop) queueSaidWritesLocked(w *saidWrites) {
 
 // writeSaid writes one group's rows. Only the effects queue calls it.
 func (l *Loop) writeSaid(w *saidWrite) {
-	if w.hasChange && len(w.adds) > 0 && w.changeRow.id != 0 && l.writeSplitRows(w) {
+	if w.hasChange && len(w.adds) > 0 && w.changeRow.id != 0 {
+		l.writeSplitRows(w)
 		return
 	}
 	if w.hasChange {
@@ -2918,12 +2919,42 @@ func (l *Loop) writeSaid(w *saidWrite) {
 }
 
 // writeSplitRows shortens the row of a split speech and stores the rest of
-// its words in one write of the record, and reports whether that write
-// settled them. A write that fails leaves the caller its own paths, which
-// try again and record what they could not store.
-func (l *Loop) writeSplitRows(w *saidWrite) bool {
+// its words in ONE write of the record (Recorder.SplitSaidRow), tried once
+// more if it fails, as an insert and a decision are. It never falls back to
+// separate writes: between two of them the message's words are in no row,
+// and an end or a recovery that reads the record there tells the message's
+// agent nobody heard it. A write that still fails leaves the record as it
+// was before the split, the whole answer in its row, and counts a delivery
+// it could not store; the decision it held is then unknown to the loop, as
+// a decision that could not be stored is (writeSaidChange). The store meets
+// an erasure in the same write.
+func (l *Loop) writeSplitRows(w *saidWrite) {
+	var err error
+	for range 2 {
+		if err = l.splitRowsOnce(w); err == nil {
+			break
+		}
+		l.logf("voice: write the rows of a split speech: %v", err)
+	}
+	if err != nil {
+		l.lostDelivery(w.tk)
+		if w.change.Decide {
+			l.undecide(w.fragments)
+		}
+		return
+	}
+	if notify := l.cfg.Notify; notify != nil {
+		notify(EventRecordUpdated, w.sessionID)
+	}
+}
+
+// splitRowsOnce is one write of writeSplitRows: it stores the split, gives
+// each rest row its id, and announces the rows it stored held.
+func (l *Loop) splitRowsOnce(w *saidWrite) error {
+	row := w.changeRow
 	change := w.change
-	change.ID = w.changeRow.id
+	change.ID = row.id
+	change.Origin = storage.SaidRowOrigin{Exchange: row.originExchange, Speech: row.originSpeech, From: row.originFrom, To: row.originTo}
 	items := make([]storage.VoiceItem, len(w.adds))
 	l.heldMu.Lock()
 	change.Held = change.Held && l.sessionNow() == w.sessionID
@@ -2933,28 +2964,39 @@ func (l *Loop) writeSplitRows(w *saidWrite) bool {
 			items[i].Held = l.sessionNow() == items[i].SessionID
 		}
 	}
-	changed, added, err := w.rec.SplitSaidRow(change, items)
+	result, err := w.rec.SplitSaidRow(change, items)
 	if err == nil {
-		if changed && change.Held {
+		if result.Changed && change.Held {
 			l.announceSaid(w.tk, w.sessionID, change.Speech)
 		}
-		for i := range added {
-			row := w.adds[i].row
-			row.id = added[i].ID
-			if added[i].Inserted && items[i].Held && row.announceTalk != nil {
-				l.announceSaid(row.announceTalk, items[i].SessionID, row.originSpeech)
+		for i, added := range result.Rest {
+			rest := w.adds[i].row
+			rest.id = added.ID
+			if added.Inserted && items[i].Held && rest.announceTalk != nil {
+				l.announceSaid(rest.announceTalk, items[i].SessionID, rest.originSpeech)
 			}
 		}
 	}
 	l.heldMu.Unlock()
-	if err != nil {
-		l.logf("voice: write the rows of a split speech: %v", err)
-		return false
+	if err == nil && result.Undecided {
+		// An erasure covers the span the decision moves the row to: the
+		// store decided it unknown at its own span instead.
+		l.undecide(w.fragments)
+		l.SegmentsDeleted(w.sessionID)
 	}
-	if notify := l.cfg.Notify; notify != nil {
-		notify(EventRecordUpdated, w.sessionID)
+	return err
+}
+
+// undecide makes the outcome of fragments unknown, and forgets them as the
+// voice's own words, once the decision they hold could not be stored. Only
+// the effects queue calls it, holding no other lock.
+func (l *Loop) undecide(fragments []*loopFragment) {
+	l.mu.Lock()
+	defer l.unlock()
+	for _, fragment := range fragments {
+		fragment.outcome = OutcomeUnknown
+		l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
 	}
-	return true
 }
 
 // writeSaidChange decides or rewrites the row a flush changed, on its own.
@@ -2994,12 +3036,7 @@ func (l *Loop) writeSaidChange(w *saidWrite) {
 				l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
 				l.lostDelivery(tk)
 			}
-			l.mu.Lock()
-			for _, fragment := range w.fragments {
-				fragment.outcome = OutcomeUnknown
-				l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
-			}
-			l.unlock()
+			l.undecide(w.fragments)
 			if errors.Is(err, storage.ErrVoiceItemErased) {
 				l.SegmentsDeleted(sessionID)
 			}

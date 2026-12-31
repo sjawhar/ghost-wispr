@@ -827,20 +827,28 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		end.closeStored = true
 	}
 	if !end.saved && m.recorder != nil {
-		path, err := m.recorder.EndSession(sessionID)
-		// The recording is closed now, whether or not it was saved. Read
-		// where it closed once, here, and keep that reading: a chunk the
-		// live stream counted and the recorder has not taken yet moves it,
-		// so a word across the close would be filed by one value and
-		// stored by another. A retry of an end that failed closes nothing
-		// again, so it keeps the first reading.
+		// Close the recording and read where it closed in ONE hold of the
+		// manager's lock, and keep that reading. Every reader of the close
+		// (closeFloorLocked) holds this lock, so none sees the recording
+		// closed before the reading is kept: a chunk the live stream counted
+		// and the recorder has not taken yet moves the live estimate, and a
+		// word across the close would be filed by one value and stored by
+		// another. The lock covers the close alone, which returns at once;
+		// the save, whose encode can take minutes, runs without it. A retry
+		// of an end that failed closes nothing again, so it keeps the first
+		// reading.
 		m.mu.Lock()
+		closeErr := m.recorder.CloseSession(sessionID)
 		if !m.closeFloorSet && m.stream != nil {
 			if taken, closed := m.recorder.SinceClose(); closed {
 				m.closeFloor, m.closeFloorSet = m.stream.Captured()-taken, true
 			}
 		}
 		m.mu.Unlock()
+		path, err := "", closeErr
+		if closeErr == nil {
+			path, err = m.recorder.EndSession(sessionID)
+		}
 		if err != nil {
 			end.saveFailures++
 			if end.saveFailures < maxRecordingSaveAttempts {
@@ -885,7 +893,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 	m.mu.Unlock()
 	// Before the end's clearing write, after the session's capture stopped
-	// (m.recorder.EndSession above) and with no lock of the manager held.
+	// (m.recorder.CloseSession above) and with no lock of the manager held.
 	m.runBeforeSessionEndHook(sessionID)
 	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue); err != nil {
 		return fmt.Errorf("end session: %w", err)

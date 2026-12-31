@@ -83,11 +83,11 @@ func (s *endBetweenWritesStore) AddVoiceItem(item storage.VoiceItem) (int64, boo
 }
 
 //nolint:gocritic // hugeParam: Recorder's contract passes the change by value.
-func (s *endBetweenWritesStore) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (bool, []storage.VoiceItemInsert, error) {
+func (s *endBetweenWritesStore) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (storage.SplitSaidRowResult, error) {
 	s.at(beforeFirstWrite)
-	changed, added, err := s.SQLiteStore.SplitSaidRow(change, rest)
+	result, err := s.SQLiteStore.SplitSaidRow(change, rest)
 	s.after("split: shorten to " + change.Text + ", then insert the rest")
-	return changed, added, err
+	return result, err
 }
 
 // waitForLoopWrites waits until the loop has made a write of a said row

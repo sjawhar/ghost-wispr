@@ -86,11 +86,11 @@ func TestASplitKeepsAnAnswerInSomeRowForEveryReader(t *testing.T) {
 		}
 		round.Store(speech)
 		mid := from.Add(500 * time.Millisecond)
-		changed, added, err := store.SplitSaidRow(SaidRowChange{ID: id, Text: first},
+		result, err := store.SplitSaidRow(SaidRowChange{ID: id, Text: first},
 			[]VoiceItem{{SessionID: session, Exchange: i + 1, At: mid, HeardFrom: &mid, HeardTo: &to,
 				Kind: "said", Text: second, Speech: speech}})
-		if err != nil || !changed || len(added) != 1 {
-			t.Fatalf("split round %d: changed %v, added %d, %v", i, changed, len(added), err)
+		if err != nil || !result.Changed || len(result.Rest) != 1 {
+			t.Fatalf("split round %d: %+v, %v", i, result, err)
 		}
 	}
 	close(stop)
@@ -109,7 +109,7 @@ func TestASplitKeepsAnAnswerInSomeRowForEveryReader(t *testing.T) {
 // TestASplitOfARowThatIsGoneReportsNoChange: a split that only rewrites a
 // row's text, with no decision to make, must report changed false when the
 // row is not there to take it. The loop announces an answer on a change it
-// made (writeSplitRows), and a row a deletion erased holds no answer to
+// made (splitRowsOnce), and a row a deletion erased holds no answer to
 // announce. The control is the same split of a row that is there, which
 // reports changed true.
 func TestASplitOfARowThatIsGoneReportsNoChange(t *testing.T) {
@@ -132,20 +132,20 @@ func TestASplitOfARowThatIsGoneReportsNoChange(t *testing.T) {
 	mid := base.Add(500 * time.Millisecond)
 	rest := []VoiceItem{{SessionID: session, Exchange: 1, At: mid, HeardFrom: &mid, HeardTo: &to,
 		Kind: "said", Text: "The bridge is ready.", Speech: 907}}
-	changed, _, err := store.SplitSaidRow(SaidRowChange{ID: id, Text: "One moment. "}, rest)
+	result, err := store.SplitSaidRow(SaidRowChange{ID: id, Text: "One moment. "}, rest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !changed {
+	if !result.Changed {
 		t.Errorf("control: the split of a row that is there reports no change")
 	}
 	gone := []VoiceItem{{SessionID: session, Exchange: 2, At: mid, HeardFrom: &mid, HeardTo: &to,
 		Kind: "said", Text: "The bridge is ready.", Speech: 908}}
-	changed, _, err = store.SplitSaidRow(SaidRowChange{ID: id + 10_000, Text: "One moment. "}, gone)
+	result, err = store.SplitSaidRow(SaidRowChange{ID: id + 10_000, Text: "One moment. "}, gone)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if changed {
+	if result.Changed {
 		t.Errorf("the split of a row that is not in the record reports a change, so the loop would announce an answer whose row is gone")
 	}
 }

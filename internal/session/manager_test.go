@@ -416,6 +416,10 @@ func (r *recorderMock) StartTestSession(id string) error {
 	return nil
 }
 
+// CloseSession closes nothing: the mock keeps no recording, and EndSession
+// answers for the save.
+func (*recorderMock) CloseSession(string) error { return nil }
+
 // EndSession saves the recording of the session it is given, as the real
 // recorder does: a session it never started has nothing to save, so a manager
 // that ends the wrong session gets no recording back.

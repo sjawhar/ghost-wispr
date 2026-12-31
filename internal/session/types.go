@@ -86,6 +86,11 @@ type Recorder interface {
 	// (Manager.ArmTestSessions): its recording is kept as WAV, the samples
 	// captured, with no MP3 encode, for the measurements that read it.
 	StartTestSession(sessionID string) error
+	// CloseSession closes session sessionID's recording and saves nothing;
+	// EndSession then saves it. It returns at once, and the manager holds its
+	// own lock across it, so that it reads where the recording closed before
+	// any reader of the close (closeFloorLocked) can see it closed.
+	CloseSession(sessionID string) error
 	EndSession(sessionID string) (string, error)
 	DiscardUnsaved() string
 	// HoldPreroll makes the next session's recording start a preroll before

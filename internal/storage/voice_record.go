@@ -299,13 +299,23 @@ func insertVoiceItemTx(tx *sql.Tx, item VoiceItem, from, to, arguments any, spok
 
 // SaidRowChange is a change to a said row that already has a row: its new
 // text, and, for a row still pending, the decision that moves it to the
-// final speech's exchange, speech and heard span (Decide).
+// final speech's exchange, speech and heard span (Decide). Origin is where
+// the row is now, which SplitSaidRow decides it unknown at instead when an
+// erasure covers the span the decision would move it to.
 type SaidRowChange struct {
 	ID       int64
 	Text     string
 	Decide   bool
 	Status   string
 	Held     bool
+	Exchange int
+	Speech   uint64
+	From, To time.Time
+	Origin   SaidRowOrigin
+}
+
+// SaidRowOrigin is a pending said row's own exchange, speech and heard span.
+type SaidRowOrigin struct {
 	Exchange int
 	Speech   uint64
 	From, To time.Time
@@ -318,73 +328,101 @@ type VoiceItemInsert struct {
 	Inserted bool
 }
 
+// SplitSaidRowResult is what SplitSaidRow stored. Changed reports that the
+// row took the change asked for. Undecided reports that an erasure covers
+// the span the decision would move the row to, so the row was decided
+// unknown at its origin instead (SaidRowChange.Origin), and Changed is
+// false. Rest has one insert for each rest row, in order; a row an erasure
+// covers is not stored.
+type SplitSaidRowResult struct {
+	Changed   bool
+	Undecided bool
+	Rest      []VoiceItemInsert
+}
+
 // SplitSaidRow shortens a said row and stores the rest of its words as rows
 // of their own, in ONE transaction. A speech the voice splits late leaves
 // its words in two rows, and a reader between the two writes would find the
-// words in neither: a meeting's end that reads the record then counts no
-// row for a message the voice said, and tells its agent nobody heard it.
-// With one transaction every reader sees the rows before the split or
-// after, never between. An erasure of the shortened row or of any of the
-// rest refuses the whole change, which leaves the record as it was.
+// words in neither: a meeting's end, or a recovery (RecoverStaleSessions),
+// that reads the record then counts no row for a message the voice said,
+// and tells its agent nobody heard it. With one transaction every reader
+// sees the rows before the split or after, never between. An erasure is met
+// in the same transaction, never by a write of its own: a rest row whose
+// span an erasure covers is not stored, and a decision whose span an erasure
+// covers decides the row unknown at its origin instead, as the loop does
+// after a refused decision (SplitSaidRowResult). A row an erasure removed
+// takes no change. Any other failure refuses the whole change and leaves
+// the record as it was.
 //
 //nolint:gocritic // hugeParam: voice.Recorder passes the change by value
-func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool, []VoiceItemInsert, error) {
+func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (SplitSaidRowResult, error) {
 	what := fmt.Sprintf("split said row %d into %d rows", change.ID, len(rest)+1)
 	for i := range rest {
 		if rest[i].Kind != "said" {
-			return false, nil, fmt.Errorf("%s: a %s row is none a split stores", what, rest[i].Kind)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: a %s row is none a split stores", what, rest[i].Kind)
 		}
 		if rest[i].HeardFrom == nil || rest[i].HeardTo == nil {
-			return false, nil, fmt.Errorf("%s: a row has no heard span, so no segment deletion could find it", what)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: a row has no heard span, so no segment deletion could find it", what)
 		}
 	}
 	if change.Decide {
 		switch change.Status {
 		case "", VoiceDeliveryUnknown, VoiceDeliveryHeld:
 		default:
-			return false, nil, fmt.Errorf("%s: invalid status %q", what, change.Status)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: invalid status %q", what, change.Status)
 		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, nil, fmt.Errorf("%s: %w", what, err)
+		return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var changed bool
+	var result SplitSaidRowResult
 	if change.Decide {
-		if changed, err = setVoiceDeliveryTx(tx, &change); err != nil {
-			return false, nil, fmt.Errorf("%s: %w", what, err)
+		result.Changed, err = setVoiceDeliveryTx(tx, &change)
+		if errors.Is(err, ErrVoiceItemErased) {
+			// The span the decision moves the row to is erased: decide it
+			// unknown where it is, in this transaction. A row whose own
+			// span is erased too is gone, and takes no change.
+			result.Changed, result.Undecided = false, true
+			origin := SaidRowChange{ID: change.ID, Text: change.Text, Decide: true, Status: VoiceDeliveryUnknown,
+				Exchange: change.Origin.Exchange, Speech: change.Origin.Speech, From: change.Origin.From, To: change.Origin.To}
+			if _, err = setVoiceDeliveryTx(tx, &origin); errors.Is(err, ErrVoiceItemErased) {
+				err = nil
+			}
+		}
+		if err != nil {
+			return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, err)
 		}
 	} else {
-		result, execErr := tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID)
+		res, execErr := tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID)
 		if execErr != nil {
-			return false, nil, fmt.Errorf("%s: %w", what, execErr)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, execErr)
 		}
-		// changed means the same in both arms: the row took the change. A
+		// Changed means the same in both arms: the row took the change. A
 		// row a deletion erased takes none, and the caller must not
 		// announce an answer whose row is gone.
-		rows, rowsErr := result.RowsAffected()
+		rows, rowsErr := res.RowsAffected()
 		if rowsErr != nil {
-			return false, nil, fmt.Errorf("%s: %w", what, rowsErr)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, rowsErr)
 		}
-		changed = rows != 0
+		result.Changed = rows != 0
 	}
-	added := make([]VoiceItemInsert, 0, len(rest))
+	result.Rest = make([]VoiceItemInsert, 0, len(rest))
 	for i := range rest {
 		from, to := optionalTime(rest[i].HeardFrom), optionalTime(rest[i].HeardTo)
+		// A said row is never a duplicate, so one not stored is a row an
+		// erasure covers (insertVoiceItemTx).
 		id, inserted, insertErr := insertVoiceItemTx(tx, rest[i], from, to, nil, true)
 		if insertErr != nil {
-			return false, nil, fmt.Errorf("%s: %w", what, insertErr)
+			return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, insertErr)
 		}
-		if !inserted {
-			return false, nil, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
-		}
-		added = append(added, VoiceItemInsert{ID: id, Inserted: true})
+		result.Rest = append(result.Rest, VoiceItemInsert{ID: id, Inserted: inserted})
 	}
 	if err := tx.Commit(); err != nil {
-		return false, nil, fmt.Errorf("%s: %w", what, err)
+		return SplitSaidRowResult{}, fmt.Errorf("%s: %w", what, err)
 	}
-	return changed, added, nil
+	return result, nil
 }
 
 // SetVoiceItem updates nonempty fields; only writes and messages can change

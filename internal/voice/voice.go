@@ -290,8 +290,9 @@ type Recorder interface {
 	// SplitSaidRow shortens a said row and stores the rest of its words
 	// as rows of their own, in one write: between two writes those words
 	// are in no row, and a meeting's end that reads the record then
-	// counts none for a message the voice said.
-	SplitSaidRow(storage.SaidRowChange, []storage.VoiceItem) (bool, []storage.VoiceItemInsert, error)
+	// counts none for a message the voice said. It meets an erasure in
+	// that same write (storage.SQLiteStore.SplitSaidRow).
+	SplitSaidRow(storage.SaidRowChange, []storage.VoiceItem) (storage.SplitSaidRowResult, error)
 	ClearHeld(string) error
 	ClearHeldResult([]int64) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
