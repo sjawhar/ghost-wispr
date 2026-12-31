@@ -584,6 +584,9 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			c := r.wake("what is happening?")
+			if lc.keeps {
+				c.toldAtOpen(t) // its read of the record ends the run of words that wait then
+			}
 			c.setPending(1)
 			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "  It ships Fri"})

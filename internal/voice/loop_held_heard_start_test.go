@@ -542,10 +542,13 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 // room heard is told by more than one later wake, or by any in an ordinary
 // order. Two orders tell its end once more, since the voice says the end in a
 // speech that it began before the unit told it the end: it reads the end with
-// wispr_state once that speech started, or says it from what it knows. The
-// next wake tells the end, the voice says it, and no later wake does. In every
-// other order most of the words that the voice was told, together, end all of
-// them, also when it said the end in words of its own.
+// wispr_state once that speech started, or says it from what it knows. In a
+// third, the answer's own voice decides its last words only after the room heard
+// them: they wait again, and are judged without the words decided before, so the
+// room must have heard most of those alone. The next wake tells what waits, the
+// voice says it, and no later wake does. In every other order most of the words
+// that the voice was told, together, end all of them, also when it said the end
+// in words of its own.
 func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 	runParallel(t)
 	const start, end = "Apple banana cherry dragon eagle falcon", " grape hammer."
@@ -557,6 +560,7 @@ func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 		{"a call in the middle of the speech reads the end", []string{"wake", "says the start", "end", "call", "says the end"}, 1},
 		{"a call before the first word of the speech reads the end", []string{"wake", "end", "a speech starts", "call", "says the start", "says the end"}, 1},
 		{"no read tells the end, and the voice says it", []string{"wake", "end", "says the start", "says the end"}, 1},
+		{"a call before the speech reads the end, and the last words are decided after the speech", []string{"wake", "end", "call", "says the start", "says the end", "decides the rest"}, 1},
 		{"a call before the speech reads the end", []string{"wake", "end", "call", "says the start", "says the end"}, 0},
 		{"a call reads the end, and a new speech says it", []string{"wake", "says the start", "end", "call", "a new speech", "says the end"}, 0},
 		{"the whole answer came before the wake", []string{"end", "wake", "says the start", "says the end"}, 0},
@@ -574,12 +578,15 @@ func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 							r.syncJournal = true
 							cfg.Tools = newWatchedTools(rec)
 						})
-						late := func(key, text string) {
+						decidesLate := slices.Contains(tc.order, "decides the rest")
+						late := func(key, text string, decided bool) {
 							t.Helper()
 							if !old.send(TalkEvent{Kind: Said, Speech: 976, Fragment: key, Text: text}) {
 								t.Fatalf("the loop did not take %q", text)
 							}
-							decide(t, r, old, OutcomeHeld, key)
+							if decided {
+								decide(t, r, old, OutcomeHeld, key)
+							}
 						}
 						var next *wakeTold
 						speech := uint64(977)
@@ -589,7 +596,9 @@ func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 								t.Fatalf("the loop did not take %q", text)
 							}
 						}
-						late("start", start)
+						const lastWord = " falcon"
+						late("start", strings.TrimSuffix(start, lastWord), true)
+						late("last word of the start", lastWord, !decidesLate)
 						for _, step := range tc.order {
 							r.clock.Advance(10 * time.Millisecond)
 							switch step {
@@ -599,7 +608,9 @@ func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 									t.Fatalf("control: the wake told the voice %q, want one answer that begins %q", next.results, start)
 								}
 							case "end":
-								late("end", end)
+								late("end", end, !decidesLate)
+							case "decides the rest":
+								decide(t, r, old, OutcomeHeld, "last word of the start", "end")
 							case "call":
 								askState(t, next.by, "state")
 								synctest.Wait()
@@ -638,7 +649,14 @@ func TestAnAnswerThatTheRoomHeardIsToldAtMostOnceMore(t *testing.T) {
 								next.by.say(t, result)
 							}
 						}
-						if want := slices.Repeat([]string{strings.TrimSpace(end)}, tc.more); !slices.Equal(told, want) {
+						waits, more := end, tc.more
+						if decidesLate {
+							waits = lastWord + end
+							if says == end {
+								more = 0 // the room heard each of these words
+							}
+						}
+						if want := slices.Repeat([]string{strings.TrimSpace(waits)}, more); !slices.Equal(told, want) {
 							t.Fatalf("the three wakes after the room heard the answer told the voice %q, want %q", told, want)
 						}
 					})

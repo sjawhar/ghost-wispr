@@ -337,9 +337,8 @@ func TestADeletedLineKeepsBothPartsOfAnAnswer(t *testing.T) {
 // the meeting of a late answer whose row could not be stored does to it what it
 // does not do to one that has its row, which is each case's control: an answer
 // decided to wait waits on, also when no write of the decision came before the
-// deletion, as one does that its conversation left undecided;
-// one still undecided is closed as not known heard and does not wait; and one
-// that was heard with the deleted line is gone.
+// deletion; one that is still undecided waits on as one does that its conversation
+// left undecided; and one that was heard with the deleted line is gone.
 func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 	runParallel(t)
 	const answer = "A late answer."
@@ -366,7 +365,7 @@ func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 			waitFor(t, tk.gone, "the end of the conversation")
 			drainRecord(t, r)
 		}, []string{answer}, row(storage.VoiceDeliveryUnknown, true)},
-		{"still undecided", func(*testing.T, *loopRig, *fakeTalk, []string) {}, nil, row(storage.VoiceDeliveryUnknown, false)},
+		{"still undecided", func(*testing.T, *loopRig, *fakeTalk, []string) {}, []string{answer}, row(storage.VoiceDeliveryUnknown, true)},
 	} {
 		for _, stored := range []bool{true, false} {
 			for _, heardWith := range []bool{false, true} {

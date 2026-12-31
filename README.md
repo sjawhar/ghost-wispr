@@ -786,7 +786,9 @@ can close it because `voice.engine` changed. The answer sound plays then, and th
 those words as it opens. It is also told that it may have been in the middle of its last answer,
 unless a session that is still open was told that or is about to be. The words that had not come are
 lost. A close by a pause, a light hold or the Jabra's Mute button plays no sound, and it ends the
-recording session as well.
+recording session as well. A line deleted from the meeting's transcript ends the voice's session too.
+The words that had come of an answer stay a held result then as well, unless they were deleted with
+that line.
 
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)

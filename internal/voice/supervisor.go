@@ -682,9 +682,10 @@ func (l *Loop) SessionEnded(sessionID string) {
 // saved conversation, the recent text, and what the room and the voice said in
 // each of its exchanges. A conversation that holds them closes with its
 // conversation discarded: a kept one at the end of its exchange, any other at
-// once. Another meeting's conversation keeps its words: an answer it has not
-// decided yet can still wait. A row that the record is owed stays owed, as a
-// stored one stays: the store refuses it if its own words were erased.
+// once. Another meeting's conversation keeps its words. An answer that waits, in
+// this meeting too, waits on in the record, unless its own words were erased: the
+// store refuses those. One that is not decided yet is left unknown, as when its
+// conversation closes. A row that the record is owed stays owed.
 func (l *Loop) SegmentsDeleted(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
@@ -696,6 +697,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
 		}
+		l.leaveUndecidedLocked(tk, func(f *loopFragment) bool { return f.late })
 		for _, ex := range tk.exchanges {
 			l.writeDecidedLocked(ex)
 			l.abandonSaidLocked(ex)
@@ -1699,16 +1701,22 @@ func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExch
 }
 
 func (l *Loop) finishDeliveryLocked(tk *talk) {
+	l.leaveUndecidedLocked(tk, func(*loopFragment) bool { return true })
+	for _, ex := range tk.exchanges {
+		l.flushSaidLocked(ex)
+	}
+}
+
+// leaveUndecidedLocked leaves unknown each of tk's fragments in words that is not
+// decided yet, as the close of tk does: a late one goes on waiting (cutLocked).
+func (l *Loop) leaveUndecidedLocked(tk *talk, words func(*loopFragment) bool) {
 	var pending []string
 	for key, f := range tk.fragments {
-		if f.outcome == 0 {
+		if f.outcome == 0 && words(f) {
 			pending = append(pending, key)
 		}
 	}
 	l.deliveredLocked(tk, pending, OutcomeUnknown, true, 0, l.now())
-	for _, ex := range tk.exchanges {
-		l.flushSaidLocked(ex)
-	}
 }
 
 // flushSaidLocked writes each run, preserving the row of its first fragment. A

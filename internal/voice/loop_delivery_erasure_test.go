@@ -217,32 +217,43 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 	}
 }
 
-// TestALateAnswerWaitsAfterADeletionInAnotherSession fails if a deleted line of
-// another recording session loses a late answer that the voice has not decided:
-// once it decides that the answer waits, the next wake tells it. Its controls
-// delete nothing, and a line of the answer's own session, which drops it.
-func TestALateAnswerWaitsAfterADeletionInAnotherSession(t *testing.T) {
+// TestALateAnswerWaitsAfterADeletionElsewhere fails if a deleted line that is not
+// the answer's own loses a late answer that the voice has not decided. A line of
+// another recording session leaves its conversation alone: the voice goes on with
+// the answer, and once it decides that this waits, the next wake tells all of it,
+// what it said after the deletion too. A line of its own session ends the
+// conversation, and the answer waits in the record: the next wake tells it, and
+// with no wake it is still a held result when the meeting ends. The control
+// deletes nothing.
+func TestALateAnswerWaitsAfterADeletionElsewhere(t *testing.T) {
 	runParallel(t)
-	const late = "Kestrel lands Friday."
+	const late, after = "Kestrel lands Friday.", " Osprey lands Monday."
 	for _, keeps := range []bool{true, false} {
 		for _, deleted := range []string{"", "sess-0", "sess-1"} {
 			t.Run(fmt.Sprintf("keeps its session %v, deleted %q", keeps, deleted), func(t *testing.T) {
-				r, _, c := lateAnswerRig(t, keeps)
+				r, rec, c := lateAnswerRig(t, keeps)
 				keys := sayUndecided(t, c, 713, late)
 				if deleted != "" {
 					r.l.SegmentsDeleted(deleted)
 				}
 				if deleted == "sess-1" {
-					openAnother(t, r, keeps).is(t, nil, false)
+					drainRecord(t, r)
+					if waits := storage.HeldResultTexts(rec.rows("said")); !slices.Equal(waits, []string{late}) {
+						t.Fatalf("the held results after the deletion are %q, want %q", waits, late)
+					}
+					openAnother(t, r, keeps).is(t, []string{late}, false)
 					return
 				}
-				decide(t, r, c, OutcomeHeld, keys...)
+				if !c.send(TalkEvent{Kind: Said, Speech: 713, Fragment: "after", Text: after}) {
+					t.Fatalf("the loop did not take %q", after)
+				}
+				decide(t, r, c, OutcomeHeld, append(keys, "after")...)
 				c.setPending(0)
 				r.quiet()
 				if !keeps {
 					c = nil
 				}
-				goAhead(t, r, c, keeps).is(t, []string{late}, false)
+				goAhead(t, r, c, keeps).is(t, []string{late + after}, false)
 			})
 		}
 	}
