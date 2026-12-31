@@ -201,7 +201,7 @@ func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
 	gptlive.RunParallel(t)
 	const live, backend = "PHONE-LIVE You are on a call with one person.", "PHONE-BACKEND You are the call's backend."
 	functions := []tools.Function{function("comment")}
-	routes := tools.Routing(functions)
+	routes := tools.Routing(functions, tools.ProjectGuidance)
 	if len(routes) == 0 {
 		t.Fatal("control: tools.Routing gives no line for comment, so the routes cannot be checked")
 	}

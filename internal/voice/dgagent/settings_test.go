@@ -816,7 +816,7 @@ func formats(s *dgagenttest.SettingsMessage) error {
 // with Instructions unset or blank, the meeting voice's own are not there.
 func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	const phone = "PHONE-STANDING You are on a call with one person."
-	routes := tools.Routing(s3Set)
+	routes := tools.Routing(s3Set, tools.DeepgramProjectGuidance)
 	handOff := tools.HandOff(s3Set)
 	if len(routes) == 0 || handOff == "" {
 		t.Fatal("control: tools.Routing or tools.HandOff gives nothing for S3's set, so the routes cannot be checked")

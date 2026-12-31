@@ -7,13 +7,15 @@ import "strings"
 // write or undo is declared, and, for each capability whose function is not
 // declared, that Wispr cannot do it yet. Both voices build their instructions
 // with it from Start.Functions, so no voice names a function it was not given.
-func Routing(functions []Function) []string {
+// projectGuidance is the voice's own text for a request that names no project:
+// ProjectGuidance or DeepgramProjectGuidance.
+func Routing(functions []Function, projectGuidance string) []string {
 	declared := declaredNames(functions)
 	var lines []string
 	if declared["file_issue"] {
 		lines = append(lines,
 			"For work that is too long for the meeting, use file_issue.",
-			IssueGuidance+" "+ProjectGuidance)
+			IssueGuidance+" "+projectGuidance)
 	}
 	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
 	if writes || declared["undo"] {

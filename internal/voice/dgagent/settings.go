@@ -321,7 +321,7 @@ const noteRole = "system"
 // (tools.Routing, as GPT-Live's prompt has them); and where a question that
 // needs the web goes, since this voice has no web search (R16).
 func instructions(meeting string, functions []tools.Function) string {
-	lines := tools.Routing(functions)
+	lines := tools.Routing(functions, tools.DeepgramProjectGuidance)
 	if handOff := tools.HandOff(functions); handOff != "" {
 		lines = append(lines, "For a question that needs the web, use "+handOff+".")
 	}

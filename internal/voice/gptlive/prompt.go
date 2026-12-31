@@ -59,7 +59,7 @@ func backendInstructionsWith(meeting string, functions []tools.Function) string 
 		meeting = backendMeeting
 	}
 	lines := append([]string{meeting}, backendEngine...)
-	return strings.Join(append(lines, tools.Routing(functions)...), "\n")
+	return strings.Join(append(lines, tools.Routing(functions, tools.ProjectGuidance)...), "\n")
 }
 
 // seedInput is a session's input: its saved conversation and the room's last

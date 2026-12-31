@@ -21,7 +21,7 @@ func TestConfiguredInstructionsKeepTheEngineRulesInOrder(t *testing.T) {
 		t.Error("GPT-Live's configured instructions lose tools.WriteControlGuidance")
 	}
 	functions := []tools.Function{{Name: "comment"}}
-	want := strings.Join(append(append([]string{backend}, backendEngine...), tools.Routing(functions)...), "\n")
+	want := strings.Join(append(append([]string{backend}, backendEngine...), tools.Routing(functions, tools.ProjectGuidance)...), "\n")
 	if got := backendInstructionsWith(backend, functions); got != want {
 		t.Errorf("the backend's instructions = %q, want %q", got, want)
 	}

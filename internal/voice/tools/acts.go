@@ -54,10 +54,28 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 // calls file_issue.
 const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description."
 
-// ProjectGuidance says what a request that names no project needs: the room's
-// answer, not the voice's guess. It reaches every model IssueGuidance does,
-// the one that calls file_issue through that function's project guidance.
-const ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File an issue in gardening: the gate sticks' names the project GARDEN; 'file an issue: the garden gate sticks' names none."
+// ProjectGuidance and DeepgramProjectGuidance say what a request that names no
+// project needs: the room's answer, not the voice's guess. Their examples show
+// a word that resembles a key where it names the project and where it does not.
+//
+// The models read them differently, so there are two. ProjectGuidance is in
+// file_issue's description, which every model that calls it reads, and in
+// GPT-Live's prompts. With it alone Deepgram's model also asks for the project
+// after "open a garden issue, the title is ...", which names one, so that
+// voice's prompt has the longer text; in GPT-Live's backend the longer text
+// files more of the requests that name none.
+const (
+	ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. " +
+		"'File a bug in gardening: the gate sticks' and 'make a garden issue called gate sticks' name the project GARDEN; " +
+		"'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'file an issue in the garden room: the door sticks', " +
+		"'file an issue in the garden center: the lamp is out' and 'file an issue about the garden: the gate sticks' name none."
+
+	DeepgramProjectGuidance = "The words that say where the issue goes, or whose issue it is, name the project, wherever they stand, and a longer or shorter word for a key is that key: " +
+		"'file a bug in gardening: the gate sticks', 'make a garden issue called gate sticks', 'open a garden ticket, the title is gate sticks' and " +
+		"'gate sticks, it belongs on the garden board' name the project GARDEN. A title, a room or a subject names none: " +
+		"after 'file an issue: the garden gate sticks', 'file an issue in the garden room: the door sticks' or 'file an issue about the garden: the gate sticks', " +
+		"do not file the issue, ask which project, and never choose one yourself."
+)
 
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
