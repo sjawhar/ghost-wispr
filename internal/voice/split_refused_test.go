@@ -127,12 +127,23 @@ func endsOf(t *testing.T, store *storage.SQLiteStore, recovery bool, ended chan<
 // logs each refusal and counts one delivery it could not store. Each case
 // is run with a message the voice never said too, which owes its notice.
 // Ported from Sol's probe and recovery witness at 506f3160.
+//
+// At 506f3160 every refused case fails but the end before the loop's first
+// write: the refused split fell back to separate writes. After every write
+// the end owes the right notice there, but the writes are not one split
+// and, refused twice, the record is no longer whole and the loop logged one
+// refusal and lost nothing; so in this test that point is part of the red,
+// not a control. The control is the split SQLite refuses nothing of, which
+// is one write at both commits and owes the same notices.
 func TestASplitSQLiteRefusesStaysOneWriteAndOwesNoFalseNotice(t *testing.T) {
 	type schedule struct {
 		refusals int
 		point    string
 	}
 	schedules := []schedule{
+		{0, beforeFirstWrite},
+		{0, afterFirstWrite},
+		{0, afterEveryWrite},
 		{1, beforeFirstWrite},
 		{1, afterFirstWrite},
 		{1, afterEveryWrite},
@@ -141,13 +152,17 @@ func TestASplitSQLiteRefusesStaysOneWriteAndOwesNoFalseNotice(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		for _, said := range []bool{true, false} {
 			for _, s := range schedules {
-				name := fmt.Sprintf("the end/refused %d times/%s", s.refusals, s.point)
+				refused := fmt.Sprintf("refused %d times", s.refusals)
+				if s.refusals == 0 {
+					refused = "control: SQLite refuses nothing"
+				}
+				name := "the end/" + refused + "/" + refusedPointName(s.point)
 				if recovery {
-					name = fmt.Sprintf("a crash and its recovery/refused %d times/%s", s.refusals, s.point)
+					name = "a crash and its recovery/" + refused + "/" + refusedPointName(s.point)
 				}
 				second, want := "The bridge is ready.", 0
 				if !said {
-					name, second, want = "control: the voice never said it/"+name, "I am still looking.", 1
+					name, second, want = "the voice never said it/"+name, "I am still looking.", 1
 				}
 				t.Run(name, func(t *testing.T) {
 					runRefusedSplit(t, recovery, s.refusals, s.point, second, want)
@@ -204,7 +219,7 @@ func runRefusedSplit(t *testing.T, recovery bool, refusals int, point, second st
 		eventually(t, "the loop's writes or refusals of the split", func() bool {
 			cut.mu.Lock()
 			defer cut.mu.Unlock()
-			return len(cut.wrote) > 0 || cut.refused == refusals
+			return len(cut.wrote) > 0 || refusals > 0 && cut.refused == refusals
 		})
 		drainRecord(t, r)
 		cut.end()
@@ -224,8 +239,11 @@ func runRefusedSplit(t *testing.T, recovery bool, refusals int, point, second st
 	for _, line := range control {
 		t.Errorf("control: %s", line)
 	}
-	if refused == 0 {
+	if refusals > 0 && refused == 0 {
 		t.Fatal("control: SQLite refused no split")
+	}
+	if refusals == 0 && refused != 0 {
+		t.Fatalf("control: SQLite refused %d splits, want none", refused)
 	}
 	owed := owedNotices(t, notices())
 	after := saidRowsOfSession(t, store)
@@ -246,6 +264,11 @@ func runRefusedSplit(t *testing.T, recovery bool, refusals int, point, second st
 			break
 		}
 	}
+	// Before the loop's first write the end disarms the store, which then
+	// records none of the loop's writes.
+	if refusals < 2 && point != beforeFirstWrite && len(wrote) != 1 {
+		t.Errorf("the loop wrote %q, want the split as one write", wrote)
+	}
 	if refusals == 2 {
 		stillWhole := []string{"One moment. " + second + "/delivery_pending@1"}
 		if !slices.Equal(after, stillWhole) {
@@ -254,8 +277,8 @@ func runRefusedSplit(t *testing.T, recovery bool, refusals int, point, second st
 		if refusalLogs != 2 || lost != 1 {
 			t.Errorf("the loop logged %d refusals and lost %d deliveries, want 2 and 1, as for its other writes", refusalLogs, lost)
 		}
-	} else if refusalLogs != 1 || lost != 0 {
-		t.Errorf("the loop logged %d refusals and lost %d deliveries, want 1 and 0: the retry stored the split", refusalLogs, lost)
+	} else if refusalLogs != refusals || lost != 0 {
+		t.Errorf("the loop logged %d refusals and lost %d deliveries, want %d and 0: the split was stored", refusalLogs, lost, refusals)
 	}
 	if len(owed) != want {
 		t.Errorf("the store owes %d notices, want %d", len(owed), want)
@@ -269,29 +292,52 @@ func runRefusedSplit(t *testing.T, recovery bool, refusals int, point, second st
 // store the erased row and stores the rest, in that write, so the message
 // the voice said in the first exchange keeps its row at every moment. The
 // meeting's end, or a crash and the next start's recovery, is written
-// before the loop's first write, after it, and after every write. The
-// control is a message the voice never said, which owes its notice.
+// before the loop's first write, after it, and after every write. Each case
+// is run with a message the voice never said too, which owes its notice.
+//
+// At 506f3160 the store refused the split whole for its erased row and the
+// loop fell back to separate writes: the end after every write owes the
+// right notice there but finds those writes, so that point is part of the
+// red, not a control. The control is the same split with nothing erased,
+// which is one write at both commits and owes the same notices.
 func TestASplitWithAnErasedRestRowOwesNoFalseNotice(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		for _, said := range []bool{true, false} {
-			for _, point := range []string{beforeFirstWrite, afterFirstWrite, afterEveryWrite} {
-				name := "the end/" + point
-				if recovery {
-					name = "a crash and its recovery/" + point
+			for _, erase := range []bool{true, false} {
+				for _, point := range []string{beforeFirstWrite, afterFirstWrite, afterEveryWrite} {
+					name := refusedPointName(point)
+					if !erase {
+						name = "control: nothing erased/" + name
+					}
+					if recovery {
+						name = "a crash and its recovery/" + name
+					} else {
+						name = "the end/" + name
+					}
+					second, want := "The bridge is ready.", 0
+					if !said {
+						name, second, want = "the voice never said it/"+name, "I am still looking.", 1
+					}
+					t.Run(name, func(t *testing.T) {
+						runErasedRestSplit(t, recovery, erase, point, second, want)
+					})
 				}
-				second, want := "The bridge is ready.", 0
-				if !said {
-					name, second, want = "control: the voice never said it/"+name, "I am still looking.", 1
-				}
-				t.Run(name, func(t *testing.T) {
-					runErasedRestSplit(t, recovery, point, second, want)
-				})
 			}
 		}
 	}
 }
 
-func runErasedRestSplit(t *testing.T, recovery bool, point, second string, want int) {
+// refusedPointName is point as the two tests above name it: the end after
+// every write is a control in the tests of the split's two writes, and part
+// of the red here.
+func refusedPointName(point string) string {
+	if point == afterEveryWrite {
+		return "the end writes after every write of the loop"
+	}
+	return point
+}
+
+func runErasedRestSplit(t *testing.T, recovery, erase bool, point, second string, want int) {
 	const first, arrival, third = uint64(905), uint64(907), uint64(909)
 	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
 	recordMeeting(t, store, "sess-1")
@@ -359,9 +405,11 @@ func runErasedRestSplit(t *testing.T, recovery bool, point, second string, want 
 	// A segment deletion of the third exchange's question: its span is
 	// erased, and no row of it may be stored from now on.
 	const layout = "2006-01-02T15:04:05.000000000Z07:00"
-	if _, err := store.DB().Exec(`INSERT INTO voice_question_erasures(session_id, heard_from, heard_to) VALUES(?, ?, ?)`,
-		"sess-1", erasedFrom.UTC().Format(layout), erasedTo.UTC().Format(layout)); err != nil {
-		t.Fatal(err)
+	if erase {
+		if _, err := store.DB().Exec(`INSERT INTO voice_question_erasures(session_id, heard_from, heard_to) VALUES(?, ?, ?)`,
+			"sess-1", erasedFrom.UTC().Format(layout), erasedTo.UTC().Format(layout)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ended := make(chan error, 1)
 	end, notices := endsOf(t, store, recovery, ended)
@@ -413,8 +461,12 @@ func runErasedRestSplit(t *testing.T, recovery bool, point, second string, want 
 			t.Errorf("control: no row %q after the close: %q", w, after)
 		}
 	}
-	if slices.ContainsFunc(after, func(row string) bool { return strings.HasPrefix(row, " Anything else?/") }) {
+	thirdRow := slices.ContainsFunc(after, func(row string) bool { return strings.HasPrefix(row, " Anything else?/") })
+	if erase && thirdRow {
 		t.Errorf("the row whose span a deletion erased was stored: %q", after)
+	}
+	if !erase && !thirdRow {
+		t.Errorf("control: with nothing erased, no row of the third exchange after the close: %q", after)
 	}
 	if lost != 0 {
 		t.Errorf("the loop lost %d deliveries: a row an erasure refused is gone, not lost", lost)
