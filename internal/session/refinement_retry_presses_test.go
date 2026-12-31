@@ -30,7 +30,7 @@ func (s *signalledMarks) MarkRefinementSealWait(id string) error {
 // waits (the status stays failed until the claim), and the Retry route
 // starts each press in its own goroutine (internal/server), so each press is
 // a RefineSession of its own. The older attempt gives way to the newer one,
-// and the session is refined once.
+// and returns ErrRefinementSuperseded; the session is refined once.
 func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
 	db := openStore(t, "retries.db")
 	const id = "20261120080131"
@@ -61,15 +61,24 @@ func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
 	go press()
 	waitR3(t, store.marked, "the second Retry's refinement was not marked owed")
 	sealed.Store(true)
+	var refined, gaveWay int
 	for range 2 {
 		select {
 		case err := <-returned:
-			if err != nil {
+			switch {
+			case err == nil:
+				refined++
+			case errors.Is(err, ErrRefinementSuperseded):
+				gaveWay++
+			default:
 				t.Fatalf("a Retry's refinement: %v", err)
 			}
 		case <-time.After(30 * time.Second):
 			t.Fatal("a Retry's refinement did not return once the sealed hook reported the lines sealed")
 		}
+	}
+	if refined != 1 || gaveWay != 1 {
+		t.Errorf("of two Retry presses, %d returned nil and %d gave way (ErrRefinementSuperseded); want one of each", refined, gaveWay)
 	}
 	if got := len(refining); got != 1 {
 		t.Errorf("two Retry presses while the refinement waited for the sealed hook ran %d refinements; want one", got)
@@ -91,8 +100,8 @@ func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
 // (runBatchRefinement) is all that stops the older attempt. The first Retry
 // is held in the call of the hook that reports the lines sealed; a second
 // Retry begins, refines and returns; then the first goes on, and must give
-// way. The second Retry's one refinement is the control that the session
-// is refined.
+// way, returning ErrRefinementSuperseded. The second Retry's one refinement
+// is the control that the session is refined.
 func TestARetryThatOvertakesAnAttemptBetweenItsSealAndItsClaimRunsOnce(t *testing.T) {
 	db := openStore(t, "overtaken-at-claim.db")
 	const id = "20261120080131"
@@ -123,8 +132,8 @@ func TestARetryThatOvertakesAnAttemptBetweenItsSealAndItsClaimRunsOnce(t *testin
 	close(release)
 	select {
 	case err := <-first:
-		if err != nil {
-			t.Fatalf("the first Retry's refinement: %v", err)
+		if !errors.Is(err, ErrRefinementSuperseded) {
+			t.Fatalf("the first Retry's refinement, overtaken at its claim, returned %v; want an error that wraps ErrRefinementSuperseded", err)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("the first Retry's refinement did not return once its sealed hook reported the lines sealed")
