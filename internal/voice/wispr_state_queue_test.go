@@ -211,9 +211,9 @@ func TestWisprStateReadsTheRecordAfterTheWakesWrites(t *testing.T) {
 // TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns fails if wispr_state, which
 // waits for its read behind a queue that a slow store holds still, does not
 // return once its call ends: the voice withdraws the call, its session ends, or
-// the unit stops. It also fails if the call is answered then, which would say
-// what it could not read. Its control is the queue moving on: the call is
-// answered.
+// the unit stops. It also fails if the loop answers such a call. Its control is
+// the queue moving on: the call is answered. (That a read that did not run
+// gives an error is TestACallsReadThatDidNotRunIsAnError.)
 func TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns(t *testing.T) {
 	runParallel(t)
 	for _, end := range []string{"the voice withdraws the call", "the voice's session ends", "the unit stops", "control: the queue moves on"} {
@@ -253,6 +253,118 @@ func TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns(t *testing.T) {
 				answered, held := stateAnswer(t, c, "state")
 				if want := end == "control: the queue moves on"; answered != want {
 					t.Fatalf("%s: wispr_state was answered: %v (held results %q), want %v", end, answered, held, want)
+				}
+			})
+		})
+	}
+}
+
+// TestACallsReadThatDidNotRunIsAnError fails if a function call's read of the
+// record (recordOfCall) gives no error when its context ends before the write
+// queue reaches it: wispr_state would list no held result for a read that did
+// not happen. Its control is the same read once the queue runs: the record's
+// rows, and no error.
+func TestACallsReadThatDidNotRunIsAnError(t *testing.T) {
+	runParallel(t)
+	const answer = "Posted: XYZ-three seven."
+	r, _, c := lateAnswerRig(t, true)
+	sayUndecided(t, c, 736, answer)
+	c.barrier(t)
+	tk := r.talkOf(t, c)
+	release := holdQueue(r)
+	defer release()
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if items, err := r.l.recordOfCall(tk, "sess-1")(ended); err == nil {
+		t.Fatalf("a call's read that the held queue did not reach gave %d rows and no error", len(items))
+	}
+	release()
+	items, err := r.l.recordOfCall(tk, "sess-1")(context.Background())
+	if held := storage.HeldResultTexts(items); err != nil || !slices.Equal(held, []string{answer}) {
+		t.Fatalf("control: the read once the queue runs gave the results %q and the error %v, want %q and none", held, err, answer)
+	}
+}
+
+// TestWisprStateListsWhatAWakeWouldTell fails if wispr_state reads the record
+// without first writing what the exchanges hold and have not written, as a wake
+// does before it reads: it lists no held result for a late answer that the voice
+// is still saying, whose pieces each wait loopSaidSettle; and none after a wake
+// told the voice an answer, when a decision moved the answer's first word, which
+// the room heard, to the exchange of the voice's reply, and the call reads
+// between that exchange's write and the answer's own. Its controls are the
+// pieces written before the call, and the same decision with no move.
+func TestWisprStateListsWhatAWakeWouldTell(t *testing.T) {
+	runParallel(t)
+	for _, settled := range []bool{false, true} {
+		name := "the late answer is still being said"
+		if settled {
+			name = "control: its pieces settled before the call"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const answer = "Posted: XYZ-three seven."
+				r, c, _ := stateRig(t)
+				sayUndecided(t, c, 734, "Posted:", " XYZ-three", " seven.")
+				c.barrier(t)
+				if settled {
+					r.clock.Advance(loopSaidSettle)
+					drainRecord(t, r)
+				}
+				if held := storage.HeldResultTexts(r.rec.all()); (len(held) > 0) != settled {
+					t.Fatalf("control: the record holds the results %q before the call", held)
+				}
+				askState(t, c, "state")
+				synctest.Wait()
+				if _, held := stateAnswer(t, c, "state"); !slices.Equal(held, []string{answer}) {
+					t.Fatalf("wispr_state lists the held results %q, want %q, which a wake would tell", held, answer)
+				}
+			})
+		})
+	}
+	for _, moves := range []bool{true, false} {
+		name := "a decision after the wake moves the first word"
+		if !moves {
+			name = "control: the decision moves no word"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, c, _ := stateRig(t)
+				keys := sayUndecided(t, c, 735, "Posted", " XYZ")
+				c.barrier(t)
+				from := len(c.contextsNow())
+				r.hear("Wispr, go ahead", true)
+				synctest.Wait() // the wake has written "Posted XYZ" and told the voice
+				told := &wakeTold{by: c}
+				if i := slices.IndexFunc(c.contextsNow()[from:], func(s string) bool { return s != heldAnswerContext }); i >= 0 {
+					told.text = c.contextsNow()[from+i]
+				}
+				told.read(t)
+				told.is(t, []string{"Posted XYZ"}, true) // control
+				send := func(ev TalkEvent) {
+					t.Helper()
+					if !c.send(ev) {
+						t.Fatalf("control: the loop did not take %+v", ev)
+					}
+				}
+				const reply = 800 // the voice's reply to the wake, in exchange 2
+				send(TalkEvent{Kind: SpeechStarted, Speech: reply, At: r.clock.Now()})
+				owner := uint64(0)
+				if moves {
+					owner = reply
+				}
+				send(TalkEvent{Kind: Delivered, Speech: owner, Fragments: keys[:1], Outcome: OutcomeConfirmed})
+				r.clock.Advance(100 * time.Millisecond)
+				send(TalkEvent{Kind: Delivered, Fragments: keys[1:], Outcome: OutcomeUnknown})
+				r.clock.Advance(loopSaidSettle - 100*time.Millisecond) // the reply's exchange writes "Posted"; " XYZ" waits 100 ms more
+				synctest.Wait()
+				if held := storage.HeldResultTexts(r.rec.all()); (len(held) == 0) != moves {
+					t.Fatalf("control: the record holds the results %q before the call; between the two writes of a move it holds none", held)
+				}
+				askState(t, c, "state")
+				synctest.Wait()
+				_, held := stateAnswer(t, c, "state")
+				if before, after := []string{"Posted XYZ"}, []string{"XYZ"}; !slices.Equal(held, before) && !slices.Equal(held, after) {
+					t.Fatalf("wispr_state lists the held results %q, want the record before both writes %q or after both %q", held, before, after)
 				}
 			})
 		})

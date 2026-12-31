@@ -2064,7 +2064,11 @@ type recordRead struct {
 }
 
 // readRecordLocked reads the rows of recorder session sessionID in the write
-// queue (readQueued), for what tells tk's voice its held results.
+// queue: after each write that the loop queued before, and before each later
+// one. look, if any, gets the rows there too, with l.mu held, since only the
+// queue gives a row its ID, unless the read fails. When sessionID is empty or
+// there is no recorder, the read has no rows and is done at once, with look run
+// now: the voice does not wait for the queue.
 //
 // A decision can split a row, which is two writes with words missing from the
 // record between them. When it moves words to the exchange of a later reply
@@ -2086,16 +2090,6 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 			}
 		}
 	}
-	return l.readQueued(sessionID, look)
-}
-
-// readQueued reads the rows of recorder session sessionID in the write queue:
-// after each write that the loop queued before, and before each later one.
-// look, if any, gets the rows there too, with l.mu held, since only the queue
-// gives a row its ID, unless the read fails. When sessionID is empty or there
-// is no recorder, the read has no rows and is done at once, with look run now,
-// so that nothing waits for the queue; a caller that gives look holds l.mu then.
-func (l *Loop) readQueued(sessionID string, look func(items []storage.VoiceItem)) *recordRead {
 	read := &recordRead{done: make(chan struct{})}
 	rec := l.cfg.Recorder
 	if rec == nil || sessionID == "" {
@@ -2768,7 +2762,7 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
 	if l.cfg.Recorder != nil {
-		c.call.Record = l.recordOfCall(ex.sessionID)
+		c.call.Record = l.recordOfCall(c.talk, ex.sessionID)
 	}
 	c.row = &loopRow{}
 	status := rowRunning
@@ -2796,21 +2790,26 @@ func (l *Loop) startCallLocked(c *loopCall) {
 }
 
 // recordOfCall is a function call's read of the rows of recorder session
-// sessionID (tools.Call.Record). It reads them where a wake reads what it tells
-// the voice: in the write queue, after each write queued before (readQueued).
-// So wispr_state lists what a wake tells the voice. It writes nothing first: a
-// piece that still waits for loopSaidSettle is in no record yet, and a wake
-// queues the writes of what waits as it comes, before any later call.
+// sessionID (tools.Call.Record), for tk's voice. It reads them as a wake reads
+// what it tells the voice (readRecordLocked): it first queues the writes of what
+// the exchanges of tk's recorder session hold and have not written, the pieces
+// that wait for loopSaidSettle and both parts of a row that a decision split,
+// and then reads in the write queue, after them. So wispr_state lists what a
+// wake would tell the voice then, and not a record between the two writes of a
+// split.
 //
 // It waits until the read is done or ctx ends. So a queue that a slow store
 // holds still keeps the call only while the call runs, and a read that did not
-// run gives ctx's error, not an empty record. Neither it nor the read in the
-// queue takes a lock. It runs on the call's own goroutine (startCallLocked):
-// under l.mu, which effects take, or on the queue, it would wait for itself
-// until ctx ends.
-func (l *Loop) recordOfCall(sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
+// run gives ctx's error, not an empty record. It holds l.mu only to queue the
+// writes and the read, and waits with no lock held; the read in the queue takes
+// no lock. It runs on the call's own goroutine (startCallLocked): under l.mu it
+// would never get the lock, and on the queue it would wait for itself until ctx
+// ends.
+func (l *Loop) recordOfCall(tk *talk, sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
 	return func(ctx context.Context) ([]storage.VoiceItem, error) {
-		read := l.readQueued(sessionID, nil)
+		l.mu.Lock()
+		read := l.readRecordLocked(tk, sessionID, nil)
+		l.unlock()
 		select {
 		case <-read.done:
 			return read.items, read.err
