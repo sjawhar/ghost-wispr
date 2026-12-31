@@ -1353,13 +1353,34 @@ def react(kind, start, end):
 # the voice, opens its exchange and writes the wake_told line of that wake, which finds nothing
 # held; the held and cut questions are answered after their exchange ended, with an answer decided
 # held (held) or pending still (cut), and the go-ahead's wake then tells the voice of it and writes
-# the line the step reads. The scenarios shape that line and that answer: wake-text-no-line writes
-# none, -held-nothing says nothing-held with 0, -no-count holds no count, -held-2 says 2, -dgagent
+# the line the step reads. Each session the fake opens is a test session where the resume was a test
+# span, and /ws names it with session_started, as the unit does, so the step's exit can delete it.
+# The scenarios shape that line and that answer: wake-text-no-line writes none, -held-nothing says
+# nothing-held with 0, -no-count holds no count, -held-2 says 2, -dgagent
 # names the other voice, -other-session names a session the step never ran, -twice writes the line
-# twice, -first-held makes the nothing-held wake's own line say held 1, -cut-nothing makes the cut
-# wake's say nothing-held, -second-held leaves an agent's reply held beside the answer, -decided
-# decides the cut answer just before its wake, and -dropped says the voice journal dropped lines.
+# twice, -first-held makes the nothing-held wake's own line say held 1, -first-count makes it say
+# nothing-held with 1, -cut-nothing makes the cut wake's say nothing-held, -second-held leaves an
+# agent's reply held beside the answer, -decided decides the cut answer just before its wake,
+# -cut-decided-first has it decided at once, -dropped says the voice journal dropped lines,
+# -no-answer gives the held question no answer, -spoke-inside answers it inside its exchange too,
+# -first-words writes words of the voice in the nothing-held session, -same-session puts the held
+# question in the nothing-held state's session, -no-exchange opens the first session and never
+# names its exchange, and -person-session ends a person's own session while the step runs.
 WAKE_TEXT_STATES = ("nothing-held", "held", "cut")
+
+
+def wake_text_open(session, t):
+    """Open SESSION at T, as the unit opens a recorder session at the first words it hears: a test
+    session where the resume was a test span (span), which session_started names on /ws."""
+    seeded()
+
+    def add(sessions):
+        segment = {"speaker": 0, "text": "the question", "start_time": 0, "end_time": 0, "timestamp": iso(t)}
+        sessions.append({"id": session, "started_at": iso(t), "ends_at": None, "segments": [segment, dict(segment)],
+                         "test": read("span").strip() == "test"})
+
+    sessions_state(add)
+    emit(kind="ws", due=t + 100, event={"type": "session_started", "session_id": session})
 
 
 def wake_text_react(kind, start, end):
@@ -1367,29 +1388,53 @@ def wake_text_react(kind, start, end):
         n = voice_state(lambda s: s.__setitem__("questions", s.get("questions", 0) + 1) or s["questions"])
         state = WAKE_TEXT_STATES[min(n, len(WAKE_TEXT_STATES)) - 1]
         session = "session-%d" % n
+        if n == 2 and "wake-text-same-session" in SCENARIO:
+            # The held state's question goes on in the session that nothing-held's pause ended.
+            session = "session-1"
+        else:
+            wake_text_open(session, start)
         write("active-session", session + "\n")
         if n == 1 and "wake-text-dropped" in SCENARIO:
             emit(kind="raw", due=start + 50, text="2026/11/19 10:00:05 voice: journal dropped 3 lines")
+        if n == 1 and "wake-text-person-session" in SCENARIO:
+            # A person's own session, ended, which /ws named while the step ran: no test session.
+            def person(sessions):
+                segment = {"speaker": 0, "text": "a person", "start_time": 0, "end_time": 0, "timestamp": iso(start)}
+                sessions.append({"id": "person-1", "started_at": iso(start), "ends_at": start,
+                                 "segments": [segment, dict(segment)], "test": False})
+            sessions_state(person)
+            emit(kind="ws", due=start + 50, event={"type": "session_started", "session_id": "person-1"})
         emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
-        emit(kind="ws", due=start + 250, event={"type": "voice_exchange_started", "session_id": session})
+        if not (n == 1 and "wake-text-no-exchange" in SCENARIO):
+            emit(kind="ws", due=start + 250, event={"type": "voice_exchange_started", "session_id": session})
         wake_text_line(start + 400, session, state, "question")
         if state == "nothing-held":
+            if "wake-text-first-words" in SCENARIO:
+                # Words of the voice in the new session, before its wake, so that every read the
+                # step begins after the wake holds them.
+                emit(kind="voice-row", due=start + 100, session=session, exchange=1, category="said",
+                     row={"id": 40, "at": iso(start + 100), "text": "The weather is fine.", "held": False})
             return
+        if state == "held" and "wake-text-spoke-inside" in SCENARIO:
+            emit(kind="ws", due=end + 500, event={"type": "voice_spoken", "session_id": session})
         # The answer comes after the exchange ended, so it is held: decided held in the held state,
         # and still undecided in the cut state, where the page shows it under uncertain and pending.
         finish = end + 2000
         emit(kind="timing", due=finish, event="exchange_end", session_id=session)
+        if state == "held" and "wake-text-no-answer" in SCENARIO:
+            return
+        decided = state == "held" or (state == "cut" and "wake-text-cut-decided-first" in SCENARIO)
         # One row of words, or two with wake-text-two-rows and -two-speeches: the voice can give one
         # late answer as two speeches, and the page's view of the record says of no row which speech
         # it is of.
         for r in range(2 if SCENARIO & {"wake-text-two-rows", "wake-text-two-speeches"} else 1):
             row = {"id": 50 + n + 10 * r, "at": iso(finish + 500),
                    "text": "The weather is fine." if r == 0 else "The weather is fine in the north.",
-                   "held": state == "held"}
-            if state == "cut":
+                   "held": decided}
+            if not decided:
                 row["pending"] = True
             emit(kind="voice-row", due=finish + 500, session=session, exchange=1,
-                 category="held" if state == "held" else "uncertain", row=row)
+                 category="held" if decided else "uncertain", row=row)
         if state == "held" and "wake-text-second-held" in SCENARIO:
             emit(kind="voice-row", due=finish + 500, session=session, exchange=1, category="replies",
                  row={"id": 70, "at": iso(finish + 500), "text": "The fictional bridge is ready.", "held": True})
@@ -1446,6 +1491,8 @@ def wake_text_line(due, session, state, which):
             text, held = "nothing-held", 0
     elif state == "nothing-held" and "wake-text-first-held" in SCENARIO:
         text, held = "held", 1
+    elif state == "nothing-held" and "wake-text-first-count" in SCENARIO:
+        held = 1
     item = {"kind": "timing", "due": due, "event": "wake_told", "session_id": session,
             "voice": voice, "text": text}
     if held is not None:
@@ -5155,6 +5202,7 @@ for scenario in pass no-ready held-said inside ack row-early stale-record ready-
   launch "late-$scenario" "late-answer,live-render,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 done
 launch late-overdue 'late-answer,live-render,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+run_wake_text_cases
 }
 
 check_delivery_cases() {
@@ -5239,18 +5287,28 @@ stops = [i["due"] for i in items if i.get("kind") == "timing" and i.get("event")
 if len(first) < 2 or first[1] + 900 not in stops:
     raise SystemExit(1)
 PY
+check_wake_text_cases
 }
 
 # The wake-text step (c-wake-pi): what the unit told the voice at the wake of each of the three
 # states c-wake names, read from the journal's wake_told line and weighed against the held results
 # the record holds. Each case runs the whole step, its three recorder sessions one after another, so
-# a case whose held state fails never reaches the cut state. They run at the Pi's pace, as part 3's
-# other record cases do (pi_pace).
+# a case whose held state fails never reaches the cut state. The delivery section runs them, at the
+# Pi's pace, as it runs late-answer's (pi_pace).
+readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held first-count dgagent twice
+  other-session dropped decided cut-decided-first second-held cut-nothing late-wake two-wakes two-speeches
+  two-rows held-0 no-answer spoke-inside first-words same-session no-exchange person-session)
 run_wake_text_cases() {
+local scenario
 launch wake-text-pass wake-text '' -- --step wake-text \
   --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
-for scenario in no-line held-nothing no-count held-2 first-held dgagent twice other-session dropped decided second-held cut-nothing late-wake two-wakes two-speeches two-rows held-0; do
+for scenario in "${wake_text_scenarios[@]}"; do
   launch "wake-text-$scenario" "wake-text,wake-text-$scenario" '' -- --step wake-text \
+    --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+done
+# The journal holds no timing line, and the unit offers no test sessions: the fake's own tokens.
+for scenario in no-timing no-test-sessions; do
+  launch "wake-text-$scenario" "wake-text,$scenario" '' -- --step wake-text \
     --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 done
 }
@@ -5282,6 +5340,19 @@ count=$(grep -c "$root/wake-text-pass/go-ahead.wav" "$root/wake-text-pass/state/
 [[ $count == 2 ]] || check_failed "wake-text-pass: the step played ${count:-no} go-aheads, want 2"
 count=$(grep -c . "$root/wake-text-pass/state/pauses.log" 2>/dev/null)
 [[ $count == 3 ]] || check_failed "wake-text-pass: the step paused ${count:-no} recording sessions, want 3"
+# Each resume a test span, and the exit deletes the three sessions and no other (the sessions.json
+# check below, for every case). That the fake opened the three as test sessions is this check's
+# control: a step that opened none would delete none.
+count=$(grep -cx test "$root/wake-text-pass/state/resumes.log" 2>/dev/null)
+[[ $count == 3 && $(grep -c . "$root/wake-text-pass/state/resumes.log" 2>/dev/null) == 3 ]] \
+  || check_failed "wake-text-pass: the step resumed otherwise than as 3 test spans: $(paste -sd ' ' "$root/wake-text-pass/state/resumes.log" 2>/dev/null)"
+for name in session-1 session-2 session-3; do
+  expect_exact_line wake-text-pass "PASS: wake-text: cleanup: deleted test session $name"
+  grep -Fxq "$name" "$root/wake-text-pass/state/deleted.log" 2>/dev/null \
+    || check_failed "wake-text-pass: the fake holds no delete of $name"
+done
+count=$(grep -c . "$root/wake-text-pass/state/deleted.log" 2>/dev/null)
+[[ $count == 3 ]] || check_failed "wake-text-pass: the step deleted ${count:-no} sessions, want the three it opened: $(paste -sd ' ' "$root/wake-text-pass/state/deleted.log" 2>/dev/null)"
 # 2. The held wake told its voice and wrote no line: a missing line is never a pass.
 expect_rc wake-text-no-line 1
 expect_line wake-text-no-line 'FAIL: wake-text held: the wake came and wrote no line of what it told its voice'
@@ -5348,14 +5419,52 @@ expect_exact_line wake-text-two-rows 'PASS: wake-text held: the wake told gptliv
 # 18. It says held with 0 while the late answer waits: a count no answer can give.
 expect_rc wake-text-held-0 1
 expect_line wake-text-held-0 "FAIL: wake-text held: the wake's line says 0 held results, where the one late answer waits"
-for name in wake-text-pass wake-text-no-line wake-text-held-nothing wake-text-no-count wake-text-held-2 \
-  wake-text-first-held wake-text-dgagent wake-text-twice wake-text-other-session wake-text-dropped \
-  wake-text-decided wake-text-second-held wake-text-cut-nothing wake-text-late-wake wake-text-two-wakes \
-  wake-text-two-speeches wake-text-two-rows wake-text-held-0; do
+# 19. The journal holds no timing line at all: the wake's missing line still fails, never UNKNOWN.
+expect_rc wake-text-no-timing 1
+expect_line wake-text-no-timing 'FAIL: wake-text nothing-held: the wake came and wrote no line of what it told its voice'
+# 20. The nothing-held wake's line says nothing-held and counts 1.
+expect_rc wake-text-first-count 1
+expect_line wake-text-first-count "FAIL: wake-text nothing-held: the wake's line says 1 held results, not 0"
+# 21. The held question gets no answer: the step set no state up, UNKNOWN.
+expect_rc wake-text-no-answer 2
+expect_line wake-text-no-answer "UNKNOWN: wake-text held: no late answer in the state's own form in the record within 20 s; run the step again"
+# 22. The cut answer is decided at the first read that holds it: no wake can be shown to cut it.
+expect_rc wake-text-cut-decided-first 2
+expect_line wake-text-cut-decided-first 'UNKNOWN: wake-text cut: the first read that held the late answer had its delivery decided'
+# 23. The voice answered inside the held question's exchange: its words are no late answer.
+expect_rc wake-text-spoke-inside 2
+expect_line wake-text-spoke-inside 'UNKNOWN: wake-text held: the backend answered inside the exchange, so its words are no late answer; run the step again'
+# 24. Words of the voice in the new session, whose wake must find none.
+expect_rc wake-text-first-words 2
+expect_line wake-text-first-words 'UNKNOWN: wake-text nothing-held: the record holds words of the voice in a session whose wake must find none; run the step again'
+# 25. The held question goes on in the session the nothing-held state's pause ended.
+expect_rc wake-text-same-session 2
+expect_line wake-text-same-session 'UNKNOWN: wake-text held: the question went on in the recorder session of the state before it'
+# 26. A unit with no test sessions: refused before any change, as its sessions would leave the unit.
+expect_rc wake-text-no-test-sessions 1
+expect_line wake-text-no-test-sessions "REFUSED: this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume)"
+expect_untouched wake-text-no-test-sessions
+[[ ! -e $root/wake-text-no-test-sessions/state/resumes.log ]] \
+  || check_failed 'wake-text-no-test-sessions: the driver resumed capture before it read test-session support'
+# 27. The first state ends before it names its session: the exit still deletes it, from /ws.
+expect_rc wake-text-no-exchange 1
+expect_line wake-text-no-exchange 'FAIL: wake-text nothing-held: no voice exchange for the question'
+expect_exact_line wake-text-no-exchange 'PASS: wake-text: cleanup: deleted test session session-1'
+# 28. A person's own session started while the step ran: the step passes, names it, and leaves it.
+expect_rc wake-text-person-session 0
+expect_line wake-text-person-session 'NOTE: wake-text: cleanup: left session person-1 on the unit: it is no test session'
+for name in wake-text-pass "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
   expect_restored "$name"
   # The step prints no word of the room, of a clip or of an answer, in a verdict or in an error.
   expect_no_line "$name" 'The weather is fine'
   expect_no_line "$name" 'fictional bridge'
+  # Whatever the verdict, the exit deletes every session the run opened, and only those: the one
+  # the unit held before the step stays, as does a person's.
+  python3 - "$root/$name/state/sessions.json" "$name" <<'PY' || check_failed "$name: the fake holds a session the step opened after its exit, or lost one it must keep: $(jq -c '[.[].id]' "$root/$name/state/sessions.json" 2>/dev/null)"
+import json, sys
+kept = ["earlier-1", "person-1"] if sys.argv[2] == "wake-text-person-session" else ["earlier-1"]
+raise SystemExit(0 if [s["id"] for s in json.load(open(sys.argv[1]))] == kept else 1)
+PY
 done
 }
 
@@ -7750,13 +7859,13 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
 # Part 3 holds the write-acts section, at 0.25 but for audit-keep-slow (pi_pace), and the delivery
-# and wake-text sections, #274's exchange and late-answer record cases and #357's wake_told cases,
-# at the Pi's pace (pi_pace: none of those steps is one left at 0.25), as the write-acts cases read
-# the same voice record. It runs voice_part_jobs[2] at once: once writes ran at once, the part took
-# 146 s at 5, green, on a 24-CPU machine under a load of about 42 (2026-12-21).
+# section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
+# (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
+# at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
+# of about 42 (2026-12-21).
 # GW_TEST_JOBS overrides either.
-readonly sections=(follow-up early-ack steps cancel write-acts delivery wake-text ask-agent send-state)
-readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery wake-text' 'steps ask-agent early-ack send-state')
+readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state)
+readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state')
 readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \

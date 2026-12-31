@@ -2339,22 +2339,26 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `wake-text` reads what the unit told the voice at a wake, from the `wake_told` line the unit
    writes for every wake it told (README, "wake_told"). It runs one recording session for each of
-   the three states: a new session, whose wake finds nothing held; the web question again, whose
-   late answer it waits for until the record holds it under `held` and decided, and then
-   `--go-ahead`; and the same question again, with `--go-ahead` as soon as the record holds the
-   answer under `uncertain` and pending, which cuts it. In each state it reads the lines of that
+   the three states, on GPT-Live: a new session, whose wake finds nothing held; the web question
+   again, whose late answer it waits for until the record holds it under `held` and decided, and
+   then `--go-ahead`; and the same question again, with `--go-ahead` as soon as the record holds
+   the answer under `uncertain` and pending, which cuts it. In each state it reads the lines of that
    state's session from the start of the clip that woke the voice: `voice_wake` is stamped as the
    unit broadcasts it and the line as the telling ends, so neither is reliably the older. The line
-   must name `gptlive` and the text the state calls for (`nothing-held`, `held`, `held`). Its count
-   must be 0 in the new session and 1 where the answer waits; 0 or more than the rows of words in
-   the record where the answer waits fails. The step prints that text and that count, and no word
-   of the room. It reports `UNKNOWN`, and says to run it again, where it cannot judge: a state went
-   on in the session before it, the answer came inside the exchange, the record held words in the
-   new session or another result beside the answer, the cut answer was decided at the first read
-   that held it or at the first read begun after its wake, a second wake came after the clip, or
-   the line's count is above 1 and not above the rows of words. The voice can give one answer as
-   several speeches, each a held result of its own, and the record does not say which speech a row
-   is of.
+   must name `gptlive` and the text the state calls for (`nothing-held`, `held`, `held`: the cut
+   answer is still a held result to the unit, though the page shows it under `uncertain`). Its count
+   must be 0 in the new session and 1 where the answer waits; 0, more than the rows of words in the
+   record, or no count fails there. A wake with no line fails, also when the journal holds no timing
+   line at all. The step prints that text and that count, and no word of the room. It reports
+   `UNKNOWN`, and says to run it again, where it cannot judge: no late answer came, a state went on
+   in the session before it, the answer came inside the exchange, the record held words in the new
+   session or another result beside the answer, the cut answer was decided at the first read that
+   held it or at the first read begun after its wake, a second wake came after the clip, the
+   journal dropped lines, or the line's count is above 1 and not above the rows of words. The voice
+   can give one answer as several speeches, each a held result of its own, and the record does not
+   say which speech a row is of. It resumes capture as test spans, so its sessions never leave the
+   unit, and its exit deletes them; on a build without test sessions it reports `UNKNOWN` before it
+   changes anything.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
