@@ -124,9 +124,15 @@ type onsetRule struct {
 var micRule = onsetRule{floorStart: -70, floorRise: 0.5, startDB: 12, walkDB: 6, minDB: -50, startFrames: 2, hang: micHang}
 
 // micRun is one speech run: its first frame, walked back, and its last
-// speech frame, by their index in the call's microphone stream.
+// speech frame, by their index in the call's microphone stream, and their
+// stamps, taken as the run is made and grows (ok false if one had none).
+// A run keeps its own place once its frames' stamps are pruned (micKeep):
+// a run that began more than micKeep ago and ended since still lies where
+// it lay, not everywhere (the live set on dd3bf86, act w3).
 type micRun struct {
-	start, last int64
+	start, last     int64
+	startAt, lastAt pageTime
+	ok              bool
 }
 
 // micSpan is a run's first and last speech frame, stamped.
@@ -209,7 +215,7 @@ func (m *micSpeech) frameLocked(k int64, db float64) {
 		run := &m.runs[len(m.runs)-1]
 		if k-run.last <= hang {
 			if above {
-				run.last = k
+				m.extendLocked(run, k)
 			}
 			return
 		}
@@ -228,11 +234,22 @@ func (m *micSpeech) frameLocked(k int64, db float64) {
 	}
 	if n := len(m.runs); n > 0 && on >= m.k0 && on <= m.runs[n-1].last+hang && m.runs[n-1].last >= m.k0 {
 		// It began while the run before was still open: it continues it.
-		m.runs[n-1].last = k
+		m.extendLocked(&m.runs[n-1], k)
 	} else {
-		m.runs = append(m.runs, micRun{start: on, last: k})
+		run := micRun{start: on, last: k}
+		at, ok1 := m.stampLocked(on)
+		last, ok2 := m.stampLocked(k)
+		run.startAt, run.lastAt, run.ok = at, last, ok1 && ok2
+		m.runs = append(m.runs, run)
 	}
 	m.open = true
+}
+
+// extendLocked has run r end at frame k, and takes k's stamp. m.mu is
+// held.
+func (m *micSpeech) extendLocked(r *micRun, k int64) {
+	last, ok := m.stampLocked(k)
+	r.last, r.lastAt, r.ok = k, last, r.ok && ok
 }
 
 // stampLocked is frame k's stamp, the start of its 20 ms; false for a
@@ -259,7 +276,11 @@ func (m *micSpeech) pruneLocked(at pageTime) {
 		m.stamps = m.stamps[n:]
 		m.first += int64(n)
 	}
-	for len(m.runs) > 0 && m.runs[0].last < m.first && (!m.open || len(m.runs) > 1) {
+	for len(m.runs) > 0 && (!m.open || len(m.runs) > 1) {
+		r := m.runs[0]
+		if r.ok && r.lastAt.add(micFrameTime) > old || !r.ok && r.last >= m.first {
+			break
+		}
 		m.runs = m.runs[1:]
 	}
 }
@@ -282,26 +303,22 @@ func (m *micSpeech) spans() []micSpan {
 	defer m.mu.Unlock()
 	out := make([]micSpan, 0, len(m.runs))
 	for _, r := range m.runs {
-		start, ok1 := m.stampLocked(r.start)
-		last, ok2 := m.stampLocked(r.last)
-		if ok1 && ok2 {
-			out = append(out, micSpan{start: start, last: last})
+		if r.ok {
+			out = append(out, micSpan{start: r.startAt, last: r.lastAt})
 		}
 	}
 	return out
 }
 
 // speechIn is how many runs have a speech frame in [from, to): a frame is
-// its 20 ms from its stamp. A run whose frames are no longer kept counts,
-// as the program cannot tell where it was.
+// its 20 ms from its stamp. A run with no stamp counts, as the program
+// cannot tell where it was.
 func (m *micSpeech) speechIn(from, to pageTime) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
 	for _, r := range m.runs {
-		start, ok1 := m.stampLocked(r.start)
-		last, ok2 := m.stampLocked(r.last)
-		if !ok1 || !ok2 || start < to && last.add(micFrameTime) > from {
+		if !r.ok || r.startAt < to && r.lastAt.add(micFrameTime) > from {
 			n++
 		}
 	}

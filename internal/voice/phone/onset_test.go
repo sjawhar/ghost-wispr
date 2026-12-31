@@ -296,3 +296,38 @@ func TestAPauseInTheStampsBreaksTheStream(t *testing.T) {
 		t.Errorf("control: gapIn reports %q over audio with no pause", gap)
 	}
 }
+
+// TestARunWhoseStartIsPrunedKeepsItsPlace fails if a speech run that began
+// more than micKeep before the newest frame, and ended after that line,
+// counts as speech in a window it never reached: in the live set on
+// dd3bf86 (act w3) "Answer option two.", said 55 s before a proposal's end,
+// counted as speech in the second before that end, and Sami's yes was asked
+// again. The controls: the same run still counts in a window it lies in,
+// and a run inside the second before the end counts.
+func TestARunWhoseStartIsPrunedKeepsItsPlace(t *testing.T) {
+	feed := func(extra bool) *micSpeech {
+		rng := rand.New(rand.NewPCG(11, 11))
+		sig := onRoom(rng, micKeep+1500*time.Millisecond)
+		onAdd(sig, rng, -20, onSamples(time.Second), onSamples(2500*time.Millisecond))
+		if extra {
+			onAdd(sig, rng, -20, onSamples(micKeep+300*time.Millisecond), onSamples(micKeep+600*time.Millisecond))
+		}
+		m := newMicSpeech(micRule)
+		onFeed(m, sig, onOnTime)
+		return m
+	}
+	end := onAt(onSamples(micKeep + time.Second))
+	m := feed(false)
+	if s, ok := m.stampLocked(0); ok {
+		t.Fatalf("setup: the first frame's stamp %v is still kept; the test needs it pruned", s)
+	}
+	if n := m.speechIn(end.add(-micLookback), end); n != 0 {
+		t.Errorf("a run from 1.0 s to 2.5 s counts as speech in [%.1f s, %.1f s): %d runs, want 0", end.add(-micLookback).sec(), end.sec(), n)
+	}
+	if n := m.speechIn(onAt(onSamples(1200*time.Millisecond)), onAt(onSamples(2*time.Second))); n != 1 {
+		t.Errorf("control: the run from 1.0 s to 2.5 s counts %d times in [1.2 s, 2.0 s), want 1", n)
+	}
+	if n := feed(true).speechIn(end.add(-micLookback), end); n == 0 {
+		t.Error("control: speech 0.7 s before the end counts no run in the second before it")
+	}
+}
