@@ -177,6 +177,17 @@ func (w *windowRig) hear(words ...heardWord) {
 // speech.
 func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
 	w.t.Helper()
+	w.hearResult(true, speechFinal, words...)
+}
+
+// hearInterim is hear of an interim result.
+func (w *windowRig) hearInterim(words ...heardWord) {
+	w.t.Helper()
+	w.hearResult(false, false, words...)
+}
+
+func (w *windowRig) hearResult(final, speechFinal bool, words ...heardWord) {
+	w.t.Helper()
 	speaker := 0
 	alt := api.Alternative{}
 	var text []string
@@ -185,7 +196,7 @@ func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
 		text = append(text, word.text)
 	}
 	alt.Transcript = strings.Join(text, " ")
-	mr := &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: speechFinal, Start: words[0].start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
+	mr := &api.MessageResponse{Type: "Results", IsFinal: final, SpeechFinal: speechFinal, Start: words[0].start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
 	kept, placed, err := w.manager.MessagePlacedOn(nil, mr)
 	if err != nil {
 		w.t.Fatal(err)
@@ -194,7 +205,7 @@ func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
 		return
 	}
 	got := kept.Channel.Alternatives[0]
-	tr := &Transcript{Text: got.Transcript, IsFinal: true, SpeechFinal: speechFinal, GateOpen: true, At: w.clock.Now()}
+	tr := &Transcript{Text: got.Transcript, IsFinal: final, SpeechFinal: speechFinal, GateOpen: true, At: w.clock.Now()}
 	for _, word := range got.Words {
 		tr.Words = append(tr.Words, Word{Text: word.PunctuatedWord, Speaker: *word.Speaker, Start: word.Start, End: word.End})
 	}
@@ -412,6 +423,179 @@ func TestAWakeAfterAClosedRecordingBindsTheMeetingThatStoresIt(t *testing.T) {
 	}
 }
 
+// TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords fails if the exchange of a
+// wake said as a meeting's recording closes, heard while that meeting's end
+// is under way, hears the words of the wake's result captured after the
+// close, or its conversation is seeded with them: the next meeting stores
+// them, and its delete would leave them in the ending meeting's voice record
+// and conversation. The wake's result is a final, or an interim that the
+// meeting's end overtakes before its final comes. The control is the same
+// words after the close in a final of their own.
+func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
+	const (
+		inFinal   = "in the wake's final"
+		inInterim = "in the wake's interim, then the end"
+		control   = "control: in a final of their own"
+	)
+	for _, window := range []endWindow{whileSaved, whileWritten} {
+		for _, shape := range []string{inFinal, inInterim, control} {
+			t.Run(string(window)+"/"+shape, func(t *testing.T) {
+				runParallel(t)
+				w := newWindowRig(t, window)
+				ended := w.startMeeting()
+				done := w.endInWindow()
+				// The close is at 4 s.
+				wake := []heardWord{{"Wispr,", 3.0, 3.3}, {"OLD-ASK", 3.4, 3.7}}
+				tail := heardWord{"NEXT-TAIL", 4.3, 4.7}
+				switch shape {
+				case inFinal:
+					w.hear(append(wake, tail)...)
+				case inInterim:
+					w.hearInterim(append(wake, tail)...)
+				default:
+					w.hear(wake...)
+					w.hear(tail)
+				}
+				c := w.waitOpen()
+				w.l.mu.Lock()
+				ex := w.l.ex
+				var heard string
+				if ex != nil {
+					heard, _, _ = ex.heardText()
+				}
+				w.l.mu.Unlock()
+				if ex == nil {
+					t.Fatal("the wake opened no exchange")
+				}
+				var next string
+				if shape == inInterim {
+					w.hold.free()
+					select {
+					case err := <-done:
+						if err != nil {
+							t.Fatalf("the end of %s: %v", ended, err)
+						}
+					case <-time.After(testWait):
+						t.Fatalf("the end of %s did not finish", ended)
+					}
+					w.waitHook(w.ended, ended, "ended")
+					w.hear(append(wake, tail)...)
+					next = w.manager.SettledSession()
+					w.waitHook(w.started, next, "started")
+				} else {
+					next = w.finishEnd(done, ended)
+				}
+				drainRecord(t, w.loopRig)
+				if !strings.Contains(w.storedText(next), "NEXT-TAIL") || strings.Contains(w.storedText(ended), "NEXT-TAIL") {
+					t.Fatalf("control: %s stores %q and %s stores %q; want the word after the close in %s only", ended, w.storedText(ended), next, w.storedText(next), next)
+				}
+				var rows []string
+				for _, item := range w.rec.rows("heard") {
+					if item.SessionID == ended {
+						rows = append(rows, item.Text)
+					}
+				}
+				if !slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, "OLD-ASK") }) {
+					t.Fatalf("control: %s's heard rows %q lack its wake", ended, rows)
+				}
+				if strings.Contains(heard, "NEXT-TAIL") || slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, "NEXT-TAIL") }) {
+					t.Errorf("the exchange of %s holds a word %s stores: heard %q, heard rows %q", ended, next, heard, rows)
+				}
+				if seedHas(c.start.Seed, "NEXT-TAIL") {
+					t.Errorf("the conversation of %s is seeded with a word %s stores: %+v", ended, next, c.start.Seed.Recent)
+				}
+			})
+		}
+	}
+}
+
+// TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne fails if, with a
+// real session manager, the next meeting's interim and first final, which
+// come while the manager names no session, join the old meeting's exchange,
+// whose end reaches the loop after them: its heard row would hold them, and
+// end after its own words. The rows hand the loop the manager's placement,
+// as the unit does, or none. The control is a final of the old meeting
+// before its end, which its heard row holds.
+func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
+	for _, placed := range []bool{true, false} {
+		for _, control := range []bool{false, true} {
+			name := "placed"
+			if !placed {
+				name = "no placement"
+			}
+			if control {
+				name += "/control: a final of the old meeting first"
+			}
+			t.Run(name, func(t *testing.T) {
+				runParallel(t)
+				manager := session.NewManager(scopeStore(t), nil, nil, nil, nil, 0)
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), testWait)
+					defer cancel()
+					_ = manager.StopBackground(ctx)
+				})
+				old, err := manager.ManualStartSession(context.Background(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := newLoopRig(t, false, func(cfg *LoopConfig, _ *loopRig) {
+					cfg.Session, cfg.SessionMark, cfg.SessionOfStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart
+				})
+				r.wake("OLD-MEETING question")
+				forward := func(text string, final bool) {
+					t.Helper()
+					tr := r.result(text, final)
+					speaker := 0
+					alt := api.Alternative{Transcript: text}
+					for _, word := range tr.Words {
+						alt.Words = append(alt.Words, api.Word{Word: word.Text, PunctuatedWord: word.Text, Start: word.Start, End: word.End, Speaker: &speaker})
+					}
+					mr := &api.MessageResponse{Type: "Results", IsFinal: final, SpeechFinal: final, Start: tr.Words[0].Start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
+					kept, where, err := manager.MessagePlacedOn(nil, mr)
+					if err != nil || kept == nil {
+						t.Fatalf("the manager kept %v of %q: %v", kept, text, err)
+					}
+					if placed {
+						placement := Placement(where)
+						tr.Placement = &placement
+					}
+					r.l.OnTranscript(tr)
+				}
+				if control {
+					forward("OLD-MEETING more words", true)
+				}
+				r.l.mu.Lock()
+				ex := r.l.ex
+				var oldTo time.Time
+				if ex != nil {
+					oldTo = ex.heardTo
+				}
+				r.l.mu.Unlock()
+				if ex == nil {
+					t.Fatal("the wake opened no exchange")
+				}
+				if err := manager.ForceEndSession(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				forward("NEXT-MEETING words", false)
+				forward("NEXT-MEETING words", true)
+				r.l.SessionEnded(old)
+				drainRecord(t, r)
+				rows := r.rec.rows("heard")
+				if len(rows) != 1 || rows[0].SessionID != old || !strings.Contains(rows[0].Text, "OLD-MEETING") || strings.Contains(rows[0].Text, "NEXT-MEETING") {
+					t.Fatalf("the old meeting's exchange stored heard rows %+v, want one of %s with its own words and none of the next meeting's", rows, old)
+				}
+				if control && !strings.Contains(rows[0].Text, "more words") {
+					t.Errorf("control: the old meeting's heard row %q lacks its own final", rows[0].Text)
+				}
+				if rows[0].HeardTo == nil || !rows[0].HeardTo.Equal(oldTo) {
+					t.Errorf("the old meeting's heard row ends at %v, want %v, where its own words end", rows[0].HeardTo, oldTo)
+				}
+			})
+		}
+	}
+}
+
 // TestAWordPlacedInAMeetingThatEndedSinceIsNotKept fails if the loop keeps a
 // final, or opens an exchange on a wake, that the session manager placed in
 // a meeting whose end came after the placement, and whose end's hook ran
@@ -457,6 +641,89 @@ func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 	}
 	if ex.sessionID != "sess-2" {
 		t.Errorf("control: the exchange of a wake placed in the next meeting is bound to %q; want sess-2", ex.sessionID)
+	}
+}
+
+// TestAWakeInNoMeetingReadAfterTheNextStartOpensNoExchange fails if a wake
+// that the session manager placed in no meeting, as the end of the meeting
+// it was said in wrote that meeting, opens an exchange of the next meeting
+// when the loop reads it only after that meeting started: the words are the
+// ended meeting's, and a delete of it would not reach them there. The
+// control is the same wake read while the ending meeting is still current,
+// whose exchange takes that meeting.
+func TestAWakeInNoMeetingReadAfterTheNextStartOpensNoExchange(t *testing.T) {
+	for _, nextStarted := range []bool{false, true} {
+		name := "control: read while sess-1 ends"
+		if nextStarted {
+			name = "read after sess-2 started"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newLoopRig(t, true, nil)
+			wake := r.result("Wispr, OLD-WAKE what was the figure?", true)
+			wake.Placement = &Placement{Gone: len(wake.Words), Split: len(wake.Words), Starts: 1}
+			if nextStarted {
+				r.endSession()
+				r.startSession("sess-2")
+			}
+			r.l.OnTranscript(wake)
+			if nextStarted {
+				if r.exchangeOpen() {
+					t.Error("a wake placed in no meeting as sess-1 ended, read after sess-2 started, opened an exchange")
+				}
+				return
+			}
+			r.waitOpen()
+			r.l.mu.Lock()
+			defer r.l.mu.Unlock()
+			if ex := r.l.ex; ex == nil || ex.sessionID != "sess-1" {
+				t.Errorf("control: a wake placed in no meeting, read while sess-1 ends, opened no exchange of sess-1: %+v", ex)
+			}
+		})
+	}
+}
+
+// TestWordsInNoMeetingReadAfterTheNextStartAreNotHeardThere fails if an
+// exchange of the next meeting hears words that the session manager placed
+// in no meeting as the end of the meeting before wrote it, when the loop
+// reads them only after the next meeting started: a delete of the meeting
+// they were said in would not reach them there. The control is words placed
+// in no meeting while the exchange's own meeting ends, which are its
+// meeting's.
+func TestWordsInNoMeetingReadAfterTheNextStartAreNotHeardThere(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		name := "placed as sess-1 ended"
+		starts := uint64(1)
+		if !before {
+			name = "control: placed as sess-2 ends"
+			starts = 2
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newLoopRig(t, true, nil)
+			r.endSession()
+			r.startSession("sess-2")
+			wake := r.result("Wispr, NEXT-WAKE what is next?", true)
+			wake.Placement = &Placement{Split: len(wake.Words), Session: "sess-2", Starts: 2}
+			r.l.OnTranscript(wake)
+			r.waitOpen()
+			late := r.result("UNPLACED-WORD said as a meeting ended.", true)
+			late.Placement = &Placement{Gone: len(late.Words), Split: len(late.Words), Starts: starts}
+			r.l.OnTranscript(late)
+			r.l.mu.Lock()
+			defer r.l.mu.Unlock()
+			ex := r.l.ex
+			if ex == nil {
+				t.Fatal("the exchange of sess-2 ended")
+			}
+			heard, _, _ := ex.heardText()
+			if before && strings.Contains(heard, "UNPLACED-WORD") {
+				t.Errorf("the exchange of sess-2 heard words placed in no meeting as sess-1 ended: %q", heard)
+			}
+			if !before && !strings.Contains(heard, "UNPLACED-WORD") {
+				t.Errorf("control: the exchange of sess-2 did not hear words placed in no meeting as sess-2 ends: %q", heard)
+			}
+		})
 	}
 }
 

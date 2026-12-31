@@ -854,7 +854,7 @@ session's words unknown. A word still undecided 10 minutes after its audio could
 unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
 makes every pending row of that meeting written so far "not confirmed heard" (in a merged
 session, of each source meeting the store names: for a line with no recording time, the source
-whose words it held; for a cut, every source), and so does a restart of the service for every
+whose words it held; for any other line or a cut, every source), and so does a restart of the service for every
 pending row; each row keeps the words it already had. An old held row whose recording session
 ended before delivery status was recorded cannot be distinguished from a heard row and still
 reads as said.
