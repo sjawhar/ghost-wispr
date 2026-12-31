@@ -1328,10 +1328,11 @@ wait:
 		})
 		return
 	}
-	if !tk.keeps {
-		if record.err == nil {
-			toldCut(cut) // its seed told it; one that closed as it opened was told nothing
-		}
+	if !tk.keeps && record.err == nil {
+		// Its seed told it all that waits. One that closed as it opened was told
+		// nothing, and one that opened without an answer (errHeldUnstored) writes
+		// no line, since its count would leave that answer out.
+		toldCut(cut)
 		l.wakeToldLocked(tk, ex, len(storage.HeldTexts(start.Seed.Held)))
 	}
 	if !ex.ended {

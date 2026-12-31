@@ -788,8 +788,9 @@ recording session as well.
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
 and `held`, how many are held. It gives none of their words. A wake that could not tell the voice
-writes none. A full journal queue can drop the line, as it can any timing line, so a missing line
-does not say that a wake told the voice nothing. (On the Pi:
+writes none, and neither does a wake that opens a session while an answer that waits cannot be
+stored: the count would leave that answer out. A full journal queue can drop the line, as it can any
+timing line, so a missing line does not say that a wake told the voice nothing. (On the Pi:
 `sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep wake_told`.)
 
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or

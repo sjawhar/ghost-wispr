@@ -184,7 +184,9 @@ func TestALateAnswerHeardBeforeItsRowIsStoredDoesNotWait(t *testing.T) {
 // TestAWakeThatCannotStoreALateAnswerDoesNotSayNoneWaits fails if a wake tells
 // the voice that no result waits while a late answer could not be stored, if a
 // session does not open for it, or if the wake after the store is back does not
-// tell the voice that answer, and that it may have been in the middle of it.
+// tell the voice that answer, and that it may have been in the middle of it. It
+// fails too if the first wake writes a line of how many results are held, which
+// would leave that answer out, or if the second writes none.
 func TestAWakeThatCannotStoreALateAnswerDoesNotSayNoneWaits(t *testing.T) {
 	runParallel(t)
 	const answer = "A late answer."
@@ -203,17 +205,35 @@ func TestAWakeThatCannotStoreALateAnswerDoesNotSayNoneWaits(t *testing.T) {
 		eventually(t, "the end of the exchange", func() bool { return !r.exchangeOpen() })
 		goAhead(t, r, c, true).is(t, []string{answer}, true)
 	})
-	t.Run("the wake opens a session", func(t *testing.T) {
-		r, store, c, keys := unstored(t, false, false, answer)
-		tk := r.talkOf(t, c)
-		endUndecided(c, keys...)
-		waitFor(t, tk.gone, "the end of the conversation")
-		openAnother(t, r, false).is(t, nil, false)
-		store.down.Store(false)
-		r.quiet()
-		eventually(t, "the end of the exchange", func() bool { return !r.exchangeOpen() })
-		goAhead(t, r, nil, false).is(t, []string{answer}, true)
-	})
+	for _, stored := range [][]string{nil, {"Build 3 is green."}} {
+		t.Run(fmt.Sprintf("the wake opens a session, %d results stored", len(stored)), func(t *testing.T) {
+			r, store, c, keys := unstored(t, false, false, answer)
+			for _, text := range stored {
+				if _, _, err := store.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "reply", Held: true, Text: text, At: loopBase}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tk := r.talkOf(t, c)
+			endUndecided(c, keys...)
+			waitFor(t, tk.gone, "the end of the conversation")
+			before := len(wakeToldLines(r))
+			openAnother(t, r, false).is(t, stored, false)
+			store.down.Store(false)
+			r.quiet()
+			eventually(t, "the end of the exchange", func() bool { return !r.exchangeOpen() })
+			if lines := wakeToldLines(r)[before:]; len(lines) != 0 {
+				t.Errorf("the wake wrote %q while the late answer was not stored, want no line of what is held", lines)
+			}
+			before = len(wakeToldLines(r))
+			goAhead(t, r, nil, false).is(t, append(slices.Clone(stored), answer), true)
+			r.quiet()
+			eventually(t, "the end of the next exchange", func() bool { return !r.exchangeOpen() })
+			want := []string{fmt.Sprintf("sess-1: [voice %s text held held %d]", r.voice.engine, len(stored)+1)}
+			if lines := wakeToldLines(r)[before:]; !slices.Equal(lines, want) {
+				t.Errorf("the wake after the store was back wrote %q, want %q", lines, want)
+			}
+		})
+	}
 }
 
 // TestADeletedLateAnswerWhoseInsertFailedStaysAbsent fails if a late answer that

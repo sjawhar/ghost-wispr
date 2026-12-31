@@ -827,6 +827,17 @@ func TestATellingRunsTheWorkLeftForAfterTheLock(t *testing.T) {
 	}
 }
 
+// wakeToldLines are the wake_told timing lines so far, each its session and its
+// fields.
+func wakeToldLines(r *loopRig) (lines []string) {
+	for _, line := range r.timingLines() {
+		if line.event == "wake_told" {
+			lines = append(lines, fmt.Sprintf("%s: %v", line.sessionID, line.kv))
+		}
+	}
+	return lines
+}
+
 // TestAWakeWritesHowManyResultsItTold fails unless a wake writes one timing line
 // with the voice it told, whether that was held results or that none is held, how
 // many, and none of their words; or if a wake that could not tell its voice writes
@@ -834,14 +845,6 @@ func TestATellingRunsTheWorkLeftForAfterTheLock(t *testing.T) {
 // voice is told, so the line does not count it.
 func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 	runParallel(t)
-	told := func(r *loopRig) (lines []string) {
-		for _, line := range r.timingLines() {
-			if line.event == "wake_told" {
-				lines = append(lines, fmt.Sprintf("%s: %v", line.sessionID, line.kv))
-			}
-		}
-		return lines
-	}
 	for _, keeps := range []bool{true, false} {
 		for _, tc := range []struct {
 			name   string
@@ -866,8 +869,8 @@ func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 				}
 				c := r.wake("go ahead")
 				want := []string{fmt.Sprintf("sess-1: [voice %s text %s held %d]", r.voice.engine, text, held)}
-				eventually(t, "the line of what the wake told", func() bool { return len(told(r)) > 0 })
-				if got := told(r); !slices.Equal(got, want) {
+				eventually(t, "the line of what the wake told", func() bool { return len(wakeToldLines(r)) > 0 })
+				if got := wakeToldLines(r); !slices.Equal(got, want) {
 					t.Fatalf("the wake wrote %q, want %q", got, want)
 				}
 				failed := "open the voice" // the opening tells it
@@ -888,7 +891,7 @@ func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 				eventually(t, "the failed telling", func() bool {
 					return slices.ContainsFunc(r.logsNow(), func(line string) bool { return strings.Contains(line, failed) })
 				})
-				if got := told(r); !slices.Equal(got, want) {
+				if got := wakeToldLines(r); !slices.Equal(got, want) {
 					t.Errorf("a wake that could not tell its voice wrote %q", got[len(want):])
 				}
 			})
