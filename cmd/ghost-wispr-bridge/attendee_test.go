@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 const attendeeTestKey = "attendee-test-key"
@@ -40,8 +42,15 @@ type fakeAttendeeServerRequest struct {
 
 func newFakeAttendeeServer(t *testing.T) *fakeAttendeeServer {
 	t.Helper()
+	return newFakeAttendeeServerOn(t, httptest.NewUnstartedServer)
+}
+
+// newFakeAttendeeServerOn starts the fake on the server newServer makes.
+func newFakeAttendeeServerOn(t *testing.T, newServer func(http.Handler) *httptest.Server) *fakeAttendeeServer {
+	t.Helper()
 	f := &fakeAttendeeServer{t: t, routes: map[string]http.HandlerFunc{}}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	f.srv = newServer(http.HandlerFunc(f.serve))
+	f.srv.Start()
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -244,22 +253,45 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 			t.Errorf("Attendee got %d delete_data calls, want 3", got)
 		}
 	})
-	t.Run("refused until the context ends", func(t *testing.T) {
-		f := newFakeAttendeeServer(t)
-		f.on(http.MethodPost, "/bots/bot_1/delete_data", attendeeTestReply(http.StatusBadRequest, refusal))
-		f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "leaving")))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- f.client().DeleteData(ctx, "bot_1") }()
-		clockWaitFor(t, func() bool {
-			return len(done) > 0 || len(f.calls(http.MethodPost, "/bots/bot_1/delete_data")) >= 3
-		}, "delete_data tried again, twice")
-		cancel()
-		if err := clockRecv(t, done, clockWaitLimit, "DeleteData to return after its context ended"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("DeleteData returned %v, want the context's end", err)
-		}
-	})
+	// A refused try comes again every 5 s, and the last ends with the context,
+	// with the context's own error: its deadline, or a cancel.
+	for _, end := range []struct {
+		name string
+		with func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
+		want error
+	}{
+		{"refused until the context's deadline", context.WithTimeout, context.DeadlineExceeded},
+		{"refused until the context is canceled", func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(d, cancel)
+			return ctx, cancel
+		}, context.Canceled},
+	} {
+		runInBubble(t, end.name, func(t *testing.T) {
+			ln := memnet.Listen()
+			f := newFakeAttendeeServerOn(t, memServer(ln))
+			began := time.Now()
+			var tries []time.Duration // the handler's, read once DeleteData returned
+			f.on(http.MethodPost, "/bots/bot_1/delete_data", func(w http.ResponseWriter, r *http.Request) {
+				tries = append(tries, time.Since(began))
+				attendeeTestReply(http.StatusBadRequest, refusal)(w, r)
+			})
+			f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "leaving")))
+			c := newAttendeeClient(f.srv.URL, attendeeTestKey)
+			transport := &http.Transport{DialContext: dialOnly(ln, memHTTPAddr)}
+			t.Cleanup(transport.CloseIdleConnections)
+			c.http.Transport = transport
+			ctx, cancel := end.with(t.Context(), 12*time.Second)
+			defer cancel()
+			err := c.DeleteData(ctx, "bot_1")
+			if took := time.Since(began); !errors.Is(err, end.want) || took != 12*time.Second {
+				t.Fatalf("DeleteData ended after %v with %v; want %v after 12s", took, err, end.want)
+			}
+			if want := []time.Duration{0, 5 * time.Second, 10 * time.Second}; !slices.Equal(tries, want) {
+				t.Fatalf("Attendee got delete_data at %v, want it at %v", tries, want)
+			}
+		})
+	}
 }
 
 // TestDeleteDataStopsWhenTheDataIsAlreadyDeleted holds that DeleteData

@@ -645,6 +645,8 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		}
 	})
 
+	// The bubbles read these two run specs and write none.
+	specPath, noMembers := faultWriteSpec(t, ownSpaceSpec(end, members...)), faultWriteSpec(t, ownSpaceSpec(end))
 	runInBubble(t, "a start, a restart and the end time", func(t *testing.T) {
 		// A bubble runs no subtest: each step names itself, and one that fails
 		// ends the test.
@@ -656,7 +658,6 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		google := &ownSpaceGoogle{}
 		meet := newOwnSpaceMeet(t, 1)
 		redis := newOwnSpaceRedis(t)
-		specPath := faultWriteSpec(t, ownSpaceSpec(end, members...))
 		key := "ghost-wispr:test-space:" + ownSpaceRun
 
 		first := ownSpaceApply(t, faultStart, specPath, google.reach(meet, redis))
@@ -780,7 +781,7 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 	// lines.
 	endsUnknown := func(t *testing.T, meet *ownSpaceMeet) (*ownSpaceStart, []faultLine) {
 		t.Helper()
-		start := ownSpaceApply(t, faultStart, faultWriteSpec(t, ownSpaceSpec(end)), (&ownSpaceGoogle{}).reach(meet, newOwnSpaceRedis(t)))
+		start := ownSpaceApply(t, faultStart, noMembers, (&ownSpaceGoogle{}).reach(meet, newOwnSpaceRedis(t)))
 		if start.stop || start.err != nil {
 			t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", start.stop, start.err, start.messages(t))
 		}
@@ -848,8 +849,7 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		redis := newOwnSpaceRedis(t)
 		redis.setFailSet(true)
 		g := &ownSpaceGoogle{}
-		path := faultWriteSpec(t, ownSpaceSpec(end, members...))
-		refused := ownSpaceApply(t, faultStart, path, g.reach(meet, redis))
+		refused := ownSpaceApply(t, faultStart, specPath, g.reach(meet, redis))
 		if !refused.stop || refused.err != nil {
 			t.Fatalf("applyRunSpec = stop %v, err %v; want true, nil: a space whose name a restart cannot find gets no member and no bot", refused.stop, refused.err)
 		}
@@ -866,7 +866,7 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		refused.cancel() // the process restarts
 
 		redis.setFailSet(false)
-		again := ownSpaceApply(t, faultStart.Add(time.Minute), path, g.reach(meet, redis))
+		again := ownSpaceApply(t, faultStart.Add(time.Minute), specPath, g.reach(meet, redis))
 		if again.stop || again.err != nil {
 			t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", again.stop, again.err, again.messages(t))
 		}

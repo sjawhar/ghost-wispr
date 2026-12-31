@@ -281,7 +281,9 @@ const (
 // bubble runs f in a testing/synctest bubble. The bubble's clock stands still
 // while a goroutine computes or is in a system call, so on it a bridge that is
 // late that way is not late at all: bubble fails the test when that took
-// bubbleBusy or more, less what the host took.
+// bubbleBusy or more, less what the host took. A test does its own work with
+// files before the bubble: a loaded disk can hold a write for a second, and
+// the witness takes that for the bridge's.
 func bubble(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -327,4 +329,11 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 		})
 		f(t)
 	})
+}
+
+// runInBubble runs f as a subtest in a testing/synctest bubble. f runs no
+// subtest of its own.
+func runInBubble(t *testing.T, name string, f func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { bubble(t, f) })
 }

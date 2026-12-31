@@ -49,8 +49,7 @@ func (l *faultLog) lines(t *testing.T) []faultLine {
 	return out
 }
 
-// waitLines waits, in real time, until at least n lines begin with
-// prefix, and gives them.
+// waitLines waits until at least n lines begin with prefix, and gives them.
 func (l *faultLog) waitLines(t *testing.T, prefix string, n int) []faultLine {
 	t.Helper()
 	var got []faultLine
@@ -255,12 +254,13 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 		{"an end time ahead (control)", faultStart.Add(time.Hour), true},
 		{"an end time that passed", faultStart.Add(-time.Minute), false},
 	} {
+		spec := faultWriteSpec(t, faultSpec(tc.end, "fake_pi"))
 		runInBubble(t, tc.name, func(t *testing.T) {
 			clk := newFakeClock(faultStart)
 			api := newFakeAttendee(clk)
 			log := &faultLog{}
 			md, accountReads := faultAccountMetadata(t, "faultinstance7")
-			s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end, "fake_pi")), BridgeKey: []byte("bridge-key"),
+			s := settings{RunSpecFile: spec, BridgeKey: []byte("bridge-key"),
 				MetadataURL: md, DelegationScope: mainDelegationScope, CalendarUser: dwdBotUser}
 			deps := bridgeDeps{API: api, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
 			probes := func() []string {

@@ -194,11 +194,7 @@ func TestAServerFailureIsOneMarkedLine(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		stderr := botLifeStderr(t)
 		logs := &botLogs{}
-		certPEM, keyFile, _ := audiosocketCert(t)
-		cert, err := loadAudioCert(certPEM, keyFile)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cert, _ := audiosocketCert(t)
 		ln := memnet.Listen()
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -279,6 +275,7 @@ func mainServeOn(t *testing.T, ln net.Listener, serve func(ctx context.Context, 
 // internal/memnet with a client of its own: the stop's time is the bubble's
 // clock, which no stop of the host moves.
 func TestTheWebhookServerStopsWithTheService(t *testing.T) {
+	f := webhookReadFixture(t, "state_change_ended.json")
 	bubble(t, func(t *testing.T) {
 		logs := &botLogs{}
 		log := newLogger(logs, "bridge", slog.LevelDebug)
@@ -290,7 +287,6 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, r, log) })
 		client := &http.Client{Transport: &http.Transport{DialContext: ln.Dial}}
 		t.Cleanup(client.CloseIdleConnections)
-		f := webhookReadFixture(t, "state_change_ended.json")
 		answered := make(chan int, 1)
 		go func() {
 			req, err := http.NewRequest(http.MethodPost, "http://"+addr+webhookPath, strings.NewReader(f.Body))
@@ -412,7 +408,9 @@ func TestEachServerWritesOnlyMarkedLines(t *testing.T) {
 }
 
 // Each of the bridge's servers gives a client 10 s for a request's header, and
-// one over TLS 10 s for the handshake before it, no more and no less.
+// one over TLS 10 s for the handshake before it, no more and no less. The rest
+// of a request has no limit: a server waits for a body that comes a minute
+// after its header.
 func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	sock := newAudioSocket([]byte(audiosocketKey), nil, time.Now)
@@ -435,16 +433,12 @@ func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
 			return serveSigninFront(ctx, ln, cert, upstream, log)
 		}},
 	} {
-		for _, step := range []string{"handshake", "header"} {
+		for _, step := range []string{"handshake", "header", "body"} {
 			if step == "handshake" && !tc.tls {
 				continue
 			}
 			runInBubble(t, tc.name+", no end of the "+step, func(t *testing.T) {
-				certPEM, keyFile, pool := audiosocketCert(t)
-				cert, err := loadAudioCert(certPEM, keyFile)
-				if err != nil {
-					t.Fatal(err)
-				}
+				cert, pool := audiosocketCert(t)
 				ln := memnet.Listen()
 				_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return tc.serve(ctx, ln, cert) })
 				defer stop()
@@ -454,10 +448,26 @@ func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
 				}
 				defer func() { _ = conn.Close() }()
 				client := conn
-				if step == "header" {
-					if tc.tls {
-						client = tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12})
+				if step != "handshake" && tc.tls {
+					client = tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12})
+				}
+				if step == "body" {
+					if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"); err != nil {
+						t.Fatalf("send a header: %v", err)
 					}
+					began := time.Now()
+					time.AfterFunc(time.Minute, func() { _, _ = io.WriteString(client, "x") })
+					resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatalf("the server ended a request %v after its header, with its body to come: %v", time.Since(began), err)
+					}
+					_ = resp.Body.Close()
+					if took := time.Since(began); took != time.Minute {
+						t.Fatalf("the server answered %v after a request's header; want it to wait for the body, which came after 1m0s", took)
+					}
+					return
+				}
+				if step == "header" {
 					if _, err := io.WriteString(client, "GET / HTTP/1.1\r\n"); err != nil {
 						t.Fatalf("send the first line of a header: %v", err)
 					}

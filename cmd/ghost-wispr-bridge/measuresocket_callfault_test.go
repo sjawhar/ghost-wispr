@@ -104,3 +104,24 @@ func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
 		clockWaitFor(t, callSock.Connected, "the call's bot's connection")
 	})
 }
+
+// TestTheEndOfTheMeasuringBotDoesNotWaitForIt holds that measure_bot, which
+// ends its bot's socket before it waits for the bot's end and deletes its data,
+// does not wait there for a bot that reads nothing: a TLS goodbye would have 5 s.
+func TestTheEndOfTheMeasuringBotDoesNotWaitForIt(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		now := func() time.Time { return audiosocketNow }
+		measure := newMeasureSocket([]byte(audiosocketKey), now)
+		measure.Register("nonce-2")
+		srv := audiosocketServe(t, newAudioSocket([]byte(audiosocketKey), nil, now), measure)
+		if _, _, err := audiosocketDial(t, srv, "/attendee/measure/"+audiosocketSecret2); err != nil {
+			t.Fatalf("dial the measuring bot's socket: %v", err)
+		}
+		clockWaitFor(t, measure.Connected, "the measuring bot's connection")
+		began := time.Now()
+		measure.Retire("nonce-2")
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the end of a measuring bot that reads nothing took %v, want no wait for the bot", took)
+		}
+	})
+}

@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
-
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
@@ -236,85 +234,22 @@ func (s *bridgeSockets) dial(ctx context.Context, network, address string) (net.
 	return c, nil
 }
 
+// of gives the bridge's end of the Pi's socket pi. The bridge has dialed it by
+// the time that the Pi serves it.
 func (s *bridgeSockets) of(pi *piSocket) *bridgeSocket {
 	c, ok := s.byAddr.Load(pi.RemoteAddr().String())
 	if !ok {
-		return nil
+		panic("the Pi serves a connection from " + pi.RemoteAddr().String() + ", which bridgeSockets did not dial")
 	}
 	return c.(*bridgeSocket)
 }
 
-// mixEntry is one message of the bridge at the Pi: when it came, its control
-// type or "frame", and for a frame of the call mix its sequence.
-type mixEntry struct {
-	at  time.Time
-	typ string
-	seq uint32
-	// live marks the messages that tell the Pi the call is live: the passed
-	// chat check, and a hello with the bot in the call.
-	live bool
-}
-
 // socketLink is the Pi's side of one connection on the sockets, with both
-// ends of it: it sends the Pi's hello, pings every 250 ms from the bridge's
-// hello, as the Pi does, and keeps each message of the bridge.
+// ends of it.
 type socketLink struct {
-	c      *linkConn
+	*livePi
 	pi     *piSocket
 	bridge *bridgeSocket
-	quit   chan struct{}
-	once   sync.Once
-
-	mu  sync.Mutex
-	got []mixEntry
-}
-
-func (l *socketLink) serve() {
-	go func() {
-		for {
-			kind, data, err := l.c.ws.ReadMessage()
-			if err != nil {
-				return
-			}
-			e := mixEntry{at: time.Now()}
-			if kind == websocket.BinaryMessage {
-				var f call.Frame
-				if call.ParseFrame(data, &f) != nil || f.Stream != call.StreamCallMix {
-					continue
-				}
-				e.typ, e.seq = "frame", f.Seq
-			} else {
-				ctrl, err := call.ParseControl(data)
-				if err != nil {
-					continue
-				}
-				e.typ = ctrl.Type
-				e.live = e.typ == call.TypeChatCheck || e.typ == call.TypeHello && ctrl.Hello.BotState == "in_call"
-			}
-			l.mu.Lock()
-			l.got = append(l.got, e)
-			first := e.typ == call.TypeHello && len(l.got) == 1
-			l.mu.Unlock()
-			if first {
-				go l.c.pingEvery(livePiPing, l.quit)
-			}
-		}
-	}()
-	_ = l.c.sendControl(call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-}
-
-func (l *socketLink) stop() { l.once.Do(func() { close(l.quit) }) }
-
-// entries gives the bridge's messages on the link so far.
-func (l *socketLink) entries() []mixEntry {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return slices.Clone(l.got)
-}
-
-// mix gives the frames of the call mix on the link so far.
-func (l *socketLink) mix() []mixEntry {
-	return slices.DeleteFunc(l.entries(), func(e mixEntry) bool { return e.typ != "frame" })
 }
 
 // socketPi serves each connection the bridge opens, so a link that a host's
@@ -356,11 +291,8 @@ func serveSocketPi(t *testing.T, pi *linkPi, sockets *bridgeSockets) *socketPi {
 // nothing before that hello: so a LINK-WRITE-FAILED line that came before the
 // next link opened is of the link the test stopped.
 func (s *socketPi) add(c *linkConn, sockets *bridgeSockets) {
-	pi, ok := c.ws.NetConn().(*tls.Conn).NetConn().(*piSocket)
-	if !ok {
-		return
-	}
-	l := &socketLink{c: c, pi: pi, bridge: sockets.of(pi), quit: make(chan struct{})}
+	pi := c.ws.NetConn().(*tls.Conn).NetConn().(*piSocket) // listenForPi's
+	l := &socketLink{livePi: newLivePi(c), pi: pi, bridge: sockets.of(pi)}
 	s.mu.Lock()
 	at := len(s.links)
 	for at > 0 && s.links[at-1].pi.opened.After(pi.opened) {
@@ -368,7 +300,7 @@ func (s *socketPi) add(c *linkConn, sockets *bridgeSockets) {
 	}
 	s.links = slices.Insert(s.links, at, l)
 	s.mu.Unlock()
-	l.serve()
+	_ = l.serve() // a stop of the host can have ended the link
 }
 
 func (s *socketPi) all() []*socketLink {
@@ -382,10 +314,8 @@ func (s *socketPi) all() []*socketLink {
 // the hello of the next link-up says that the bot is in the call.
 func (s *socketPi) liveAt() time.Time {
 	for _, l := range s.all() {
-		for _, e := range l.entries() {
-			if e.live {
-				return e.at
-			}
+		if at := l.liveAt(); !at.IsZero() {
+			return at
 		}
 	}
 	return time.Time{}
@@ -573,6 +503,11 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 		var w *failedWrite
 		stopped, w = blockAWrite(t, s, stopped, logs)
 		clockWaitFor(t, func() bool { next = ready(s.since(stopped), 0); return next != nil }, "the bridge to dial again after the failed write")
+		// The bridge dials at once, within a few ms. A second of its own is late:
+		// the TLS goodbye of a close (closeSocket) would take up to 5.
+		if own := busyFor(t, hostClockAt(w.ended), hostClockAt(next.pi.opened)); own >= time.Second {
+			t.Fatalf("the bridge dialed again %v after the failed write, %v of that its own; want it at once", next.pi.opened.Sub(w.ended), own)
+		}
 		clockWaitFor(t, func() bool { back = ready(s.since(stopped), socketMixFrames); return back != nil },
 			"the call mix's frames on a link-up after the failed write")
 		if first := back.entries()[0]; first.typ != call.TypeHello {
@@ -609,7 +544,7 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 // gapByHost fails the test at a gap in the sequence of frames, unless the host
 // kept the bridge's writer from running long enough before it to drop as many
 // frames as were lost: then it says so.
-func gapByHost(t *testing.T, bridge *bridgeSocket, frames []mixEntry) string {
+func gapByHost(t *testing.T, bridge *bridgeSocket, frames []liveEntry) string {
 	t.Helper()
 	for i, f := range frames[1:] {
 		if f.seq == frames[i].seq+1 {

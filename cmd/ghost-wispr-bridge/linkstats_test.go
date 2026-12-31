@@ -19,7 +19,7 @@ import (
 // statsPi is the Pi's side of one connection in the LINK-STATS tests: it
 // sends its hello, pings every 100 ms, and reads all the bridge sends,
 // counting its audio frames by stream and its control messages by type, and
-// keeping the real time each call-mix frame came, the seq of each pong, the
+// keeping the time each call-mix frame came, the seq of each pong, the
 // bridge's hellos, and the bot's state of each call message. sentAt is when
 // it sent its hello, and helloAt and pongAt when the bridge's first hello and
 // first pong came.
@@ -106,7 +106,7 @@ func (p *statsPi) framesOf(stream uint8) int {
 	return p.frames[stream]
 }
 
-// mixTimes gives the real time each call-mix frame came.
+// mixTimes gives the time each call-mix frame came.
 func (p *statsPi) mixTimes() []time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -149,7 +151,11 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 		_, _ = io.WriteString(w, "attendee page "+r.URL.Path)
 	}))
 	t.Cleanup(web.Close)
-	certPEM, keyFile, pool := audiosocketCert(t)
+	certPEM, keyPEM, pool := audiosocketPEM(t)
+	keyFile := filepath.Join(t.TempDir(), "key.pem")
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	client := &http.Client{
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12}},
 	}
@@ -161,7 +167,7 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 				PiAddress: mainFreeAddr(t, "127.0.0.1"), PiName: "pi.example.com", PiAudience: "https://pi.example.com",
 				OrgDomains: []string{"example.com"}, CalendarUser: dwdBotUser,
 				AttendeeURL: web.URL, AttendeeAPIKey: "api-key", WebhookSecret: webhookTestSecret, BridgeKey: []byte("bridge-key"),
-				TLSCert: certPEM, TLSKeyFile: keyFile,
+				TLSCert: string(certPEM), TLSKeyFile: keyFile,
 				DelegationScope: "https://www.googleapis.com/auth/meetings.space.created",
 				SigninFront:     on,
 				MetadataURL:     md.URL,

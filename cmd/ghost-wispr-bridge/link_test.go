@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +30,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 	"github.com/sjawhar/ghost-wispr/internal/call"
-	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // The Pi's name, BRIDGE_PI_NAME, and the audience of the bridge's ID token,
@@ -131,69 +131,6 @@ type linkGot struct {
 func startLinkPi(t *testing.T, ca *linkCA, certName string, auto *call.Hello) *linkPi {
 	t.Helper()
 	return startLinkPiOn(t, httptest.NewUnstartedServer, ca, certName, auto)
-}
-
-// memServer is httptest.NewUnstartedServer for a server on ln: an in-memory
-// listener, or a socket's that the test made itself.
-func memServer(ln net.Listener) func(http.Handler) *httptest.Server {
-	return func(h http.Handler) *httptest.Server {
-		return &httptest.Server{Listener: ln, Config: &http.Server{Handler: h}}
-	}
-}
-
-// dialOnly gives the Dial of ln, a memnet listener, which serves at address
-// alone: memnet's own takes every address, and would hide that the bridge dials
-// another one than it was given.
-func dialOnly(ln *memnet.Listener, address string) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if network != "tcp" || addr != address {
-			return nil, fmt.Errorf("dial %s %s: only tcp %s is served", network, addr, address)
-		}
-		return ln.Dial(ctx, network, addr)
-	}
-}
-
-// The addresses that a client dials for the URL of a server on a memnet
-// listener.
-const (
-	memHTTPAddr = "memnet:80"
-	memTLSAddr  = "memnet:443"
-)
-
-// useDefaultTransport makes rt http.DefaultTransport until the test ends. No
-// test of the package runs in parallel with another.
-func useDefaultTransport(t testing.TB, rt http.RoundTripper) {
-	t.Helper()
-	old := http.DefaultTransport
-	http.DefaultTransport = rt
-	t.Cleanup(func() { http.DefaultTransport = old })
-}
-
-// memHTTP serves h on an in-memory listener and gives its URL. Until the test
-// ends http.DefaultTransport, by which the bridge reads its instance's id and
-// account and calls the Meet API, reaches that listener and nothing else. Call
-// it inside a testing/synctest bubble: there a limit of the bridge's own, as
-// the 5 s of the id's read, does not count a time in which the host stops the
-// process.
-func memHTTP(t *testing.T, h http.HandlerFunc) string {
-	t.Helper()
-	ln := memnet.Listen()
-	tr := &http.Transport{DialContext: dialOnly(ln, memHTTPAddr)}
-	useDefaultTransport(t, tr)
-	srv := memServer(ln)(h)
-	srv.Start()
-	t.Cleanup(func() {
-		tr.CloseIdleConnections()
-		srv.Close()
-	})
-	return srv.URL
-}
-
-// runInBubble runs f as a subtest in a testing/synctest bubble. f runs no
-// subtest of its own.
-func runInBubble(t *testing.T, name string, f func(t *testing.T)) {
-	t.Helper()
-	t.Run(name, func(t *testing.T) { bubble(t, f) })
 }
 
 // startLinkPiOn starts the fake Pi on the server newServer makes.
@@ -663,6 +600,13 @@ func TestTheLinkDialsThePiOnASocketWithTheNetworksDialAndTheSharedClient(t *test
 	pi := startLinkPi(t, newLinkCA(t), linkPiName, linkPiHello(call.BuildRelease, 1))
 	clk := newFakeClock(botT0)
 	l, _ := newTestLink(pi, startLinkMetadata(t), clk)
+	var tokens atomic.Int32 // the requests on metadataClient
+	shared := metadataClient.Transport
+	metadataClient.Transport = watchRoundTrip(func(r *http.Request) (*http.Response, error) {
+		tokens.Add(1)
+		return shared.RoundTrip(r)
+	})
+	t.Cleanup(func() { metadataClient.Transport = shared }) // after runLink's own, which ends the link
 	runLink(t, l)
 
 	clockWaitFor(t, func() bool {
@@ -679,8 +623,8 @@ func TestTheLinkDialsThePiOnASocketWithTheNetworksDialAndTheSharedClient(t *test
 		t.Fatalf("the Pi's hello on the link = %+v, want its release build", h)
 	}
 	ups := pi.upgrades()
-	if len(ups) == 0 || !strings.HasPrefix(ups[len(ups)-1].Get("Authorization"), "Bearer id-token-") {
-		t.Fatalf("the dials' Authorization = %v, want the metadata server's token through the shared client", ups)
+	if len(ups) == 0 || !strings.HasPrefix(ups[len(ups)-1].Get("Authorization"), "Bearer id-token-") || tokens.Load() == 0 {
+		t.Fatalf("the dials' Authorization = %v, with %d requests on metadataClient; want the metadata server's token through it", ups, tokens.Load())
 	}
 }
 
@@ -1053,8 +997,9 @@ func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
 }
 
 // A dial that gets no answer ends at its limit, so the next can begin: 3 s for
-// the ID token, 3 s for the connection, and 750 ms for the Pi's hello on it.
-// The bubble's clock shows each wait exactly.
+// the ID token, 3 s for the connection with its TLS handshake and its upgrade,
+// and 750 ms for the Pi's hello on it. The bubble's clock shows each wait
+// exactly.
 func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 	// A dial that answers only when its context ends, or when the bubble's
 	// test does: a goroutine still blocked at the end of a bubble is a
@@ -1070,6 +1015,18 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
+	// A Pi that takes the connection, says what greet says on it, and then
+	// reads and answers nothing.
+	mute := func(l *linkClient, greet func(net.Conn)) {
+		l.pi.netDial = func(context.Context, string, string) (net.Conn, error) {
+			bridge, pi := net.Pipe()
+			go func() {
+				greet(pi)
+				_, _ = io.Copy(io.Discard, pi) // until the bridge closes its end
+			}()
+			return bridge, nil
+		}
+	}
 	for _, tc := range []struct {
 		name, step string
 		limit      time.Duration
@@ -1079,18 +1036,33 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 			l.pi.metadata = &http.Client{Transport: &http.Transport{DialContext: newSilent(t)}}
 		}},
 		{"no connection", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) { l.pi.netDial = newSilent(t) }},
+		{"no TLS handshake", "dial", 3 * time.Second, func(_ *testing.T, l *linkClient) { mute(l, func(net.Conn) {}) }},
+		{"no upgrade", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) {
+			ca := newLinkCA(t)
+			cert := ca.leaf(t, linkPiName)
+			l.pi.roots = ca.roots
+			mute(l, func(pi net.Conn) {
+				_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
+			})
+		}},
 		{"no hello", "hello", 750 * time.Millisecond, func(*testing.T, *linkClient) {}},
 	} {
 		runInBubble(t, tc.name, func(t *testing.T) {
 			m := startMemLink(t)
-			l, logs := newTestLink(m.pi, m.md, newFakeClock(botT0))
+			l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
+			logs := &linkLog{}
+			l.log = newLogger(logs, "bridge", slog.LevelDebug)
 			m.joinDirect(l)
 			tc.silence(t, l)
 			began := time.Now()
 			runLink(t, l)
-			clockWaitFor(t, func() bool { return strings.Contains(logs.String(), "LINK-DIAL-FAILED step="+tc.step+" ") }, "a LINK-DIAL-FAILED line of the step %s", tc.step)
-			if took := time.Since(began); took < tc.limit || took > tc.limit+10*time.Millisecond {
-				t.Fatalf("the dial ended after %v, want %v; the log: %s", took, tc.limit, logs.String())
+			var failed []logLine
+			clockWaitFor(t, func() bool {
+				failed = slices.DeleteFunc(logs.all(), func(line logLine) bool { return !strings.Contains(line.text, "LINK-DIAL-FAILED step=") })
+				return len(failed) > 0
+			}, "a LINK-DIAL-FAILED line")
+			if took := failed[0].at.Sub(began); took != tc.limit || !strings.Contains(failed[0].text, "step="+tc.step+" ") {
+				t.Fatalf("the dial ended after %v, want %v, at the step %s; the log: %s", took, tc.limit, tc.step, logs)
 			}
 		})
 	}

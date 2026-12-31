@@ -10,8 +10,8 @@ import (
 
 // fakeClock is a clock that moves only when a test moves it. After registers
 // a waiter; Advance moves the time and fires each waiter whose time came, in
-// time order. BlockUntil and WaitCalls let a test wait, in real time, for the
-// code under test to reach its next wait.
+// time order. BlockUntil and WaitCalls let a test wait for the code under
+// test to reach its next wait.
 type fakeClock struct {
 	mu      sync.Mutex
 	now     time.Time

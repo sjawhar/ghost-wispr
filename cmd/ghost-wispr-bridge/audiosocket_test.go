@@ -17,8 +17,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -45,10 +43,10 @@ var audiosocketNow = time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
 // far enough that no stop of the host brings it on.
 var audiosocketInTime = audiosocketNow.Add(time.Minute)
 
-// audiosocketCert makes a certificate for localhost, as the program's CA
-// gives the bridge, with its key in a file, and the pool that trusts it, as
-// Attendee's worker does through SSL_CERT_FILE.
-func audiosocketCert(t *testing.T) (certPEM, keyFile string, pool *x509.CertPool) {
+// audiosocketPEM makes a certificate for localhost, as the program's CA gives
+// the bridge, with its key, and the pool that trusts it, as Attendee's worker
+// does through SSL_CERT_FILE.
+func audiosocketPEM(t *testing.T) (certPEM, keyPEM []byte, pool *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -72,17 +70,26 @@ func audiosocketCert(t *testing.T) (certPEM, keyFile string, pool *x509.CertPool
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyFile = filepath.Join(t.TempDir(), "key.pem")
-	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool = x509.NewCertPool()
 	pool.AddCert(cert)
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), keyFile, pool
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), pool
+}
+
+// audiosocketCert is audiosocketPEM's certificate with its key, in no file: a
+// test in a bubble writes none (bubble).
+func audiosocketCert(t *testing.T) (*tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	certPEM, keyPEM, pool := audiosocketPEM(t)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &cert, pool
 }
 
 type audiosocketServer struct {
@@ -96,11 +103,7 @@ type audiosocketServer struct {
 // header (newServer) do not count a time in which the host stops the process.
 func audiosocketServe(t *testing.T, sock *audioSocket, more ...*audioSocket) audiosocketServer {
 	t.Helper()
-	certPEM, keyFile, pool := audiosocketCert(t)
-	cert, err := loadAudioCert(certPEM, keyFile)
-	if err != nil {
-		t.Fatalf("loadAudioCert: %v", err)
-	}
+	cert, pool := audiosocketCert(t)
 	ln := memnet.Listen()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -456,6 +459,44 @@ func TestASendOverTLSToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
 			return sock.SendBotOutput(audiosocketRamp(480, 1), audiosocketNow.Add(limit))
 		})
 	})
+}
+
+// TestTheEndOfABotsSocketDoesNotWaitForTheBot holds that the bridge's loop,
+// which ends a bot's socket at the bot's end and at the next bot's, does not
+// wait there for a bot that reads nothing, nor does the bot's next connection:
+// a TLS goodbye would have 5 s.
+func TestTheEndOfABotsSocketDoesNotWaitForTheBot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, sock *audioSocket, srv audiosocketServer, in <-chan audioIn)
+	}{
+		{"the bot's end", func(_ *testing.T, sock *audioSocket, _ audiosocketServer, _ <-chan audioIn) { sock.Retire("nonce-1") }},
+		{"the next bot", func(_ *testing.T, sock *audioSocket, _ audiosocketServer, _ <-chan audioIn) { sock.Register("nonce-2") }},
+		{"the bot's next connection", func(t *testing.T, _ *audioSocket, srv audiosocketServer, in <-chan audioIn) {
+			conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+			if err != nil {
+				t.Fatalf("dial the bot's next connection: %v", err)
+			}
+			audiosocketWrite(t, conn, websocket.TextMessage, `{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "`+audiosocketBase64(audiosocketRamp(240, 0))+`", "sample_rate": 24000}}`)
+			<-in
+		}},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			in := make(chan audioIn, 1)
+			sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
+			sock.Register("nonce-1")
+			srv := audiosocketServe(t, sock)
+			if _, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err != nil {
+				t.Fatalf("dial the registered bot's socket: %v", err)
+			}
+			clockWaitFor(t, sock.Connected, "Connected after the connection")
+			began := time.Now()
+			tc.end(t, sock, srv, in)
+			if took := time.Since(began); took != 0 {
+				t.Fatalf("the end of a socket whose bot reads nothing took %v, want no wait for the bot", took)
+			}
+		})
+	}
 }
 
 // One call at a time, one bot's socket (PC14): the registration of a newer

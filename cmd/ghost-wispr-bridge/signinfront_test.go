@@ -61,11 +61,7 @@ func TestTheSignInFrontForwardsOnlyBotSSO(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		certPEM, keyFile, pool := audiosocketCert(t)
-		cert, err := loadAudioCert(certPEM, keyFile)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cert, pool := audiosocketCert(t)
 		ln := memnet.Listen()
 		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error {
 			return serveSigninFront(ctx, ln, cert, upstream, newLogger(logs, "bridge", slog.LevelDebug))

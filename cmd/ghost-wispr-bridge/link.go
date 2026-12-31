@@ -101,10 +101,9 @@ type helloAnswerer interface {
 // the name its certificate must carry, the audience of the bridge's ID
 // token, the metadata server that mints it, and the roots that check the
 // certificate (nil: the system's). The link client and the callfault
-// build's probe_network reach the Pi through it alike. A test on an
-// in-memory network (memnet) sets netDial and metadata; unset, as in both
-// builds, the dial is the network's and the token comes through
-// metadataClient.
+// build's probe_network reach the Pi through it alike. Only a test sets
+// netDial and metadata; unset, as in both builds, the dial is the network's
+// and the token comes through metadataClient.
 type piTarget struct {
 	addr, name, audience, metadataURL string
 	roots                             *x509.CertPool
@@ -507,13 +506,15 @@ func (l *linkClient) deliver(ctx context.Context, m call.Message) bool {
 	}
 }
 
-// closeSocket closes conn's socket, with no TLS goodbye. tls.Conn's Close
-// sends one first and gives it 5 s: a Pi that takes nothing leaves it no room,
-// and the link would stay up, and the next dial wait, for all of them. The
-// link has ended, so the goodbye tells the Pi nothing: with it or without, the
-// Pi reads a connection that broke off. It sets no SetLinger(0), by which a Pi
-// that has read everything would get a reset instead.
-func closeSocket(conn *websocket.Conn) {
+// closeSocket closes the socket under conn, a WebSocket's or a TLS
+// connection, with no TLS goodbye. tls.Conn's Close sends one first and gives
+// it 5 s: a peer that takes nothing leaves it no room, and what waits for the
+// close would wait for all of them, as the link's next dial or the bridge's
+// loop. The goodbye tells the peer nothing: with it or without, the peer reads
+// a connection that broke off, or the close message of a bridge that stops. It
+// sets no SetLinger(0), by which a peer that has read everything would get a
+// reset instead.
+func closeSocket(conn interface{ NetConn() net.Conn }) {
 	sock := conn.NetConn()
 	if c, ok := sock.(*tls.Conn); ok {
 		sock = c.NetConn()

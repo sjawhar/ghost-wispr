@@ -98,8 +98,9 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 			failed("tls_name", err)
 			return
 		}
-		version := tls.VersionName(conn.(*tls.Conn).ConnectionState().Version)
-		_ = conn.Close()
+		tlsConn := conn.(*tls.Conn)
+		version := tls.VersionName(tlsConn.ConnectionState().Version)
+		closeSocket(tlsConn)
 		report("tls_name", "ok", "version", version)
 	})
 

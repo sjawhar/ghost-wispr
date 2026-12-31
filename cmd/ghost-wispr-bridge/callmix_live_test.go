@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"slices"
 	"strconv"
 	"sync"
@@ -29,13 +28,17 @@ const (
 
 // liveEntry is one message of the bridge at the live Pi: when it came, on the
 // test's clock and on the host's, its control type or "frame", and for a frame
-// its stream and whether every sample is 0.
+// its stream, its sequence and whether every sample is 0.
 type liveEntry struct {
 	at     time.Time
 	host   time.Duration
 	typ    string
 	stream uint8
+	seq    uint32
 	silent bool
+	// live marks the messages that tell the Pi the call is live: the passed
+	// chat check, and a hello with the bot in the call.
+	live bool
 }
 
 // livePi is the Pi's side of one connection in the live tests: it
@@ -46,19 +49,29 @@ type livePi struct {
 	quit chan struct{}
 	once sync.Once
 
-	mu      sync.Mutex
-	got     []liveEntry
-	helloAt time.Time
+	mu  sync.Mutex
+	got []liveEntry
 }
+
+func newLivePi(c *linkConn) *livePi { return &livePi{c: c, quit: make(chan struct{})} }
 
 func serveLivePi(t *testing.T, c *linkConn) *livePi {
 	t.Helper()
-	p := &livePi{c: c, quit: make(chan struct{})}
-	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+	p := newLivePi(c)
 	t.Cleanup(p.stop)
+	if err := p.serve(); err != nil {
+		t.Fatalf("send the Pi's hello: %v", err)
+	}
+	return p
+}
+
+// serve sends the Pi's hello, and takes the bridge's messages until the link
+// ends.
+func (p *livePi) serve() error {
+	pinging := false
 	go func() {
 		for {
-			kind, data, err := c.ws.ReadMessage()
+			kind, data, err := p.c.ws.ReadMessage()
 			if err != nil {
 				return
 			}
@@ -68,7 +81,7 @@ func serveLivePi(t *testing.T, c *linkConn) *livePi {
 				if call.ParseFrame(data, &f) != nil {
 					continue
 				}
-				e.typ, e.stream = "frame", f.Stream
+				e.typ, e.stream, e.seq = "frame", f.Stream, f.Seq
 				e.silent = !slices.ContainsFunc(f.PCM, func(s int16) bool { return s != 0 })
 			} else {
 				ctrl, err := call.ParseControl(data)
@@ -76,20 +89,18 @@ func serveLivePi(t *testing.T, c *linkConn) *livePi {
 					continue
 				}
 				e.typ = ctrl.Type
+				e.live = e.typ == call.TypeChatCheck || e.typ == call.TypeHello && ctrl.Hello.BotState == botInCall
 			}
 			p.mu.Lock()
 			p.got = append(p.got, e)
-			first := e.typ == call.TypeHello && p.helloAt.IsZero()
-			if first {
-				p.helloAt = e.at
-			}
 			p.mu.Unlock()
-			if first {
+			if e.typ == call.TypeHello && !pinging {
+				pinging = true
 				go p.c.pingEvery(livePiPing, p.quit)
 			}
 		}
 	}()
-	return p
+	return p.c.sendControl(call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
 }
 
 func (p *livePi) stop() { p.once.Do(func() { close(p.quit) }) }
@@ -109,6 +120,11 @@ func (p *livePi) firstOf(typ string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// mix gives the frames of the call mix so far.
+func (p *livePi) mix() []liveEntry {
+	return slices.DeleteFunc(p.entries(), func(e liveEntry) bool { return e.typ != "frame" || e.stream != call.StreamCallMix })
 }
 
 // longestSilence gives the longest time with no message of the bridge from
@@ -132,8 +148,8 @@ func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, ti
 // mixFrames gives the call mix's frames that came within [from, to], and how
 // many of them are silence.
 func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
-	for _, e := range p.entries() {
-		if e.typ == "frame" && e.stream == call.StreamCallMix && !e.at.Before(from) && !e.at.After(to) {
+	for _, e := range p.mix() {
+		if !e.at.Before(from) && !e.at.After(to) {
 			n++
 			if e.silent {
 				silent++
@@ -141,54 +157,6 @@ func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
 		}
 	}
 	return n, silent
-}
-
-// memLink is the fake Pi and the metadata server on an in-memory network
-// (memnet), the Pi behind a lagRelay.
-type memLink struct {
-	pi       *linkPi
-	md       *linkMetadata
-	relay    *lagRelay
-	metadata *http.Client
-}
-
-// startMemLink starts a memLink. Call it inside a testing/synctest bubble.
-// The times a test measures there are the bubble's. A wait of the bridge or
-// the link on a timer, a channel or the network lasts its full length in it,
-// and the time in which the host runs none of the process's goroutines does
-// not count. On the wall clock it did: a loaded host that stopped the bridge,
-// the relay and the Pi together for 250 ms read as the bridge's silence. The
-// time a goroutine computes or is in a system call does not count either:
-// bubble and longestSilence judge it apart.
-func startMemLink(t *testing.T) *memLink {
-	t.Helper()
-	return startMemLinkAs(t, linkPiName, nil)
-}
-
-// startMemLinkAs is startMemLink with the Pi's certificate for certName, and
-// auto as the hello it sends each connection (nil: the test sends it).
-func startMemLinkAs(t *testing.T, certName string, auto *call.Hello) *memLink {
-	t.Helper()
-	piNet, mdNet := memnet.Listen(), memnet.Listen()
-	transport := &http.Transport{DialContext: dialOnly(mdNet, memHTTPAddr)}
-	m := &memLink{
-		pi:       startLinkPiOn(t, memServer(piNet), newLinkCA(t), certName, auto),
-		md:       startLinkMetadataOn(t, memServer(mdNet)),
-		relay:    startLagRelay(t, piNet),
-		metadata: &http.Client{Transport: transport},
-	}
-	t.Cleanup(transport.CloseIdleConnections)
-	return m
-}
-
-// join makes l dial the Pi, through the relay, and the metadata server.
-func (m *memLink) join(l *linkClient) {
-	l.pi.netDial, l.pi.metadata = dialOnly(m.relay.ln, memTLSAddr), m.metadata
-}
-
-// joinDirect is join with no relay, which reads what the Pi does not.
-func (m *memLink) joinDirect(l *linkClient) {
-	l.pi.netDial, l.pi.metadata = dialOnly(m.relay.pi, memTLSAddr), m.metadata
 }
 
 // lagRelay is a relay between the bridge and the Pi, on the in-memory
@@ -316,8 +284,14 @@ type piSide interface {
 	liveAt() time.Time
 }
 
-// liveAt is when the chat check came: the rig's own Pi has one link-up.
-func (p *livePi) liveAt() time.Time { return p.firstOf(call.TypeChatCheck) }
+func (p *livePi) liveAt() time.Time {
+	for _, e := range p.entries() {
+		if e.live {
+			return e.at
+		}
+	}
+	return time.Time{}
+}
 
 // startLiveRig starts the rig on the in-memory network (startMemLink): call
 // it inside a testing/synctest bubble.

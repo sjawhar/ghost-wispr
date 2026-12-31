@@ -44,7 +44,7 @@ type measureSend struct {
 // until the clock reaches its deadline and then fails, as a write to a bot
 // that reads nothing does; entered closes at the first such send. A send
 // whose deadline the test's clock never reaches gives up after
-// clockWaitLimit of real time, so a row that fails ends instead of holding
+// clockWaitLimit, so a row that fails ends instead of holding
 // the package until its timeout.
 type measureOutput struct {
 	clk       *fakeClock
@@ -716,7 +716,8 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 // TestTheMeasuringBotsDeletionGetsTwice10Minutes holds that the bridge reads the
 // measuring bot for 10 minutes for its end, and once it ended tries its
 // delete_data for 10 minutes, no more and no less each time. The reads are 5 s
-// apart, so the last one is at the 10 minutes.
+// apart, so the last one is at the 10 minutes. Reads that get no answer take
+// 10 s each: the last begins 5 s before the 10 minutes, and ends 5 s after.
 func TestTheMeasuringBotsDeletionGetsTwice10Minutes(t *testing.T) {
 	const id = "bot_9"
 	silent := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
@@ -727,16 +728,19 @@ func TestTheMeasuringBotsDeletionGetsTwice10Minutes(t *testing.T) {
 		name, line string
 		api        attendeeAPI
 		ended      bool
+		limit      time.Duration
 	}{
-		{"a bot that never ends", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", inCall, false},
-		{"a delete_data that gets no answer", "DELETE-DATA-FAILED bot=" + id, silent, true},
+		{"a bot that never ends", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", inCall, false, 10 * time.Minute},
+		{"a bot whose reads get no answer", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", silent, false, 10*time.Minute + 5*time.Second},
+		{"a delete_data that gets no answer", "DELETE-DATA-FAILED bot=" + id, silent, true, 10 * time.Minute},
 	} {
 		runInBubble(t, tc.name, func(t *testing.T) {
 			logs := &botLogs{}
 			m := &measureBot{api: tc.api, clock: realClock{}, log: newLogger(logs, "bridge", slog.LevelDebug), done: tc.ended}
-			clockLimit(t, 10*time.Minute, func(ctx context.Context) error {
+			clockLimit(t, tc.limit, func(ctx context.Context) error {
 				m.deleteWhenEnded(ctx, id)
-				if got, want := logs.messages(t), []string{tc.line}; !slices.Equal(got, want) {
+				got := slices.DeleteFunc(logs.messages(t), func(m string) bool { return m == "MEASURE-BOT-READ-FAILED bot="+id })
+				if want := []string{tc.line}; !slices.Equal(got, want) {
 					t.Errorf("the measuring bot's deletion logged %q, want %q", got, want)
 				}
 				return errors.New("the data is not deleted")

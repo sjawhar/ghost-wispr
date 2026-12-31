@@ -41,11 +41,7 @@ type restartProcess struct {
 // testing/synctest bubble, as audiosocketServe.
 func restartRun(t *testing.T, s *settings, api *fakeAttendee, cal *fakeCalendar, clk *fakeClock) *restartProcess {
 	t.Helper()
-	certPEM, keyFile, pool := audiosocketCert(t)
-	cert, err := loadAudioCert(certPEM, keyFile)
-	if err != nil {
-		t.Fatalf("loadAudioCert: %v", err)
-	}
+	cert, pool := audiosocketCert(t)
 	ln := memnet.Listen()
 	in := make(chan audioIn, 64)
 	sock := newAudioSocket(s.BridgeKey, in, clk.Now)

@@ -41,6 +41,7 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 		{"an end time ahead (control)", faultStart.Add(time.Hour), true},
 		{"an end time that passed", faultStart.Add(-time.Minute), false},
 	} {
+		spec := faultWriteSpec(t, faultSpec(tc.end))
 		runInBubble(t, tc.name, func(t *testing.T) {
 			m := startMemLinkAs(t, linkPiName, linkPiHello(call.BuildCallfault, 1))
 			clk := newFakeClock(faultStart)
@@ -48,7 +49,7 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 			ls := linkSettings(m.pi, m.md)
 			link := newLinkClient(&ls, m.pi.ca.roots, clk, log.logger())
 			m.join(link)
-			s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end)), BridgeKey: []byte("bridge-key")}
+			s := settings{RunSpecFile: spec, BridgeKey: []byte("bridge-key")}
 			deps := bridgeDeps{API: newFakeAttendee(clk), Link: link, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
 
 			b := faultStartBridge(t, &s, &deps)
@@ -75,6 +76,7 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 // while the bot is in the call, its hello naming the event pass the Pi's
 // ParseControl and reach the Pi, and no send fails.
 func TestTheTestBridgesCallMessagesAndHelloForARunSpecBotReachThePi(t *testing.T) {
+	spec := faultWriteSpec(t, faultSpec(faultStart.Add(time.Hour), "chat_check_always_passes"))
 	bubble(t, func(t *testing.T) {
 		m := startMemLinkAs(t, linkPiName, linkPiHello(call.BuildCallfault, 1))
 		clk := newFakeClock(faultStart)
@@ -84,8 +86,7 @@ func TestTheTestBridgesCallMessagesAndHelloForARunSpecBotReachThePi(t *testing.T
 		m.join(link)
 		api := newFakeAttendee(clk)
 		webhooks := make(chan webhookEvent)
-		s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(faultStart.Add(time.Hour), "chat_check_always_passes")),
-			BridgeKey: []byte("bridge-key"), AudioPort: 9443, WebhookPort: 9081}
+		s := settings{RunSpecFile: spec, BridgeKey: []byte("bridge-key"), AudioPort: 9443, WebhookPort: 9081}
 		deps := bridgeDeps{API: api, Link: link, Clock: clk, Log: log.logger(), Webhooks: webhooks, Sockets: &botSockets{}}
 		b := faultStartBridge(t, &s, &deps)
 
