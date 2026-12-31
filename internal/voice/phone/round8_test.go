@@ -725,3 +725,20 @@ func TestASpokenUndoKeepsTheWriteItSpeaksOf(t *testing.T) {
 		t.Errorf("the comment's state is %v; want it dropped by the spoken undo", f.ActState(actOf(rc)))
 	}
 }
+
+// TestAnApprovalsReadTellsTheVoiceToProposeNext fails if read_ask on an
+// approval does not tell the voice, in the result itself, to call review in
+// the same reply when Sami asked for a verdict (approvalNext: in recorded
+// live calls the voice read the documents and stopped on 27 of 129 such
+// turns). The control: the read of a question ask, which takes no review,
+// says nothing of one.
+func TestAnApprovalsReadTellsTheVoiceToProposeNext(t *testing.T) {
+	f := testFunctionsMode(t, newPropStandIn(), PostConfirm, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	if r := run(t, f, "c2", "read_ask", `{"ask":"a3"}`); r.Status != tools.StatusOK || !strings.Contains(r.Output, approvalNext) {
+		t.Errorf("read_ask on the approval = %+v; want its result to hold %q", r, approvalNext)
+	}
+	if r := run(t, f, "c3", "read_ask", `{"ask":"a1"}`); r.Status != tools.StatusOK || strings.Contains(r.Output, "call review") {
+		t.Errorf("control: read_ask on a question ask = %+v; want it read, with nothing of a review", r)
+	}
+}
