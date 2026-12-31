@@ -942,6 +942,7 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	for s, acts := range c.receipts {
 		held[s] = slices.Clone(acts)
 	}
+	first := c.speechFirst[e.Speech]
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "delivered", Fragments: frags, Outcome: outcome, Speech: e.Speech})
 	if strings.TrimSpace(text) != "" {
