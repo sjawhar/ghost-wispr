@@ -336,11 +336,17 @@ func TestARestoreForARetryMarksOnlyARefinementItMakesPending(t *testing.T) {
 // web/src/lib/audio.ts), nor the recording, which the player refuses for
 // every no_audio row (web/src/components/AudioPlayer.svelte). Marked as
 // well, the next start would make it failed with a Retry that unit can
-// never run.
+// never run. Every other status a unit that refines nothing restores into
+// is left as it was found, so the page answers as it did before the
+// restore: a completed refinement with no refined revision keeps the Retry
+// the page offers it, and a pending one stays without.
 func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		refines bool
+		// start is the refinement before GC and the restore, failed
+		// unless named.
+		start string
 		// removed is GC taking the last recording while Drive keeps its
 		// copy, which leaves the refinement no_audio: the ordinary state
 		// of the row a Retry is pressed on.
@@ -350,28 +356,39 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 		{name: "no batch transcription"},
 		{name: "the unit refines recordings, GC took the recording", refines: true, removed: true},
 		{name: "no batch transcription, GC took the recording", removed: true},
+		{name: "no batch transcription, completed with no refined revision", start: RefinementCompleted},
+		{name: "no batch transcription, pending", start: RefinementPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runParallel(t)
 			store := newTestSQLiteStore(t)
 			const id = "20261120080131"
-			endedAndSynced(t, store, id, "/audio/a.mp3", RefinementFailed)
+			start := RefinementFailed
+			if tc.start != "" {
+				start = tc.start
+			}
+			endedAndSynced(t, store, id, "/audio/a.mp3", start)
 			before := "/audio/a.mp3"
 			if tc.removed {
 				if _, changed, err := store.MarkAudioRemoved(id, "/audio/a.mp3", "", false, time.Now()); err != nil || !changed {
 					t.Fatalf("GC's mark: changed=%t, %v", changed, err)
 				}
-				removed, err := store.GetSession(id)
-				if err != nil {
-					t.Fatal(err)
+			}
+			found, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.removed {
+				if found.RefinementStatus != RefinementNoAudio {
+					t.Fatalf("control: once GC took the recording the refinement is %q; want %q, the state the Retry is pressed on", found.RefinementStatus, RefinementNoAudio)
 				}
-				if removed.RefinementStatus != RefinementNoAudio {
-					t.Fatalf("control: once GC took the recording the refinement is %q; want %q, the state the Retry is pressed on", removed.RefinementStatus, RefinementNoAudio)
+				if !retryOffered(&found) {
+					t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q)", found.RefinementStatus, found.AudioRemovedAt)
 				}
-				if !retryOffered(&removed) {
-					t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q)", removed.RefinementStatus, removed.AudioRemovedAt)
-				}
-				before = removed.AudioPath
+				before = found.AudioPath
+			}
+			if start == RefinementCompleted && (found.RefinedRevision != 0 || !retryOffered(&found)) {
+				t.Fatalf("control: a completed refinement with refined revision %d is offered a Retry %t; want revision 0 and the Retry the page offers it", found.RefinedRevision, retryOffered(&found))
 			}
 			var opts []EndOption
 			if tc.refines {
@@ -383,7 +400,12 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", restored, err)
 			}
 
-			want, status := "", RefinementFailed
+			// Where nothing refines, the status is left as found, but for
+			// no_audio, which becomes failed with its recording back.
+			want, status := "", start
+			if tc.removed {
+				status = RefinementFailed
+			}
 			var owed []string
 			if tc.refines {
 				want, status, owed = refinementResumeSealWait, RefinementPending, []string{id}
@@ -401,8 +423,8 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if !playsTheRecording(&session) {
 				t.Errorf("after the Retry's restore the page offers no recording to play: the refinement is %q with the recording %q back on the unit", session.RefinementStatus, session.AudioPath)
 			}
-			if !tc.refines && !retryOffered(&session) {
-				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement is %q with audio_removed_at %q, which the page offers no Retry for: the person has lost the button the restore was pressed from", session.RefinementStatus, session.AudioRemovedAt)
+			if !tc.refines && retryOffered(&session) != retryOffered(&found) {
+				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement is %q with audio_removed_at %q, which the page offers a Retry %t; before the restore it was %q, offered a Retry %t", session.RefinementStatus, session.AudioRemovedAt, retryOffered(&session), found.RefinementStatus, retryOffered(&found))
 			}
 			recoverRefinements(t, store) // the next start
 			expectResumes(t, store, "after the next start", owed, nil)
@@ -413,8 +435,8 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if !playsTheRecording(&after) {
 				t.Errorf("after the next start the page offers no recording to play: the refinement of %s is %q with the recording %q on the unit", id, after.RefinementStatus, after.AudioPath)
 			}
-			if !tc.refines && !retryOffered(&after) {
-				t.Errorf("after the next start the refinement of %s is %q with audio_removed_at %q on a unit that refines no recording, which the page offers no Retry for", id, after.RefinementStatus, after.AudioRemovedAt)
+			if !tc.refines && (after.RefinementStatus != status || retryOffered(&after) != retryOffered(&found)) {
+				t.Errorf("after the next start the refinement of %s is %q with audio_removed_at %q on a unit that refines no recording, offered a Retry %t; want %q, offered a Retry %t as before the restore", id, after.RefinementStatus, after.AudioRemovedAt, retryOffered(&after), status, retryOffered(&found))
 			}
 		})
 	}
