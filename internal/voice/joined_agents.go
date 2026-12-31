@@ -127,7 +127,7 @@ type JoinedAppends interface {
 // which the unit's wiring carries across one phase for one
 // (cmd/ghost-wispr, meetingPhaseOf). Every reader of it is a switch that
 // names every phase and takes no default
-// (TestEveryMeetingPhaseSwitchNamesEveryPhase), so a phase added later is
+// (TestEveryPhaseSwitchNamesEveryPhase), so a phase added later is
 // read by no reader as an old one by accident: each must decide what it
 // means.
 type MeetingPhase int
@@ -851,7 +851,8 @@ func (r *JoinedAgents) SessionEnded(ctx context.Context, sessionID string) {
 	// round's do (agentRoundWait): the hook is that agent's sender here, and
 	// what one agent owes spends no other agent's bound. Each agent's
 	// sender writes its pointer_round line, as a round does: the hook can
-	// be what sends a last pointer, which is judged by that line.
+	// be what sends a last pointer, and the line, which is plain logging
+	// and read by no acceptance step, shows where that agent's time went.
 	var sends sync.WaitGroup
 	for agent, items := range queues {
 		sends.Go(func() {

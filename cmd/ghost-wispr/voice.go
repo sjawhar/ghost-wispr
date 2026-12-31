@@ -631,9 +631,10 @@ type joinedEnvoyLifetime interface {
 // test that waited a real interval for it would wait a minute.
 //
 // timing writes the roster's pointer_round lines to the voice timing log;
-// the unit passes voiceTiming, the loop's own writer, so the acceptance
-// driver reads them as it reads every other voice timing line. nil writes
-// none.
+// the unit passes voiceTiming, the loop's own writer, so they reach the
+// journal as every voice timing line does. The line is plain logging, which
+// no acceptance step reads (spec v17, #pointer-budget): it shows where an
+// agent's round spent its time. nil writes none.
 func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, cfg *config.Config, lifetime joinedEnvoyLifetime, clock voice.LoopTime, timing func(event, sessionID string, at monoclock.Stamp, kv ...any)) *voice.JoinedAgents {
 	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 		Store:     store,
