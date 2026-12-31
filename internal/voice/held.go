@@ -418,8 +418,8 @@ type heardSpeech struct {
 // Adjacent confirmed runs of one speech are one run: GPT-Live decides each
 // fragment on its own, and a word can span two.
 func (l *Loop) heardHeldLocked(ex *loopExchange) {
-	rec := l.cfg.Recorder
-	if rec == nil || !ex.bound || ex.sessionID == "" || ex.deleted {
+	rec, sessionID := l.cfg.Recorder, l.sessionOfExchangeLocked(ex)
+	if rec == nil || sessionID == "" || ex.deleted {
 		return
 	}
 	began := make(map[uint64]time.Time)
@@ -445,7 +445,7 @@ func (l *Loop) heardHeldLocked(ex *loopExchange) {
 	if len(heard) == 0 {
 		return
 	}
-	sessionID, told := ex.sessionID, ex.talk.tellings
+	told := ex.talk.tellings
 	l.effects.push(func() {
 		l.storeOwed()
 		l.endHeardResults(rec, sessionID, heard, told)

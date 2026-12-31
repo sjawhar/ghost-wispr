@@ -791,8 +791,8 @@ The words that had come of an answer stay a held result then as well, unless the
 that line.
 
 An answer can also come while no recording session has started. It becomes a held result when one
-starts, if the voice's own session is still open then. A wake before the start tells the voice
-nothing of that answer, and an answer whose voice session ended before the start is lost.
+starts. A wake before the start tells the voice nothing of it. When the voice's own session has
+closed before the start, the answer is lost.
 
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)

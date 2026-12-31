@@ -419,3 +419,98 @@ func TestAnEndedExchangeWithNothingThatWaitsTakesNoSession(t *testing.T) {
 		t.Errorf("the record holds %+v, want the answer in exchange 1 of sess-1", rows)
 	}
 }
+
+// What the room heard before the session started ends an answer that waits, as it
+// does in a session, also when the exchange in which the voice said it ended
+// first, with late words of its own or none, or the answer is decided only after
+// the start. Its controls: a session throughout, and other words said.
+func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
+	runParallel(t)
+	const late = "The late words after it."
+	for _, tc := range []struct {
+		name    string
+		says    string
+		session bool // there is one throughout
+		ends    bool // the exchange that hears it ends before the start
+		late    bool // and the voice says late words in it
+		want    []string
+	}{
+		{name: "control: a session throughout", says: unboundAnswer, session: true},
+		{name: "control: other words", says: "Something else entirely.", want: []string{unboundAnswer}},
+		{name: "the exchange is open", says: unboundAnswer},
+		{name: "the exchange ended", says: unboundAnswer, ends: true},
+		{name: "the exchange ended with late words", says: unboundAnswer, ends: true, late: true, want: []string{late}},
+	} {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/decided after the start %v", tc.name, after), func(t *testing.T) {
+				change := noSession
+				if tc.session {
+					change = func(*loopRig) {}
+				}
+				r, rec, c := lateAnswerRig(t, true, change)
+				keys := sayUndecided(t, c, 3101, unboundAnswer)
+				r.clock.Advance(time.Second) // what the room hears counts only after them
+				if !after {
+					decide(t, r, c, OutcomeHeld, keys...)
+				}
+				goAhead(t, r, c, true)
+				c.say(t, tc.says)
+				if tc.ends {
+					c.setPending(1)
+					r.quietPastWork()
+				}
+				if tc.late {
+					decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3102, late)...)
+				}
+				if !tc.session {
+					if rows := rec.all(); len(rows) != 0 {
+						t.Fatalf("control: the record holds %+v before any session", rows)
+					}
+					startSettles(r)
+					r.l.SessionStarted("sess-1", 1)
+				}
+				if after {
+					decide(t, r, c, OutcomeHeld, keys...)
+				}
+				c.setPending(0)
+				r.quietPastWork()
+				drainRecord(t, r)
+				if told := openAnother(t, r, true); !slices.Equal(told.results, tc.want) {
+					t.Errorf("the next wake told %q, want %q", told.results, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A start that settles while a conversation that ended still closes gives its
+// answer the session too. The conversation's delivery_settled line came before
+// the answer's row, so one more line names the row's exchange.
+func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
+	runParallel(t)
+	r, _, c := unboundRig(t)
+	sayUndecided(t, c, 3201, unboundAnswer)
+	gate := make(chan struct{})
+	r.talkOf(t, c).ops.push(func() { <-gate }) // the close waits for the voice's queue
+	settled := func() (lines []string) {
+		for _, line := range r.timingLines() {
+			if line.event == "delivery_settled" {
+				lines = append(lines, fmt.Sprintf("%s %v", line.sessionID, line.kv))
+			}
+		}
+		return lines
+	}
+	c.endEvents()
+	eventually(t, "the delivery_settled line", func() bool { return len(settled()) == 1 })
+	startSettles(r)
+	r.l.SessionStarted("sess-1", 1)
+	close(gate)
+	eventually(t, "the conversation gone", r.noTalks)
+	drainRecord(t, r)
+	if want := []string{" [exchanges  complete true]", "sess-1 [exchanges 1 complete true]"}; !slices.Equal(settled(), want) {
+		t.Errorf("the delivery_settled lines are %q, want %q", settled(), want)
+	}
+	if told := openAnother(t, r, true); !slices.Equal(told.results, []string{unboundAnswer}) {
+		t.Errorf("the next wake told %q, want the answer", told.results)
+	}
+}

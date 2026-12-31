@@ -303,6 +303,7 @@ type talk struct {
 	closing      bool
 	closeAtEnd   string        // a delete's refusal: close it once its exchange ends, as it holds deleted words
 	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
+	settled      bool          // its delivery_settled line is queued
 	ended        bool          // its recorder session ended: it joins no saved conversation
 	paused       bool          // a consent event closed it: a later call reads refused (paused)
 	refusal      string        // a later call is refused with this, with no row
@@ -426,6 +427,7 @@ type loopSaid struct {
 	publishedStatus string
 	publishedText   string // the text its row last carried
 	dirty           bool
+	unrecorded      bool // the room heard it before its exchange had a session: it gets no row
 }
 
 type loopFragment struct {
@@ -616,8 +618,9 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 // --- the session hooks ---
 
 // SessionStarted is the session manager's word that the start with sequence
-// seq settled: each exchange that waits for it takes it at once, by the rule
-// every binding follows (takeStartsLocked), and writes what it held.
+// seq settled: each exchange that waits for it takes it, by the rule every
+// binding follows (takeStartsLocked), and writes what it held. While the open
+// exchange waits for another start, whose word is still to come, none does.
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
@@ -1398,14 +1401,22 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 	}
 	// Every delivery write of this conversation is queued: its said and
 	// heard rows and their decisions, which finishDeliveryLocked and the
-	// close have just flushed or abandoned. delivery_settled says the queue
-	// has done them, the barrier a reader of the record waits for before it
-	// judges a closed conversation's words. It names the exchanges whose
-	// rows it covers, so that a reader cannot take another conversation's
-	// line for its own, and says whether every delivery write was stored.
-	// It does not cover tool rows (messages, writes, acts), call rows and
-	// their statuses, or agent replies: their storage failures are logged,
-	// and a call's status can still be queued after it.
+	// close have just flushed or abandoned.
+	tk.settled = true
+	l.deliverySettledLocked(tk)
+}
+
+// deliverySettledLocked queues tk's delivery_settled line, once every delivery
+// write of tk is queued. The line says the queue has done them, the barrier a
+// reader of the record waits for before it judges a closed conversation's
+// words. It names the exchanges whose rows it covers, so that a reader cannot
+// take another conversation's line for its own, and says whether every delivery
+// write was stored. An exchange that takes its session after the line has rows
+// that it does not cover: one more line then names it (takeStartsLocked). It
+// does not cover tool rows (messages, writes, acts), call rows and their
+// statuses, or agent replies: their storage failures are logged, and a call's
+// status can still be queued after it.
+func (l *Loop) deliverySettledLocked(tk *talk) {
 	sessionID := tk.sessionID
 	var numbers []string
 	for _, ex := range tk.exchanges {
@@ -1709,7 +1720,7 @@ func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExch
 
 func (l *Loop) finishDeliveryLocked(tk *talk) {
 	l.leaveUndecidedLocked(tk, func(*loopFragment) bool { return true })
-	l.takeStartsLocked() // what waits in tk's exchanges takes a session now or never
+	l.takeStartsLocked() // SessionStarted can come when tk is gone
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 	}
@@ -1749,6 +1760,9 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	var since time.Time          // when the voice said the first words of ex that wait
 	waits := false               // a run that waits was decided: what the room heard meanwhile ends it
 	for _, said := range ex.said {
+		if said.unrecorded {
+			continue
+		}
 		held, _ := said.waits()
 		if held && (since.IsZero() || said.at.Before(since)) {
 			since = said.at
@@ -1982,7 +1996,7 @@ func (l *Loop) endHeardLocked(sessionID string, since time.Time) {
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
-			if ex.sessionID == sessionID && slices.ContainsFunc(ex.said, func(said *loopSaid) bool {
+			if l.sessionOfExchangeLocked(ex) == sessionID && slices.ContainsFunc(ex.said, func(said *loopSaid) bool {
 				return said.status == "" && (said.row == nil || said.dirty)
 			}) {
 				l.heardHeldLocked(ex)
@@ -2596,7 +2610,8 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		return
 	}
 	// Its session settles as it ends: the start it waited for, if settled by
-	// now, else none for good.
+	// now, else none, until that start settles if words said in it wait
+	// (takeStartsLocked).
 	l.bindLocked(ex)
 	if !ex.bound {
 		if len(ex.unsent) > 0 {
@@ -3180,7 +3195,8 @@ func Refusal(why string) tools.Result {
 // bindLocked gives ex its recorder session once that session's start has
 // settled: the start after the count ex read at its open (openSeq+1), looked
 // up by that sequence, never the session current now, which may be a later
-// one.
+// one. The exchanges before ex take theirs first (takeStartsLocked). The calls
+// that wait for ex's session then start.
 func (l *Loop) bindLocked(ex *loopExchange) {
 	if !ex.bound {
 		l.takeStartsLocked()
@@ -3197,13 +3213,18 @@ func (l *Loop) bindLocked(ex *loopExchange) {
 // exchange's session wait on until the next bindLocked.
 func (l *Loop) takeStartsLocked() {
 	for _, tk := range l.talks {
+		took := false
 		for _, ex := range tk.exchanges {
 			if ex.sessionID != "" || ex.bound && !ex.waits() {
 				continue
 			}
 			if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
 				l.takeSessionLocked(ex, id)
+				took = true
 			}
+		}
+		if took && tk.settled {
+			l.deliverySettledLocked(tk)
 		}
 	}
 }
@@ -3225,7 +3246,8 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 
 // takeSessionLocked is settleLocked without the calls. Of the words of an
 // exchange that ended before its session started, it records those that wait or
-// are not decided yet: no session recorded what the room heard then.
+// are not decided yet. What the room heard then is in no record, and can still
+// end an answer that waits (endHeardLocked).
 func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 	ex.bound, ex.sessionID = true, sessionID
 	if sessionID != "" {
@@ -3255,10 +3277,10 @@ func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 		l.rowLocked(ex, &rows[i].item, rows[i].row)
 	}
 	if ex.ended {
-		ex.said = slices.DeleteFunc(ex.said, func(said *loopSaid) bool {
+		for _, said := range ex.said {
 			waits, _ := said.waits()
-			return !waits && said.status != storage.VoiceDeliveryPending
-		})
+			said.unrecorded = !waits && said.status != storage.VoiceDeliveryPending
+		}
 	}
 	if ex.ended || ex.talk != nil && ex.talk.closing {
 		l.flushSaidLocked(ex)
@@ -3286,6 +3308,15 @@ func (l *Loop) sessionOfTalkLocked(tk *talk) string {
 		return tk.sessionID
 	}
 	return l.sessionOfStart(tk.openSeq + 1)
+}
+
+// sessionOfExchangeLocked is ex's recorder session, or the one its start has
+// become, also for an exchange that ended before that and took none.
+func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
+	if ex.sessionID != "" {
+		return ex.sessionID
+	}
+	return l.sessionOfStart(ex.openSeq + 1)
 }
 
 func (l *Loop) sessionMark() (string, uint64) {
