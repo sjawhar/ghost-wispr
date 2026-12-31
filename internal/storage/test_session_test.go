@@ -21,7 +21,7 @@ func testSessionPair(t *testing.T, store *SQLiteStore) (ordinary, test string) {
 	t.Helper()
 	ordinary, test = "20261204100000", "20261204100100"
 	started := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
-	for id, create := range map[string]func(string, time.Time) error{ordinary: store.CreateSession, test: store.CreateTestSession} {
+	for id, create := range map[string]func(string, time.Time, ...CreateOption) error{ordinary: store.CreateSession, test: store.CreateTestSession} {
 		if err := create(id, started); err != nil {
 			t.Fatalf("create session %s: %v", id, err)
 		}
