@@ -1976,8 +1976,8 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 // zeros out, so two times in one second do not sort in time order as text
 // ("...:05Z" follows "...:05.9Z"). The text order is the time order down to
 // the second, which is all the query uses: it cuts ended_at at the second
-// before at, and the times themselves pick the oldest start of a session that
-// ended after at, up to the first row a whole second past it.
+// before at, and the times themselves pick, of the rows left, the oldest
+// start of a session that ended after at.
 //
 // An active row is a meeting to listen to only when it is live, the session
 // recording now (session.Manager.MeetingPhase), and its recording had not
@@ -2013,10 +2013,13 @@ func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time, live string) (strin
 	// rather than excluded: a state added later is no meeting to listen to
 	// until someone decides that it is. A merged session keeps no lines of
 	// its own, and a discarded one is gone, so a join bound to either would
-	// read a range that answers with nothing.
+	// read a range that answers with nothing. The switch below guards this
+	// list: it names the same two states, and a row in any other, which
+	// only an edit of this list alone can let in, is an error, not a
+	// meeting.
 	rows, err := s.db.Query(`SELECT id, started_at, ended_at, status, COALESCE(closed_at, '') FROM sessions
-		 WHERE (ended_at IS NULL OR ended_at > ?) AND test_session = 0 AND status IN (?, ?)
-		 ORDER BY started_at ASC`, cutoff, SessionActive, SessionEnded)
+		 WHERE (ended_at IS NULL OR ended_at > ?) AND test_session = 0 AND status IN (?, ?)`,
+		cutoff, SessionActive, SessionEnded)
 	if err != nil {
 		return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
 	}
@@ -2032,12 +2035,6 @@ func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time, live string) (strin
 		started, err := time.Parse(time.RFC3339Nano, startedAt)
 		if err != nil {
 			return "", fmt.Errorf("parse session %s started_at: %w", id, err)
-		}
-		if firstID != "" && started.Truncate(time.Second).After(firstAt.Truncate(time.Second)) {
-			// The rows come in the text order of started_at, which is the
-			// time order down to the second: no row left started before one
-			// found a whole second before this one.
-			break
 		}
 		if endedAt.Valid {
 			ended, err := time.Parse(time.RFC3339Nano, endedAt.String)
