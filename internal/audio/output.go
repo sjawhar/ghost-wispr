@@ -376,7 +376,9 @@ type outputInput struct {
 	gen  *playGen // the end every playback begun since the last one shares
 
 	// ring holds the queued audio, mono at rate, from head on; segments says
-	// which playback each run of it belongs to, oldest first.
+	// which playback each run of it belongs to, oldest first. segments has
+	// room for queuedEvents (Begin) and keeps its room (pull, dropCut, end),
+	// so playbacks whose audio takes turns in the queue allocate nothing.
 	ring     []int16
 	head, n  int
 	rate     int
@@ -843,7 +845,8 @@ func (o *Output) Begin(input string, owner any) *Playback {
 	in := o.inputs[input]
 	if in == nil {
 		in = &outputInput{name: input, gen: &playGen{}, tails: make([]tail, 0, 4),
-			joins: make([]pendingJoin, 0, queuedEvents), endJoins: make([]pendingJoin, 0, queuedEvents)}
+			segments: make([]segment, 0, queuedEvents),
+			joins:    make([]pendingJoin, 0, queuedEvents), endJoins: make([]pendingJoin, 0, queuedEvents)}
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
@@ -2939,14 +2942,17 @@ func clip(s float32) int16 {
 // queuedEvents is the room that each of the Output's event lists starts
 // with: its event queues, each one's spare and its timed audible events
 // (NewOutput), and each input's joins (Begin). Its list of Writes and Drains
-// that wait for room (waiting) starts with the same room. A speech's start,
-// end and audible event come once a speech, a join once for each playback
-// that joins it, and a delivery or a settle soon follows each, so a list
-// seldom holds more than a few. A list grows only when it must hold more than
-// it ever has, and it keeps the room it grows to (deliver, settleAudibles,
-// endSpeech, changed). timed, for one, holds an event for each input whose
-// speech waits to be timed: it grows only when more than 16 inputs wait
-// together, and not again when as many wait later.
+// that wait for room (waiting), and each input's runs of queued audio
+// (segments), start with the same room. A speech's start, end and audible
+// event come once a speech, a join once for each playback that joins it, and
+// a delivery or a settle soon follows each, so a list seldom holds more than
+// a few. A list grows only when it must hold more than its array ever has,
+// and it keeps the room it grows to (deliver, settleAudibles, endSpeech,
+// changed, pull). A queue and its spare, and joins and endJoins, trade
+// arrays, so each array of a pair grows once for the same size. timed, for
+// one, holds an event for each input whose speech waits to be timed: it
+// grows only when more than 16 inputs wait together, and not again when as
+// many wait later.
 const queuedEvents = 16
 
 // emit queues a copy of e for the listeners. The caller holds mu.

@@ -51,7 +51,7 @@ func speechAndChimeAllocations(t *testing.T, traced bool) []string {
 	defer func() { _ = out.Close() }()
 	// speaking is whether each input's speech is under way, as its events
 	// tell; starts counts its starts, and joins the joins reported, since
-	// the writer last stopped.
+	// the writer first stopped.
 	speaking := map[string]*atomic.Bool{InputVoice: new(atomic.Bool), InputChime: new(atomic.Bool)}
 	starts := map[string]*atomic.Int64{InputVoice: new(atomic.Int64), InputChime: new(atomic.Int64)}
 	var joins atomic.Int64
@@ -209,10 +209,11 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 
 // allocationsHere counts, by stack, the objects allocated so far by the
 // non-test code of this package (the memory profile), and gives each stack
-// as that code's frames, innermost first. An allocation made under a call
-// from this code back into test code, as in a listener that deliver calls,
-// is the test's: it is not counted, even where the test code calls this
-// code again. It leaves out, too, the runtime's own cache of records for
+// as that code's frames, innermost first. An allocation made under a
+// listener that deliver calls is the test's: it is not counted, even where
+// the listener calls this code again. Under any other call into test code,
+// such as cfg.Open or the stream's PCM, this code's allocations are
+// counted. It leaves out, too, the runtime's own cache of records for
 // waiting goroutines (sudogs), which a select fills now and then. Without
 // -race it can miss an object under 16 bytes that holds no pointers: the
 // runtime packs such an object into a 16-byte block it already has and does
@@ -228,7 +229,7 @@ func allocationsHere() map[string]int64 {
 	for i := range recs[:n] {
 		r := &recs[i]
 		var stack []string
-		ours, sudog, inTest, callback := false, false, false, false
+		ours, sudog, inTest, listener := false, false, false, false
 		frames := runtime.CallersFrames(r.Stack())
 		for {
 			f, more := frames.Next()
@@ -237,7 +238,8 @@ func allocationsHere() map[string]int64 {
 			case strings.HasSuffix(f.File, "_test.go"):
 				inTest = true
 			case filepath.Base(filepath.Dir(f.File)) == "audio":
-				callback = callback || inTest // this code called the test code below
+				// deliver called the test code below: a listener
+				listener = listener || inTest && strings.HasSuffix(f.Function, ".(*Output).deliver")
 				ours = true
 				if !inTest {
 					stack = append(stack, fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line))
@@ -247,7 +249,7 @@ func allocationsHere() map[string]int64 {
 				break
 			}
 		}
-		if ours && !callback && !sudog {
+		if ours && !listener && !sudog {
 			counts[strings.Join(stack, " < ")] += r.AllocObjects
 		}
 	}
@@ -275,7 +277,7 @@ func TestTheTimedAudibleEventsKeepTheirRoom(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	out := NewOutput(OutputConfig{IdleClose: time.Hour})
-	_ = out.Close() // the mixer and the delivery end: the test alone drives the Output
+	_ = out.Close() // the mixer ends, and the delivery touches neither order nor timed: the test alone drives them
 	if room := cap(out.timed); room != queuedEvents {
 		t.Fatalf("fixture: NewOutput gave the timed events room for %d, want %d", room, queuedEvents)
 	}
@@ -295,10 +297,12 @@ func TestTheTimedAudibleEventsKeepTheirRoom(t *testing.T) {
 			t.Fatalf("fixture: %d timed events left", len(out.timed))
 		}
 	}
-	round(out.dropTimed)
-	if room := cap(out.timed); room <= queuedEvents {
-		t.Fatalf("fixture: 17 speeches timed together left the timed events room for %d: the list did not grow", room)
-	}
+	round(func() { // the list grows to hold 17, and the stream's close drops them
+		if room := cap(out.timed); room <= queuedEvents {
+			t.Fatalf("fixture: 17 speeches timed together left the timed events room for %d: the list did not grow", room)
+		}
+		out.dropTimed()
+	})
 	before := allocationsHere()
 	round(func() { out.settleAudibles(nil, true) })
 	round(out.dropTimed)
