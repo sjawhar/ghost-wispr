@@ -87,11 +87,5 @@ func (b *faultBridge) stillRunning(t *testing.T) {
 func (b *faultBridge) stop(t *testing.T) error {
 	t.Helper()
 	b.cancel()
-	select {
-	case err := <-b.done:
-		return err
-	case <-time.After(clockWaitLimit):
-		t.Fatal("startBridge did not return after its context ended")
-		return nil
-	}
+	return clockRecv(t, b.done, clockWaitLimit, "startBridge to return after its context ended")
 }

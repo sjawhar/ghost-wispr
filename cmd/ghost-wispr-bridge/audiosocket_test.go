@@ -12,7 +12,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -22,9 +21,12 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 const audiosocketKey = "bridge-test-key"
@@ -38,6 +40,10 @@ const (
 )
 
 var audiosocketNow = time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+
+// audiosocketInTime is the end of a slot that a send at audiosocketNow meets:
+// far enough that no stop of the host brings it on.
+var audiosocketInTime = audiosocketNow.Add(time.Minute)
 
 // audiosocketCert makes a certificate for localhost, as the program's CA
 // gives the bridge, with its key in a file, and the pool that trusts it, as
@@ -80,27 +86,26 @@ func audiosocketCert(t *testing.T) (certPEM, keyFile string, pool *x509.CertPool
 }
 
 type audiosocketServer struct {
-	addr string
+	ln   *memnet.Listener
 	pool *x509.CertPool
 }
 
-// audiosocketServe serves sock over TLS on a free port of 127.0.0.1 until
-// the test ends.
-func audiosocketServe(t *testing.T, sock *audioSocket) audiosocketServer {
+// audiosocketServe serves sock, and each socket of more, over TLS on the
+// in-memory network (internal/memnet) until the test ends. Call it inside a
+// testing/synctest bubble: there the 10 s that the server gives a request's
+// header (newServer) do not count a time in which the host stops the process.
+func audiosocketServe(t *testing.T, sock *audioSocket, more ...*audioSocket) audiosocketServer {
 	t.Helper()
 	certPEM, keyFile, pool := audiosocketCert(t)
 	cert, err := loadAudioCert(certPEM, keyFile)
 	if err != nil {
 		t.Fatalf("loadAudioCert: %v", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := memnet.Listen()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveAudioSocket(ctx, ln, cert, sock, newLogger(io.Discard, "bridge", slog.LevelDebug))
+		done <- serveAudioSocket(ctx, ln, cert, sock, newLogger(io.Discard, "bridge", slog.LevelDebug), more...)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -108,21 +113,28 @@ func audiosocketServe(t *testing.T, sock *audioSocket) audiosocketServer {
 			t.Errorf("serveAudioSocket: %v", err)
 		}
 	})
-	return audiosocketServer{addr: ln.Addr().String(), pool: pool}
+	return audiosocketServer{ln: ln, pool: pool}
 }
 
 // audiosocketDial opens the socket as Attendee's bot does: wss to localhost,
-// checking the certificate, with no Origin.
+// checking the certificate, with no Origin. The test's end closes the
+// in-memory connection under it, whatever still waits on it.
 func audiosocketDial(t *testing.T, s audiosocketServer, path string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	d := websocket.Dialer{
-		TLSClientConfig:  &tls.Config{RootCAs: s.pool, ServerName: "localhost", MinVersion: tls.VersionTLS12},
-		HandshakeTimeout: 5 * time.Second,
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := s.ln.Dial(ctx, network, addr)
+			if err == nil {
+				t.Cleanup(func() { _ = conn.Close() })
+			}
+			return conn, err
+		},
+		TLSClientConfig: &tls.Config{RootCAs: s.pool, ServerName: "localhost", MinVersion: tls.VersionTLS12},
 	}
-	conn, resp, err := d.Dial("wss://"+s.addr+path, nil)
-	if conn != nil {
-		t.Cleanup(func() { _ = conn.Close() })
-	}
+	var conn *websocket.Conn
+	var resp *http.Response
+	var err error
+	clockDo(t, 5*time.Second, func() { conn, resp, err = d.Dial("wss://localhost"+path, nil) }, "the dial of %s", path)
 	return conn, resp, err
 }
 
@@ -148,12 +160,40 @@ func audiosocketRamp(n int, start int) []int16 {
 
 func audiosocketReceive(t *testing.T, in <-chan audioIn) audioIn {
 	t.Helper()
-	select {
-	case a := <-in:
-		return a
-	case <-time.After(5 * time.Second):
-		t.Fatal("no audio came from the socket in 5 s")
-		return audioIn{}
+	return clockRecv(t, in, 5*time.Second, "audio from the socket")
+}
+
+// audiosocketMessage is what one ReadMessage gave.
+type audiosocketMessage struct {
+	kind int
+	data []byte
+	err  error
+}
+
+// audiosocketReads reads conn until a read fails, as Attendee's bot does, and
+// gives what each read gave. The in-memory network buffers nothing: a write of
+// the bridge ends only when the bot reads it.
+func audiosocketReads(conn *websocket.Conn) <-chan audiosocketMessage {
+	reads := make(chan audiosocketMessage, 256)
+	go func() {
+		for {
+			kind, data, err := conn.ReadMessage()
+			reads <- audiosocketMessage{kind, data, err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return reads
+}
+
+// audiosocketWrite writes a message as the bot, and fails the test when the
+// bridge does not read it.
+func audiosocketWrite(t *testing.T, conn *websocket.Conn, kind int, data string) {
+	t.Helper()
+	_ = conn.SetWriteDeadline(time.Now().Add(clockWaitLimit))
+	if err := conn.WriteMessage(kind, []byte(data)); err != nil {
+		t.Fatalf("the bridge did not read the bot's message %.60q: %v", data, err)
 	}
 }
 
@@ -165,98 +205,95 @@ func audiosocketReceive(t *testing.T, in <-chan audioIn) audioIn {
 // bot_controller.py:1946-1967). Attendee's own messages to the bridge, audio
 // and otherwise, get no answer.
 func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
-	in := make(chan audioIn, 16)
-	sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
-	if err != nil {
-		t.Fatalf("dial the registered bot's socket: %v", err)
-	}
-	attendeeSays := []string{
-		`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(audiosocketRamp(240, 0)) + `", "timestamp_ms": 1764608400000, "sample_rate": 24000}}`,
-		`{"trigger": "realtime_audio.per_participant", "bot_id": "bot_1", "data": {"participant_uuid": "spaces/s/devices/7", "chunk": "` + audiosocketBase64(audiosocketRamp(160, 5)) + `", "timestamp_ms": 1764608400010, "sample_rate": 16000}}`,
-		`{"trigger": "realtime_video.per_participant", "bot_id": "bot_1", "data": {"frame": "", "format": "jpeg"}}`,
-		`not json`,
-	}
-	for _, m := range attendeeSays {
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(m)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	audiosocketReceive(t, in)
-	audiosocketReceive(t, in)
-
-	frames := [][]int16{audiosocketRamp(480, 1), audiosocketRamp(480, -9000), make([]int16, 480)}
-	for i, f := range frames {
-		if err := sock.SendBotOutput(f, audiosocketNow.Add(2*time.Second)); err != nil {
-			t.Fatalf("SendBotOutput %d: %v", i, err)
-		}
-	}
-
-	// Everything the bridge wrote: the frames, and what else comes until it is
-	// quiet for 300 ms.
-	type message struct {
-		kind int
-		data []byte
-	}
-	var got []message
-	for {
-		wait := clockWaitLimit
-		if len(got) >= len(frames) {
-			wait = 300 * time.Millisecond
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(wait))
-		kind, data, err := conn.ReadMessage()
+	synctest.Test(t, func(t *testing.T) {
+		in := make(chan audioIn, 16)
+		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
 		if err != nil {
-			var ne net.Error
-			if !errors.As(err, &ne) || !ne.Timeout() {
-				t.Fatalf("read from the bridge: %v", err)
-			}
-			break
+			t.Fatalf("dial the registered bot's socket: %v", err)
 		}
-		got = append(got, message{kind, data})
-	}
+		reads := audiosocketReads(conn)
+		attendeeSays := []string{
+			`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(audiosocketRamp(240, 0)) + `", "timestamp_ms": 1764608400000, "sample_rate": 24000}}`,
+			`{"trigger": "realtime_audio.per_participant", "bot_id": "bot_1", "data": {"participant_uuid": "spaces/s/devices/7", "chunk": "` + audiosocketBase64(audiosocketRamp(160, 5)) + `", "timestamp_ms": 1764608400010, "sample_rate": 16000}}`,
+			`{"trigger": "realtime_video.per_participant", "bot_id": "bot_1", "data": {"frame": "", "format": "jpeg"}}`,
+			`not json`,
+		}
+		for _, m := range attendeeSays {
+			audiosocketWrite(t, conn, websocket.TextMessage, m)
+		}
+		audiosocketReceive(t, in)
+		audiosocketReceive(t, in)
+		synctest.Wait() // an answer to any of them has come by now, and overlaps no frame
 
-	var sent [][]int16
-	for i, m := range got {
-		if m.kind != websocket.TextMessage {
-			t.Errorf("message %d is not a text message (type %d): %q", i, m.kind, m.data)
-			continue
+		frames := [][]int16{audiosocketRamp(480, 1), audiosocketRamp(480, -9000), make([]int16, 480)}
+		for i, f := range frames {
+			if err := sock.SendBotOutput(f, audiosocketInTime); err != nil {
+				t.Fatalf("SendBotOutput %d: %v", i, err)
+			}
 		}
-		var top map[string]json.RawMessage
-		if err := json.Unmarshal(m.data, &top); err != nil {
-			t.Errorf("message %d is not a JSON object: %s", i, m.data)
-			continue
+
+		// Everything the bridge wrote: the frames, and what else comes until it is
+		// quiet for 300 ms.
+		var got []audiosocketMessage
+		for quiet := false; !quiet; {
+			wait := clockWaitLimit
+			if len(got) >= len(frames) {
+				wait = 300 * time.Millisecond
+			}
+			select {
+			case m := <-reads:
+				if m.err != nil {
+					t.Fatalf("read from the bridge: %v", m.err)
+				}
+				got = append(got, m)
+			case <-time.After(wait):
+				quiet = true
+			}
 		}
-		var data map[string]json.RawMessage
-		_ = json.Unmarshal(top["data"], &data)
-		var trigger, chunk string
-		var rate int
-		_ = json.Unmarshal(top["trigger"], &trigger)
-		_ = json.Unmarshal(data["chunk"], &chunk)
-		_ = json.Unmarshal(data["sample_rate"], &rate)
-		if len(top) != 2 || trigger != "realtime_audio.bot_output" || len(data) != 2 || chunk == "" || rate != 24000 {
-			t.Errorf("message %d is not bot audio at 24000 alone: %s", i, m.data)
-			continue
+
+		var sent [][]int16
+		for i, m := range got {
+			if m.kind != websocket.TextMessage {
+				t.Errorf("message %d is not a text message (type %d): %q", i, m.kind, m.data)
+				continue
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(m.data, &top); err != nil {
+				t.Errorf("message %d is not a JSON object: %s", i, m.data)
+				continue
+			}
+			var data map[string]json.RawMessage
+			_ = json.Unmarshal(top["data"], &data)
+			var trigger, chunk string
+			var rate int
+			_ = json.Unmarshal(top["trigger"], &trigger)
+			_ = json.Unmarshal(data["chunk"], &chunk)
+			_ = json.Unmarshal(data["sample_rate"], &rate)
+			if len(top) != 2 || trigger != "realtime_audio.bot_output" || len(data) != 2 || chunk == "" || rate != 24000 {
+				t.Errorf("message %d is not bot audio at 24000 alone: %s", i, m.data)
+				continue
+			}
+			raw, err := base64.StdEncoding.DecodeString(chunk)
+			if err != nil || len(raw)%2 != 0 {
+				t.Errorf("message %d's chunk is not base64 PCM16: %s", i, m.data)
+				continue
+			}
+			pcm := make([]int16, len(raw)/2)
+			for j := range pcm {
+				pcm[j] = int16(binary.LittleEndian.Uint16(raw[2*j:]))
+			}
+			sent = append(sent, pcm)
 		}
-		raw, err := base64.StdEncoding.DecodeString(chunk)
-		if err != nil || len(raw)%2 != 0 {
-			t.Errorf("message %d's chunk is not base64 PCM16: %s", i, m.data)
-			continue
+		if len(got) != len(frames) {
+			t.Errorf("the bridge wrote %d messages, want the %d frames it sent", len(got), len(frames))
 		}
-		pcm := make([]int16, len(raw)/2)
-		for j := range pcm {
-			pcm[j] = int16(binary.LittleEndian.Uint16(raw[2*j:]))
+		if !slices.EqualFunc(sent, frames, slices.Equal[[]int16]) {
+			t.Errorf("the chunks the bridge wrote are not the frames it was given, in order")
 		}
-		sent = append(sent, pcm)
-	}
-	if len(got) != len(frames) {
-		t.Errorf("the bridge wrote %d messages, want the %d frames it sent", len(got), len(frames))
-	}
-	if !slices.EqualFunc(sent, frames, slices.Equal[[]int16]) {
-		t.Errorf("the chunks the bridge wrote are not the frames it was given, in order")
-	}
+	})
 }
 
 // TestTheAudioSocketTakesOnlyARegisteredBotsSecret holds that the socket
@@ -264,49 +301,52 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 // nonce>, also one registered after the server started, as after a restart,
 // and that Connected tells whether such a connection is open.
 func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
-	in := make(chan audioIn, 16)
-	sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	if sock.Connected() {
-		t.Fatal("Connected before any connection")
-	}
-	if err := sock.SendBotOutput(make([]int16, 480), audiosocketNow.Add(2*time.Second)); err == nil {
-		t.Error("SendBotOutput with no connection returned no error")
-	}
-	for _, path := range []string{
-		audioSocketPath + audiosocketSecret2,        // a nonce not registered
-		audioSocketPath + audiosocketSecretOtherKey, // a registered nonce under another key
-		audioSocketPath,
-		audioSocketPath + audiosocketSecret1 + "/x",
-		audioSocketPath + audiosocketSecret1[:63],
-		"/attendee/webhook",
-	} {
-		conn, resp, err := audiosocketDial(t, srv, path)
-		if err == nil {
-			_ = conn.Close()
-			t.Errorf("the socket took %s", path)
-			continue
+	synctest.Test(t, func(t *testing.T) {
+		in := make(chan audioIn, 16)
+		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		if sock.Connected() {
+			t.Fatal("Connected before any connection")
 		}
-		if resp == nil || resp.StatusCode != http.StatusNotFound {
-			t.Errorf("dial %s: %v, want 404", path, err)
+		if err := sock.SendBotOutput(make([]int16, 480), audiosocketNow.Add(2*time.Second)); err == nil {
+			t.Error("SendBotOutput with no connection returned no error")
 		}
-	}
-	if sock.Connected() {
-		t.Fatal("Connected after refusals only")
-	}
+		for _, path := range []string{
+			audioSocketPath + audiosocketSecret2,        // a nonce not registered
+			audioSocketPath + audiosocketSecretOtherKey, // a registered nonce under another key
+			audioSocketPath,
+			audioSocketPath + audiosocketSecret1 + "/x",
+			audioSocketPath + audiosocketSecret1[:63],
+			"/attendee/webhook",
+		} {
+			conn, resp, err := audiosocketDial(t, srv, path)
+			if err == nil {
+				_ = conn.Close()
+				t.Errorf("the socket took %s", path)
+				continue
+			}
+			if resp == nil || resp.StatusCode != http.StatusNotFound {
+				t.Errorf("dial %s: %v, want 404", path, err)
+			}
+		}
+		if sock.Connected() {
+			t.Fatal("Connected after refusals only")
+		}
 
-	sock.Register("nonce-2")
-	conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret2)
-	if err != nil {
-		t.Fatalf("dial a nonce registered after the start: %v", err)
-	}
-	clockWaitFor(t, sock.Connected, "Connected after the connection")
-	if err := sock.SendBotOutput(make([]int16, 480), audiosocketNow.Add(2*time.Second)); err != nil {
-		t.Errorf("SendBotOutput on the connection: %v", err)
-	}
-	_ = conn.Close()
-	clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after the close")
+		sock.Register("nonce-2")
+		conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret2)
+		if err != nil {
+			t.Fatalf("dial a nonce registered after the start: %v", err)
+		}
+		clockWaitFor(t, sock.Connected, "Connected after the connection")
+		audiosocketReads(conn)
+		if err := sock.SendBotOutput(make([]int16, 480), audiosocketInTime); err != nil {
+			t.Errorf("SendBotOutput on the connection: %v", err)
+		}
+		_ = conn.Close()
+		clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after the close")
+	})
 }
 
 // TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen holds that a send whose
@@ -315,111 +355,136 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 // measuring bot's pacer checks the clock before it sends, and can be held up
 // past the slot's end between that check and the send.
 func TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen(t *testing.T) {
-	sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
-	if err != nil {
-		t.Fatalf("dial the registered bot's socket: %v", err)
-	}
-	clockWaitFor(t, sock.Connected, "Connected after the connection")
-
-	for _, by := range []time.Time{audiosocketNow, audiosocketNow.Add(-time.Second)} {
-		if err := sock.SendBotOutput(audiosocketRamp(480, 1), by); err == nil {
-			t.Fatalf("a send due by %v, begun at %v, returned no error", by, audiosocketNow)
+	synctest.Test(t, func(t *testing.T) {
+		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+		if err != nil {
+			t.Fatalf("dial the registered bot's socket: %v", err)
 		}
-	}
-	inTime := audiosocketRamp(480, -9000)
-	if err := sock.SendBotOutput(inTime, audiosocketNow.Add(2*time.Second)); err != nil {
-		t.Fatalf("the send in time after the late ones: %v; want the connection still open", err)
-	}
+		clockWaitFor(t, sock.Connected, "Connected after the connection")
+		reads := audiosocketReads(conn)
 
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, got, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("read from the bridge: %v", err)
-	}
-	if want := `{"trigger":"realtime_audio.bot_output","data":{"chunk":"` + audiosocketBase64(inTime) + `","sample_rate":24000}}`; string(got) != want {
-		t.Fatalf("the bot's first message is not the send in time: a late send wrote %d bytes", len(got))
-	}
+		for _, by := range []time.Time{audiosocketNow, audiosocketNow.Add(-time.Second)} {
+			if err := sock.SendBotOutput(audiosocketRamp(480, 1), by); err == nil {
+				t.Fatalf("a send due by %v, begun at %v, returned no error", by, audiosocketNow)
+			}
+		}
+		inTime := audiosocketRamp(480, -9000)
+		if err := sock.SendBotOutput(inTime, audiosocketInTime); err != nil {
+			t.Fatalf("the send in time after the late ones: %v; want the connection still open", err)
+		}
+
+		got := clockRecv(t, reads, 5*time.Second, "the send in time at the bot")
+		if got.err != nil {
+			t.Fatalf("read from the bridge: %v", got.err)
+		}
+		if want := `{"trigger":"realtime_audio.bot_output","data":{"chunk":"` + audiosocketBase64(inTime) + `","sample_rate":24000}}`; string(got.data) != want {
+			t.Fatalf("the bot's first message is not the send in time: a late send wrote %d bytes", len(got.data))
+		}
+	})
 }
 
 // TestAWriteThatFailsClosesTheSocket holds that a write that fails once it
 // has begun closes the bot's connection, which a cut-off frame leaves
-// unusable: here the bot reads nothing, so the writes fill the connection
-// until one cannot end by its deadline.
+// unusable: here the bot reads nothing, and the in-memory network buffers
+// nothing, so the first write cannot end by its deadline.
 func TestAWriteThatFailsClosesTheSocket(t *testing.T) {
-	sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	if _, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err != nil {
-		t.Fatalf("dial the registered bot's socket: %v", err)
-	}
-	clockWaitFor(t, sock.Connected, "Connected after the connection")
+	synctest.Test(t, func(t *testing.T) {
+		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		if _, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err != nil {
+			t.Fatalf("dial the registered bot's socket: %v", err)
+		}
+		clockWaitFor(t, sock.Connected, "Connected after the connection")
 
-	second := make([]int16, botMixedRate) // about 64 KB a message
-	var failed error
-	for i := 0; i < 10000 && failed == nil; i++ {
-		failed = sock.SendBotOutput(second, audiosocketNow.Add(100*time.Millisecond))
-	}
-	if failed == nil {
-		t.Fatal("10000 sends of 1 s each to a bot that reads nothing all ended in time")
-	}
-	clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after a write that failed (%v)", failed)
+		second := make([]int16, botMixedRate) // about 64 KB a message
+		failed := sock.SendBotOutput(second, audiosocketNow.Add(100*time.Millisecond))
+		if failed == nil {
+			t.Fatal("a send of 1 s to a bot that reads nothing ended in time")
+		}
+		clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after a write that failed (%v)", failed)
+	})
+}
+
+// TestASendToABotThatReadsNothingEndsAtItsDeadline holds that a send that has
+// begun may take until its deadline, by the bridge's clock, no more and no
+// less. This connection has no TLS, so the write alone takes time here.
+func TestASendToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		ln := memnet.Listen()
+		srv := memServer(ln)(sock)
+		srv.Start()
+		t.Cleanup(srv.Close)
+		d := websocket.Dialer{NetDialContext: ln.Dial}
+		conn, _, err := d.Dial("ws://localhost"+audioSocketPath+audiosocketSecret1, nil)
+		if err != nil {
+			t.Fatalf("dial the registered bot's socket: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		clockWaitFor(t, sock.Connected, "Connected after the connection")
+
+		const limit = 2 * time.Second
+		clockLimit(t, limit, func(ctx context.Context) error {
+			defer context.AfterFunc(ctx, func() { _ = conn.Close() })() // the end of a send with no limit
+			return sock.SendBotOutput(audiosocketRamp(480, 1), audiosocketNow.Add(limit))
+		})
+	})
 }
 
 // One call at a time, one bot's socket (PC14): the registration of a newer
 // bot retires the older bot's secret and closes its connection, so the older
 // bot's reconnect is refused and cannot stand in for the newer bot's socket.
 func TestOnlyTheCurrentBotsSocketIsTaken(t *testing.T) {
-	in := make(chan audioIn, 16)
-	sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	older, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
-	if err != nil {
-		t.Fatalf("dial the first bot's socket: %v", err)
-	}
-	clockWaitFor(t, sock.Connected, "Connected with the first bot's socket")
+	synctest.Test(t, func(t *testing.T) {
+		in := make(chan audioIn, 16)
+		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		older, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+		if err != nil {
+			t.Fatalf("dial the first bot's socket: %v", err)
+		}
+		clockWaitFor(t, sock.Connected, "Connected with the first bot's socket")
+		reads := audiosocketReads(older)
 
-	sock.Register("nonce-2")
-	if sock.Connected() {
-		t.Fatal("Connected while only the older bot's socket is open")
-	}
-	_ = older.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var ne net.Error
-	if _, _, err := older.ReadMessage(); err == nil {
-		t.Fatal("the older bot's connection carried a message after the newer bot's registration")
-	} else if errors.As(err, &ne) && ne.Timeout() {
-		t.Fatal("the older bot's connection stays open after the newer bot's registration")
-	}
-	if conn, resp, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err == nil {
-		_ = conn.Close()
-		t.Fatal("the socket took the older bot's reconnect")
-	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("the older bot's reconnect: %v, want 404", err)
-	}
-	newer, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret2)
-	if err != nil {
-		t.Fatalf("dial the newer bot's socket: %v", err)
-	}
-	clockWaitFor(t, sock.Connected, "Connected with the newer bot's socket")
-	mixed := `{"trigger": "realtime_audio.mixed", "bot_id": "bot_2", "data": {"chunk": "` + audiosocketBase64(audiosocketRamp(240, 0)) + `", "sample_rate": 24000}}`
-	if err := newer.WriteMessage(websocket.TextMessage, []byte(mixed)); err != nil {
-		t.Fatal(err)
-	}
-	if a := audiosocketReceive(t, in); a.Nonce != "nonce-2" {
-		t.Fatalf("the newer bot's audio names nonce %q, want nonce-2", a.Nonce)
-	}
-	// The bot's end retires its secret and closes its connection.
-	sock.Retire("nonce-2")
-	if sock.Connected() {
-		t.Fatal("Connected after the newer bot was retired")
-	}
-	_ = newer.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, _, err := newer.ReadMessage(); err == nil || (errors.As(err, &ne) && ne.Timeout()) {
-		t.Fatalf("the retired bot's connection stays open: %v", err)
-	}
+		sock.Register("nonce-2")
+		if sock.Connected() {
+			t.Fatal("Connected while only the older bot's socket is open")
+		}
+		if m := clockRecv(t, reads, 2*time.Second, "the end of the older bot's connection after the newer bot's registration"); m.err == nil {
+			t.Fatal("the older bot's connection carried a message after the newer bot's registration")
+		}
+		if conn, resp, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err == nil {
+			_ = conn.Close()
+			t.Fatal("the socket took the older bot's reconnect")
+		} else if resp == nil || resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("the older bot's reconnect: %v, want 404", err)
+		}
+		newer, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret2)
+		if err != nil {
+			t.Fatalf("dial the newer bot's socket: %v", err)
+		}
+		clockWaitFor(t, sock.Connected, "Connected with the newer bot's socket")
+		mixed := `{"trigger": "realtime_audio.mixed", "bot_id": "bot_2", "data": {"chunk": "` + audiosocketBase64(audiosocketRamp(240, 0)) + `", "sample_rate": 24000}}`
+		audiosocketWrite(t, newer, websocket.TextMessage, mixed)
+		if a := audiosocketReceive(t, in); a.Nonce != "nonce-2" {
+			t.Fatalf("the newer bot's audio names nonce %q, want nonce-2", a.Nonce)
+		}
+		// The bot's end retires its secret and closes its connection.
+		reads = audiosocketReads(newer)
+		sock.Retire("nonce-2")
+		if sock.Connected() {
+			t.Fatal("Connected after the newer bot was retired")
+		}
+		if m := clockRecv(t, reads, 2*time.Second, "the end of the retired bot's connection"); m.err == nil {
+			t.Fatal("the retired bot's connection carried a message")
+		}
+	})
 }
 
 // TestTheAudioSocketDecodesMixedAndPerParticipantAudio holds that each audio
@@ -428,41 +493,41 @@ func TestOnlyTheCurrentBotsSocketIsTaken(t *testing.T) {
 // time of receipt, and that a chunk of an odd byte count and a message of
 // another trigger give nothing.
 func TestTheAudioSocketDecodesMixedAndPerParticipantAudio(t *testing.T) {
-	in := make(chan audioIn, 16)
-	sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
-	sock.Register("nonce-1")
-	srv := audiosocketServe(t, sock)
-	conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mixed1, voice, mixed2 := audiosocketRamp(240, 3), audiosocketRamp(160, -40), audiosocketRamp(240, 900)
-	for _, m := range []string{
-		`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(mixed1) + `", "timestamp_ms": 1764608400000, "sample_rate": 24000}}`,
-		`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "AAAA", "timestamp_ms": 1764608400005, "sample_rate": 24000}}`, // 3 bytes: not PCM16
-		`{"trigger": "realtime_audio.per_participant", "bot_id": "bot_1", "data": {"participant_uuid": "spaces/s/devices/7", "chunk": "` + audiosocketBase64(voice) + `", "timestamp_ms": 1764608400010, "sample_rate": 16000}}`,
-		`{"trigger": "realtime_video.per_participant", "bot_id": "bot_1", "data": {"frame": "", "format": "jpeg", "participant_uuid": "spaces/s/devices/7", "source": "webcam"}}`,
-		`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(mixed2) + `", "timestamp_ms": 1764608400020, "sample_rate": 24000}}`,
-	} {
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(m)); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		in := make(chan audioIn, 16)
+		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	want := []audioIn{
-		{Mixed: true, PCM: mixed1, At: audiosocketNow},
-		{Mixed: false, ParticipantID: "spaces/s/devices/7", PCM: voice, At: audiosocketNow},
-		{Mixed: true, PCM: mixed2, At: audiosocketNow},
-	}
-	for i, w := range want {
-		g := audiosocketReceive(t, in)
-		if g.Mixed != w.Mixed || g.ParticipantID != w.ParticipantID || !slices.Equal(g.PCM, w.PCM) || !g.At.Equal(w.At) {
-			t.Errorf("audio %d: got {Mixed:%t ParticipantID:%q PCM:%d samples At:%s}, want {Mixed:%t ParticipantID:%q PCM:%d samples At:%s}",
-				i, g.Mixed, g.ParticipantID, len(g.PCM), g.At, w.Mixed, w.ParticipantID, len(w.PCM), w.At)
+		mixed1, voice, mixed2 := audiosocketRamp(240, 3), audiosocketRamp(160, -40), audiosocketRamp(240, 900)
+		for _, m := range []string{
+			`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(mixed1) + `", "timestamp_ms": 1764608400000, "sample_rate": 24000}}`,
+			`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "AAAA", "timestamp_ms": 1764608400005, "sample_rate": 24000}}`, // 3 bytes: not PCM16
+			`{"trigger": "realtime_audio.per_participant", "bot_id": "bot_1", "data": {"participant_uuid": "spaces/s/devices/7", "chunk": "` + audiosocketBase64(voice) + `", "timestamp_ms": 1764608400010, "sample_rate": 16000}}`,
+			`{"trigger": "realtime_video.per_participant", "bot_id": "bot_1", "data": {"frame": "", "format": "jpeg", "participant_uuid": "spaces/s/devices/7", "source": "webcam"}}`,
+			`{"trigger": "realtime_audio.mixed", "bot_id": "bot_1", "data": {"chunk": "` + audiosocketBase64(mixed2) + `", "timestamp_ms": 1764608400020, "sample_rate": 24000}}`,
+		} {
+			audiosocketWrite(t, conn, websocket.TextMessage, m)
 		}
-	}
-	select {
-	case a := <-in:
-		t.Errorf("an extra audioIn came: %d samples", len(a.PCM))
-	case <-time.After(100 * time.Millisecond):
-	}
+		want := []audioIn{
+			{Mixed: true, PCM: mixed1, At: audiosocketNow},
+			{Mixed: false, ParticipantID: "spaces/s/devices/7", PCM: voice, At: audiosocketNow},
+			{Mixed: true, PCM: mixed2, At: audiosocketNow},
+		}
+		for i, w := range want {
+			g := audiosocketReceive(t, in)
+			if g.Mixed != w.Mixed || g.ParticipantID != w.ParticipantID || !slices.Equal(g.PCM, w.PCM) || !g.At.Equal(w.At) {
+				t.Errorf("audio %d: got {Mixed:%t ParticipantID:%q PCM:%d samples At:%s}, want {Mixed:%t ParticipantID:%q PCM:%d samples At:%s}",
+					i, g.Mixed, g.ParticipantID, len(g.PCM), g.At, w.Mixed, w.ParticipantID, len(w.PCM), w.At)
+			}
+		}
+		select {
+		case a := <-in:
+			t.Errorf("an extra audioIn came: %d samples", len(a.PCM))
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
 }

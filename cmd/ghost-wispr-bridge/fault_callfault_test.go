@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -132,13 +131,8 @@ func TestExitBridgeEndsTheProcessAfterFaultAfterS(t *testing.T) {
 	default:
 	}
 	r.clock.Advance(time.Second)
-	select {
-	case code := <-r.exits:
-		if code != 1 {
-			t.Fatalf("the bridge exited with %d, want 1", code)
-		}
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the bridge did not exit at 600 s")
+	if code := clockRecv(t, r.exits, clockWaitLimit, "the bridge's exit at 600 s"); code != 1 {
+		t.Fatalf("the bridge exited with %d, want 1", code)
 	}
 	lines := r.log.waitLines(t, "FAULT exit_bridge", 1)
 	if lines[0].Message != "FAULT exit_bridge after_s=600" || lines[0].Severity != "ERROR" {
@@ -221,7 +215,7 @@ func faultAccountMetadata(t *testing.T, instance string) (string, func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	accountReads := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	url := memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Header.Get("Metadata-Flavor") != "Google":
 			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
@@ -235,9 +229,8 @@ func faultAccountMetadata(t *testing.T, instance string) (string, func() int) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL, func() int {
+	})
+	return url, func() int {
 		mu.Lock()
 		defer mu.Unlock()
 		return accountReads
@@ -262,7 +255,7 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 		{"an end time ahead (control)", faultStart.Add(time.Hour), true},
 		{"an end time that passed", faultStart.Add(-time.Minute), false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runInBubble(t, tc.name, func(t *testing.T) {
 			clk := newFakeClock(faultStart)
 			api := newFakeAttendee(clk)
 			log := &faultLog{}

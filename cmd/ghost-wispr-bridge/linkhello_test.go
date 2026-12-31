@@ -30,7 +30,7 @@ func (r *statsRig) dropSide() {
 // unchanged, no call message.
 func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := newMemStatsRig(t)
+		r := newStatsRig(t)
 		r.admit(nil)
 		// 11 s after the admission's consent notice, a join posts the next one at
 		// once; the link has been up 11 s, so the bridge dials again at once.
@@ -98,49 +98,51 @@ func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 // before; once the loop takes the link-up, it tells the Pi the call as it is
 // now with a call message, which the Pi's call state follows.
 func TestALinkUpDuringATurnThatChangesTheCallGetsTheCallAfterIt(t *testing.T) {
-	r := newStatsRig(t)
-	r.dropSide()
-	release, held := make(chan struct{}), make(chan struct{}, 1)
-	r.api.fail(func(a *fakeAttendee) {
-		a.chatHold = func(ctx context.Context) {
-			held <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
+	synctest.Test(t, func(t *testing.T) {
+		r := newStatsRig(t)
+		r.dropSide()
+		release, held := make(chan struct{}), make(chan struct{}, 1)
+		r.api.fail(func(a *fakeAttendee) {
+			a.chatHold = func(ctx context.Context) {
+				held <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
 			}
+		})
+		r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: r.clk.Now()})
+		r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: r.id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
+		select {
+		case <-held:
+		case <-time.After(clockWaitLimit):
+			t.Fatal("the admission's consent notice was not posted")
+		}
+
+		r.clk.BlockUntil(t, 2) // the loop's next tick and the link's next dial
+		r.clk.Advance(time.Second)
+		r.side = serveStatsPi(t, r.pi.next(t))
+		clockWaitFor(t, func() bool {
+			hellos, _, _ := r.side.bridgeHellos()
+			return len(hellos) == 1
+		}, "the bridge's hello")
+		if hellos, _, _ := r.side.bridgeHellos(); hellos[0].BotState != botJoining {
+			t.Fatalf("the bridge's hello during the admission's turn = %+v, want the call before it: joining", hellos[0])
+		}
+
+		close(release)
+		clockWaitFor(t, func() bool {
+			states := r.side.callStates()
+			return len(states) > 0
+		}, "a call message after the loop took the link-up")
+		if states := r.side.callStates(); len(states) != 1 || states[0] != botAdmitted {
+			t.Fatalf("call messages after the link-up = %q, want one: admitted", states)
+		}
+		if hellos, _, _ := r.side.bridgeHellos(); len(hellos) != 1 {
+			t.Fatalf("the bridge's hellos on the link-up = %d, want 1", len(hellos))
+		}
+		if r.side.controlsOf(call.TypeCall) != 1 {
+			t.Fatalf("call messages = %d, want 1", r.side.controlsOf(call.TypeCall))
 		}
 	})
-	r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: r.clk.Now()})
-	r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: r.id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
-	select {
-	case <-held:
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the admission's consent notice was not posted")
-	}
-
-	r.clk.BlockUntil(t, 2) // the loop's next tick and the link's next dial
-	r.clk.Advance(time.Second)
-	r.side = serveStatsPi(t, r.pi.next(t))
-	clockWaitFor(t, func() bool {
-		hellos, _, _ := r.side.bridgeHellos()
-		return len(hellos) == 1
-	}, "the bridge's hello")
-	if hellos, _, _ := r.side.bridgeHellos(); hellos[0].BotState != botJoining {
-		t.Fatalf("the bridge's hello during the admission's turn = %+v, want the call before it: joining", hellos[0])
-	}
-
-	close(release)
-	clockWaitFor(t, func() bool {
-		states := r.side.callStates()
-		return len(states) > 0
-	}, "a call message after the loop took the link-up")
-	if states := r.side.callStates(); len(states) != 1 || states[0] != botAdmitted {
-		t.Fatalf("call messages after the link-up = %q, want one: admitted", states)
-	}
-	if hellos, _, _ := r.side.bridgeHellos(); len(hellos) != 1 {
-		t.Fatalf("the bridge's hellos on the link-up = %d, want 1", len(hellos))
-	}
-	if r.side.controlsOf(call.TypeCall) != 1 {
-		t.Fatalf("call messages = %d, want 1", r.side.controlsOf(call.TypeCall))
-	}
 }

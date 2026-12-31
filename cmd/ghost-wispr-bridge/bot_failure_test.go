@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -77,30 +78,37 @@ func (a *stalledPollAttendee) Leave(context.Context, string) error {
 
 // A fake API returning immediately hides the 15-second HTTP timeout in the
 // foreground poll. R2 allows only ten seconds to leave after check failure.
+// The test runs in a testing/synctest bubble, whose clock moves only while
+// every goroutine waits: the ten seconds are measured on it, so a host that
+// stops the process cannot reach them.
 func TestChatCheckLeaveIsNotDelayedByAStalledPoll(t *testing.T) {
-	h, _ := joinOneBot(t)
-	b := h.b
-	now := time.Now()
-	b.clock = realClock{}
-	b.bot.admitted = now.Add(-chatCheckWindow)
-	b.bot.lastPoll = now.Add(-pollEvery)
-	api := &stalledPollAttendee{attendeeAPI: h.api, left: make(chan time.Time, 1)}
-	b.api = api
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		b.botTick(ctx, b.bot, now)
-	}()
-	defer func() { cancel(); <-done }()
-	select {
-	case at := <-api.left:
-		if at.Sub(now) > 10*time.Second {
-			t.Fatalf("leave came %v after the chat check deadline", at.Sub(now))
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := joinOneBot(t)
+		b := h.b
+		now := time.Now()
+		b.clock = realClock{}
+		b.bot.admitted = now.Add(-chatCheckWindow)
+		b.bot.lastPoll = now.Add(-pollEvery)
+		api := &stalledPollAttendee{attendeeAPI: h.api, left: make(chan time.Time, 1)}
+		b.api = api
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.botTick(ctx, b.bot, now)
+		}()
+		defer func() { cancel(); <-done }()
+		select {
+		case at := <-api.left:
+			// The poll stalls until its own limit, callLimit, ends it, and the
+			// bubble's clock shows that wait in full.
+			if d := at.Sub(now); d > 100*time.Millisecond {
+				t.Fatalf("leave came %v after the chat check deadline: the stalled poll held the loop", d)
+			}
+		case <-time.After(clockWaitLimit):
+			t.Fatal("the bot did not leave after its check failed")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the bot did not leave within ten real seconds of check failure")
-	}
+	})
 }
 
 type unreadableBotAttendee struct{ attendeeAPI }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -88,6 +89,11 @@ func (f *fakeAttendeeServer) calls(method, path string) []fakeAttendeeServerRequ
 
 func (f *fakeAttendeeServer) client() *attendeeClient {
 	c := newAttendeeClient(f.srv.URL, attendeeTestKey)
+	// A host that stops the process for longer than attendeeTimeout, or than
+	// the 30 s of http.DefaultTransport's dial, would fail a request that
+	// nothing else fails. TestARequestToAttendeeEndsAfter15s holds the first,
+	// on the virtual clock.
+	c.http.Timeout, c.http.Transport = 0, f.srv.Client().Transport
 	c.deleteDataRetry = time.Millisecond
 	return c
 }
@@ -230,9 +236,9 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 			attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "data_deleted"))(w, nil)
 		})
 		f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "post_processing")))
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := f.client().DeleteData(ctx, "bot_1"); err != nil {
+		var err error
+		clockDo(t, 10*time.Second, func() { err = f.client().DeleteData(t.Context(), "bot_1") }, "DeleteData")
+		if err != nil {
 			t.Fatalf("DeleteData: %v", err)
 		}
 		if got := len(f.calls(http.MethodPost, "/bots/bot_1/delete_data")); got != 3 {
@@ -243,14 +249,16 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 		f := newFakeAttendeeServer(t)
 		f.on(http.MethodPost, "/bots/bot_1/delete_data", attendeeTestReply(http.StatusBadRequest, refusal))
 		f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "leaving")))
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		err := f.client().DeleteData(ctx, "bot_1")
-		if !errors.Is(err, context.DeadlineExceeded) {
+		done := make(chan error, 1)
+		go func() { done <- f.client().DeleteData(ctx, "bot_1") }()
+		clockWaitFor(t, func() bool {
+			return len(done) > 0 || len(f.calls(http.MethodPost, "/bots/bot_1/delete_data")) >= 3
+		}, "delete_data tried again, twice")
+		cancel()
+		if err := clockRecv(t, done, clockWaitLimit, "DeleteData to return after its context ended"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("DeleteData returned %v, want the context's end", err)
-		}
-		if got := len(f.calls(http.MethodPost, "/bots/bot_1/delete_data")); got < 2 {
-			t.Errorf("Attendee got %d delete_data calls in 200 ms, want it tried again", got)
 		}
 	})
 }
@@ -263,9 +271,9 @@ func TestDeleteDataStopsWhenTheDataIsAlreadyDeleted(t *testing.T) {
 	f := newFakeAttendeeServer(t)
 	f.on(http.MethodPost, "/bots/bot_1/delete_data", attendeeTestReply(http.StatusBadRequest, `{"error":"Bot is not in a state where the data deleted event can be created"}`))
 	f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "data_deleted")))
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := f.client().DeleteData(ctx, "bot_1"); err != nil {
+	var err error
+	clockDo(t, 2*time.Second, func() { err = f.client().DeleteData(t.Context(), "bot_1") }, "DeleteData")
+	if err != nil {
 		t.Fatalf("DeleteData: %v", err)
 	}
 	if got := len(f.calls(http.MethodPost, "/bots/bot_1/delete_data")); got != 1 {
@@ -410,6 +418,25 @@ func TestTheAttendeeClientPostsChatAndLeave(t *testing.T) {
 	if strings.Contains(err.Error(), "ended") {
 		t.Errorf("the error %q carries Attendee's text; it must give only the call and the status", err)
 	}
+}
+
+// TestARequestToAttendeeEndsAfter15s holds that the client gives a request that
+// Attendee never answers 15 s, no more and no less.
+func TestARequestToAttendeeEndsAfter15s(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
+		c.http.Transport = watchRoundTrip(noAnswer)
+		clockLimit(t, 15*time.Second, func(ctx context.Context) error {
+			_, err := c.Bot(ctx, "bot_1")
+			return err
+		})
+	})
+}
+
+// noAnswer is a server that never answers: it ends with the request.
+func noAnswer(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
 }
 
 // TestTheAttendeeClientReadsTheJoinsAndLeaves holds that ParticipantEvents

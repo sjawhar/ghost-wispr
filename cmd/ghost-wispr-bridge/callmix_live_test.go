@@ -180,10 +180,17 @@ type memLink struct {
 // no test here sees a bridge that stalls that way.
 func startMemLink(t *testing.T) *memLink {
 	t.Helper()
+	return startMemLinkAs(t, linkPiName, nil)
+}
+
+// startMemLinkAs is startMemLink with the Pi's certificate for certName, and
+// auto as the hello it sends each connection (nil: the test sends it).
+func startMemLinkAs(t *testing.T, certName string, auto *call.Hello) *memLink {
+	t.Helper()
 	piNet, mdNet := memnet.Listen(), memnet.Listen()
 	transport := &http.Transport{DialContext: mdNet.Dial}
 	m := &memLink{
-		pi:       startLinkPiOn(t, memServer(piNet), newLinkCA(t), linkPiName, nil),
+		pi:       startLinkPiOn(t, memServer(piNet), newLinkCA(t), certName, auto),
 		md:       startLinkMetadataOn(t, memServer(mdNet)),
 		relay:    startLagRelay(t, piNet),
 		metadata: &http.Client{Transport: transport},
@@ -195,6 +202,11 @@ func startMemLink(t *testing.T) *memLink {
 // join makes l dial the Pi, through the relay, and the metadata server.
 func (m *memLink) join(l *linkClient) {
 	l.pi.netDial, l.pi.metadata = m.relay.ln.Dial, m.metadata
+}
+
+// joinDirect is join with no relay, which reads what the Pi does not.
+func (m *memLink) joinDirect(l *linkClient) {
+	l.pi.netDial, l.pi.metadata = m.relay.pi.Dial, m.metadata
 }
 
 // lagRelay is a relay between the bridge and the Pi, on the in-memory
@@ -300,11 +312,9 @@ func (r *lagRelay) pass(dst, src net.Conn, lag func() time.Duration) {
 }
 
 // liveRig is runBridge on the release's clock with the release link client,
-// to a Pi the test serves through a lagRelay, with a fake Attendee and a
-// calendar whose one event is in progress. The bot is admitted and its chat
-// check passed.
+// to a Pi the test serves, with a fake Attendee and a calendar whose one
+// event is in progress. The bot is admitted and its chat check passed.
 type liveRig struct {
-	t        *testing.T
 	pi       *linkPi
 	link     *linkClient
 	api      *fakeAttendee
@@ -316,22 +326,43 @@ type liveRig struct {
 	checkAt  time.Time // when the passed chat check came at the Pi
 }
 
+// piSide is the Pi's side of its links, as the rig reads it: the test may
+// serve them itself, over several link-ups.
+type piSide interface {
+	// liveAt gives when the bridge first told the Pi that the call is live;
+	// zero when it has not.
+	liveAt() time.Time
+}
+
+// liveAt is when the chat check came: the rig's own Pi has one link-up.
+func (p *livePi) liveAt() time.Time { return p.firstOf(call.TypeChatCheck) }
+
 // startLiveRig starts the rig on the in-memory network (startMemLink): call
 // it inside a testing/synctest bubble.
 func startLiveRig(t *testing.T) *liveRig {
 	t.Helper()
+	m := startMemLink(t)
+	return startLiveRigOn(t, m.pi, m.md, m.join, io.Discard, nil)
+}
+
+// startLiveRigOn starts the rig to the Pi pi, with md as the metadata
+// server, join to make the bridge's link dial them, and the bridge's log on
+// logTo. side serves the Pi's links; with nil the rig serves the first one
+// itself, as r.side. A rig on loopback sockets (callmix_socket_test.go)
+// reads the log and runs on the wall clock, outside a bubble.
+func startLiveRigOn(t *testing.T, pi *linkPi, md *linkMetadata, join func(*linkClient), logTo io.Writer, side piSide) *liveRig {
+	t.Helper()
 	clk := realClock{}
 	now := time.Now()
-	m := startMemLink(t)
 	r := &liveRig{
-		t: t, pi: m.pi, api: newFakeAttendee(clk),
+		pi: pi, api: newFakeAttendee(clk),
 		webhooks: make(chan webhookEvent), audio: make(chan audioIn, audioQueue),
 	}
-	s := linkSettings(m.pi, m.md)
+	s := linkSettings(pi, md)
 	s.AudioPort, s.WebhookPort, s.BridgeKey = 9443, 9081, []byte("bridge-key")
-	log := newLogger(io.Discard, "bridge", slog.LevelDebug)
-	r.link = newLinkClient(&s, m.pi.ca.roots, clk, log)
-	m.join(r.link)
+	log := newLogger(logTo, "bridge", slog.LevelDebug)
+	r.link = newLinkClient(&s, pi.ca.roots, clk, log)
+	join(r.link)
 	deps := bridgeDeps{
 		API: r.api, Link: r.link, Clock: clk, Log: log, Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{},
 		Calendar: newFakeCalendar(clk, botCalEvent("ev1", now.Add(-time.Minute), now.Add(30*time.Minute))),
@@ -341,24 +372,22 @@ func startLiveRig(t *testing.T) *liveRig {
 	go func() { done <- runBridge(ctx, s, deps) }()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("runBridge: %v", err)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Error("runBridge did not return after its context ended")
+		if err := clockRecv(t, done, clockWaitLimit, "runBridge to return after its context ended"); err != nil {
+			t.Errorf("runBridge: %v", err)
 		}
 	})
 
-	r.side = serveLivePi(t, r.pi.next(t))
+	if side == nil {
+		r.side = serveLivePi(t, r.pi.next(t))
+		side = r.side
+	}
 	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
 	r.id, r.nonce = r.api.callsOf("CreateBot")[0].ID, r.api.createdSettings()[0].Nonce
 	r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: time.Now()})
 	r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: r.id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
 	r.chat("bot-device", botTexts().Consent)
-	clockWaitFor(t, func() bool { return !r.side.firstOf(call.TypeChatCheck).IsZero() }, "the chat check at the Pi")
-	r.checkAt = r.side.firstOf(call.TypeChatCheck)
+	clockWaitFor(t, func() bool { return !side.liveAt().IsZero() }, "the passed chat check at the Pi")
+	r.checkAt = side.liveAt()
 	return r
 }
 

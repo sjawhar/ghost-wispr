@@ -199,15 +199,20 @@ func faultProbeLines(t *testing.T, r *faultRun) []string {
 // settings name, with ID tokens from the metadata server, and logs each
 // result (c-bridge-reach).
 func TestProbeNetworkLogsEachResult(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	forwarder := faultStartDNS(t, true)
-	public := faultStartDNS(t, true)
-	// httptest's certificate names example.com.
-	s, env := faultProbeSettings(t, pi, md, "example.com", forwarder, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
+	var pi *faultPi
+	var md *faultMetadata
+	var forwarder, public *faultDNS
+	var r *faultRun
+	var got []string
+	clockUnstopped(t, func() {
+		pi, md = faultStartPi(t), faultStartMetadata(t)
+		forwarder, public = faultStartDNS(t, true), faultStartDNS(t, true)
+		// httptest's certificate names example.com.
+		s, env := faultProbeSettings(t, pi, md, "example.com", forwarder, public)
+		r = faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 
 	want := []string{
 		"PROBE name=tcp_443 result=ok",
@@ -221,7 +226,7 @@ func TestProbeNetworkLogsEachResult(t *testing.T) {
 		"PROBE name=dns result=ok",
 		"PROBE name=udp_public_dns result=sent",
 	}
-	if got := faultProbeLines(t, r); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("probe lines:\n got %q\nwant %q", got, want)
 	}
 
@@ -275,14 +280,15 @@ func TestProbeNetworkLogsEachResult(t *testing.T) {
 // BRIDGE_PI_NAME fails the handshake and each request after it, so a
 // passing handshake is the name's check and not any certificate's.
 func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	forwarder := faultStartDNS(t, true)
-	public := faultStartDNS(t, false)
-	s, env := faultProbeSettings(t, pi, md, "pi.example.org", forwarder, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
+	var pi *faultPi
+	var got []string
+	clockUnstopped(t, func() {
+		pi = faultStartPi(t)
+		s, env := faultProbeSettings(t, pi, faultStartMetadata(t), "pi.example.org", faultStartDNS(t, true), faultStartDNS(t, false))
+		r := faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 
 	want := []string{
 		"PROBE name=tcp_443 result=ok",
@@ -296,7 +302,7 @@ func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
 		"PROBE name=dns result=ok",
 		"PROBE name=udp_public_dns result=sent",
 	}
-	if got := faultProbeLines(t, r); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("probe lines:\n got %q\nwant %q", got, want)
 	}
 	pi.mu.Lock()
@@ -310,15 +316,14 @@ func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
 // With BRIDGE_PROBE_DNS_ADDRESS unset, the DNS probe cannot run: it says
 // UNKNOWN and why, never ok (contract A4), and the other probes still run.
 func TestProbeNetworkReportsTheDNSQueryUnknownWithNoAddress(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	public := faultStartDNS(t, true)
-	s, env := faultProbeSettings(t, pi, md, "example.com", nil, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
-
-	got := faultProbeLines(t, r)
+	var r *faultRun
+	var got []string
+	clockUnstopped(t, func() {
+		s, env := faultProbeSettings(t, faultStartPi(t), faultStartMetadata(t), "example.com", nil, faultStartDNS(t, true))
+		r = faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 	if got[8] != "PROBE name=dns result=UNKNOWN" || got[4] != "PROBE name=call_own_token result=101" {
 		t.Fatalf("probe lines = %q, want the DNS probe UNKNOWN and the others run", got)
 	}

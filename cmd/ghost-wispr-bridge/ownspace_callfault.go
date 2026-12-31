@@ -51,12 +51,13 @@ const (
 // googleReach is where the test bridge's own space reaches: the metadata
 // server that names the instance's account, the delegated sign-in's client
 // options (Application Default Credentials when none), the Meet API's base
-// URL and the instance's Redis.
+// URL, and the instance's Redis and how to dial it (nil: a net.Dialer's).
 type googleReach struct {
-	md       *metadata.Client
-	signIn   []option.ClientOption
-	meetBase string
-	redis    string
+	md        *metadata.Client
+	signIn    []option.ClientOption
+	meetBase  string
+	redis     string
+	redisDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // errNoMetadataURL is every read of metadataAt's client when the bridge has
@@ -160,7 +161,7 @@ func openOwnSpace(ctx context.Context, s *settings, spec *runSpec, g googleReach
 		return failed("token", err)
 	}
 	meet := newMeetClient(g.meetBase, ts)
-	redis := redisStore{addr: g.redis}
+	redis := redisStore{addr: g.redis, dial: g.redisDial}
 	key := testSpaceKey + spec.RunID
 	name, found, err := redis.get(ctx, key)
 	if err != nil {
@@ -466,7 +467,10 @@ func isMeetID(s string) bool {
 // redisStore is the instance's Redis, spoken to in RESP (the Redis
 // serialization protocol, https://redis.io/docs/latest/develop/reference/protocol-spec/),
 // one connection a command.
-type redisStore struct{ addr string }
+type redisStore struct {
+	addr string
+	dial func(ctx context.Context, network, addr string) (net.Conn, error) // nil: a net.Dialer's
+}
 
 // errRedisAnswer is a Redis answer other than the one asked for: an error
 // reply, whose text is not logged, or another shape.
@@ -491,8 +495,11 @@ func (r redisStore) set(ctx context.Context, key, value string) error {
 func (r redisStore) do(ctx context.Context, args ...string) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", r.addr)
+	dial := r.dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	conn, err := dial(ctx, "tcp", r.addr)
 	if err != nil {
 		return "", false, err
 	}
