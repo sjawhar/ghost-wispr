@@ -98,11 +98,13 @@ func outcomeLine(n *Note) (string, bool) {
 }
 
 // outcomeLines is every line the program says, each once, sorted: each
-// line outcomeLine can give, and lineAway.
+// line outcomeLine can give, lineAway, and the lines that ask Sami to say
+// yes again (againLines).
 func outcomeLines() []string {
 	lines := []string{lineSent, lineNotSent, lineUnknown, lineAway}
 	lines = slices.AppendSeq(lines, maps.Values(sentLines))
 	lines = slices.AppendSeq(lines, maps.Values(failedLines))
+	lines = slices.AppendSeq(lines, maps.Values(againLines))
 	slices.Sort(lines)
 	return slices.Compact(lines)
 }
@@ -268,9 +270,11 @@ const lineLead = 250 * time.Millisecond
 
 // outcomeSay is one line to play: the note's act, kind and write kind, and
 // its id, which the line heard to its end settles (Heard); "" for lineAway.
+// heard, if set, takes when the line was heard to its end (sayAgain).
 type outcomeSay struct {
 	act, kind, write, line, id string
 	pcm                        []byte
+	heard                      func(time.Time)
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -354,6 +358,9 @@ func (c *Call) playLine(say *outcomeSay) {
 		c.cfg.Functions.Heard(say.id)
 	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
+	if err == nil && say.heard != nil {
+		say.heard(end)
+	}
 }
 
 // unheard is why a line ended before the page played it all.

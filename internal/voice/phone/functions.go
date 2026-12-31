@@ -220,6 +220,8 @@ type Functions struct {
 	handlers map[string]handler
 	queue    *Queue
 	logf     func(string, ...any)
+	// onsetWait is onsetWindow; tests whose yes comes at once set it to 0.
+	onsetWait time.Duration
 	// workers counts the call workers running (Go); Close waits for them.
 	workers sync.WaitGroup
 
@@ -263,7 +265,7 @@ func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
 		cfg: cfg, mode: cfg.Mode, handlers: map[string]handler{}, convs: map[string]*registry{"": newRegistry()},
 		refs: map[string]string{}, ids: map[string]string{}, snaps: map[string]askSnap{}, seen: map[string]bool{}, listeners: map[int]func(*Note){},
-		undos: map[string]undoRecord{}, logf: cfg.Logf,
+		undos: map[string]undoRecord{}, logf: cfg.Logf, onsetWait: onsetWindow,
 	}
 	if f.logf == nil {
 		f.logf = logf
@@ -627,23 +629,88 @@ func undoneNote(p *Pending, why string) *Note {
 	return &Note{Kind: "undone", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary + ": not sent: " + why}
 }
 
-// sharesIssue reports whether an ask read to Sami other than id is on
-// issue key. Only then does a proposal name its ask by the ask's question
-// (spokenQuestion) besides the issue's title, which then does not tell the
-// asks apart: every word of a proposal costs Sami time before his yes
-// counts.
-func (f *Functions) sharesIssue(id, key string) bool {
+// askName is how a proposal names ask id, on issue key, whose question is
+// q, besides the issue's title, or why it cannot. With no other ask read to
+// Sami on the issue it says nothing more: the title tells the ask apart,
+// and every word of a proposal costs Sami time before his yes counts. Else
+// it is the question's first maxQuestionWords words (spokenQuestion), if no
+// other ask's question on the issue sounds the same by them; else at most
+// maxQuestionWords words of it from the first word where it differs from
+// every other such question, marked "…" where cut, if no other question
+// holds those words; else why says it cannot be told apart by ear (Sol's
+// sixth review: two questions alike in their first twelve words made first
+// proposals that sounded the same).
+func (f *Functions) askName(id, key, q string) (name, why string) {
 	if key == "" {
-		return false
+		return "", ""
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	var others [][]string
 	for other := range f.snaps {
-		if other != id && strings.EqualFold(f.snaps[other].IssueKey, key) {
-			return true
+		if s := f.snaps[other]; other != id && strings.EqualFold(s.IssueKey, key) {
+			others = append(others, questionWords(s.Question))
 		}
 	}
-	return false
+	f.mu.Unlock()
+	if len(others) == 0 {
+		return "", ""
+	}
+	words := questionWords(q)
+	if len(words) == 0 {
+		return "", "it has no question to tell it apart from another ask on the same issue"
+	}
+	head, cut := words, len(words) > maxQuestionWords
+	if cut {
+		head = words[:maxQuestionWords]
+	}
+	clash, lead := false, 0
+	for _, o := range others {
+		clash = clash || cut && keysAt(o, 0, head) || !cut && len(o) == len(words) && keysAt(o, 0, words)
+		lead = max(lead, sharedLead(words, o))
+	}
+	if !clash {
+		return spokenQuestion(q), ""
+	}
+	if lead < len(words) {
+		end := min(len(words), lead+maxQuestionWords)
+		tail, held := words[lead:end], false
+		for _, o := range others {
+			for k := 0; k+len(tail) <= len(o) && !held; k++ {
+				held = keysAt(o, k, tail)
+			}
+		}
+		if !held {
+			name = "… " + strings.Join(tail, " ")
+			if end < len(words) {
+				name += " …"
+			}
+			return strings.ReplaceAll(name, `"`, "'"), ""
+		}
+	}
+	return "", "its question cannot be told apart from another ask's on the same issue within twelve words"
+}
+
+// sameAsk refuses call, on ask id, for why: a proposal of it would sound
+// the same as one on another ask (askName), so Sami could not tell by ear
+// which ask he says yes to.
+func (f *Functions) sameAsk(call *tools.Call, id, why string) tools.Result {
+	f.cfg.Audit.Write(call.ID, "refused_same_words", map[string]any{"function": call.Name, "ask": id, "why": why})
+	return jsonOut(tools.StatusRefused, map[string]string{
+		"error": "Nothing was proposed: " + why + ", so Sami could not tell by ear which ask the proposal is on.",
+		"say":   "Tell Sami this one has to be done in Dispatch: by voice it would sound the same as another ask on the same issue.",
+	})
+}
+
+// askSpans are the texts a proposal on an ask, of the issue titled title,
+// named by name (askName), must say exactly besides its quoted ones: the
+// title and the name, since the word match drops marks
+// ("rollout-checklist" for "rollout checklist").
+func askSpans(title, name string) []string {
+	spans := []string{spokenTitle(title)}
+	if n := strings.Trim(name, " …"); n != "" {
+		spans = append(spans, n)
+	}
+	return spans
 }
 
 // Listen calls fn with each note until remove, first with each write
@@ -1251,10 +1318,15 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 		chosen = append(chosen, "option "+spokenNumber(slices.Index(snap.Labels, l)+1)+", "+quoted(l))
 	}
 	// The proposal names the ask's question besides its issue only when
-	// another ask is on that issue: two asks on one issue with the same
-	// options must not sound the same.
+	// another ask is on that issue, and only by words that tell it apart
+	// (askName): two asks on one issue with the same options must not
+	// sound the same.
+	q, why := f.askName(a.ID, snap.IssueKey, snap.Question)
+	if why != "" {
+		return f.sameAsk(call, a.ID, why)
+	}
 	sentence := "Answer " + spokenTitle(snap.Title)
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	if q != "" {
 		sentence += ", the question " + quoted(q) + ","
 	}
 	summary := "answer " + strings.Join(labels, " and ")
@@ -1268,7 +1340,7 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	default:
 		sentence += " with " + spokenList(chosen)
 	}
-	spans := slices.Clone(labels)
+	spans := append(askSpans(snap.Title, q), labels...)
 	if text != "" {
 		spans = append(spans, text)
 	}
@@ -1365,11 +1437,23 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	if why := stillOpen(&snap, &a); why != "" {
 		return refused(why)
 	}
-	// Two documents said the same ("release-notes.md", "release_notes.txt")
-	// would leave Sami unable to tell which version he decides on.
+	// A document whose name holds a mark the word match drops ("C++
+	// guide.md": "C guide" matches every word) could be named in other
+	// words, or the mark left out, with the playback still heard.
+	for i := range snap.Docs {
+		if m := docMark(snap.Docs[i].Name); m != "" {
+			f.cfg.Audit.Write(call.ID, "refused_doc_mark", map[string]any{"function": call.Name, "ask": a.ID, "document": snap.Docs[i].Name, "mark": m})
+			return jsonOut(tools.StatusRefused, map[string]string{
+				"error": "Nothing was proposed: the name of the document " + Plain(snap.Docs[i].Name) + " holds the mark " + quoted(m) + ", which the check of what Sami heard cannot hear, so he could not be sure which document he decides on.",
+				"say":   "Tell Sami this approval has to be decided in Dispatch: one of its documents' names cannot be said safely by voice."})
+		}
+	}
+	// Two documents said the same ("release-notes.md", "release_notes.txt",
+	// "Release notes.md") would leave Sami unable to tell which version he
+	// decides on: their words are compared as the word match takes them.
 	spoken := make([]string, len(snap.Docs))
 	for i := range snap.Docs {
-		spoken[i] = strings.ToLower(spokenDoc(snap.Docs[i].Name))
+		spoken[i] = strings.Join(wordsOf(spokenDoc(snap.Docs[i].Name)), " ")
 		if j := slices.Index(spoken[:i], spoken[i]); j >= 0 {
 			f.cfg.Audit.Write(call.ID, "refused_same_words", map[string]any{"function": call.Name, "ask": a.ID, "documents": []string{snap.Docs[j].Name, snap.Docs[i].Name}})
 			return jsonOut(tools.StatusRefused, map[string]string{
@@ -1381,8 +1465,12 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	for i := range snap.Docs {
 		docs[i] = spokenDoc(snap.Docs[i].Name) + " version " + spokenNumber(snap.Docs[i].RequestedVersion)
 	}
+	q, why := f.askName(a.ID, snap.IssueKey, snap.Question)
+	if why != "" {
+		return f.sameAsk(call, a.ID, why)
+	}
 	ask := ""
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	if q != "" {
 		ask = ", the ask " + quoted(q)
 	}
 	sentence := "Approve " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
@@ -1391,10 +1479,12 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		sentence = "Request changes to " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 		summary, verbs = "request for changes to "+spokenList(docs), phrases("request changes", "send")
 	}
-	var spans []string
+	// Each document's name and version must be said as written, as the
+	// title and the ask's name (askSpans).
+	spans := append(askSpans(snap.Title, q), docs...)
 	if reason != "" {
 		sentence += ", and the reason: " + quoted(reason)
-		spans = []string{reason}
+		spans = append(spans, reason)
 	}
 	// The verdict is the approval ask's own answer: it names this ask, and
 	// Dispatch takes it only while the ask is open and as Sami heard it. A
@@ -1443,14 +1533,18 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 	if err != nil {
 		return refused(err.Error())
 	}
+	q, why := f.askName(a.ID, snap.IssueKey, snap.Question)
+	if why != "" {
+		return f.sameAsk(call, a.ID, why)
+	}
 	sentence := "Decline " + spokenTitle(snap.Title)
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	if q != "" {
 		sentence += ", the ask " + quoted(q)
 	}
-	var spans []string
+	spans := askSpans(snap.Title, q)
 	if text != "" {
 		sentence += ", with the note: " + quoted(text)
-		spans = []string{text}
+		spans = append(spans, text)
 	}
 	note, askID, d := f.signed(text), a.ID, f.cfg.Dispatch
 	return f.propose(ctx, call, &act{Kind: "decline_ask", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: "decline",
@@ -1491,7 +1585,7 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	}
 	signed, d := f.signed(body), f.cfg.Dispatch
 	w := &act{Kind: "comment", asks: asks, Title: title, Summary: "comment", Issue: issue, Text: body, verbs: phrases("post", "comment", "send"),
-		spans: []string{body}, Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
+		spans: []string{spokenTitle(title), body}, Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
 	w.send = func(ctx context.Context) error {
 		id, err := d.Comment(ctx, issue, signed)
 		if err != nil {
@@ -1539,13 +1633,14 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	if delivery == "btw" {
 		verb, summary = "ask", "question to the agent"
 	}
-	who := "the agent that asked about " + spokenTitle(title)
+	who, spans := "the agent that asked about "+spokenTitle(title), []string{spokenTitle(title), text}
 	if agent != "" {
 		who = "the agent working on " + spokenTitle(agent) + ", which asked about " + spokenTitle(title)
+		spans = append(spans, spokenTitle(agent))
 	}
 	body, d := f.signed(text), f.cfg.Dispatch
 	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, verbs: phrases(verb, "send"),
-		spans: []string{text}, Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
+		spans: spans, Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
 	w.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, delivery, "")
 		if err != nil {
