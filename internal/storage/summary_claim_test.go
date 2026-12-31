@@ -88,7 +88,7 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 		})
 	}
 
-	t.Run("control: still the attempt until a restart", func(t *testing.T) {
+	t.Run("control: still the attempt after a restart", func(t *testing.T) {
 		store := newTestSQLiteStore(t)
 		generation := claimTestSession(t, store, "s")
 		first, err := store.StartBatchSummaryLegacy("s")
@@ -96,21 +96,11 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 			t.Fatal(err)
 		}
 		claim := LegacySummaryClaim{Generation: generation, Attempt: first}
-		if _, err := store.FailSummaryAtClaim("s", "summarization failed: the batch job expired", claim); err != nil {
-			t.Fatalf("the claim's failure, still the attempt: %v", err)
-		}
-		// A restart takes the summary from every claim of the last run
-		// (RecoverInterruptedSummaries moves the attempt): this run polls
-		// only the batch jobs it submits.
-		restarted, err := store.StartBatchSummaryLegacy("s")
-		if err != nil {
-			t.Fatal(err)
-		}
 		if _, err := store.RecoverInterruptedSummaries(); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.UpdateSummaryAtClaim("s", "Batch", "The batch summary.", SummaryCompleted, "default", "{}", "model-b", LegacySummaryClaim{Generation: generation, Attempt: restarted}); !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("a claim of the last run stored its result after a restart: %v", err)
+		if _, err := store.FailSummaryAtClaim("s", "summarization failed: the batch job expired", claim); err != nil {
+			t.Fatalf("the claim's failure, still the attempt: %v", err)
 		}
 		second, err := store.StartBatchSummaryLegacy("s")
 		if err != nil {

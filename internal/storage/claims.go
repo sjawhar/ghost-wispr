@@ -203,7 +203,7 @@ func (s *SQLiteStore) UpdateSummary(claim SummaryClaim, read SummaryRead, f Summ
 		     summary_status = 'completed',
 		     summary_error = '',
 		     summarized_revision = ?
-		 WHERE id = ? AND summary_attempt = ? AND summary_attempt > 0 AND summary_status = 'running'
+		 WHERE id = ? AND summary_attempt = ? AND summary_attempt > 0 AND summary_status IN ('running', 'pending')
 		   AND summary_generation = deletion_generation AND deletion_generation = ? AND status != 'merged'`,
 		f.Title, claim.title, f.Title,
 		f.Summary, f.Preset,
@@ -271,7 +271,7 @@ func (s *SQLiteStore) FailSummary(claim SummaryClaim, errMsg string) (Session, e
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(`UPDATE sessions SET summary_status = 'failed', summary_error = ?
-		WHERE id = ? AND summary_attempt = ? AND summary_attempt > 0 AND summary_status = 'running'
+		WHERE id = ? AND summary_attempt = ? AND summary_attempt > 0 AND summary_status IN ('running', 'pending')
 		  AND summary_generation = deletion_generation AND deletion_generation = ? AND status != 'merged'`,
 		errMsg, claim.sessionID, claim.attempt, claim.generation)
 	if err != nil {

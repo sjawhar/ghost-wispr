@@ -3314,7 +3314,7 @@ func (s *SQLiteStore) GetSessionsForBackfill() ([]string, error) {
 // summary, and its backlog then takes them (GetSessionsForBackfill); after
 // it, a running summary is one this run makes now.
 func (s *SQLiteStore) RecoverInterruptedSummaries() ([]string, error) {
-	rows, err := s.db.Query(`UPDATE sessions SET summary_status = ?, summary_attempt = summary_attempt + 1 WHERE summary_status = ? AND test_session = 0 RETURNING id`, SummaryPending, SummaryRunning)
+	rows, err := s.db.Query(`UPDATE sessions SET summary_status = 'pending' WHERE summary_status = 'running' AND test_session = 0 RETURNING id`)
 	if err != nil {
 		return nil, fmt.Errorf("recover interrupted summaries: %w", err)
 	}
