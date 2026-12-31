@@ -245,6 +245,96 @@ func TestAnEndedJoinWithAKeptFlightGetsTheResendThenTheLastPointer(t *testing.T)
 	}
 }
 
+// TestALiveSendHeldAcrossTheEndAndTheSealLandsAndTheLastPointerGoesOnce is
+// note 9's order (V1): a live pointer's send is out while the meeting's end
+// is written and the sealed hook fixes its last range, and Envoy stores the
+// pointer once it is let go. The landing write matches the flight and not an
+// open join, so the pointer lands on the join the seal ended; the end hook,
+// run once the send is let go, then sends the last pointer from the live
+// pointer's to_ms once, and the next round sends nothing. A landing that
+// needs the join open (`left_at IS NULL`) leaves the flight on the row, and
+// every sender after it sends again what Envoy already holds.
+func TestALiveSendHeldAcrossTheEndAndTheSealLandsAndTheLastPointerGoesOnce(t *testing.T) {
+	t.Parallel()
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	first := rig.say("m1", "one")
+	started, release := rig.envoy.holdNextSendTo("a1")
+	round := make(chan struct{})
+	go func() { defer close(round); rig.round() }()
+	rig.awaitSend(started, "a1's live pointer")
+	rig.clock.Advance(time.Second)
+	tail := rig.say("m1", "two")
+	rig.endWrite("m1")
+	rig.seal("m1")
+	if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 1 || owed[0].Flight == nil || owed[0].Owed == nil {
+		t.Fatalf("control: after the seal the joins owed a pointer are %+v (%v), want a1's ended join with its flight and its last range", owed, err)
+	}
+
+	close(release)
+	<-round
+	rig.roster.SessionEnded(context.Background(), "m1")
+
+	sent := rig.envoy.attempts("a1")
+	if len(sent) == 0 || sent[0].field("ended") != "false" || sent[0].number(t, "to_ms") != first {
+		t.Fatalf("control: a1's first send is not the live pointer to %d that was held:\n%s", first, pointersOf(sent))
+	}
+	if len(sent) != 2 || sent[1].field("ended") != "true" || sent[1].number(t, "since") != first || sent[1].number(t, "to_ms") != tail || sent[1].number(t, "lines") != 1 {
+		t.Fatalf("once the live send was let go and the end hook ran, a1 got %d sends:\n%s\nwant the live pointer to %d and then the last pointer once, since %d, to %d, 1 line",
+			len(sent), pointersOf(sent), first, first, tail)
+	}
+	if join := rig.listed("m1"); len(join) != 1 || join[0].Flight != nil || join[0].Owed != nil {
+		t.Fatalf("after the last pointer the join of a1 is %+v, want no flight and nothing owed", join)
+	}
+
+	rig.clock.Advance(time.Minute)
+	rig.round()
+	if again := rig.envoy.attempts("a1")[len(sent):]; len(again) != 0 {
+		t.Errorf("the next round sent a1 %d pointers after its last pointer went:\n%s\nwant none: Envoy holds both, and a pointer sent again spends a turn of the agent's", len(again), pointersOf(again))
+	}
+}
+
+// TestAPointerWhoseFlightWriteFailedIsNotSent is B3's write before the
+// send: a pointer whose flight could not be written on the join's row is not
+// sent, since the unit could then tell neither that it went nor that it did
+// not. Envoy is sent nothing in that round, and the next round sends the
+// pointer, from where the join's cursor stands, so its line is named once.
+// It breaks if beginFlight sends on a failed write.
+func TestAPointerWhoseFlightWriteFailedIsNotSent(t *testing.T) {
+	t.Parallel()
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	line := rig.say("m1", "one")
+	step := &failingStep{JoinedStore: rig.rounds, call: "flight"}
+	rig.roster.cfg.Store = step
+
+	rig.round()
+
+	rig.roster.cfg.Store = rig.rounds
+	if !step.spent() {
+		t.Fatal("control: the write of a1's flight never failed, so the round never met the case")
+	}
+	if sent := rig.envoy.attempts("a1"); len(sent) != 0 {
+		t.Fatalf("a1 got %d sends in the round whose flight write failed; want none: the row holds no record of that send, so a lost answer to it would name its lines again:\n%s", len(sent), pointersOf(sent))
+	}
+	if open := rig.openJoin("a1"); open.Flight != nil || open.SinceMs != 0 {
+		t.Fatalf("control: after the failed write the join of a1 is %+v, want no flight and its cursor at 0", open)
+	}
+
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	stored := rig.envoy.to("a1")
+	if len(stored) != 1 || stored[0].number(t, "since") != 0 || stored[0].number(t, "to_ms") != line || stored[0].number(t, "lines") != 1 {
+		t.Fatalf("after the round whose flight write failed, Envoy stored for a1:\n%s\nwant one pointer from 0 to the line at %d, sent by the next round", pointersOf(stored), line)
+	}
+	if open := rig.openJoin("a1"); open.Flight != nil || open.SinceMs != line {
+		t.Errorf("after the next round's pointer landed the join of a1 is %+v, want no flight and its cursor at %d", open, line)
+	}
+}
+
 // TestASlowRegistryReadOfOneAgentHoldsNoOther is B2: each agent runs its own
 // read, bind and sends on its own deadline, so an agent whose registry read
 // hangs costs another agent's pointer nothing in that round.
