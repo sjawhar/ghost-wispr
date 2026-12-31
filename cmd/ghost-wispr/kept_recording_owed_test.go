@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
@@ -204,5 +205,39 @@ func TestTheAppTellsTheMergeRouteWhetherThisUnitRefines(t *testing.T) {
 	}))
 	if !hooks.RefinesRecordings() {
 		t.Error("with a batch transcriber configured the app says this unit refines no recording: a merge would owe its refinement nothing")
+	}
+}
+
+// TestTheAppTellsTheDeleteRunnerWhetherThisUnitRefines fails if the app's
+// delete runner (newAppDeleteRunner) does not ask the session manager
+// whether this unit refines a recording (session.Manager.RefinesRecordings),
+// or asks something that does not follow the unit's batch transcriber. The
+// restore a person's Retry makes reads it to say whether the refinement it
+// leaves pending is owed to the next start (restoreRefinementRecording,
+// storage.OwesRefinement). The runner cannot be built without the hook, but
+// a hook that always says yes, or always no, builds as well; this reads the
+// app's.
+func TestTheAppTellsTheDeleteRunnerWhetherThisUnitRefines(t *testing.T) {
+	runParallel(t)
+	store := openKeptStore(t)
+	cfgStore, _, err := config.NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	deletion, err := newAppDeleteRunner(store, cfgStore, manager, newRefusedCuts(store), newWarningsRegistry(), discardLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if deletion.refines() {
+		t.Errorf("with no batch transcriber the delete runner says this unit refines its recordings: a Retry's restore would owe the next start a refinement it cannot run")
+	}
+	manager.SetBatchTranscriber(batchFunc(func(context.Context, string) (transcribe.BatchResult, error) {
+		return transcribe.BatchResult{}, nil
+	}))
+	if !deletion.refines() {
+		t.Errorf("with a batch transcriber configured the delete runner says this unit refines no recording: a Retry's restore would owe its refinement nothing")
 	}
 }
