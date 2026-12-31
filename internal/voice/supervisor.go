@@ -220,7 +220,7 @@ type Loop struct {
 	floor          chan struct{} // closed once no exchange is open
 	talks          []*talk       // the voice's conversations, open or closing
 	numbers        map[string]int
-	recent         []TurnText
+	recent         []recentTurn
 	saved          []SeedTurn // the saved conversation of savedFor
 	savedFor       string
 	nextOwn        uint64
@@ -494,10 +494,12 @@ func (l *Loop) MidAnswerGaps() int64 {
 }
 
 // SessionEnded drops what the loop holds of the meeting that ended: its
-// saved conversation and the recent text, so the next meeting gets none of
-// this one's words. Its kept session closes with its conversation
-// discarded; a session an exchange of it runs on until its work is done and
-// joins nothing.
+// saved conversation and the room's words said in it, so the next meeting
+// gets none of this one's words. The session manager runs this hook on a
+// goroutine of its own, so it can come once the next meeting has started:
+// it drops nothing of another meeting. Its kept session closes with its
+// conversation discarded; a session an exchange of it runs on until its work
+// is done and joins nothing.
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
@@ -517,7 +519,10 @@ func (l *Loop) SessionEnded(sessionID string) {
 			}
 		})
 	}
-	l.recent, l.saved, l.savedFor = nil, nil, ""
+	l.dropRecentLocked(sessionID)
+	if l.savedFor == sessionID {
+		l.saved, l.savedFor = nil, ""
+	}
 	for _, tk := range slices.Clone(l.talks) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
@@ -532,19 +537,23 @@ func (l *Loop) SessionEnded(sessionID string) {
 	}
 }
 
-// SegmentsDeleted drops every word the loop holds of sessionID's meeting: the
-// saved conversation, the recent text and each exchange's heard text. A
-// conversation that holds them closes with its conversation discarded: a kept
-// one at the end of its exchange, any other at once.
+// SegmentsDeleted drops every word the loop holds of sessionID's meeting: its
+// saved conversation, the room's words said in it and the heard text of each
+// exchange bound to it. A conversation that holds them closes with its
+// conversation discarded: a kept one at the end of its exchange, any other at
+// once.
 func (l *Loop) SegmentsDeleted(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
-	l.recent = nil
+	l.dropRecentLocked(sessionID)
 	if l.savedFor == sessionID {
 		l.saved, l.savedFor = nil, ""
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
+			if !ex.bound || ex.sessionID != sessionID {
+				continue
+			}
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
 		}
@@ -559,7 +568,9 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
 	defer l.unlock()
-	l.recent = nil
+	for _, id := range sessionIDs {
+		l.dropRecentLocked(id)
+	}
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
@@ -613,7 +624,9 @@ func (l *Loop) GateClosed(closings int) {
 	l.mu.Lock()
 	defer l.unlock()
 	l.closings = max(l.closings, closings)
-	l.recent = nil // a delete may follow, and a pause ends the session
+	// As with the tap's audio, no word heard before a pause or a light hold
+	// reaches a later voice, whatever meeting it was said in.
+	l.recent = nil
 	l.consentLocked("capture gate closed", false)
 }
 
@@ -1066,7 +1079,11 @@ func (l *Loop) seedLocked(sessionID string) Seed {
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	return NewSeed(saved, l.recent, l.now())
+	recent := make([]TurnText, len(l.recent))
+	for i := range l.recent {
+		recent[i] = l.recent[i].TurnText
+	}
+	return NewSeed(saved, recent, l.now())
 }
 
 // NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
@@ -2808,17 +2825,38 @@ func (ex *loopExchange) dropHeard() {
 	ex.said = nil
 }
 
+// recentTurn is a final of the room that the loop keeps, and the recorder
+// session it was said in: session, the one settled then, or with none the
+// start after starts, the count of settled starts then, as an exchange takes
+// its session (bindLocked).
+type recentTurn struct {
+	TurnText
+	session string
+	starts  uint64
+}
+
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	speaker := -1
 	if len(t.Words) > 0 {
 		speaker = t.Words[0].Speaker
 	}
-	l.recent = append(l.recentLocked(now), TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now})
+	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return now.Sub(r.At) >= recentKept })
+	session, starts := l.sessionMark()
+	l.recent = append(l.recent, recentTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session: session, starts: starts})
 }
 
-// recentLocked is the room's finals of the last recentKept.
-func (l *Loop) recentLocked(now time.Time) []TurnText {
-	return recentWithin(l.recent, now)
+// dropRecentLocked drops the room's finals said in sessionID's meeting.
+func (l *Loop) dropRecentLocked(sessionID string) {
+	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return l.sessionOfTurnLocked(&r) == sessionID })
+}
+
+// sessionOfTurnLocked is r's recorder session, or "" while the start it
+// waits for has not settled.
+func (l *Loop) sessionOfTurnLocked(r *recentTurn) string {
+	if r.session != "" {
+		return r.session
+	}
+	return l.sessionOfStart(r.starts + 1)
 }
 
 // recentWithin is the finals of recent that came within recentKept before now.

@@ -171,7 +171,8 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript after a segment delete.
+// SegmentsDeleted forgets the recent transcript of the meeting a segment
+// delete changed.
 func (l *voiceLink) SegmentsDeleted(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SegmentsDeleted(sessionID)
@@ -544,8 +545,9 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
+// wireVoiceSegmentDeletion makes the voice forget the recent transcript of the
+// meeting a segment delete or cut changed, which may have removed words it
+// holds.
 func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
 	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
 		deleteSegment := *hook

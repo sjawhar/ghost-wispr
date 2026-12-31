@@ -378,7 +378,9 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 	t.Run("an exchange with no heard span", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")
-		r.l.SegmentsDeleted("sess-0") // drops the open exchange's heard text
+		r.l.mu.Lock()
+		r.l.ex.dropHeard()
+		r.l.mu.Unlock()
 		c.say(t, "It is in review.")
 		if played, _ := c.spoken(); !slices.Equal(played, []string{"It is in review."}) {
 			t.Errorf("played %q, want the voice's speech to play", played)

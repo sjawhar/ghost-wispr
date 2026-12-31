@@ -389,12 +389,11 @@ func TestDeliverySettledNamesTheExchangesItCovers(t *testing.T) {
 
 // TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete fails
 // unless the write that decides an abandoned pending row unknown counts
-// toward delivery_settled's complete (Sol's seventh review of #274). A segment
-// deletion in another recording session drops every exchange's heard words,
-// which abandons the pending answer of a conversation in sess-1. One failed
-// write is tried again and the row is unknown, the record complete; two leave
-// it pending, and the record incomplete. Control: with no failure the row is
-// unknown and the record complete.
+// toward delivery_settled's complete. A segment delete of sess-1 drops the
+// heard words of its exchanges, which abandons the pending answer of its
+// conversation. One failed write is tried again and the row is unknown, the
+// record complete; two leave it pending, and the record incomplete. Control:
+// with no failure the row is unknown and the record complete.
 func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -426,7 +425,7 @@ func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testin
 				t.Fatalf("control: row = %+v, want pending in sess-1", original)
 			}
 			rec.failUnknown(tc.failures)
-			r.l.SegmentsDeleted("sess-0")
+			r.l.SegmentsDeleted("sess-1")
 			c.endEvents()
 			waitClosed(t, "the talk's event reader", tk.eventsDone)
 			line := nextSettled(t, lines)
