@@ -499,6 +499,55 @@ func TestTheEndOfABotsSocketDoesNotWaitForTheBot(t *testing.T) {
 	}
 }
 
+// TestAConnectionThatEndsItselfDoesNotWaitForTheBot holds that the audio socket
+// closes, at once, a connection that ends with nobody of the bridge at it, also
+// when the bot reads nothing: a TLS goodbye would keep it and its goroutine for
+// 5 s, and a close left out would keep the connection until the bot ends it.
+func TestAConnectionThatEndsItselfDoesNotWaitForTheBot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		handshake func(sock *audioSocket)
+		end       func(conn *tls.Conn) error
+	}{
+		{"a bot retired during its handshake", func(sock *audioSocket) { sock.Retire("nonce-1") }, func(*tls.Conn) error { return nil }},
+		{"a bot that has sent its last message", func(*audioSocket) {}, (*tls.Conn).CloseWrite},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+			sock.Register("nonce-1")
+			sock.upgrader.CheckOrigin = func(*http.Request) bool { tc.handshake(sock); return true }
+			cert, pool := audiosocketCert(t)
+			ln := memnet.Listen()
+			ended := make(chan struct{})
+			srv := memServer(ln)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sock.ServeHTTP(w, r)
+				close(ended)
+			}))
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+
+			began := time.Now()
+			conn, _, err := audiosocketDial(t, audiosocketServer{ln: ln, pool: pool}, audioSocketPath+audiosocketSecret1)
+			if err != nil {
+				t.Fatalf("dial the registered bot's socket: %v", err)
+			}
+			bot := conn.NetConn().(*tls.Conn)
+			if err := tc.end(bot); err != nil {
+				t.Fatal(err)
+			}
+			<-ended
+			if took := time.Since(began); took != 0 {
+				t.Fatalf("a connection whose bot reads nothing took %v to end, want no wait for the bot", took)
+			}
+			clockDo(t, time.Second, func() { _, err = io.Copy(io.Discard, bot.NetConn()) }, "the end of the connection at the bot")
+			if err != nil {
+				t.Fatalf("the bot's end of the connection: %v, want its end", err)
+			}
+		})
+	}
+}
+
 // One call at a time, one bot's socket (PC14): the registration of a newer
 // bot retires the older bot's secret and closes its connection, so the older
 // bot's reconnect is refused and cannot stand in for the newer bot's socket.

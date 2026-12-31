@@ -199,8 +199,9 @@ func TestDeleteDataComesBy60sWhenTheDoneWriteFails(t *testing.T) {
 		endedAt := h.clk.Now()
 		h.end(id, "ended", botRecord(endedAt, "meeting_ended", "post_processing_completed")...)
 		h.advance(60 * time.Second)
-		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].At.Sub(endedAt) > 60*time.Second {
-			t.Fatalf("DeleteData calls %+v, want one by 60 s after the end %v", deletes, endedAt)
+		// The bridge saw the end at once, so it waits doneWait for the mark.
+		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].At.Sub(endedAt) != 30*time.Second {
+			t.Fatalf("DeleteData calls %+v, want one 30 s after the end %v", deletes, endedAt)
 		}
 		before := botFailureLines(t, h, "MARK-DONE-FAILED")
 		h.advance(joinEvery)

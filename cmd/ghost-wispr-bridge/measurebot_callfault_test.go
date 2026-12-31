@@ -310,6 +310,10 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	spec["sentinel_audio"] = base64.StdEncoding.EncodeToString([]byte{0x80, 0xFF, 0x00})
 	spec["meet_url"] = botMeetURL
 
+	source, err := os.Getwd() // faultWriteSpec leaves it
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := newBotHarness(t)
 	held := newMeasureHeld(t, h.api, line, "", 0, false)
 	h.attendee = held
@@ -567,7 +571,9 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 			{"callfault", "[mix.wav]"}, // control: go list sees the callfault build's embed
 			{"", "[]"},
 		} {
-			got, err := exec.Command("go", "list", "-tags", tc.tags, "-f", "{{.EmbedFiles}}", ".").Output()
+			list := exec.Command("go", "list", "-tags", tc.tags, "-f", "{{.EmbedFiles}}", ".")
+			list.Dir = source
+			got, err := list.Output()
 			if err != nil {
 				t.Fatalf("go list -tags %q: %v", tc.tags, err)
 			}
@@ -744,6 +750,63 @@ func TestTheMeasuringBotsDeletionGetsTwice10Minutes(t *testing.T) {
 					t.Errorf("the measuring bot's deletion logged %q, want %q", got, want)
 				}
 				return errors.New("the data is not deleted")
+			})
+		})
+	}
+}
+
+// readsAlone answers the reads of Attendee's bots at once, with bots, and no
+// other call.
+type readsAlone struct {
+	attendeeAPI
+	bots []bot
+}
+
+func (a readsAlone) Bots(context.Context) ([]bot, error) { return a.bots, nil }
+
+func (a readsAlone) Bot(context.Context, string) (bot, error) { return a.bots[0], nil }
+
+// TestEachCallOfTheMeasuringBotEndsAtItsLimit holds that a call of the
+// measuring bot that Attendee never answers ends after 10 s (callLimit), and a
+// chat line and its leave after 5 s (loopCallLimit), no more and no less.
+func TestEachCallOfTheMeasuringBotEndsAtItsLimit(t *testing.T) {
+	const id = "bot_9"
+	t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		reads []bot // what the reads answer; nil: they get no answer either
+		limit time.Duration
+		do    func(ctx context.Context, m *measureBot)
+		lines []string
+	}{
+		{"the list of what an earlier process left", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leaveLeftovers(ctx) }, []string{"MEASURE-BOT-LEFTOVER-READ-FAILED"}},
+		{"the leave of a bot that an earlier process left", []bot{{ID: id, State: "joined_recording", Measuring: true}}, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leaveLeftovers(ctx) }, []string{"MEASURE-BOT-LEFTOVER-LEAVE-FAILED bot=" + id}},
+		{"the making", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.create(ctx, t0) }, []string{"MEASURE-BOT-CREATE-FAILED"}},
+		{"a read", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.read(ctx, id) }, []string{"MEASURE-BOT-READ-FAILED bot=" + id}},
+		{"a chat line", nil, 5 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.typeLine(ctx, id, 1, make(chan time.Time, 1)) }, []string{"MEASURE-BOT-LINE bot=" + id + " n=1 spoken_samples=3 chat=failed"}},
+		{"the leave of a bot that ends meanwhile", []bot{{ID: id, State: "ended"}}, 5 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leave(ctx, id) }, []string{"MEASURE-BOT-LEAVE-FAILED bot=" + id, "MEASURE-BOT-END bot=" + id + " state=ended"}},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			silent := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
+			silent.http.Transport = watchRoundTrip(noAnswer)
+			var api attendeeAPI = silent
+			if tc.reads != nil {
+				api = readsAlone{silent, tc.reads}
+			}
+			clk, logs := newFakeClock(t0), &botLogs{}
+			m := measureUnit(api, newMeasureOutput(clk), clk, t0.Add(time.Hour), logs)
+			clockLimit(t, tc.limit, func(ctx context.Context) error {
+				tc.do(ctx, m)
+				if got := logs.messages(t); !slices.Equal(got, tc.lines) {
+					t.Errorf("the measuring bot logged %q, want %q", got, tc.lines)
+				}
+				return errors.New("Attendee did not answer")
 			})
 		})
 	}

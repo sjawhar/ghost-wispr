@@ -74,11 +74,12 @@ func TestAChatCheckFailsAtItsDeadlineWhileARestartsReadsFail(t *testing.T) {
 		name       string
 		before     time.Duration // from the admission to the restart
 		failRoster bool
-		within     time.Duration // from the restart to the leave
+		after      time.Duration // from the restart to the leave, at least
+		within     time.Duration // and at most
 	}{
-		{"a restart at the admission, its reads working", 0, false, 41 * time.Second},
-		{"a restart at the admission, its roster read failing", 0, true, 41 * time.Second},
-		{"a restart 5 minutes after the admission, its roster read failing", 5 * time.Minute, true, callLimit + chatLeaveWithin + time.Second},
+		{"a restart at the admission, its reads working", 0, false, 30 * time.Second, 41 * time.Second},
+		{"a restart at the admission, its roster read failing", 0, true, 30 * time.Second, 41 * time.Second},
+		{"a restart 5 minutes after the admission, its roster read failing", 5 * time.Minute, true, 10 * time.Second, 21 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, id := joinOneBot(t)
@@ -93,11 +94,16 @@ func TestAChatCheckFailsAtItsDeadlineWhileARestartsReadsFail(t *testing.T) {
 			if tc.failRoster {
 				h.api.fail(func(a *fakeAttendee) { a.participantFails = 1000 })
 			}
+			restarted := h.clk.Now()
 			restartBridge(h)
 			h.linkUp(botPiHello(botTexts()))
 			h.advance(tc.within)
-			if leaves := h.api.callsOf("Leave"); len(leaves) != 1 {
+			leaves := h.api.callsOf("Leave")
+			if len(leaves) != 1 {
 				t.Fatalf("Leave calls %v after the restart = %v, want one: the check has not passed", tc.within, leaves)
+			}
+			if after := leaves[0].At.Sub(restarted); after < tc.after {
+				t.Fatalf("the bot left %v after the restart, want at least %v: until then the check can still pass", after, tc.after)
 			}
 		})
 	}

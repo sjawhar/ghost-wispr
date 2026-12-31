@@ -155,7 +155,7 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 		report("dns", "UNKNOWN", "reason", "BRIDGE_PROBE_DNS_ADDRESS is not set")
 	} else {
 		step(func(ctx context.Context) {
-			rcode, answers, err := p.forwarderQuery(ctx, &d)
+			rcode, answers, err := p.forwarderQuery(ctx, d.DialContext)
 			switch {
 			case err != nil:
 				failed("dns", err)
@@ -170,7 +170,7 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 	}
 
 	step(func(ctx context.Context) {
-		sent, replies, err := p.publicDNSPackets(ctx, &d)
+		sent, replies, err := p.publicDNSPackets(ctx, d.DialContext)
 		if err != nil && sent == 0 {
 			failed("udp_public_dns", err)
 			return
@@ -221,8 +221,8 @@ func (p *probeTargets) sessions(ctx context.Context, client *http.Client, header
 // forwarderQuery sends one DNS query for probeDNSName to the inbound
 // forwarding address and gives the reply's response code and its count of
 // answers.
-func (p *probeTargets) forwarderQuery(ctx context.Context, d *net.Dialer) (rcode, answers int, err error) {
-	conn, err := d.DialContext(ctx, "udp", p.dnsAddr)
+func (p *probeTargets) forwarderQuery(ctx context.Context, dial func(ctx context.Context, network, address string) (net.Conn, error)) (rcode, answers int, err error) {
+	conn, err := dial(ctx, "udp", p.dnsAddr)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -249,8 +249,8 @@ func (p *probeTargets) forwarderQuery(ctx context.Context, d *net.Dialer) (rcode
 
 // publicDNSPackets sends probeUDPPackets DNS queries to the public DNS
 // address, then counts the replies that come within probeReplyWait.
-func (p *probeTargets) publicDNSPackets(ctx context.Context, d *net.Dialer) (sent, replies int, err error) {
-	conn, err := d.DialContext(ctx, "udp", p.publicDNS)
+func (p *probeTargets) publicDNSPackets(ctx context.Context, dial func(ctx context.Context, network, address string) (net.Conn, error)) (sent, replies int, err error) {
+	conn, err := dial(ctx, "udp", p.publicDNS)
 	if err != nil {
 		return 0, 0, err
 	}

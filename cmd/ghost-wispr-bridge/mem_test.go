@@ -6,6 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
@@ -13,7 +16,37 @@ import (
 )
 
 // The servers that the package's tests put on an in-memory network (memnet),
-// and the clients that reach them.
+// the clients that reach them, and the directory of files in memory.
+
+const memDirName = "ghost-wispr-bridge-"
+
+// memDir gives a directory of the test's own, in memory where the system has
+// such a place (Linux's /dev/shm), else on the disk. A disk that others load
+// can take a third of a second to open a file.
+func memDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/dev/shm", memDirName)
+	if err != nil {
+		dir, err = os.MkdirTemp("", memDirName)
+	}
+	if err != nil {
+		t.Fatalf("make a directory for the test's files: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// inMemDir makes a memDir the working directory until the test ends, or keeps
+// the one that the test is in. A file there opened by its name alone needs no
+// disk. By its full path it does: the way starts at the root directory, and the
+// kernel can ask that disk for /dev again at any open.
+func inMemDir(t *testing.T) {
+	t.Helper()
+	if dir, err := os.Getwd(); err == nil && strings.HasPrefix(filepath.Base(dir), memDirName) {
+		return
+	}
+	t.Chdir(memDir(t))
+}
 
 // memServer is httptest.NewUnstartedServer for a server on ln: an in-memory
 // listener, or a socket's that the test made itself.

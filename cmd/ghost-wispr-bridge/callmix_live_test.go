@@ -304,7 +304,7 @@ func startLiveRig(t *testing.T) *liveRig {
 // startLiveRigOn starts the rig to the Pi pi, with md as the metadata
 // server, join to make the bridge's link dial them, and the bridge's log on
 // logTo. side serves the Pi's links; with nil the rig serves the first one
-// itself, as r.side. A rig on loopback sockets (callmix_socket_test.go)
+// itself, as r.side. A rig on the kernel's sockets (callmix_socket_test.go)
 // reads the log and runs on the wall clock, outside a bubble.
 func startLiveRigOn(t *testing.T, pi *linkPi, md *linkMetadata, join func(*linkClient), logTo io.Writer, side piSide) *liveRig {
 	t.Helper()

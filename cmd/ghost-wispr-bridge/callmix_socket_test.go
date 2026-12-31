@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,10 +20,9 @@ import (
 )
 
 const (
-	// smallBuffer is what the Pi's socket asks for as its receive buffer, and
-	// the bridge's as its send buffer, once the Pi stops reading. Linux gives
-	// its own floor, a few KB. The call mix writes about 50 KB a second, so it
-	// fills the loopback's own buffers only after seconds.
+	// smallBuffer is what the bridge's socket asks for as its send buffer, once
+	// the Pi stops reading. Linux gives its own floor, a few KB, which the call
+	// mix fills in a few beats. It would fill the default only after seconds.
 	smallBuffer = 1 << 10
 	// socketMixFrames is how many frames of the call mix the test takes of
 	// the link-up after the failed write: a second of the call.
@@ -50,6 +50,7 @@ const (
 // writes still goes out, so the bridge keeps hearing from it.
 type piSocket struct {
 	net.Conn
+	bridge *bridgeSocket // the other end
 	opened time.Time
 	resume chan struct{} // closed at the test's end
 
@@ -85,29 +86,83 @@ func (c *piSocket) stoppedAt() time.Time {
 	return c.last
 }
 
-// piListener makes a piSocket of each connection of a loopback listener.
-type piListener struct {
-	net.Listener
-	resume chan struct{}
+// socketNet is the network between the bridge and the Pi: each dial is a pair
+// of connected sockets of the kernel (socketpair). A write waits there for the
+// reader as on TCP, and the two ways are apart. On loopback TCP they are not.
+// Once the buffer of a Pi that reads nothing is full, TCP there drops the
+// bridge's next frame and says that its window is 0. From then on it can take
+// each acknowledgement of the bridge for one beyond that window and drop it
+// too (tcp_acceptable_seq: when the frame is smaller than one unit of the
+// window's scale, which is 1 KB where the largest receive buffer is 32 MB, as
+// on Linux from 6.16 on). Then the Pi's pings wait for a retransmit, and the
+// link can end by the bridge's read before a write fails, at each link-up.
+type socketNet struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once     // closes closed
+	resume chan struct{} // closed at the test's end
 }
 
-func listenForPi(t *testing.T) *piListener {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("the Pi's listener: %v", err)
+// socketPiAddr is the address that the bridge dials for the URL of a server on
+// a socketNet.
+const socketPiAddr = "pi:443"
+
+func newSocketNet(t *testing.T) *socketNet {
+	n := &socketNet{conns: make(chan net.Conn), closed: make(chan struct{}), resume: make(chan struct{})}
+	t.Cleanup(func() { close(n.resume) })
+	return n
+}
+
+func (n *socketNet) Accept() (net.Conn, error) {
+	select {
+	case c := <-n.conns:
+		return c, nil
+	case <-n.closed:
+		return nil, net.ErrClosed
 	}
-	l := &piListener{Listener: ln, resume: make(chan struct{})}
-	t.Cleanup(func() { close(l.resume) })
-	return l
 }
 
-func (l *piListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
+func (n *socketNet) Close() error {
+	n.once.Do(func() { close(n.closed) })
+	return nil
+}
+
+func (n *socketNet) Addr() net.Addr { return &net.UnixAddr{Name: "pi", Net: "unix"} }
+
+// dial is the bridge link's dial (piTarget.netDial).
+func (n *socketNet) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" || address != socketPiAddr {
+		return nil, fmt.Errorf("dial %s %s: only tcp %s is served", network, address, socketPiAddr)
+	}
+	ours, theirs, err := socketPair()
 	if err != nil {
 		return nil, err
 	}
-	return &piSocket{Conn: c, opened: time.Now(), resume: l.resume}, nil
+	bridge := &bridgeSocket{Conn: ours}
+	pi := &piSocket{Conn: theirs, bridge: bridge, opened: time.Now(), resume: n.resume}
+	select {
+	case n.conns <- pi:
+		return bridge, nil
+	case <-n.closed:
+		err = net.ErrClosed
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	return nil, errors.Join(err, ours.Close(), theirs.Close())
+}
+
+func socketPair() (a, b net.Conn, err error) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, nil, os.NewSyscallError("socketpair", err)
+	}
+	var ends [2]net.Conn
+	for i, fd := range fds {
+		f := os.NewFile(uintptr(fd), "socketpair")
+		c, cerr := net.FileConn(f) // a copy of its own
+		ends[i], err = c, errors.Join(err, cerr, f.Close())
+	}
+	return ends[0], ends[1], err
 }
 
 // failedWrite is a write of the bridge that failed: when the write before it
@@ -207,43 +262,6 @@ func (c *bridgeSocket) failure() *failedWrite {
 	return c.failed
 }
 
-// shrink makes the socket's buffers on l small, so that they fill in about
-// half a second: the Pi's keeps the window that the handshake agreed. Only
-// the link whose Pi stops reading has them: into a small buffer TCP can, after
-// a stop of the host, send one frame each 400 ms, on its own timer, and the
-// link-up after the failed write would then carry no call mix at its beat.
-func (l *socketLink) shrink() error {
-	return errors.Join(
-		l.bridge.Conn.(*net.TCPConn).SetWriteBuffer(smallBuffer),
-		l.pi.Conn.(*net.TCPConn).SetReadBuffer(smallBuffer))
-}
-
-// bridgeSockets dials for the bridge's link (piTarget.netDial), and keeps
-// each socket by its address, which is the address the Pi's end has as its
-// remote.
-type bridgeSockets struct{ byAddr sync.Map }
-
-func (s *bridgeSockets) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, err
-	}
-	c := &bridgeSocket{Conn: conn}
-	s.byAddr.Store(conn.LocalAddr().String(), c)
-	return c, nil
-}
-
-// of gives the bridge's end of the Pi's socket pi. The bridge has dialed it by
-// the time that the Pi serves it.
-func (s *bridgeSockets) of(pi *piSocket) *bridgeSocket {
-	c, ok := s.byAddr.Load(pi.RemoteAddr().String())
-	if !ok {
-		panic("the Pi serves a connection from " + pi.RemoteAddr().String() + ", which bridgeSockets did not dial")
-	}
-	return c.(*bridgeSocket)
-}
-
 // socketLink is the Pi's side of one connection on the sockets, with both
 // ends of it.
 type socketLink struct {
@@ -259,7 +277,7 @@ type socketPi struct {
 	links []*socketLink // in the order the bridge opened them
 }
 
-func serveSocketPi(t *testing.T, pi *linkPi, sockets *bridgeSockets) *socketPi {
+func serveSocketPi(t *testing.T, pi *linkPi) *socketPi {
 	t.Helper()
 	s := &socketPi{}
 	quit, done := make(chan struct{}), make(chan struct{})
@@ -268,7 +286,7 @@ func serveSocketPi(t *testing.T, pi *linkPi, sockets *bridgeSockets) *socketPi {
 		for {
 			select {
 			case c := <-pi.conns:
-				s.add(c, sockets)
+				s.add(c)
 			case <-quit:
 				return
 			}
@@ -290,9 +308,9 @@ func serveSocketPi(t *testing.T, pi *linkPi, sockets *bridgeSockets) *socketPi {
 // The link is on the list before its hello goes, since the bridge writes
 // nothing before that hello: so a LINK-WRITE-FAILED line that came before the
 // next link opened is of the link the test stopped.
-func (s *socketPi) add(c *linkConn, sockets *bridgeSockets) {
-	pi := c.ws.NetConn().(*tls.Conn).NetConn().(*piSocket) // listenForPi's
-	l := &socketLink{livePi: newLivePi(c), pi: pi, bridge: sockets.of(pi)}
+func (s *socketPi) add(c *linkConn) {
+	pi := c.ws.NetConn().(*tls.Conn).NetConn().(*piSocket) // socketNet's
+	l := &socketLink{livePi: newLivePi(c), pi: pi, bridge: pi.bridge}
 	s.mu.Lock()
 	at := len(s.links)
 	for at > 0 && s.links[at-1].pi.opened.After(pi.opened) {
@@ -394,7 +412,7 @@ func (g *linkLog) String() string {
 // leave a write whose time was over before it began.
 func stopAndWaitForTheWrite(t *testing.T, s *socketPi, l *socketLink, logs *linkLog, ran *clockRunning) (*failedWrite, logLine, string) {
 	t.Helper()
-	if err := l.shrink(); err != nil {
+	if err := l.bridge.Conn.(*net.UnixConn).SetWriteBuffer(smallBuffer); err != nil {
 		return nil, logLine{}, "the link had ended: " + err.Error()
 	}
 	from := time.Now()
@@ -465,9 +483,10 @@ func blockAWrite(t *testing.T, s *socketPi, last *socketLink, logs *linkLog) (*s
 }
 
 // The spec, "Keepalive and a lost link": a write the link cannot finish ends
-// the link, and the bridge dials again. The live rig runs here on loopback
-// sockets and the wall clock, which the in-memory network of the other tests
-// has not: a socket's buffers, and a write that waits for the Pi to read.
+// the link, and the bridge dials again. The live rig runs here on sockets of
+// the kernel (socketNet) and the wall clock, which the in-memory network of
+// the other tests has not: a socket's buffers, and a write that waits for the
+// Pi to read.
 // The Pi stops reading its socket and still pings, so the bridge's read side
 // stays alive; the call mix fills the socket, and the next write blocks. The
 // bridge gives that write up after linkSilence and logs its class, and the
@@ -484,15 +503,15 @@ func blockAWrite(t *testing.T, s *socketPi, last *socketLink, logs *linkLog) (*s
 // sequence count when the host kept the bridge's writer from running before it,
 // as the witness saw (heldBefore).
 func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
-	ln := listenForPi(t)
-	pi := startLinkPiOn(t, memServer(ln), newLinkCA(t), linkPiName, nil)
+	sockets := newSocketNet(t)
+	pi := startLinkPiOn(t, memServer(sockets), newLinkCA(t), linkPiName, nil)
 	md := startLinkMetadata(t)
-	logs, sockets := &linkLog{}, &bridgeSockets{}
+	logs := &linkLog{}
 	transport := &http.Transport{}
 	t.Cleanup(transport.CloseIdleConnections)
 	// The test serves every link-up, the one the chat check comes on and
 	// each one after a link ends, so the bridge always has a Pi.
-	s := serveSocketPi(t, pi, sockets)
+	s := serveSocketPi(t, pi)
 	startLiveRigOn(t, pi, md, func(l *linkClient) {
 		l.pi.netDial, l.pi.metadata = sockets.dial, &http.Client{Transport: transport}
 	}, logs, s)
@@ -503,9 +522,11 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 		var w *failedWrite
 		stopped, w = blockAWrite(t, s, stopped, logs)
 		clockWaitFor(t, func() bool { next = ready(s.since(stopped), 0); return next != nil }, "the bridge to dial again after the failed write")
-		// The bridge dials at once, within a few ms. A second of its own is late:
-		// the TLS goodbye of a close (closeSocket) would take up to 5.
-		if own := busyFor(t, hostClockAt(w.ended), hostClockAt(next.pi.opened)); own >= time.Second {
+		// The bridge dials at once, or linkRetry after its last dial when the link
+		// was shorter than that. A second of its own after the write is late: the
+		// TLS goodbye of a close (closeSocket) would take 5.
+		from, to := hostClockAt(w.ended), hostClockAt(next.pi.opened)
+		if own := to - from - hostTook(t, from, to); own >= time.Second {
 			t.Fatalf("the bridge dialed again %v after the failed write, %v of that its own; want it at once", next.pi.opened.Sub(w.ended), own)
 		}
 		clockWaitFor(t, func() bool { back = ready(s.since(stopped), socketMixFrames); return back != nil },

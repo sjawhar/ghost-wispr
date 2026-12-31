@@ -7,10 +7,14 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -380,7 +384,7 @@ func TestAProbeStepEndsAfter10s(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		var ended error // of the request that gets no answer
 		p := probeTargets{pi: piTarget{
-			addr: "127.0.0.1:0", name: linkPiName, audience: faultAudience, metadataURL: "http://metadata.invalid", // nothing listens on port 0
+			addr: "no port", name: linkPiName, audience: faultAudience, metadataURL: "http://metadata.invalid", // a dial fails before it reaches the network
 			netDial: func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed },
 			metadata: &http.Client{Transport: watchRoundTrip(func(r *http.Request) (*http.Response, error) {
 				if ended == nil {
@@ -396,6 +400,45 @@ func TestAProbeStepEndsAfter10s(t *testing.T) {
 		})
 		if lines := log.lines(t); len(lines) != 10 {
 			t.Fatalf("probe lines = %v, want one for each of the 10 probes", lines)
+		}
+	})
+}
+
+// TestTheForwardersReplyIsWaitedForUntilTheStepEnds holds that the probe of the
+// forwarding address waits for a reply that does not come until its step's 10 s
+// are over, no more and no less.
+func TestTheForwardersReplyIsWaitedForUntilTheStepEnds(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, far) }() // ends when the probe closes near
+		p := probeTargets{dnsAddr: "192.0.2.1:53"}
+		ctx, cancel := context.WithTimeout(t.Context(), probeStepTimeout)
+		defer cancel()
+		began := time.Now()
+		_, _, err := p.forwarderQuery(ctx, func(context.Context, string, string) (net.Conn, error) { return near, nil })
+		if took := time.Since(began); !errors.Is(err, os.ErrDeadlineExceeded) || took != 10*time.Second {
+			t.Fatalf("the query ended after %v: %v; want 10s, %v", took, err, os.ErrDeadlineExceeded)
+		}
+	})
+}
+
+// TestThePublicDNSProbeWaits2sForReplies holds that the probe of the public DNS
+// address waits 2 s for replies that do not come, no more and no less, and
+// counts what it sent.
+func TestThePublicDNSProbeWaits2sForReplies(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, far) }() // ends when the probe closes near
+		p := probeTargets{publicDNS: "192.0.2.1:53"}
+		began := time.Now()
+		sent, replies, err := p.publicDNSPackets(t.Context(), func(_ context.Context, network, address string) (net.Conn, error) {
+			if network != "udp" || address != p.publicDNS {
+				return nil, fmt.Errorf("dial %s %s, want udp %s", network, address, p.publicDNS)
+			}
+			return near, nil
+		})
+		if took := time.Since(began); err != nil || sent != probeUDPPackets || replies != 0 || took != 2*time.Second {
+			t.Fatalf("the probe sent %d packets and got %d replies in %v, %v; want %d, 0 in 2s, nil", sent, replies, took, err, probeUDPPackets)
 		}
 	})
 }

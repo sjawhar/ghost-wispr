@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,7 +27,12 @@ import (
 // is a second process, so nothing the bridge does can hold it, and it sees
 // from outside what the host does to the first: that it is stopped, that its
 // threads wait for a CPU or for memory that the kernel reads back from the
-// disk, and, by its own late wake-ups, that the whole machine stood still.
+// disk, and, by a heartbeat on each CPU, that the machine or a CPU of it stood
+// still. It also passes the tests' output on, so that no write of it waits for
+// a reader (takeOutput).
+// A bridge that reads a file through a memory mapping would wait for the disk
+// in the same way, and the witness would take that for the host's: this one
+// maps none.
 
 // witnessOf is set in the environment of the witness alone: the ID of the
 // process it watches.
@@ -34,10 +42,34 @@ const witnessOf = "GHOST_WISPR_TEST_WITNESS_OF"
 // be off by one look at each end.
 const witnessLook = 10 * time.Millisecond
 
+// leastStop is the least time by which a CPU's clock wakes a thread late that
+// counts as a stop of the CPU.
+const leastStop = 2 * time.Millisecond
+
+// longWait is longer than a thread that slept waits for its turn on a CPU that
+// goes on.
+const longWait = 20 * time.Millisecond
+
 func TestMain(m *testing.M) {
 	if pid := os.Getenv(witnessOf); pid != "" {
-		witnessRun(pid, os.Stdin, os.Stdout)
+		// It ends after the tests' process, however that ends: an interrupt
+		// from a terminal goes to both, and what the one wrote last is here.
+		signal.Ignore(unix.SIGHUP, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM, unix.SIGPIPE)
+		relays := relayPipes(os.Args[1:])
+		if err := witnessRun(pid, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "the witness of the host:", err)
+			os.Exit(1)
+		}
+		relays.Wait()
 		return
+	}
+	// What a process reads from the disk once, at the first use, can else be
+	// read in a bubble: the machine's time zone, and the client certificate that
+	// the first of Google's clients looks for.
+	_, _ = time.Now().Zone()
+	if err := os.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false"); err != nil {
+		fmt.Fprintln(os.Stderr, "keep Google's clients off the disk:", err)
+		os.Exit(1)
 	}
 	stop, err := theWitness.start()
 	if err != nil {
@@ -75,9 +107,22 @@ type witness struct {
 var theWitness witness
 
 func (w *witness) start() (stop func(), err error) {
+	letChildrenWatch()
+	pipes, err := takeOutput()
+	defer func() {
+		if err != nil {
+			giveBackOutput(pipes)
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), witnessOf+"="+strconv.Itoa(os.Getpid()))
-	cmd.Stderr = os.Stderr
+	for _, p := range pipes {
+		cmd.Args, cmd.ExtraFiles = append(cmd.Args, p.name), append(cmd.ExtraFiles, p.from, p.to)
+		cmd.Stderr = p.to
+	}
 	if w.ask, err = cmd.StdinPipe(); err != nil {
 		return nil, err
 	}
@@ -89,18 +134,27 @@ func (w *witness) start() (stop func(), err error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	for _, p := range pipes {
+		_ = p.from.Close()
+	}
 	// Its first answer says that it looks.
-	if _, err := w.took(0, 0); err != nil {
+	if _, err := w.took(0, 0, false); err != nil {
 		return nil, err
 	}
-	return func() { _ = w.ask.Close(); _ = cmd.Wait() }, nil
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_ = cmd.Wait()
+		giveBackOutput(pipes) // also when it ended too early: a test that asks it says so
+	}()
+	return func() { giveBackOutput(pipes); _ = w.ask.Close(); <-ended }, nil
 }
 
-func (w *witness) took(from, to time.Duration) (time.Duration, error) {
+func (w *witness) took(from, to time.Duration, inBubble bool) (time.Duration, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	asked := hostClock()
-	if _, err := fmt.Fprintln(w.ask, int64(from), int64(to)); err != nil {
+	if _, err := fmt.Fprintln(w.ask, int64(from), int64(to), inBubble); err != nil {
 		return 0, err
 	}
 	var took int64
@@ -116,91 +170,267 @@ func (w *witness) took(from, to time.Duration) (time.Duration, error) {
 }
 
 // hostTook gives how much of the time between two readings of hostClock the
-// host kept the test's process from running, as the witness saw it.
+// host kept the test's process from running, as the witness saw it. A stop of
+// one CPU counts whichever the process was on, since a goroutine that slept on
+// it wakes late too, and the witness cannot tell that from outside: a bridge
+// that holds itself on one CPU while another stands still is excused for that
+// long.
 func hostTook(t testing.TB, from, to time.Duration) time.Duration {
 	t.Helper()
-	d, err := theWitness.took(from, to)
-	if err != nil {
-		t.Fatalf("ask the witness what the host did: %v", err)
-	}
-	return d
+	return askWitness(t, from, to, false)
 }
 
 // busyFor gives how much of the time between two readings of hostClock the
-// test's process had for itself.
+// goroutines of a bubble had for themselves. None of them sleeps by the
+// machine's clock, so a CPU that stands still takes time from them only while a
+// thread of the process ran on it or was about to.
 func busyFor(t testing.TB, from, to time.Duration) time.Duration {
 	t.Helper()
 	d := to - from
 	if d < witnessLook {
 		return d
 	}
-	return d - hostTook(t, from, to)
+	return d - askWitness(t, from, to, true)
 }
 
-// witnessSight is what the witness saw up to one look: how long the process
-// was stopped so far, and how long a thread of it waited for the host.
-type witnessSight struct{ at, stopped, waited time.Duration }
+func askWitness(t testing.TB, from, to time.Duration, inBubble bool) time.Duration {
+	t.Helper()
+	d, err := theWitness.took(from, to, inBubble)
+	if err != nil {
+		t.Fatalf("ask the witness what the host did: %v", err)
+	}
+	return d
+}
+
+// span is a time between two readings of hostClock.
+type span struct{ from, to time.Duration }
+
+// clipped gives what of the spans lies between from and to.
+func clipped(spans []span, from, to time.Duration) []span {
+	var out []span
+	for _, s := range spans {
+		if s = (span{max(s.from, from), min(s.to, to)}); s.from < s.to {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// common gives the times that lie in a span of a and in one of b.
+func common(a, b []span) []span {
+	var out []span
+	for _, s := range a {
+		out = append(out, clipped(b, s.from, s.to)...)
+	}
+	return out
+}
+
+// covered gives how long the spans last together, a time in several of them
+// once.
+func covered(spans []span) (d time.Duration) {
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.from, b.from) })
+	var end time.Duration
+	for i, s := range spans {
+		if i == 0 || s.from > end {
+			end = s.from
+		}
+		d += max(0, s.to-end)
+		end = max(end, s.to)
+	}
+	return d
+}
+
+// hostSeen is what the witness saw the host do to the process.
+type hostSeen struct {
+	pid string
+
+	mu      sync.Mutex
+	began   time.Duration // when a look last began
+	last    time.Duration // when the last look that counts did
+	stopped bool          // a signal held the process then
+	it      *hostWaits
+	cpus    map[int]*cpuSeen
+	stops   []span // a signal held the process, or a thread waited for memory
+	waits   []span // a thread waited for a CPU
+	looks   []witnessLooked
+}
+
+// cpuSeen is what the witness saw of one CPU.
+type cpuSeen struct {
+	woke  time.Duration // when its heartbeat last did
+	stops []span        // it stood still
+	used  []span        // a thread of the process ran on it or was about to
+}
+
+// witnessLooked is one look, and how long all threads of the process together
+// had run by then.
+type witnessLooked struct{ at, ran time.Duration }
+
+// took gives the time that the host took from the process between from and to.
+// What happened at the same time counts once. It is never more than the process
+// left of its CPUs: while it ran on all of them, a thread of it that waited for
+// one, or a heartbeat that did, waited for the process. So if the host holds
+// one thread while others keep the rest of the CPUs busy, most of that time
+// counts for the process.
+func (h *hostSeen) took(from, to time.Duration, inBubble bool) time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lost := append(clipped(h.stops, from, to), clipped(h.waits, from, to)...)
+	for _, c := range h.cpus {
+		// A heartbeat knows of a stop once it is over.
+		for c.woke < to {
+			h.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			h.mu.Lock()
+		}
+		stood := clipped(c.stops, from, to)
+		if inBubble {
+			stood = common(stood, c.used)
+		}
+		lost = append(lost, stood...)
+	}
+	i, _ := slices.BinarySearchFunc(h.looks, from, func(l witnessLooked, at time.Duration) int { return cmp.Compare(l.at, at) })
+	j, _ := slices.BinarySearchFunc(h.looks, to, func(l witnessLooked, at time.Duration) int { return cmp.Compare(l.at, at) })
+	a, b := h.looks[max(0, i-1)], h.looks[min(j, len(h.looks)-1)]
+	idle := b.at - a.at - (b.ran-a.ran)/time.Duration(runtime.NumCPU())
+	return max(0, min(covered(lost), idle))
+}
 
 // witnessRun watches the process pid and answers each question on in, until
 // in ends, which it does with the process.
-func witnessRun(pid string, in io.Reader, out io.Writer) {
-	asks := make(chan [2]time.Duration)
-	go func() {
-		defer close(asks)
-		r := bufio.NewReader(in)
-		for {
-			var from, to int64
-			if _, err := fmt.Fscanln(r, &from, &to); err != nil {
-				return
-			}
-			asks <- [2]time.Duration{time.Duration(from), time.Duration(to)}
-		}
-	}()
-	it, self := waitsOf(pid), waitsOf("self")
-	now := witnessSight{at: hostClock()}
-	it.more(0)
-	self.more(0)
-	var seen []witnessSight
-	wasStopped := false
-	look := func() {
-		at := hostClock()
-		gap := at - now.at
-		isStopped := stoppedNow(pid)
-		// A stop of the whole machine stops the witness too. Its own waits
-		// for a CPU or for memory say nothing of the process.
-		late := gap - witnessLook - self.more(gap)
-		switch {
-		case wasStopped || isStopped:
-			now.stopped += gap
-		case late > witnessLook/5:
-			now.stopped += late
-		}
-		now.at, wasStopped = at, isStopped
-		now.waited += it.more(gap)
-		seen = append(seen, now)
+func witnessRun(pid string, in io.Reader, out io.Writer) error {
+	seen := &hostSeen{pid: pid, it: waitsOf(pid), cpus: map[int]*cpuSeen{}, last: hostClock()}
+	if _, err := os.ReadFile("/proc/" + pid + "/syscall"); err != nil {
+		go fmt.Fprintln(os.Stderr, "the witness takes some waits for memory for the bridge's own:", err) // its reader may be slow
 	}
-	for {
-		look()
-		select {
-		case ask, ok := <-asks:
-			if !ok {
-				return
-			}
-			look()
-			_, _ = fmt.Fprintln(out, int64(witnessTook(seen, ask[0], ask[1])))
-		case <-time.After(witnessLook):
+	seen.it.since(seen.it.read(), seen.last, seen.last)
+	if err := seen.startHeartbeats(); err != nil {
+		return err
+	}
+	for r := bufio.NewReader(in); ; {
+		var from, to time.Duration
+		var inBubble bool
+		if _, err := fmt.Fscanln(r, (*int64)(&from), (*int64)(&to), &inBubble); err != nil {
+			return nil
+		}
+		seen.look()
+		if _, err := fmt.Fprintln(out, int64(seen.took(from, to, inBubble))); err != nil {
+			return nil // the process ended before it had its answer
 		}
 	}
 }
 
-// witnessTook gives the time that the host took between from and to: the
-// stops, and the waits for a CPU or for memory, from the last look before to
-// the first after.
-func witnessTook(seen []witnessSight, from, to time.Duration) time.Duration {
-	i, _ := slices.BinarySearchFunc(seen, from, func(s witnessSight, at time.Duration) int { return int(s.at - at) })
-	j, _ := slices.BinarySearchFunc(seen, to, func(s witnessSight, at time.Duration) int { return int(s.at - at) })
-	a, b := seen[max(0, i-1)], seen[min(j, len(seen)-1)]
-	return max(0, min(b.stopped-a.stopped+b.waited-a.waited, to-from))
+// look looks at the process, and notes what the host did to it since the last
+// look. Each heartbeat looks when it is time, also while another is at it: a
+// CPU can stand still in the middle of a look, and then what that look saw
+// counts for nothing once a later one is done.
+func (h *hostSeen) look() {
+	at := hostClock()
+	stopped, threads := stoppedNow(h.pid), h.it.read()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	last := h.last
+	if at <= last {
+		return
+	}
+	pageIns, queued := h.it.since(threads, last, at)
+	if h.stopped || stopped {
+		h.stops = append(h.stops, span{last, at})
+	}
+	h.stops = append(h.stops, pageIns...)
+	if queued > 0 {
+		h.waits = append(h.waits, span{at - queued, at})
+	}
+	for cpu := range h.it.on {
+		c := h.cpus[cpu]
+		if c == nil {
+			continue // not one that the process may use
+		}
+		if n := len(c.used); n > 0 && c.used[n-1].to == last {
+			c.used[n-1].to = at
+		} else {
+			c.used = append(c.used, span{last, at})
+		}
+	}
+	h.looks = append(h.looks, witnessLooked{at, h.it.ran})
+	h.last, h.stopped = at, stopped
+}
+
+// startHeartbeats starts a thread on each CPU that the process may use.
+func (h *hostSeen) startHeartbeats() error {
+	cpus, err := usableCPUs()
+	if err != nil {
+		return err
+	}
+	// A thread that comes back from its sleep goes on at once.
+	runtime.GOMAXPROCS(len(cpus) + 2)
+	started := make(chan error)
+	for _, cpu := range cpus {
+		h.cpus[cpu] = &cpuSeen{}
+	}
+	for _, cpu := range cpus {
+		go func() {
+			runtime.LockOSThread()
+			err := stayOnCPU(cpu)
+			started <- err
+			if err == nil {
+				h.beat(h.cpus[cpu])
+			}
+		}()
+	}
+	for range cpus {
+		if e := <-started; e != nil {
+			err = e
+		}
+	}
+	return err
+}
+
+// beat is the heartbeat of one CPU, with no end: the thread wakes each
+// witnessLook, and when it wakes late the CPU stood still, and the machine with
+// it or not. A short wait for its turn on the CPU says nothing of
+// a stop: another thread had it. But one that slept gets its turn within some
+// 10 ms on a crowded CPU too, so after a longWait it waited for a CPU that
+// stood still.
+func (h *hostSeen) beat(c *cpuSeen) {
+	at, waited := hostClock(), ownWait()
+	for {
+		// What it did since it woke is part of the witnessLook.
+		sleepThread(max(0, at+witnessLook-hostClock()))
+		now, waitedNow := hostClock(), ownWait()
+		due, end := at+witnessLook, now
+		if turn := waitedNow - waited; turn < longWait {
+			end -= turn
+		}
+		h.mu.Lock()
+		if end-due > leastStop {
+			c.stops = append(c.stops, span{due, end})
+		}
+		c.woke = now
+		look := now-h.began >= witnessLook
+		if look {
+			h.began = now
+		}
+		h.mu.Unlock()
+		at, waited = now, waitedNow
+		if look {
+			h.look()
+		}
+	}
+}
+
+// ownWait gives how long the calling thread has waited for a CPU so far.
+func ownWait() time.Duration {
+	_, queued, _ := schedOf("/proc/thread-self")
+	return queued
+}
+
+// schedOf gives how long the thread at dir of /proc ran so far, and how long it
+// waited for a CPU.
+func schedOf(dir string) (ran, queued time.Duration, ok bool) {
+	stat, _ := os.ReadFile(filepath.Join(dir, "schedstat"))
+	n, _ := fmt.Sscan(string(stat), (*int64)(&ran), (*int64)(&queued))
+	return ran, queued, n == 2
 }
 
 // statOf gives the fields of a stat file of /proc from the state on.
@@ -222,55 +452,129 @@ func stoppedNow(pid string) bool {
 type hostWaits struct {
 	tasks string
 	of    map[string]threadWaits
+	ran   time.Duration // of all threads together, so far
+	on    map[int]bool  // the CPUs that a thread was on, or about to be, since the look before the last
 }
 
-// threadWaits is what the kernel counted of one thread so far.
+// threadWaits is what the witness knows of one thread.
 type threadWaits struct {
-	ran, queued time.Duration // on a CPU, and waiting for one
-	pageIns     int64         // faults that read the disk
-	// onDisk is how long the thread has now been in a wait for the disk. Only
-	// its end shows whether it was a page-in or a file of the thread's own.
-	onDisk time.Duration
+	state       string        // R: it runs or wants to; D or S: it waits
+	ran, queued time.Duration // on a CPU, and waiting for one, so far
+	pageIns     int64         // faults that read the disk, so far
+	slept       string        // in state R: how often it went to sleep, so far
+	ahead       time.Duration // what the kernel counted late, or 0: ran is up to a tick behind
+	inFault     bool          // it waits for a page of its memory
+	// disk is since when it waits for the disk in a system call, or did until
+	// just now; 0 if it does not. It reads or writes a file, which is its own
+	// doing, or it touched a page of its memory there: only the end of the wait
+	// tells. diskRan is ran in that wait.
+	disk, diskRan time.Duration
+	cpu           int // where it last ran, or is about to
 }
+
+// faultEnd is more than a thread runs between the end of its wait for a page
+// and the kernel's count of the page-in.
+const faultEnd = time.Millisecond
 
 func waitsOf(pid string) *hostWaits {
 	return &hostWaits{tasks: "/proc/" + pid + "/task", of: map[string]threadWaits{}}
 }
 
-// more gives the longest that one of the threads waited since the last call,
-// gap ago: several wait at the same time.
-func (h *hostWaits) more(gap time.Duration) time.Duration {
+// read gives what /proc shows of the threads now.
+func (h *hostWaits) read() map[string]threadWaits {
+	out := map[string]threadWaits{}
 	threads, _ := os.ReadDir(h.tasks)
-	var most time.Duration
 	for _, thread := range threads {
 		dir := filepath.Join(h.tasks, thread.Name())
-		sched, _ := os.ReadFile(filepath.Join(dir, "schedstat"))
+		ran, queued, ok := schedOf(dir)
 		stat := statOf(filepath.Join(dir, "stat"))
-		var ran, queued int64
-		if n, _ := fmt.Sscan(string(sched), &ran, &queued); n < 2 || len(stat) < 10 {
+		if !ok || len(stat) < 37 {
 			continue // the thread ended
 		}
-		was, now := h.of[thread.Name()], threadWaits{ran: time.Duration(ran), queued: time.Duration(queued)}
+		now := threadWaits{state: stat[0], ran: ran, queued: queued}
 		now.pageIns, _ = strconv.ParseInt(stat[9], 10, 64)
-		waited := now.queued - was.queued
-		switch {
-		case now.pageIns > was.pageIns:
-			// It waited for memory in all the time that it did not run.
-			waited = was.onDisk + gap - (now.ran - was.ran)
-		case stat[0] == "D":
-			now.onDisk = was.onDisk + gap
+		now.cpu, _ = strconv.Atoi(stat[36])
+		switch now.state {
+		case "R":
+			now.slept = sleepsOf(dir)
+		case "D", "S":
+			now.inFault = inNoCall(dir)
 		}
-		most = max(most, waited)
-		h.of[thread.Name()] = now
+		out[thread.Name()] = now
 	}
-	return most
+	return out
+}
+
+// since gives what the threads, read at at, waited for memory since the look at
+// last, and the longest that one waited for a CPU, in a wait that ended since
+// then or in one that goes on: several wait at the same time.
+func (h *hostWaits) since(threads map[string]threadWaits, last, at time.Duration) (pageIns []span, queued time.Duration) {
+	h.on = map[int]bool{}
+	for thread, now := range threads {
+		was := h.of[thread]
+		if now.state == "R" || now.ran > was.ran {
+			h.on[now.cpu] = true
+			if was.ran > 0 {
+				h.on[was.cpu] = true
+			}
+		}
+		counted := now.pageIns > was.pageIns
+		// The time in which it did not run comes before that in which it did,
+		// or after it: the witness does not know.
+		began := min(last+now.ran-was.ran, at)
+		switch {
+		case now.inFault || was.inFault || counted:
+			if counted && was.disk != 0 {
+				began = was.disk
+			}
+			pageIns = append(pageIns, span{began, at})
+		case now.state == "D":
+			now.disk, now.diskRan = began, now.ran
+			if was.disk != 0 && now.ran == was.diskRan {
+				now.disk = was.disk // the same wait
+			}
+		case now.state == "R" && was.disk != 0 && now.ran-was.diskRan <= faultEnd:
+			// It is awake, and the kernel has not counted the page-in yet.
+			now.disk, now.diskRan = was.disk, was.diskRan
+		}
+		if now.slept != "" && now.slept == was.slept {
+			// It wanted a CPU all the time, and what it did not run the host
+			// took. The kernel's counts lack some of that: the time that its CPU
+			// stood still while it ran, or that the CPU did which was to wake it.
+			lacked := at - last - (now.ran - was.ran) - was.ahead
+			now.ahead = max(0, -lacked)
+			queued = max(queued, lacked)
+		}
+		queued = max(queued, now.queued-was.queued)
+		h.ran += now.ran - was.ran
+		h.of[thread] = now
+	}
+	return pageIns, queued
+}
+
+// sleepsOf gives how often the thread at dir of /proc went to sleep so far.
+func sleepsOf(dir string) string {
+	status, _ := os.ReadFile(filepath.Join(dir, "status"))
+	_, n, _ := strings.Cut(string(status), "\nvoluntary_ctxt_switches:")
+	n, _, _ = strings.Cut(n, "\n")
+	return strings.TrimSpace(n)
+}
+
+// inNoCall tells whether the thread at dir of /proc, which does not run, is in
+// no system call. Then it waits for a page of its memory. The kernel's count of
+// the page-ins alone does not show each of these: a signal that comes in the
+// wait makes the thread touch the page once more, and that is no page-in. Go's
+// runtime sends one to each thread that is at one goroutine for 10 ms.
+func inNoCall(dir string) bool {
+	call, _ := os.ReadFile(filepath.Join(dir, "syscall"))
+	return strings.HasPrefix(string(call), "-1 ")
 }
 
 const (
-	// bubbleBusy is how long the goroutines of a bubble may compute or be in
-	// system calls within one bubbleSlice of its clock. The least time that a
-	// test in a bubble allows the bridge is the Pi's 250 ms with no message.
-	bubbleBusy  = 200 * time.Millisecond
+	// bubbleLate is how far the goroutines of a bubble may fall behind its
+	// clock, which bubble reads every bubbleSlice. The least time that a test in
+	// a bubble allows the bridge is the Pi's 250 ms with no message.
+	bubbleLate  = 180 * time.Millisecond
 	bubbleSlice = 20 * time.Millisecond
 	// bubbleWatched is how far the bubble's clock may go. The watch keeps the
 	// clock moving, so a test whose goroutines all wait for ever is found out
@@ -278,29 +582,72 @@ const (
 	bubbleWatched = time.Hour
 )
 
+// bubbleMark is one reading of a bubble's clock, from its start, and of the
+// host's.
+type bubbleMark struct{ at, host time.Duration }
+
+// fellBehind gives how far the goroutines of a bubble were behind its clock at
+// most, and when: how much more time they had for themselves (own, of an
+// interval of the host's clock) than the bubble's clock went on, since the
+// moment at which that was the least. On the machine's own clock the bridge
+// would be that late, also when each of its beats is late by a little. It gives
+// 0 for less than bubbleLate, and then does not ask own.
+func fellBehind(marks []bubbleMark, own func(from, to time.Duration) time.Duration) (most, at time.Duration) {
+	for i := 0; i < len(marks)-1; {
+		// They can be behind only while the host's clock is ahead.
+		first, end, ahead, top := marks[i], i+1, time.Duration(0), time.Duration(0)
+		for ; end < len(marks); end++ {
+			ahead += (marks[end].host - marks[end-1].host) - (marks[end].at - marks[end-1].at)
+			if ahead <= 0 {
+				break
+			}
+			top = max(top, ahead)
+		}
+		end = min(end, len(marks)-1)
+		if top >= bubbleLate {
+			var least time.Duration
+			asked := first
+			for j := i + 1; j <= end; j++ {
+				m := marks[j]
+				// To the witness, readings closer than a witnessLook are one.
+				if m.host-asked.host < witnessLook && j < end && marks[j+1].host-m.host < witnessLook {
+					continue
+				}
+				asked = m
+				behind := own(first.host, m.host) - (m.at - first.at)
+				if behind-least > most {
+					most, at = behind-least, m.at
+				}
+				least = min(least, behind)
+			}
+		}
+		i = end
+	}
+	return most, at
+}
+
+// bubbleStart is later than each date that a test's own clock shows, as the
+// machine's clock is. A bubble's clock begins in the year 2000: there a bridge
+// that reads the machine's clock where it should read the one it was given
+// takes each of its times for one still to come, and no test would see it.
+var bubbleStart = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
 // bubble runs f in a testing/synctest bubble. The bubble's clock stands still
 // while a goroutine computes or is in a system call, so on it a bridge that is
-// late that way is not late at all: bubble fails the test when that took
-// bubbleBusy or more, less what the host took. A test does its own work with
-// files before the bubble: a loaded disk can hold a write for a second, and
-// the witness takes that for the bridge's.
+// late that way is not late at all: bubble fails the test when that made the
+// goroutines fall bubbleLate or more behind the clock (fellBehind). A test does
+// its own work with files before the bubble, and what the bridge reads in it is
+// in memory and has a name with no path (inMemDir): a loaded disk can hold a read
+// or a write for a second, and the witness takes that for the bridge's. Its
+// output waits for no disk (takeOutput).
 func bubble(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(bubbleStart))
 		quit, done := make(chan struct{}), make(chan struct{})
-		type slice struct {
-			at       time.Duration // on the bubble's clock
-			from, to time.Duration // on the host's
-		}
-		var long []slice
-		began, last := time.Now(), hostClock()
-		look := func() {
-			now := hostClock()
-			if now-last >= bubbleBusy {
-				long = append(long, slice{time.Since(began), last, now})
-			}
-			last = now
-		}
+		began := time.Now()
+		marks := []bubbleMark{{host: hostClock()}}
+		look := func() { marks = append(marks, bubbleMark{at: time.Since(began), host: hostClock()}) }
 		go func() {
 			defer close(done)
 			for time.Since(began) < bubbleWatched {
@@ -317,11 +664,10 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 			close(quit)
 			<-done
 			look()
-			for _, s := range long {
-				if busy := busyFor(t, s.from, s.to); busy >= bubbleBusy {
-					t.Errorf("%v into the test, its goroutines computed or were in system calls for %v within %v of the bubble's clock; want less than %v",
-						s.at, busy, bubbleSlice, bubbleBusy)
-				}
+			late, at := fellBehind(marks, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
+			if late >= bubbleLate {
+				t.Errorf("%v into the test, its goroutines were %v behind the bubble's clock, as they computed or were in system calls for longer than it went on; want less than %v",
+					at, late, bubbleLate)
 			}
 			if d := time.Since(began); d >= bubbleWatched {
 				t.Errorf("the bubble's clock went %v; bubble watches %v of it", d, bubbleWatched)
@@ -336,4 +682,260 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 func runInBubble(t *testing.T, name string, f func(t *testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) { bubble(t, f) })
+}
+
+// TestTheWitnessKnowsWhatARunnableThreadLacks holds what the witness makes of a
+// thread that is runnable at each look, one each 10 ms: what it did not run is
+// the host's, also when the kernel counts no wait. A thread that went to sleep
+// between two looks lacks nothing, and neither does one that runs all the time,
+// though the kernel counts that a tick late.
+func TestTheWitnessKnowsWhatARunnableThreadLacks(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name   string
+		ran    []time.Duration // from one look to the next
+		sleeps int             // between two looks
+		want   time.Duration
+	}{
+		{"it never gets a CPU", make([]time.Duration, 20), 0, 200 * ms},
+		{"it gets a CPU half of the time", slices.Repeat([]time.Duration{5 * ms}, 20), 0, 100 * ms},
+		{"it runs all the time", slices.Repeat([]time.Duration{6 * ms, 14 * ms}, 10), 0, 4 * ms},
+		{"it sleeps between the looks", make([]time.Duration, 20), 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &hostWaits{tasks: memDir(t), of: map[string]threadWaits{}}
+			var ran, waited time.Duration
+			at := time.Second
+			look := func(last time.Duration, slept int) time.Duration {
+				h.showThread(t, 0, "R", "running", ran, 0, slept)
+				_, lacked := h.since(h.read(), last, at)
+				return lacked
+			}
+			look(at, 0)
+			for i, d := range tc.ran {
+				ran, at = ran+d, at+witnessLook
+				waited += look(at-witnessLook, (i+1)*tc.sleeps)
+			}
+			if waited != tc.want {
+				t.Fatalf("the witness took %v for the host's, want %v", waited, tc.want)
+			}
+		})
+	}
+}
+
+// TestALookThatIsStuckHoldsUpNoOther holds that the witness goes on looking
+// while one of its looks is stuck in the middle, as it is when the CPU that it
+// looks from stands still, and that such a look counts for nothing once a later
+// one is done.
+func TestALookThatIsStuckHoldsUpNoOther(t *testing.T) {
+	h := &hostSeen{pid: "none", it: &hostWaits{tasks: memDir(t), of: map[string]threadWaits{}}}
+	h.it.showThread(t, 0, "S", "202", time.Second, 0, 0)
+	schedstat := filepath.Join(h.it.tasks, "0", "schedstat")
+	if err := os.Remove(schedstat); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(schedstat, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stuck := make(chan struct{})
+	go func() {
+		defer close(stuck)
+		h.look() // it waits for what the pipe gives
+	}()
+	var pipe *os.File
+	for pipe == nil { // the pipe has no reader until the look is at it
+		pipe, _ = os.OpenFile(schedstat, os.O_WRONLY|unix.O_NONBLOCK, 0)
+		time.Sleep(time.Millisecond)
+	}
+	if err := os.Remove(schedstat); err != nil {
+		t.Fatal(err)
+	}
+	h.it.showThread(t, 0, "S", "202", 3*time.Second, 0, 0)
+	h.look()
+	want := []witnessLooked{{h.last, 3 * time.Second}}
+	if !slices.Equal(h.looks, want) {
+		t.Fatalf("with one look stuck, the looks that count are %v, want the later one, %v", h.looks, want)
+	}
+	if _, err := fmt.Fprintln(pipe, int64(time.Second), 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-stuck
+	if !slices.Equal(h.looks, want) || h.it.of["0"].ran != 3*time.Second {
+		t.Fatalf("after the stuck look the looks that count are %v and the thread ran %v, want %v and 3s", h.looks, h.it.of["0"].ran, want)
+	}
+}
+
+// showThread writes what /proc shows of a thread to h's directory.
+func (h *hostWaits) showThread(t *testing.T, thread int, state, call string, ran time.Duration, pageIns, slept int) {
+	t.Helper()
+	dir := filepath.Join(h.tasks, strconv.Itoa(thread))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"schedstat": fmt.Sprintf("%d 0 1\n", ran),
+		"stat":      fmt.Sprintf("7 (a (b) c) %s 1 1 1 0 -1 0 0 0 %d%s\n", state, pageIns, strings.Repeat(" 0", 40)),
+		"syscall":   call + "\n",
+		"status":    fmt.Sprintf("Name:\ta\nvoluntary_ctxt_switches:\t%d\nnonvoluntary_ctxt_switches:\t7\n", slept),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestTheWitnessTakesAPageInForTheHosts holds what the witness makes of a
+// thread's wait, one look each 10 ms: a wait for a page of its memory is the
+// host's from its start, also when a signal ends it, or when a look comes
+// between its end and the kernel's count of it; and one that several threads
+// share counts once. A wait for a file of the thread's own is the bridge's, and
+// so is a sleep.
+func TestTheWitnessTakesAPageInForTheHosts(t *testing.T) {
+	type sight struct {
+		state, call string
+		ran         time.Duration // so far
+		pageIns     int
+	}
+	const fault, read, futex = "-1 0x7ffd 0x4a1f", "0 0x9 0xc000 0x200 0x0 0x0 0x0 0x7ffd 0x4a1f", "202 0xc000 0x80 0x0 0x0 0x0 0x0 0x7ffd 0x4a1f"
+	sleeps := sight{state: "S", call: futex}
+	awake, counted := sight{state: "R", call: "running"}, sight{state: "R", call: "running", pageIns: 1}
+	after := func(n int, s sight, then ...sight) []sight { return append(slices.Repeat([]sight{s}, n), then...) }
+	var reads []sight
+	for i := range 20 {
+		reads = append(reads, sight{state: "D", call: read, ran: time.Duration(i) * faultEnd / 2})
+	}
+	for _, tc := range []struct {
+		name    string
+		threads [][]sight
+		want    time.Duration
+	}{
+		{"for a page", [][]sight{after(20, sight{state: "D", call: fault}, counted)}, 210 * time.Millisecond},
+		{"for a page, until a signal", [][]sight{after(20, sight{state: "D", call: fault}, sleeps, sleeps)}, 210 * time.Millisecond},
+		{"for a page, on a file system that lets a signal end the wait", [][]sight{after(20, sight{state: "S", call: fault}, awake, counted)}, 220 * time.Millisecond},
+		{"of two threads for a page, at the same time", [][]sight{after(20, sight{state: "D", call: fault}, awake, counted), after(20, sight{state: "D", call: fault}, counted, counted)}, 220 * time.Millisecond},
+		{"for a page in a system call", [][]sight{after(20, sight{state: "D", call: read}, counted)}, 210 * time.Millisecond},
+		{"for a page in a system call, counted after two looks at the thread awake", [][]sight{after(20, sight{state: "D", call: read}, awake, awake, counted)}, 230 * time.Millisecond},
+		{"for a page, a short one after a long sleep", [][]sight{after(20, sleeps, counted)}, 10 * time.Millisecond},
+		{"for a file", [][]sight{after(20, sight{state: "D", call: read}, awake, sight{state: "R", call: "running", ran: 5 * time.Millisecond})}, 0},
+		{"for a file, and later a short one for a page", [][]sight{after(20, sight{state: "D", call: read}, sight{state: "R", call: "running", ran: 5 * time.Millisecond}, sight{state: "R", call: "running", ran: 5 * time.Millisecond, pageIns: 1})}, 10 * time.Millisecond},
+		{"for a file 20 times, then a short one for a page", [][]sight{append(reads, sight{state: "R", call: "running", ran: 19 * faultEnd / 2, pageIns: 1})}, 20*time.Millisecond - faultEnd/2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &hostWaits{tasks: memDir(t), of: map[string]threadWaits{}}
+			show := func(thread int, s sight) {
+				t.Helper()
+				h.showThread(t, thread, s.state, s.call, s.ran, s.pageIns, 0)
+			}
+			for i := range tc.threads {
+				show(i, sleeps)
+			}
+			at := time.Second
+			h.since(h.read(), at, at)
+			var pageIns []span
+			for k := range tc.threads[0] {
+				for i, sights := range tc.threads {
+					show(i, sights[k])
+				}
+				more, _ := h.since(h.read(), at, at+witnessLook)
+				at += witnessLook
+				pageIns = append(pageIns, more...)
+			}
+			if got := covered(pageIns); got != tc.want {
+				t.Fatalf("the witness took %v for the host's, want %v; the spans: %v", got, tc.want, pageIns)
+			}
+		})
+	}
+}
+
+// TestTheHostsShareCountsATimeOnce holds how the witness adds up what it saw
+// in 400 ms: stops of several CPUs, and a wait for one that stands still, count
+// once; a thread that waits while the process runs on all of its CPUs waits for
+// the process; and in a bubble a CPU's stop counts only while the process uses
+// that CPU.
+func TestTheHostsShareCountsATimeOnce(t *testing.T) {
+	ms := func(from, to int) span {
+		return span{time.Duration(from) * time.Millisecond, time.Duration(to) * time.Millisecond}
+	}
+	const end = 400 * time.Millisecond
+	always := []span{ms(-1000, 1000)}
+	for _, tc := range []struct {
+		name          string
+		one, other    cpuSeen
+		stops, waits  []span
+		ran           time.Duration // of the process, on each of its CPUs
+		want, bubbled time.Duration
+	}{
+		{name: "two CPUs stop, the one while the other does", one: cpuSeen{stops: []span{ms(200, 300)}, used: always}, other: cpuSeen{stops: []span{ms(100, 250)}, used: always}, want: 200 * time.Millisecond, bubbled: 200 * time.Millisecond},
+		{name: "a CPU stops that the process does not use", one: cpuSeen{used: always}, other: cpuSeen{stops: []span{ms(100, 250)}}, want: 150 * time.Millisecond},
+		{name: "a CPU stops that the process begins to use", one: cpuSeen{stops: []span{ms(100, 250)}, used: []span{ms(0, 50), ms(200, 400)}}, want: 150 * time.Millisecond, bubbled: 50 * time.Millisecond},
+		{name: "a stop that began before", stops: []span{ms(-300, 50)}, want: 50 * time.Millisecond, bubbled: 50 * time.Millisecond},
+		{name: "a stop that ends after", stops: []span{ms(350, 900)}, want: 50 * time.Millisecond, bubbled: 50 * time.Millisecond},
+		{name: "a thread waits for a CPU that stands still", one: cpuSeen{stops: []span{ms(100, 300)}, used: always}, waits: []span{ms(150, 350)}, want: 250 * time.Millisecond, bubbled: 250 * time.Millisecond},
+		{name: "a thread waits while others have the CPUs", waits: []span{ms(0, 400)}, want: end, bubbled: end},
+		{name: "a thread waits while the process has the CPUs", waits: []span{ms(0, 400)}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
+		{name: "a heartbeat is late while the process has the CPUs", one: cpuSeen{stops: []span{ms(0, 400)}, used: always}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
+		{name: "a CPU stands still while the process has the other three of four", one: cpuSeen{stops: []span{ms(0, 400)}, used: always}, ran: 300 * time.Millisecond, want: 100 * time.Millisecond, bubbled: 100 * time.Millisecond},
+		{name: "a thread waits for a page while the process has the CPUs", stops: []span{ms(0, 400)}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.one.woke, tc.other.woke = end, end
+			h := &hostSeen{
+				cpus: map[int]*cpuSeen{0: &tc.one, 1: &tc.other}, stops: tc.stops, waits: tc.waits,
+				looks: []witnessLooked{{}, {end, tc.ran * time.Duration(runtime.NumCPU())}},
+			}
+			if got, bubbled := h.took(0, end, false), h.took(0, end, true); got != tc.want || bubbled != tc.bubbled {
+				t.Fatalf("the host took %v of 400 ms, and %v of a bubble's; want %v and %v", got, bubbled, tc.want, tc.bubbled)
+			}
+		})
+	}
+}
+
+// TestFellBehindAddsUpWhatEachBeatIsLate holds the rule by which bubble judges
+// a bridge that computes or is in a system call: what each beat of 20 ms has
+// for itself adds up, the clock's going on makes up for it, and the host's
+// share counts for nothing.
+func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
+	type beat struct{ own, host time.Duration }
+	every := func(n, beats int, own time.Duration) []beat {
+		out := make([]beat, beats)
+		for i := n - 1; i < beats; i += n {
+			out[i].own = own
+		}
+		return out
+	}
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		beats []beat
+		want  time.Duration
+	}{
+		{"150 ms in each beat, ten times", every(1, 10, 150*ms), 1300 * ms},
+		{"25 ms in each beat, for 2 s", every(1, 100, 25*ms), 500 * ms},
+		{"200 ms in one beat", every(50, 50, 200*ms), 180 * ms},
+		{"100 ms in every 50th beat, for a minute: less than bubbleLate", every(50, 3000, 100*ms), 0},
+		{"a stop of the host for 45 s", []beat{{}, {host: 45 * time.Second}, {}}, 0},
+		{"25 ms in each beat for 2 s, right after such a stop", append([]beat{{host: 45 * time.Second}}, every(1, 100, 25*ms)...), 500 * ms},
+		{"25 ms in each beat for 2 s, a second after such a stop", append(append([]beat{{host: 45 * time.Second}}, every(51, 50, 0)...), every(1, 100, 25*ms)...), 500 * ms},
+		{"15 ms in each beat, for a minute", every(1, 3000, 15*ms), 0},
+	} {
+		marks, stops := []bubbleMark{{}}, [][2]time.Duration(nil)
+		for i, b := range tc.beats {
+			from := marks[i].host
+			stops = append(stops, [2]time.Duration{from, from + b.host})
+			marks = append(marks, bubbleMark{at: time.Duration(i+1) * bubbleSlice, host: from + b.host + b.own})
+		}
+		got, _ := fellBehind(marks, func(from, to time.Duration) time.Duration {
+			own := to - from
+			for _, s := range stops {
+				own -= max(0, min(s[1], to)-max(s[0], from))
+			}
+			return own
+		})
+		if got != tc.want {
+			t.Errorf("%s: %v behind, want %v", tc.name, got, tc.want)
+		}
+	}
 }

@@ -1045,6 +1045,20 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 				_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
 			})
 		}},
+		{"no upgrade, after 1 s for the connection and 1 s for the TLS handshake", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) {
+			ca := newLinkCA(t)
+			cert := ca.leaf(t, linkPiName)
+			l.pi.roots = ca.roots
+			mute(l, func(pi net.Conn) {
+				time.Sleep(time.Second)
+				_ = tls.Server(pi, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
+			})
+			connect := l.pi.netDial
+			l.pi.netDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				time.Sleep(time.Second)
+				return connect(ctx, network, address)
+			}
+		}},
 		{"no hello", "hello", 750 * time.Millisecond, func(*testing.T, *linkClient) {}},
 	} {
 		runInBubble(t, tc.name, func(t *testing.T) {

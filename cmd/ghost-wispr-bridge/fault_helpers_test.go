@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -45,14 +45,20 @@ func faultWriteSpec(t *testing.T, spec map[string]any) string {
 	return faultWriteFile(t, string(b))
 }
 
-// faultWriteFile writes body to a file of the test's own and gives its path.
+// faultWriteFile writes body to a file of the test's own and gives its name in
+// inMemDir's directory, since the bridge reads it in a bubble.
 func faultWriteFile(t *testing.T, body string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "spec.json")
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+	inMemDir(t)
+	f, err := os.CreateTemp(".", "spec-*.json")
+	if err != nil {
+		t.Fatalf("make the run spec: %v", err)
+	}
+	_, err = f.WriteString(body)
+	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatalf("write the run spec: %v", err)
 	}
-	return path
+	return f.Name()
 }
 
 // faultBridge is main's path, startBridge, running in a goroutine.

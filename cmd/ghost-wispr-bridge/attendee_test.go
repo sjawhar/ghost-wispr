@@ -451,6 +451,21 @@ func TestTheAttendeeClientPostsChatAndLeave(t *testing.T) {
 	}
 }
 
+// TestTheAttendeeClientReachesAttendeeOnASocket holds that the client as the
+// bridge makes it, with its own transport, reads a bot from a server on a
+// socket. Every other test of the client gives it another transport.
+func TestTheAttendeeClientReachesAttendeeOnASocket(t *testing.T) {
+	f := newFakeAttendeeServer(t)
+	f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "joining")))
+	c := newAttendeeClient(f.srv.URL, attendeeTestKey)
+	var got bot
+	var err error
+	clockUnstopped(t, func() { got, err = c.Bot(t.Context(), "bot_1") })
+	if err != nil || got.ID != "bot_1" || got.State != "joining" {
+		t.Fatalf("Bot = %+v, %v; want bot_1, joining", got, err)
+	}
+}
+
 // TestARequestToAttendeeEndsAfter15s holds that the client gives a request that
 // Attendee never answers 15 s, no more and no less.
 func TestARequestToAttendeeEndsAfter15s(t *testing.T) {
