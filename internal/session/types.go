@@ -11,10 +11,16 @@ import (
 )
 
 type Store interface {
-	CreateSession(id string, startedAt time.Time) error
+	// CreateSession creates the session; with storage.RecordingToStart, as
+	// one whose recording is still to start, which RecordingStarted
+	// confirms (storage.SQLiteStore.CreateSession).
+	CreateSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
 	// CreateTestSession is CreateSession for a test session, whose words never
 	// leave the unit (storage.SQLiteStore.CreateTestSession).
-	CreateTestSession(id string, startedAt time.Time) error
+	CreateTestSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
+	// RecordingStarted records that the recording of a session created with
+	// storage.RecordingToStart has started.
+	RecordingStarted(id string) error
 	// TestSession reports whether session id is a test session; sql.ErrNoRows
 	// for an unknown one.
 	TestSession(id string) (bool, error)

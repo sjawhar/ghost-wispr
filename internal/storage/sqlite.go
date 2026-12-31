@@ -454,6 +454,13 @@ var sessionColumns = []string{
 	// alone. A refinement published while the summary was made moves
 	// refined_revision past it.
 	`summarized_revision INTEGER NOT NULL DEFAULT -1`,
+	// 0 for a session the session manager created whose recording has not
+	// started yet (RecordingToStart), until RecordingStarted or its end
+	// records that it has; 1 for every other session, and for every row
+	// written before this was kept, which the column's default gives. The
+	// next start discards an active session with 0 and no line
+	// (RecoverStaleSessions).
+	`recording_started INTEGER NOT NULL DEFAULT 1`,
 }
 
 func (s *SQLiteStore) init(dbPath string) error {
@@ -1293,9 +1300,10 @@ func sessionSampleRate(q querier, id string) (int, error) {
 // CreateSession creates session id, active since startedAt. An id a session
 // already has is refused with ErrSessionExists, and that session is left as
 // it is. So is the id of a deleted session whose audio the kept recordings
-// pass has not cleared yet: that pass erases the audio files of the id.
-func (s *SQLiteStore) CreateSession(id string, startedAt time.Time) error {
-	return s.createSession(id, startedAt, false)
+// pass has not cleared yet: that pass erases the audio files of the id. With
+// RecordingToStart the session is one whose recording is still to start.
+func (s *SQLiteStore) CreateSession(id string, startedAt time.Time, opts ...CreateOption) error {
+	return s.createSession(id, startedAt, false, opts)
 }
 
 // CreateTestSession is CreateSession for a test session: one an acceptance
@@ -1305,8 +1313,34 @@ func (s *SQLiteStore) CreateSession(id string, startedAt time.Time) error {
 // (ClaimRefinement, ClaimSync), no Envoy event is queued for it
 // (EnqueueEnvoyLifecycleEvent), no merge takes it, and every pass that lists
 // sessions for that work leaves it out.
-func (s *SQLiteStore) CreateTestSession(id string, startedAt time.Time) error {
-	return s.createSession(id, startedAt, true)
+func (s *SQLiteStore) CreateTestSession(id string, startedAt time.Time, opts ...CreateOption) error {
+	return s.createSession(id, startedAt, true, opts)
+}
+
+// CreateOption is something more a session's creation says
+// (CreateSession, CreateTestSession).
+type CreateOption int
+
+// RecordingToStart creates the session as one whose recording is still to
+// start (recording_started 0), as the session manager's start does
+// (session.Manager.startSession), which creates the session before it starts
+// the recording. RecordingStarted, or the session's end (RecordSessionClose,
+// EndSession), records that it started. A start whose recording failed, and
+// whose discard the store refused, leaves such a row active: the next start
+// discards it whatever files are on disk (RecoverStaleSessions), since its
+// recording never started, so it is no meeting and no join is bound to it.
+// Without the option the session is one whose recording started, as is
+// every row written before the column was kept.
+const RecordingToStart CreateOption = 1
+
+// RecordingStarted records that the recording of session id, created with
+// RecordingToStart, has started: the next start, if the app stops inside
+// it, ends it as a meeting (RecoverStaleSessions).
+func (s *SQLiteStore) RecordingStarted(id string) error {
+	if _, err := s.db.Exec(`UPDATE sessions SET recording_started = 1 WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("record that the recording of session %s started: %w", id, err)
+	}
+	return nil
 }
 
 // ErrTestSession refuses work that would take a test session's words off the
@@ -1327,14 +1361,14 @@ func (s *SQLiteStore) TestSession(id string) (bool, error) {
 	return test, nil
 }
 
-func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) error {
+func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool, opts []CreateOption) error {
 	if strings.TrimSpace(id) == "" {
 		return errors.New("session id is required")
 	}
 
 	res, err := s.db.Exec(
-		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status, test_session)
-		 SELECT ?, ?, 'active', ?, ?, ?
+		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status, test_session, recording_started)
+		 SELECT ?, ?, 'active', ?, ?, ?, ?
 		 WHERE NOT EXISTS (SELECT 1 FROM deleted_session_files WHERE session_id = ?)
 		 ON CONFLICT(id) DO NOTHING`,
 		id,
@@ -1342,6 +1376,7 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 		SummaryPending,
 		EnvoyPublishPending,
 		test,
+		!slices.Contains(opts, RecordingToStart),
 		id,
 	)
 	if err != nil {
@@ -1362,9 +1397,11 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 // session's end. An end that does not finish (a stop's deadline cuts it off)
 // leaves the session active, and the next start ends it at this time
 // (RecoverStaleSessions): its raw recording, whose last write would say when,
-// may already be saved and gone.
+// may already be saved and gone. The same write records that the session's
+// recording started (RecordingStarted): an end closes only a recording that
+// did.
 func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
-	if _, err := s.db.Exec(`UPDATE sessions SET closed_at = ? WHERE id = ? AND status = 'active'`,
+	if _, err := s.db.Exec(`UPDATE sessions SET closed_at = ?, recording_started = 1 WHERE id = ? AND status = 'active'`,
 		closedAt.UTC().Format(time.RFC3339Nano), id); err != nil {
 		return fmt.Errorf("record when session %s closed: %w", id, err)
 	}
@@ -1403,7 +1440,8 @@ const OwesRefinement EndOption = 1
 // for the session (EnqueueEnvoyLifecycleEvent): the end and its event are
 // saved together, so an event whose send the stop refuses stays queued for
 // the next start's sweep. With OwesRefinement, the same write marks the
-// refinement the end owes.
+// refinement the end owes. The same write records that the session's
+// recording started (RecordingStarted): an end comes only after it has.
 func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...EndOption) error {
 	owesRefinement := slices.Contains(opts, OwesRefinement)
 	tx, err := s.db.Begin()
@@ -1412,7 +1450,7 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(
-		`UPDATE sessions SET ended_at = ?, status = 'ended', audio_path = ?,
+		`UPDATE sessions SET ended_at = ?, status = 'ended', audio_path = ?, recording_started = 1,
 			refinement_status = CASE WHEN ? = '' THEN ? ELSE refinement_status END,
 			refinement_resume = CASE WHEN ? AND ? != '' AND test_session = 0 AND refinement_resume != ? THEN ? ELSE refinement_resume END
 		 WHERE id = ? AND status != ?`,
@@ -2957,12 +2995,17 @@ func (s *SQLiteStore) FinishRefinementResume(id string) error {
 // the app stopped; else the last write of its raw recording in audioDir. That
 // time is kept between the session's start and now, the restart, since a
 // clock set back or ahead while it recorded can stamp it outside them. A
-// session with neither ends now. Each
-// ends with no saved recording, so it cannot be refined (no_audio) until the
-// app saves its raw recording as its recording. queueEvent, unless "", is a
-// lifecycle event each session's end queues in the same transaction (as
-// EndSession does): a recovered end is never saved without its event, so a
-// stop before the event is sent leaves it for the next start's sweep. It also
+// session with neither ends now. Each ends with no saved recording, so it
+// cannot be refined (no_audio) until the app saves its raw recording as its
+// recording. A session whose recording never started (RecordingToStart,
+// with no RecordingStarted since), and which has no line, is discarded
+// instead, whatever files are on disk: its start failed and the store
+// refused its discard then (session.Manager.startSession), so it is no
+// meeting, and a file named for it is one that start found or left, which
+// stays nobody's. queueEvent, unless "", is a lifecycle event each session's
+// end queues in the same transaction (as EndSession does): a recovered end
+// is never saved without its event, so a stop before the event is sent
+// leaves it for the next start's sweep. It also
 // decides every pending voice delivery unknown: no conversation survives a
 // restart to decide it, so only the app's own start may call it, before its
 // voice starts.
@@ -2973,21 +3016,22 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 		return nil, fmt.Errorf("finalize orphaned voice deliveries: %w", err)
 	}
 
-	rows, err := s.db.Query(`SELECT id, started_at, closed_at FROM sessions WHERE status = 'active'`)
+	rows, err := s.db.Query(`SELECT id, started_at, closed_at, recording_started FROM sessions WHERE status = 'active'`)
 	if err != nil {
 		return nil, fmt.Errorf("query active sessions: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
 	type staleSession struct {
-		id        string
-		startedAt string
-		closedAt  string
+		id               string
+		startedAt        string
+		closedAt         string
+		recordingStarted bool
 	}
 	var stale []staleSession
 	for rows.Next() {
 		var sess staleSession
-		if err := rows.Scan(&sess.id, &sess.startedAt, &sess.closedAt); err != nil {
+		if err := rows.Scan(&sess.id, &sess.startedAt, &sess.closedAt, &sess.recordingStarted); err != nil {
 			return nil, fmt.Errorf("scan active session: %w", err)
 		}
 		stale = append(stale, sess)
@@ -3015,11 +3059,12 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 				endedAt = now
 			}
 		}
-		// A session with no close time and no recording on disk, raw or
-		// saved, as a read of the whole audio directory shows
-		// (hasRecordingFiles), left nothing of a meeting behind: retired as
-		// discarded when it has no line either.
-		if err := s.endStaleSession(sess.id, endedAt, queueEvent, !known && !hasRecordingFiles(audioDir, sess.id)); err != nil {
+		// A session whose recording never started, or one with no close
+		// time and no recording on disk, raw or saved, as a read of the
+		// whole audio directory shows (hasRecordingFiles), left nothing of a
+		// meeting behind: retired as discarded when it has no line either.
+		orphan := !sess.recordingStarted || (!known && !hasRecordingFiles(audioDir, sess.id))
+		if err := s.endStaleSession(sess.id, endedAt, queueEvent, orphan); err != nil {
 			return nil, err
 		}
 		ids = append(ids, sess.id)
@@ -3030,11 +3075,12 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 
 // endStaleSession ends active session id at endedAt with no recording, and
 // queues queueEvent for it, unless "", in the same transaction. An orphan, a
-// session with no close time and no raw recording, with no segment counted
-// in the same transaction, is retired as discarded instead: it is no meeting
-// (the start of its recording failed, or the app stopped before it took a
-// word). It is retired as an ended session is otherwise, with its held
-// results cleared and its event queued.
+// session whose recording never started, or one with no close time and no
+// recording on disk, with no segment counted in the same transaction, is
+// retired as discarded instead: it is no meeting (the start of its recording
+// failed, or the app stopped before it took a word). It is retired as an
+// ended session is otherwise, with its held results cleared and its event
+// queued.
 func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent string, orphan bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
