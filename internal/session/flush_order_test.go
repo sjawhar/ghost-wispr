@@ -3,10 +3,15 @@ package session
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // holdFirstAppend makes the store's first AppendSegment wait until release
@@ -24,8 +29,8 @@ func holdFirstAppend(store *storeMock) (entered, release chan struct{}) {
 	return entered, release
 }
 
-// waitForManager reports whether cond, read under the manager's lock, holds
-// within 5 s.
+// waitForManager polls because no channel tells a test that the manager's
+// counts moved, and reads them under the manager's lock, which guards them.
 func waitForManager(m *Manager, cond func() bool) bool {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -42,8 +47,8 @@ func waitForManager(m *Manager, cond func() bool) bool {
 	}
 }
 
-// receive returns what done delivers, and fails the test if it delivers
-// nothing within 5 s.
+// receive bounds the wait, so a flush that never returns fails the test
+// instead of hanging the package until its timeout.
 func receive(t *testing.T, done <-chan error, what string) error {
 	t.Helper()
 	select {
@@ -310,5 +315,227 @@ func TestAnEndsDeadlineBoundsItsWaitForAnotherFlush(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// errAppendRefused is the store's refusal of an append (failingAppendStore).
+var errAppendRefused = errors.New("append refused")
+
+// failingAppendStore is storeMock that refuses append number fail, counting
+// from 1.
+type failingAppendStore struct {
+	*storeMock
+	appends atomic.Int32
+	fail    int32
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *failingAppendStore) AppendSegment(sessionID string, seg transcribe.Segment) error {
+	if s.appends.Add(1) == s.fail {
+		return errAppendRefused
+	}
+	return s.storeMock.AppendSegment(sessionID, seg)
+}
+
+// heldLogWriter keeps what the manager logs and, when hold is set, holds the
+// first write until open: a log written to a full pipe or a stopped terminal
+// blocks so. It closes entered when that first write starts.
+type heldLogWriter struct {
+	hold    bool
+	entered chan struct{}
+	release chan struct{}
+	first   sync.Once
+	mu      sync.Mutex
+	written strings.Builder
+}
+
+func newHeldLogWriter(hold bool) *heldLogWriter {
+	return &heldLogWriter{hold: hold, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *heldLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.written.Write(p)
+	w.mu.Unlock()
+	w.first.Do(func() {
+		close(w.entered)
+		if w.hold {
+			<-w.release
+		}
+	})
+	return len(p), nil
+}
+
+func (w *heldLogWriter) open() {
+	select {
+	case <-w.release:
+	default:
+		close(w.release)
+	}
+}
+
+func (w *heldLogWriter) text() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written.String()
+}
+
+func warningsTo(w *heldLogWriter) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn}))
+}
+
+// TestALogWriterThatBlocksHoldsBackNoFlushPauseOrEnd fails if the manager
+// writes a log while it holds its lock: a log written to a full pipe or a
+// stopped terminal blocks, and every flush, capture pause and session end then
+// waits behind it, past an end's deadline. The log here is the warning that
+// the words of a flush whose caller stopped waiting (a stop's, at its
+// deadline) could not be stored. The control is a log writer that does not
+// block.
+func TestALogWriterThatBlocksHoldsBackNoFlushPauseOrEnd(t *testing.T) {
+	for _, blocks := range []bool{false, true} {
+		name := "control: the log writer does not block"
+		if blocks {
+			name = "the log writer blocks"
+		}
+		t.Run(name, func(t *testing.T) {
+			log := newHeldLogWriter(blocks)
+			defer log.open()
+			store := &failingAppendStore{storeMock: newStoreMock(), fail: 2}
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
+			defer manager.detector.OnSpeech()
+			id, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := holdFirstAppend(store.storeMock)
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			flushed := make(chan error, 1)
+			go func() { flushed <- manager.UtteranceEnd(nil) }()
+			waitClosed(t, entered, "the first flush to store its words")
+			if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Refused")); err != nil {
+				t.Fatal(err)
+			}
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancelStop()
+			if err := manager.StopSession(stopCtx, id); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("control: the stop behind the first flush = %v, want its deadline", err)
+			}
+			close(release)
+			waitClosed(t, log.entered, "the warning that the stop's words could not be stored")
+			if !strings.Contains(log.text(), errAppendRefused.Error()) {
+				t.Fatalf("control: the first log is %q, want the warning that the stop's words could not be stored", log.text())
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			waits := []struct {
+				what string
+				done chan error
+			}{
+				{"a flush with no words", make(chan error, 1)},
+				{"a capture pause", make(chan error, 1)},
+				{"a session end", make(chan error, 1)},
+			}
+			go func() { waits[0].done <- manager.UtteranceEnd(nil) }()
+			go func() { manager.PauseCapture(); waits[1].done <- nil }()
+			go func() { waits[2].done <- manager.ForceEndSession(ctx) }()
+			<-ctx.Done()
+			graceOver := make(chan struct{})
+			time.AfterFunc(2*time.Second, func() { close(graceOver) })
+			held := make([]bool, len(waits))
+			for i, wait := range waits {
+				select {
+				case err := <-wait.done:
+					if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("%s = %v", wait.what, err)
+					}
+				case <-graceOver:
+					held[i] = true
+					t.Errorf("%s is still blocked 2 s past the deadline, while the log writer blocks", wait.what)
+				}
+			}
+			log.open()
+			for i, wait := range waits {
+				if !held[i] {
+					continue
+				}
+				if err := receive(t, wait.done, wait.what); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%s = %v", wait.what, err)
+				}
+			}
+			if err := receive(t, flushed, "the first flush"); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Error(err)
+			}
+			if text := segmentText(t, store.storeMock, id); text != "First" {
+				t.Fatalf("the session %s holds %q; want %q, the words the store did not refuse", id, text, "First")
+			}
+		})
+	}
+}
+
+// TestAStopEndsOnlyTheSessionItWasAskedToStop fails if a stop of one session
+// (StopSession) ends another: while the stop flushes, another end (the
+// silence timer) can end the session, and words spoken after it can open the
+// next one, which the stop must leave open. Here the store refuses the stop's
+// words and the stop's warning waits on a log writer that blocks, so the
+// session changes between the stop's flush and its end. The control opens no
+// next session.
+func TestAStopEndsOnlyTheSessionItWasAskedToStop(t *testing.T) {
+	for _, next := range []bool{false, true} {
+		name := "control: no session opens after the stopped one ends"
+		if next {
+			name = "the next session opens before the stop ends one"
+		}
+		t.Run(name, func(t *testing.T) {
+			log := newHeldLogWriter(true)
+			defer log.open()
+			store := &failingAppendStore{storeMock: newStoreMock(), fail: 1}
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
+			defer manager.detector.OnSpeech()
+			stopped, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "Refused")); err != nil {
+				t.Fatal(err)
+			}
+			stop := make(chan error, 1)
+			go func() { stop <- manager.StopSession(context.Background(), stopped) }()
+			waitClosed(t, log.entered, "the stop's warning that its flush failed")
+			if err := manager.endSession(context.Background(), stopped); err != nil {
+				t.Fatalf("the silence end of %s = %v", stopped, err)
+			}
+			opened := ""
+			if next {
+				if _, err := manager.MessageKept(liveResult(t, true, true, "Next")); err != nil {
+					t.Fatal(err)
+				}
+				if opened, _ = manager.ActiveSession(); opened == "" || opened == stopped {
+					t.Fatalf("control: the words after the end opened session %q, want a session after %s", opened, stopped)
+				}
+			}
+			log.open()
+			if err := receive(t, stop, "the stop"); !errors.Is(err, ErrNoActiveSession) {
+				t.Errorf("the stop of %s = %v, want ErrNoActiveSession: that session had already ended", stopped, err)
+			}
+			if active, _ := manager.ActiveSession(); active != opened {
+				t.Fatalf("after the stop of %s the open session is %q, want %q", stopped, active, opened)
+			}
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }

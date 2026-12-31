@@ -502,17 +502,22 @@ func (m *Manager) storeTakenWordsLocked(own *takenWords) {
 		err := m.storeWords(next)
 		m.mu.Lock()
 		next.stored, next.err = true, err
-		if err != nil && next.abandoned {
-			m.logger.Warn("could not store the words of a flush whose caller stopped waiting", "operation", "flush_buffer", "error", err)
-		}
 		m.flushesRunning--
 		m.endsDone.Broadcast()
+		if err != nil && next.abandoned {
+			// The log writes to stdout, which can block: no end or flush may
+			// wait for the lock behind it.
+			m.mu.Unlock()
+			m.logger.Warn("could not store the words of a flush whose caller stopped waiting", "operation", "flush_buffer", "error", err)
+			m.mu.Lock()
+		}
 	}
 	m.flushStoring = false
 	m.endsDone.Broadcast()
 }
 
-// storeWords stores the words one flush took in the session it picked.
+// storeWords runs with the manager's lock released, so a slow database
+// write holds back no end, resume or flush that only needs the lock.
 func (m *Manager) storeWords(taken *takenWords) error {
 	if taken.claimErr != nil {
 		if errors.Is(taken.claimErr, ErrCapturePaused) {
@@ -1611,7 +1616,10 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	if err := m.flushBuffer(ctx); err != nil && !errors.Is(err, ErrNoActiveSession) {
 		m.logger.Warn("flush buffer failed", "operation", "stop_session", "session_id", sessionID, "error", err)
 	}
-	return m.endCurrentSession(ctx)
+	// Another end (the silence timer) can end this session while the flush
+	// runs, and the flushed words can then open the next one: the stop ends
+	// only the session it was asked to stop.
+	return m.endSession(ctx, sessionID)
 }
 
 // endManualLocked ends a manual session's longer silence timeout, restoring
