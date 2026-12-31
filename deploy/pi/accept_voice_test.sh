@@ -723,6 +723,22 @@ def signal_mask(pid, field):
     return 0
 
 
+def whole_driver(what):
+    """The driver itself, where this fake's parent (driver_parent) can be a subshell of it: a $(...)
+    has the driver's own arguments."""
+    pid = driver_parent(what)
+    with open("/proc/%d/cmdline" % pid, "rb") as c:
+        argv = c.read()
+    while True:
+        try:
+            with open("/proc/%d/cmdline" % parent_of(pid), "rb") as c:
+                if c.read() != argv:
+                    return pid
+        except OSError:
+            return pid
+        pid = parent_of(pid)
+
+
 def process_state(pid):
     """PID's state and the kernel function it sleeps in, for a report of a process that would not go."""
     try:
@@ -2743,6 +2759,12 @@ def curl(args):
                     if "scratch-lost" in SCENARIO:
                         # Dispatch made the issue, and a proxy before it lost the answer.
                         return answer(502, {"error": "bad gateway"})
+                    if "scratch-timeout" in SCENARIO:
+                        return answer(408, {"error": "request timeout"})
+                    if "scratch-stopped" in SCENARIO:
+                        # The person stops the driver while the create is out, and curl ends with no answer.
+                        os.kill(whole_driver("scratch-stopped"), signal.SIGTERM)
+                        return 143
                     if "scratch-no-key" in SCENARIO:
                         return answer(201, {"assignee": None, "route": None})
                     if "write-bad-key" in SCENARIO:
@@ -4871,6 +4893,12 @@ launch title-long-words 'write-title,title-long-words' '' -- "${title_args[@]}"
 launch title-scratch-open 'write-title,scratch-no-close' '' -- "${title_args[@]}"
 launch title-scratch-lost 'write-title,scratch-lost' '' -- "${title_args[@]}"
 launch title-scratch-no-key 'write-title,scratch-no-key' '' -- "${title_args[@]}"
+launch title-scratch-timeout 'write-title,scratch-timeout' '' -- "${title_args[@]}"
+launch title-scratch-stopped 'write-title,scratch-stopped' '' -- "${title_args[@]}"
+# The unit shows no exchange, so the step ends UNKNOWN before it reads the row of another project.
+launch title-other-unread 'write-title,title-no-exchange,title-other-project' '' -- "${title_args[@]}"
+# The record shows that row once and cannot be read again.
+launch title-other-breaks 'write-title,title-other-project,record-breaks' '' -- "${title_args[@]}"
 # The second call's issue cannot be attributed, as Dispatch does not serve its events: the step must
 # still name the double filing, because its rows alone prove it, and the exit must name the issue it
 # leaves open.
@@ -5342,6 +5370,15 @@ expect_rc title-other-project 1
 expect_line title-other-project "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
 [[ -s $root/title-other-project/state/closed-$title_elsewhere ]] \
   || check_failed 'title-other-project: the run left the issue it filed in another project open'
+(($(grep -c 'is outside ABC' "$root/title-other-project/out") == 1)) \
+  || check_failed 'title-other-project: the run does not say once that the issue is in another project'
+expect_line title-other-unread 'UNKNOWN: write-title: no voice exchange event'
+for name in title-other-unread title-other-breaks; do
+  expect_rc "$name" 1
+  expect_line "$name" "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
+  [[ -s $root/$name/state/closed-$title_elsewhere ]] \
+    || check_failed "$name: the run left the issue it filed in another project open"
+done
 expect_rc title-late-settle 2
 expect_line title-late-settle 'UNKNOWN: write-title: file_issue stayed held'
 [[ -s $root/title-late-settle/state/closed-$title_issue ]] \
@@ -5399,7 +5436,11 @@ for name in title-scratch-lost title-scratch-no-key; do
   expect_rc "$name" 2
   expect_line "$name" '"Voice acceptance preflight '
 done
-expect_line title-scratch-lost 'NOTE: write-title: Dispatch may hold the scratch issue all the same: look in ABC for the title '
+expect_rc title-scratch-timeout 2
+expect_rc title-scratch-stopped 143
+for name in title-scratch-lost title-scratch-timeout title-scratch-stopped; do
+  expect_line "$name" 'NOTE: write-title: Dispatch may hold the scratch issue all the same: look in ABC for the title "Voice acceptance preflight '
+done
 expect_no_line title-no-project 'Dispatch may hold the scratch issue all the same'
 expect_rc title-error-breaks 1
 expect_line title-error-breaks 'UNKNOWN: write-title: no voice exchange event'
@@ -5487,6 +5528,7 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
   title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange title-no-project \
   title-reordered title-foreign-breaks title-ask-undone title-scratch-lost title-scratch-no-key \
+  title-scratch-timeout title-scratch-stopped title-other-unread title-other-breaks \
   title-bad-fixture title-no-clip title-no-envoy; do
   expect_restored "$name"
   while IFS= read -r request; do
@@ -5510,7 +5552,7 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-no-exchange title-clock-behind title-other-writer \
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
   title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange \
-  title-reordered title-ask-undone \
+  title-reordered title-ask-undone title-other-unread \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"

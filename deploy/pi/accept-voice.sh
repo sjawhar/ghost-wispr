@@ -1907,7 +1907,9 @@ write_dispatch_url=
 write_token=
 write_actor=
 write_probe=
+write_probe_title=
 write_issue=
+write_outside=
 write_ask=
 write_session=
 write_filed=()
@@ -2802,8 +2804,9 @@ write_take_back() {
 
 # write_find_filed: the issues the session filed, into write_filed for the exit to close. They are the
 # links of the session's own file_issue rows, in whatever project the voice filed them, and each must be
-# the Pi's own (write_ours); the one the step has confirmed, write_issue, is the exit's already. A person
-# is told of each issue not closed.
+# the Pi's own (write_ours); the one the step has confirmed, write_issue, is the exit's already. One
+# outside the run's project is a FAIL, also when the step ended before it read the row (write_outside is
+# the one it did name). A person is told of each issue not closed.
 write_find_filed() {
   local row says result=0
   while IFS= read -r row; do
@@ -2812,7 +2815,14 @@ write_find_filed() {
       [[ -z $write_issue || $(jq -r '.link' <<<"$row") != "dispatch://$write_issue" ]] || continue
       write_ours "$row"
       case $? in
-        0) [[ " ${write_filed[*]} " == *" $write_ours_key "* ]] || write_filed+=("$write_ours_key"); continue ;;
+        0)
+          [[ " ${write_filed[*]} " == *" $write_ours_key "* ]] || write_filed+=("$write_ours_key")
+          [[ $write_ours_key != "$project"-* && $write_ours_key != "$write_outside" ]] || continue
+          printf 'FAIL: %s: filed issue dispatch://%s is outside %s\n' "$step" "$write_ours_key" "$project"
+          write_proven=true
+          result=1
+          continue
+          ;;
         2) write_proven=true ;;
       esac
       printf 'FAIL: %s: %s; it was not closed: check it by hand\n' "$step" "$write_ours_says"
@@ -2829,6 +2839,8 @@ write_find_filed() {
 # Only keys obtained from this run's create response or its validated file_issue rows are closed.
 write_cleanup() {
   local result=0 body key id links started owned=false unread=false paused=true
+  [[ -z $write_probe_title ]] \
+    || note "$step: Dispatch may hold the scratch issue all the same: look in $project for the title \"$write_probe_title\""
   if [[ $write_event_scope == true ]]; then
     # The step can end before it took the session's id, or on an id it refused.
     id=${write_session:-$(jq -r '.session_id // empty' <<<"$(ws_event session_started 1)")}
@@ -3063,14 +3075,20 @@ write_open_run() {
   local body key title="Voice acceptance preflight $$"
   body=$(jq -cn --arg project "$project" --arg actor "$write_actor" --arg title "$title" \
     '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
+  # Until Dispatch answers, only the title can find the issue: the exit names it.
+  write_probe_title=$title
   if ! write_request POST /api/v1/issues "$body"; then
-    # Only a refusal says that Dispatch made none.
-    [[ $http_code == 4* ]] || note "$step: Dispatch may hold the scratch issue all the same: look in $project for the title \"$title\""
+    # Only a refusal says that Dispatch made none, and a 408 is none: the server gave up waiting.
+    [[ $http_code != 4* || $http_code == 408 ]] || write_probe_title=
     unknown "$step: scratch create in project $project refused: $(http_says)"
   fi
   key=$(jq -r '.key // empty' "$http_body")
-  [[ $key =~ ^${project}-[0-9]+$ ]] || unknown "$step: scratch create returned no issue key in the requested project $project (it returned $(write_says "$(<"$http_body")" key)); this run leaves that issue, whose title is \"$title\""
+  if ! [[ $key =~ ^${project}-[0-9]+$ ]]; then
+    write_probe_title=
+    unknown "$step: scratch create returned no issue key in the requested project $project (it returned $(write_says "$(<"$http_body")" key)); this run leaves that issue, whose title is \"$title\""
+  fi
   write_probe=$key
+  write_probe_title=
   jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
     || unknown "$step: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
   write_close "$write_probe" || unknown "$step: scratch issue close refused: $(http_says)"
@@ -3157,7 +3175,7 @@ step_write_acts() {
     [[ -n $link ]] || fail "write-acts: $kind has no record link"
     if [[ $name == file ]]; then
       key=${link#dispatch://}
-      [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project"
+      [[ $key =~ ^${project}-[0-9]+$ ]] || { write_outside=$key; fail "write-acts: filed issue $link is outside the scratch project"; }
       write_check_ours "$write_row_json"
       write_issue=$key
       [[ $status == ok ]] \
@@ -3364,7 +3382,7 @@ step_write_title() {
     || fail "write-title: the file_issue row has no record link: status $status ($(write_says "$write_row_json" reason))"
   key=${link#dispatch://}
   [[ $key =~ ^${project}-[0-9]+$ ]] \
-    || fail "write-title: filed issue $(write_says "$write_row_json" link) is outside $project"
+    || { write_outside=$key; fail "write-title: filed issue $(write_says "$write_row_json" link) is outside $project"; }
   [[ $status == ok ]] \
     || fail "write-title: file_issue status $status ($(write_says "$write_row_json" reason)), want ok"
   [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
