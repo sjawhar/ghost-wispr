@@ -833,7 +833,7 @@ func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 	propYes(t, f, rc)
 	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(rc)) == StateSent })
 	r := run(t, f, "c4", "undo", `{}`)
-	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Ready to delete the comment") || !strings.Contains(propSentence(r), "Hold this one.") {
+	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Delete the comment") || !strings.Contains(propSentence(r), "Hold this one.") {
 		t.Fatalf("undo = %+v; want the proposal to delete the comment", r)
 	}
 	if got := s.deletedComments(); len(got) != 0 {

@@ -407,7 +407,9 @@ func (c *Call) events() {
 		case voice.SpeechEnded:
 			// A proposal counts as heard when the engine confirms the
 			// fragment holding its last words (onDelivered), not here: a
-			// speech can end cut, or end before the proposal is said.
+			// speech can end cut, or end before the proposal is said. One
+			// whose speech ended short of it, with each fragment delivered,
+			// can never be heard, and is dropped (checkHeard).
 			//
 			// Where its audio ended in the play order bounds what of it
 			// played (playedLocked): the Output gives the speaker each frame
@@ -422,6 +424,7 @@ func (c *Call) events() {
 			c.mu.Unlock()
 			off := false
 			c.page(&pageMessage{Type: "state", Speaking: &off, Speech: e.Speech})
+			c.checkHeard()
 		case voice.Call:
 			call := e.Call
 			// Registered before it runs: a cancel that comes next stops it,
@@ -551,7 +554,7 @@ func (c *Call) reply(text string, at time.Time) {
 		return
 	}
 	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.spans, p.at)
+	play := c.proposalSaidLocked(p.words, p.lead, p.spans, p.at)
 	done := c.voiceDoneLocked(p.at)
 	turn := c.turnStart
 	c.mu.Unlock()
@@ -570,30 +573,47 @@ func (c *Call) reply(text string, at time.Time) {
 }
 
 // proposalPlay is what the voice's speeches did with a proposal's words:
-// said them whole, with its quoted texts exact (said), and Sami heard them
-// to their end (heard), in speech speech, whose fragment last (its index)
+// began them (a speech after the proposal held its number: begun), said
+// them whole, with its quoted texts exact (said), and Sami heard them to
+// their end (heard), in speech speech, whose fragment last (its index)
 // held their last word; more is set when that speech said words after
-// them.
+// them. lost is why Sami can never hear them to their end, or "": each
+// speech that began them was cut, or ended before it said them whole, and
+// none may still give them.
 type proposalPlay struct {
-	said, heard bool
-	speech      uint64
-	last        int
-	more        bool
+	said, heard, begun bool
+	speech             uint64
+	last               int
+	more               bool
+	lost               string
 }
 
+// Why a proposal Sami can never hear to its end is dropped
+// (proposalPlay.lost).
+const (
+	lostCut   = "the voice's speech of it was cut or not confirmed played, so Sami could not hear it to its end"
+	lostEnded = "the voice's speech ended before it said the whole proposal"
+)
+
 // proposalSaidLocked is what a speech that began after at did with words,
-// a proposal's, which must come whole and in order, with each of spans
-// (its quoted texts) said exactly in them (holdsSpans): Sami heard them
-// when every fragment from the one that holds their first word to the one
-// that holds their last was delivered confirmed. A confirmation that came
-// before its fragment's words were known never counts (onDelivered records
-// none), and words split across fragments map to the fragment that holds
-// their last byte. c.mu is held.
-func (c *Call) proposalSaidLocked(words, spans []string, at time.Time) proposalPlay {
+// a proposal's, the first lead of which are its number, which must come
+// whole and in order, with each of spans (its quoted texts) said exactly in
+// them (holdsSpans): Sami heard them when every fragment from the one that
+// holds their first word to the one that holds their last was delivered
+// confirmed. A confirmation that came before its fragment's words were
+// known never counts (onDelivered records none), and words split across
+// fragments map to the fragment that holds their last byte. A fragment
+// delivered held or unknown is never played whole, and a speech that ended
+// with each of its fragments delivered gives no more (speechDoneLocked):
+// when every speech that began the words is one of those, they are lost.
+// c.mu is held.
+func (c *Call) proposalSaidLocked(words []string, lead int, spans []string, at time.Time) proposalPlay {
 	var play proposalPlay
 	if len(words) == 0 {
 		return play
 	}
+	lead = min(max(lead, 1), len(words))
+	open, cut := false, false
 	for _, s := range slices.Sorted(maps.Keys(c.speechFrags)) {
 		frags := c.speechFrags[s]
 		var text strings.Builder
@@ -604,37 +624,82 @@ func (c *Call) proposalSaidLocked(words, spans []string, at time.Time) proposalP
 		}
 		full := text.String()
 		ws := normWords(full)
-		for k := 0; k+len(words) <= len(ws); k++ {
-			match := true
-			for j := range words {
-				if ws[k+j].text != words[j] {
-					match = false
-					break
-				}
-			}
-			end := k + len(words) - 1
-			if !match || !holdsSpans(full[ws[k].start:ws[end].end], spans) {
+		done := c.speechDoneLocked(s)
+		for k := 0; k+lead <= len(ws); k++ {
+			if !runAt(ws, k, words[:lead]) {
 				continue
 			}
 			first, _ := slices.BinarySearch(ends, ws[k].start+1)
-			last, _ := slices.BinarySearch(ends, ws[end].end)
-			last = min(last, len(frags)-1)
 			if frags[first].at.Before(at) {
 				continue
 			}
+			play.begun = true
+			end := k + len(words) - 1
+			if !runAt(ws, k, words) || !holdsSpans(full[ws[k].start:ws[end].end], spans) {
+				// Its number alone so far: the rest may still come, unless
+				// the speech is done.
+				open = open || !done
+				continue
+			}
 			play.said = true
-			whole := true
+			last, _ := slices.BinarySearch(ends, ws[end].end)
+			last = min(last, len(frags)-1)
+			whole, lost := true, false
 			for i := first; i <= last; i++ {
-				if c.fragOutcome[frags[i].key] != voice.OutcomeConfirmed {
+				switch c.fragOutcome[frags[i].key] {
+				case voice.OutcomeConfirmed:
+				case 0:
 					whole = false
+				default:
+					whole, lost = false, true
 				}
 			}
-			if whole {
-				return proposalPlay{said: true, heard: true, speech: s, last: last, more: end+1 < len(ws)}
+			switch {
+			case whole:
+				return proposalPlay{said: true, heard: true, begun: true, speech: s, last: last, more: end+1 < len(ws)}
+			case lost:
+				cut = true
+			default:
+				open = open || !done
 			}
 		}
 	}
+	switch {
+	case !play.begun || open:
+	case cut:
+		play.lost = lostCut
+	default:
+		play.lost = lostEnded
+	}
 	return play
+}
+
+// runAt reports whether ws holds want from its k-th word on.
+func runAt(ws []wordAt, k int, want []string) bool {
+	if k+len(want) > len(ws) {
+		return false
+	}
+	for j := range want {
+		if ws[k+j].text != want[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// speechDoneLocked reports whether speech s ended and each of its
+// fragments was delivered: none of its words can still be confirmed
+// played, and no more of them come. c.mu is held.
+func (c *Call) speechDoneLocked(s uint64) bool {
+	if _, ended := c.speechEnd[s]; !ended {
+		return false
+	}
+	for _, f := range c.speechFrags[s] {
+		if _, waiting := c.fragments[f.key]; waiting {
+			return false
+		}
+	}
+	return true
 }
 
 // voiceDoneLocked reports whether a speech the voice began at or after at
@@ -654,20 +719,35 @@ func (c *Call) voiceDoneLocked(at time.Time) bool {
 // it, in at-once mode its undo time starts. In confirm mode, when the
 // voice already said more after it (words after it in its speech, or a
 // later speech), it is dropped instead: a yes could answer those words.
+// Once the voice began it, a drop tells Sami (proposalBegun); a proposal
+// he can never hear to its end is dropped at once, in both modes
+// (proposalLost), and the voice is told. It runs on each of the voice's
+// words, each delivery and each end of a speech.
 func (c *Call) checkHeard() {
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
 	if !ok || p.heard {
 		return
 	}
 	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.spans, p.at)
+	play := c.proposalSaidLocked(p.words, p.lead, p.spans, p.at)
 	after := play.heard && (play.more || c.laterSpeechLocked(play.speech))
-	now := c.tickLocked()
+	var now time.Time
+	if play.heard {
+		now = c.tickLocked()
+	}
 	c.mu.Unlock()
-	if !play.heard {
+	if play.begun && !p.begun {
+		c.cfg.Functions.proposalBegun(c.fc.key, p.id)
+	}
+	var line string
+	switch {
+	case play.heard:
+		line = c.cfg.Functions.proposalHeard(c.fc.key, p.id, now, play.speech, play.last, after)
+	case play.lost != "":
+		line = c.cfg.Functions.proposalLost(c.fc.key, p.id, play.lost)
+	default:
 		return
 	}
-	line := c.cfg.Functions.proposalHeard(c.fc.key, p.id, now, play.speech, play.last, after)
 	c.sendQueue()
 	if line != "" {
 		go c.tell(line)
@@ -826,8 +906,9 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
 	c.checkClaim(e.Speech)
-	// Words after a proposal Sami heard drop it (voiceSpoke); marks alone
-	// are no words.
+	// The voice may have begun the pending proposal (checkHeard). Words
+	// after one Sami heard drop it (voiceSpoke); marks alone are no words.
+	c.checkHeard()
 	if len(normWords(e.Text)) > 0 {
 		c.voiceSpoke(e.Speech, idx)
 	}
@@ -946,10 +1027,18 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	}
 	// A review is the write a claim speaks of only when its verdict is one
 	// the claim's words name, when they name one: "I approved it" is false
-	// of a request for changes.
+	// of a request for changes. A turn act that gives no verdict is read
+	// from its act's record, as its state is.
 	verdicts := claimVerdicts(text)
 	fits := func(a *turnAct) bool {
-		return a.kind != "review" || len(verdicts) == 0 || slices.Contains(verdicts, a.verdict)
+		if a.kind != "review" || len(verdicts) == 0 {
+			return true
+		}
+		v := a.verdict
+		if v == "" && a.act != "" {
+			v = fns.verdictOf(a.act)
+		}
+		return slices.Contains(verdicts, v)
 	}
 	for _, ask := range named {
 		on, fit := false, false
@@ -1022,7 +1111,6 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	case voice.OutcomeHeld:
 		outcome = "held"
 	}
-	confirmed := e.Outcome == voice.OutcomeConfirmed
 	frags := e.Fragments
 	if len(frags) == 0 && e.Fragment != "" {
 		frags = []string{e.Fragment}
@@ -1059,9 +1147,9 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	if strings.TrimSpace(text) != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
 	}
-	if confirmed {
-		c.checkHeard()
-	}
+	// Each delivery is checked against the pending proposal: a confirmed
+	// one may complete it, a held or unknown one make it lost.
+	c.checkHeard()
 }
 
 // samiSpokeLast reports whether Sami's own words came after the last
