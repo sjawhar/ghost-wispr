@@ -209,13 +209,16 @@ func propHalves(sentence string) (first, rest string) {
 }
 
 // propYes has Sami hear proposal r to its end and then say a plain yes to
-// it, as a call takes them, for a proposal made with no conversation
-// (run), and fails the test if that commits nothing.
+// it, in a turn he began after it, as a call takes them, for a proposal
+// made with no conversation (run), and fails the test if that commits
+// nothing.
 func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
-	f.proposalHeard("", id, time.Now())
-	if _, committed := f.replyTo("", id, "Yes.", time.Now().Add(time.Millisecond), true, false); committed == "" {
+	now := time.Now()
+	later := now.Add(time.Millisecond)
+	f.proposalHeard("", id, now, 0, 0, false)
+	if _, committed := f.replyTo("", id, "Yes.", later, later, true, false); committed == "" {
 		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
 	}
 }

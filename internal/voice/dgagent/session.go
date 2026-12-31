@@ -699,7 +699,11 @@ func later(a, b time.Time) time.Time {
 // have no alignment to its samples), after those whose audio has all
 // settled are confirmed; a sealed reply is confirmed only if each of its
 // samples still settles, past the cut's Cancel. Nothing restores either.
+// Then it emits UserSpeechStarted with the time Deepgram's message came:
+// after the Delivered of each fragment the cut settled, and before the
+// turn's Heard, so the phone can tell a turn begun after a reply ended.
 func (s *session) userSpoke() {
+	now := time.Now()
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
@@ -714,6 +718,7 @@ func (s *session) userSpoke() {
 	stopped := s.dropAllLocked(false)
 	s.mu.Unlock()
 	s.stopSpeeches(stopped, false)
+	s.emit(&voice.TalkEvent{Kind: voice.UserSpeechStarted, At: now})
 }
 
 // callRequested takes one client-side function of a FunctionCallRequest: a

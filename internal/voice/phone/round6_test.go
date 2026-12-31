@@ -803,3 +803,112 @@ func TestTheReadingVoicesInstructionsOfferNoWrite(t *testing.T) {
 		}
 	}
 }
+
+// TestAProgramLineIsNeverSamisWords fails if a program line's own words,
+// heard back through the microphone within the echo window (a one-word
+// "Sent.", which echoOf never judges), drop the proposal waiting or count
+// as Sami's words for the write gate (VoiceAgentFull, round 6). The
+// control: the same words with no such line drop the proposal, and are
+// his.
+func TestAProgramLineIsNeverSamisWords(t *testing.T) {
+	for _, line := range []bool{true, false} {
+		t.Run(fmt.Sprint("line ", line), func(t *testing.T) {
+			t.Parallel()
+			s := newPropStandIn()
+			c, conv, f := propCall(t, s, propWait)
+			r6Inbox(t, conv)
+			propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+			r := conv.answer(t, "c2")
+			propSay(conv, 1, propSentence(r))
+			waitFor(t, "the proposal to be heard", func() bool {
+				p, ok := f.proposalOf(c.fc.key)
+				return ok && p.heard
+			})
+			c.context("Program note: test.")
+			if line {
+				c.mu.Lock()
+				c.recentSaid = append(c.recentSaid, saidAt{text: "Sent.", at: time.Now().Add(time.Second)})
+				c.mu.Unlock()
+			}
+			propUtter(t, c, conv, "Sent.")
+			if !line {
+				waitFor(t, "control: the words to drop the proposal", func() bool { return f.ActState(actOf(r)) == StateDropped })
+				if !c.samiSpokeLast() {
+					t.Error("control: Sami's words after the program note are not his")
+				}
+				return
+			}
+			waitFor(t, "the line's echo to be judged", func() bool {
+				for _, e := range c.cfg.Audit.Events() {
+					if e.Event == "echo_suspect" && e.Fields["text"] == "Sent." {
+						return true
+					}
+				}
+				return false
+			})
+			if st := f.ActState(actOf(r)); st != StateProposed {
+				t.Errorf("the echo of the program line %q left the proposal %s, want proposed", "Sent.", st)
+			}
+			if c.samiSpokeLast() {
+				t.Error("the echo of a program line counts as Sami's words for the write gate")
+			}
+		})
+	}
+}
+
+// TestALinePlayedAfterASpeechIsNotItsAudio fails if frames the speaker
+// takes after a speech ended (SpeechEnded), such as a program line's,
+// count as that speech's audio, so that its words past what played count
+// as played and Sami's same words as its echo (VoiceAgentFull, round 6).
+// The control: the same frames before the speech ended count.
+func TestALinePlayedAfterASpeechIsNotItsAudio(t *testing.T) {
+	for _, after := range []bool{true, false} {
+		t.Run(fmt.Sprint("after the end ", after), func(t *testing.T) {
+			t.Parallel()
+			c, conv, _ := rcptCall(t, 5*time.Second)
+			playStart(t, c, conv, 1)
+			rcptSaid(conv, 1, "1.0", "Release it today.")
+			if after {
+				playAudio(t, c, 500*time.Millisecond, true)
+				conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+				rcptSync(t, c, conv)
+				playAudio(t, c, time.Second, true)
+			} else {
+				playAudio(t, c, 1500*time.Millisecond, true)
+				conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+				rcptSync(t, c, conv)
+			}
+			if got := rcptEchoed(t, c, conv, "Release it today."); got == after {
+				t.Errorf("\"Release it today.\" with 1s of the audio after the speech ended %t: echo %t, want %t", after, got, !after)
+			}
+		})
+	}
+}
+
+// TestTheVoiceNeverAsksForItsOwnConfirmation fails if the Deepgram voice's
+// instructions, or the write functions' descriptions, do not forbid it to
+// ask Sami to confirm a write itself, or still tell it to ask before a
+// review: the proposal is the only confirmation, and a yes to a question
+// of its own sends nothing (VoiceAgentFull, round 6). The control: the
+// reading voice, which makes no write, is given no such rule.
+func TestTheVoiceNeverAsksForItsOwnConfirmation(t *testing.T) {
+	const rule = "Never ask Sami to confirm a write yourself"
+	if !strings.Contains(AgentInstructions, rule) {
+		t.Errorf("the Deepgram voice's instructions do not hold %q", rule)
+	}
+	for _, ask := range []string{"ask him plainly whether to approve", "Call review only on his answer"} {
+		if strings.Contains(AgentInstructions, ask) {
+			t.Errorf("the Deepgram voice's instructions still tell it to %q", ask)
+		}
+	}
+	f := testFunctions(t, newStandIn())
+	for _, fn := range f.Functions() {
+		if fn.Name == "answer_ask" && !strings.Contains(fn.Description, rule) {
+			t.Errorf("answer_ask's description does not hold %q: %s", rule, fn.Description)
+		}
+	}
+	if strings.Contains(BackendInstructions, rule) {
+		t.Errorf("control: the reading voice's instructions hold %q, though it makes no write", rule)
+	}
+}

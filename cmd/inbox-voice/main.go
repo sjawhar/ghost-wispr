@@ -112,6 +112,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if !phone.TakesWrites(v) {
+		logf("inbox-voice: %s gives Sami's words in pieces with no end of his turn, so the voice only reads: it offers no write", v.Engine())
+	}
 
 	var mu sync.Mutex
 	var current *phone.Call
@@ -147,7 +150,7 @@ func run() error {
 		return err
 	case <-ctx.Done():
 	}
-	logf("inbox-voice: stopping: writes Sami committed are sent first; proposals still waiting are dropped")
+	logf("inbox-voice: stopping: writes still in their undo time are cancelled, and each gets a note; writes already due or being sent finish; proposals still waiting are dropped")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
