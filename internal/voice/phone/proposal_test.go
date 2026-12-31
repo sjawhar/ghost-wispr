@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,9 +17,9 @@ import (
 )
 
 // The tests of the proposal design (round 5 of sjawhar/ghost-wispr #361,
-// INFRA-10431). A write is a proposal the server builds: the voice says it
-// word for word, and in confirm mode, the default, only a plain yes that
-// Sami says after he heard it to its end commits it. Their helpers start
+// INFRA-10431). A write is a proposal the server builds: the program says
+// it in its own voice (round 9), and in confirm mode, the default, only a
+// plain yes that Sami began after he heard it to its end commits it. Their helpers start
 // with prop.
 
 // propSession is the session that wrote the billing exporter ask.
@@ -198,27 +197,19 @@ func propSentence(r tools.Result) string {
 	return out.Proposal
 }
 
-// propHalves cuts sentence at a space before its middle: the voice says it
-// in two fragments.
-func propHalves(sentence string) (first, rest string) {
-	i := strings.LastIndex(sentence[:len(sentence)/2], " ")
-	if i < 0 {
-		return sentence, ""
-	}
-	return sentence[:i], sentence[i:]
-}
-
-// propYes has Sami hear proposal r to its end and then say a plain yes to
-// it, in a turn he began after it, as a call takes them, for a proposal
-// made with no conversation (run), and fails the test if that commits
-// nothing.
+// propYes has Sami hear the program's clip of proposal r to its end, then
+// say a plain yes placed past the margin after its end, as a call takes
+// them (Functions.clipHeard, Functions.answered), for a proposal made with
+// no conversation (run), and fails the test if that commits nothing. In
+// at-once mode hearing it commits it.
 func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
-	now := time.Now()
-	later := now.Add(time.Millisecond)
-	f.proposalHeard("", id, now, 0, 0, false)
-	if out := f.replyTo("", id, "Yes.", later, yesTiming{ok: true, id: id, end: now}, true, false); out.committed == "" {
+	prompt := f.clipHeard("", id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true})
+	if f.Mode() == PostAtOnce {
+		return
+	}
+	if out := f.answered("", id, prompt, &yesVerdict{kind: answerYes, text: "Yes."}); out.committed == "" {
 		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
 	}
 }
@@ -267,8 +258,7 @@ func TestAYesToASpeechThatProposedNoWriteCommitsNothing(t *testing.T) {
 	if sentence == "" {
 		t.Fatalf("the review's result gives no proposal to say: %s", r.Output)
 	}
-	propSay(conv, 3, sentence)
-	propUtter(t, c, conv, "Yes.")
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the approval Sami said yes to", func() bool { return len(s.answers()) == 1 })
 	if got := s.answers()[0]; got.Ask != "ask-release" || len(got.Selected) != 1 || got.Selected[0] != "Approve" || propStr(got.Expected) != "2026-12-30T09:00:00Z" {
 		t.Errorf("control: Dispatch was sent %+v (edit %s); want Approve on the release checklist, bound to the edit time read", got, propStr(got.Expected))
@@ -300,8 +290,7 @@ func TestAMessageSendsOnlyTheTextSamiHeard(t *testing.T) {
 	if !strings.Contains(sentence, text) {
 		t.Fatalf("the proposal %q does not hold the text it would send, %q", sentence, text)
 	}
-	propSay(conv, 1, sentence)
-	propUtter(t, c, conv, "Yes, send it.")
+	propAnswer(t, c, conv, "Yes, send it.")
 	waitFor(t, "the message Sami said yes to", func() bool { return len(s.sentMessages()) == 1 })
 	body, mark, _ := strings.Cut(s.sentMessages()[0], "\n\n")
 	if body != text || mark != "(Sami, confirmed by voice)" {
@@ -309,111 +298,38 @@ func TestAMessageSendsOnlyTheTextSamiHeard(t *testing.T) {
 	}
 }
 
-// TestAYesBeforeTheProposalsEndIsHeardCommitsNothing fails if Sami's yes
-// commits a proposal when the engine's confirmation did not reach the
-// fragment that holds its last words (Sol's finding 8 at 080f74a: GPT-Live
-// confirmed a first fragment before the next Said came), or when the
-// confirmation of its last fragment came before that fragment's text. The
-// controls: the last fragment's text, then its confirmation, and a yes after
-// them commit it; and the proposal said again and heard to its end does.
-func TestAYesBeforeTheProposalsEndIsHeardCommitsNothing(t *testing.T) {
-	propose := func(t *testing.T) (c *Call, conv *fakeConv, s *propStandIn, sentence string) {
-		t.Helper()
-		s = newPropStandIn()
-		c, conv, _ = propCall(t, s, propWait)
-		conv.call("c1", "inbox", `{}`)
-		conv.answer(t, "c1")
-		propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
-		conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-		return c, conv, s, propSentence(conv.answer(t, "c2"))
-	}
-	said := func(conv *fakeConv, frag, text string) {
-		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: frag, Text: text}
-	}
-	confirmed := func(conv *fakeConv, frag string) {
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
-	}
-	committed := func(t *testing.T, s *propStandIn) {
-		t.Helper()
-		waitFor(t, "the answer Sami said yes to", func() bool { return len(s.answers()) == 1 })
-		if got := s.answers()[0]; got.Ask != "ask-nightly" || len(got.Selected) != 1 || got.Selected[0] != "Deploy production" {
-			t.Errorf("control: Dispatch was sent %+v; want Deploy production on the nightly rollout checklist", got)
-		}
-	}
-	t.Run("a confirmation short of the last fragment", func(t *testing.T) {
-		t.Parallel()
-		c, conv, s, sentence := propose(t)
-		first, rest := propHalves(sentence)
-		said(conv, "h1", first)
-		confirmed(conv, "h1")
-		propUtter(t, c, conv, "Yes.")
-		time.Sleep(propQuiet)
-		if got := s.answers(); len(got) != 0 {
-			t.Fatalf("a yes after a confirmation short of the proposal's last words sent %+v", got)
-		}
-		said(conv, "h2", rest)
-		confirmed(conv, "h2")
-		propUtter(t, c, conv, "Yes.")
-		committed(t, s)
-	})
-	t.Run("a confirmation before the last fragment's text", func(t *testing.T) {
-		t.Parallel()
-		c, conv, s, sentence := propose(t)
-		first, rest := propHalves(sentence)
-		said(conv, "h1", first)
-		confirmed(conv, "h1")
-		confirmed(conv, "h2")
-		said(conv, "h2", rest)
-		propUtter(t, c, conv, "Yes.")
-		time.Sleep(propQuiet)
-		if got := s.answers(); len(got) != 0 {
-			t.Fatalf("a yes after a confirmation that came before the last fragment's text sent %+v", got)
-		}
-		propSay(conv, 2, sentence)
-		propUtter(t, c, conv, "Yes.")
-		committed(t, s)
-	})
-}
-
-// TestNearIdenticalProposalsNeverBothCount fails if a speech of one
-// proposal lets another that differs in one word count (Sol's finding 8 at
+// TestNearIdenticalProposalsNeverBothCount fails if a proposal that
+// differs from another in one word lets both count (Sol's finding 8 at
 // 080f74a: receipts for "Deploy staging" and "Deploy production" on one
 // title shared four words in five, and both armed from one speech). The
-// production proposal replaces the staging one, so the staging speech and
-// a yes send nothing. The control: the production proposal, said and heard,
-// and a yes send production alone, and the staging speech after it adds
-// nothing.
+// production proposal replaces the staging one: the staging one is dropped,
+// and the program asks Sami about the production one alone. The control:
+// his yes to it sends production, once.
 func TestNearIdenticalProposalsNeverBothCount(t *testing.T) {
 	s := newPropStandIn()
-	c, conv, _ := propCall(t, s, propWait)
+	c, conv, f := propCall(t, s, propWait)
 	conv.call("c1", "inbox", `{}`)
 	conv.answer(t, "c1")
 	propUtter(t, c, conv, "Answer the nightly rollout checklist with deploy staging.")
 	conv.call("c2", "answer_ask", `{"ask":"a2","option":"1"}`)
-	staging := propSentence(conv.answer(t, "c2"))
+	rs := conv.answer(t, "c2")
 	propUtter(t, c, conv, "Answer the nightly rollout checklist with deploy production.")
 	conv.call("c3", "answer_ask", `{"ask":"a2","option":"2"}`)
 	production := propSentence(conv.answer(t, "c3"))
-	propSay(conv, 1, staging)
-	propUtter(t, c, conv, "Yes.")
-	time.Sleep(propQuiet)
-	if got := s.answers(); len(got) != 0 {
-		t.Fatalf("a yes to the staging proposal, which the production one replaced, sent %+v", got)
-	}
-	if staging == production {
+	if staging := propSentence(rs); staging == production {
 		t.Fatalf("the two proposals are the same words: %q", staging)
 	}
-	propSay(conv, 2, production)
-	propUtter(t, c, conv, "Yes.")
-	waitFor(t, "the production answer", func() bool { return len(s.answers()) == 1 })
-	if got := s.answers()[0]; len(got.Selected) != 1 || got.Selected[0] != "Deploy production" {
-		t.Errorf("control: Dispatch was sent %+v; want Deploy production", got)
+	if st := f.ActState(actOf(rs)); st != StateDropped {
+		t.Errorf("the staging proposal is %s once the production one replaced it; want dropped", st)
 	}
-	propSay(conv, 3, staging)
-	propUtter(t, c, conv, "Yes.")
+	if p, ok := f.proposalOf(c.fc.key); !ok || p.sentence != production {
+		t.Fatalf("the proposal the program asks about is %q; want the production one, %q", p.sentence, production)
+	}
+	propAnswer(t, c, conv, "Yes.")
+	waitFor(t, "the production answer", func() bool { return len(s.answers()) == 1 })
 	time.Sleep(300 * time.Millisecond)
-	if got := s.answers(); len(got) != 1 {
-		t.Errorf("the staging proposal counted after the production one: %+v", got)
+	if got := s.answers(); len(got) != 1 || len(got[0].Selected) != 1 || got[0].Selected[0] != "Deploy production" {
+		t.Errorf("control: Dispatch was sent %+v; want Deploy production, once", got)
 	}
 }
 
@@ -448,8 +364,7 @@ func TestOnlyAPlainYesAfterTheProposalCommitsIt(t *testing.T) {
 			propUtter(t, c, conv, "Approve the release checklist for the mobile app, because the smoke test passed.")
 			conv.call("c3", "review", `{"ask":"a3","decision":"approve","reason":"The smoke test passed."}`)
 			sentence := propSentence(conv.answer(t, "c3"))
-			propSay(conv, 2, sentence)
-			propUtter(t, c, conv, tc.reply)
+			propAnswer(t, c, conv, tc.reply)
 			if !tc.commits {
 				time.Sleep(propQuiet)
 				if got := s.answers(); len(got) != 0 {
@@ -496,8 +411,10 @@ func TestTheProposalsSnapshotIsTheSendsPrecondition(t *testing.T) {
 	if r := conv.answer(t, "c3"); r.Status != tools.StatusOK {
 		t.Fatalf("read_ask = %+v", r)
 	}
-	propSay(conv, 1, first)
-	propUtter(t, c, conv, "Yes.")
+	if first == "" {
+		t.Fatal("the answer gives no proposal")
+	}
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the answer to be posted", func() bool { return len(s.answers()) == 1 })
 	if got := s.answers()[0]; propStr(got.Expected) != propEdited {
 		t.Fatalf("the answer was posted bound to the edit %s; want %s, the one its proposal was made from", propStr(got.Expected), propEdited)
@@ -509,8 +426,10 @@ func TestTheProposalsSnapshotIsTheSendsPrecondition(t *testing.T) {
 	propUtter(t, c, conv, "Answer the billing exporter rollout with option two.")
 	conv.call("c4", "answer_ask", `{"ask":"a1","option":"2"}`)
 	second := propSentence(conv.answer(t, "c4"))
-	propSay(conv, 2, second)
-	propUtter(t, c, conv, "Yes.")
+	if second == "" {
+		t.Fatal("the second answer gives no proposal")
+	}
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the second answer to be posted", func() bool { return len(s.answers()) == 2 })
 	if got := s.answers()[1]; propStr(got.Expected) != propEditedAgain {
 		t.Errorf("control: the proposal made after the newer read was posted bound to %s, want %s", propStr(got.Expected), propEditedAgain)
@@ -539,8 +458,10 @@ func TestAProposalNeverHeardIsNeverSent(t *testing.T) {
 	if got := s.answers(); len(got) != 0 {
 		t.Fatalf("a yes to a proposal Sami never heard sent %+v", got)
 	}
-	propSay(conv, 1, sentence)
-	propUtter(t, c, conv, "Yes.")
+	if sentence == "" {
+		t.Fatal("the answer gives no proposal")
+	}
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the answer", func() bool { return len(s.answers()) == 1 })
 	if got := s.answers()[0]; len(got.Selected) != 1 || got.Selected[0] != "Ship it this week" {
 		t.Errorf("control: Dispatch was sent %+v; want Ship it this week", got)
@@ -563,16 +484,14 @@ func TestUndoOfTheLastOneNeverReachesAnOlderWrite(t *testing.T) {
 	conv.call("c2", "comment", `{"issue":"BILL-7","body":"The audit must finish first."}`)
 	rc := conv.answer(t, "c2")
 	comment := actOf(rc)
-	propSay(conv, 1, propSentence(rc))
-	propUtter(t, c, conv, "Yes.")
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the comment", func() bool { return len(s.sentComments()) == 1 })
 	waitFor(t, "the comment's outcome", func() bool { return propSentence(rc) == "" || conv.told("was sent to Dispatch") > 0 })
 	propUtter(t, c, conv, "Answer the billing exporter rollout with option one.")
 	conv.call("c3", "answer_ask", `{"ask":"a1","option":"1"}`)
 	ra := conv.answer(t, "c3")
 	answer := actOf(ra)
-	propSay(conv, 2, propSentence(ra))
-	propUtter(t, c, conv, "Yes.")
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the answer to go out", func() bool { return f.ActState(answer) == StateSent })
 	waitFor(t, "the answer's outcome", func() bool { return propSentence(ra) == "" || conv.told("was sent to Dispatch") > 1 })
 
@@ -606,8 +525,7 @@ func TestUndoOfTheLastOneNeverReachesAnOlderWrite(t *testing.T) {
 	if got := s.deletedComments(); len(got) != 0 {
 		t.Fatalf("the comment was deleted before Sami heard the proposal: %v", got)
 	}
-	propSay(conv, 5, del)
-	propUtter(t, c, conv, "Yes, delete it.")
+	propAnswer(t, c, conv, "Yes, delete it.")
 	waitFor(t, "the comment to be deleted", func() bool { return len(s.deletedComments()) == 1 })
 	if got := s.deletedComments(); got[0] != "cm-1" {
 		t.Errorf("control: Dispatch deleted %v, want cm-1", got)
@@ -661,11 +579,11 @@ func TestPostModeParsing(t *testing.T) {
 }
 
 // TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo fails if, in at-once
-// mode, a write leaves before the undo time after Sami heard its proposal
-// to its end has passed, leaves twice, leaves after he said undo inside
-// that time, or leaves when he never heard its proposal; or if its mark
-// says he confirmed it. The control: the proposal heard, and nothing
-// said, sends it once, marked as not confirmed.
+// mode, a write leaves before the undo time after Sami heard the program's
+// clip of its proposal to its end has passed, leaves twice, leaves after he
+// said undo inside that time, or leaves when he never heard its clip, or
+// heard it only in part; or if its mark says he confirmed it. The control:
+// the clip heard, and nothing said, sends it once, marked as not confirmed.
 func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 	const wait = time.Second
 	propose := func(t *testing.T) (c *Call, conv *fakeConv, f *Functions, s *propStandIn, sentence string) {
@@ -684,8 +602,8 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 	}
 	t.Run("heard, then nothing said", func(t *testing.T) {
 		t.Parallel()
-		_, conv, _, s, sentence := propose(t)
-		propSay(conv, 1, sentence)
+		c, _, _, s, _ := propose(t)
+		propHeard(t, c)
 		time.Sleep(wait / 2)
 		if got := s.answers(); len(got) != 0 {
 			t.Fatalf("the write left %v after Sami heard it, before its undo time of %v passed: %+v", wait/2, wait, got)
@@ -700,8 +618,8 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 	})
 	t.Run("undo inside the undo time", func(t *testing.T) {
 		t.Parallel()
-		c, conv, _, s, sentence := propose(t)
-		propSay(conv, 1, sentence)
+		c, conv, _, s, _ := propose(t)
+		propHeard(t, c)
 		propUtter(t, c, conv, "Undo.")
 		// The program cancels the write on Sami's words alone (round 6):
 		// no undo call of the model's is waited for.
@@ -719,16 +637,16 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 			t.Fatalf("a write whose proposal Sami never heard was sent: %+v", got)
 		}
 	})
-	t.Run("the voice's turn ended unheard", func(t *testing.T) {
+	t.Run("its clip stopped before its end", func(t *testing.T) {
 		t.Parallel()
-		c, conv, f, s, sentence := propose(t)
+		c, _, f, s, _ := propose(t)
 		notes := make(chan Note, 8)
 		defer f.Listen(func(n *Note) { notes <- *n })()
-		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
-		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "u1", Text: sentence}
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"u1"}, Outcome: voice.OutcomeHeld}
-		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
-		propUtter(t, c, conv, "What?")
+		p, ok := f.proposalOf(c.fc.key)
+		if !ok {
+			t.Fatal("no proposal waits")
+		}
+		c.clipLost(p.id, clipProposal, "the page stopped it before its end")
 		select {
 		case n := <-notes:
 			if n.Kind != StateFailed || !strings.Contains(n.Text, "not sent") {
@@ -745,13 +663,13 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 }
 
 // TestAYesTheVoiceSaidNeverCommitsAProposal fails if a "yes" commits a
-// proposal after the voice spoke again after it: its own "Yes." coming back
-// through the microphone, or Sami's yes to what it said last (round 6: the
-// proposal is dropped as soon as the voice speaks again, so no later yes is
-// spent on it, also after the echo window). The control: a prompt "yes"
-// right after a proposal the voice played commits it.
+// proposal after the voice's audio played after the program's clip of it:
+// its own "Yes." coming back through the microphone, or Sami's yes to what
+// it said last (round 6: the proposal is dropped as soon as the voice's
+// audio plays after it, so no later yes is spent on it). The control: a
+// plain yes right after the clip commits it.
 func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
-	propose := func(t *testing.T) (c *Call, conv *fakeConv, s *propStandIn, sentence string) {
+	propose := func(t *testing.T) (c *Call, conv *fakeConv, s *propStandIn) {
 		t.Helper()
 		s = newPropStandIn()
 		c, conv, _ = propCall(t, s, propWait)
@@ -759,38 +677,30 @@ func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 		conv.answer(t, "c1")
 		propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
 		conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-		return c, conv, s, propSentence(conv.answer(t, "c2"))
-	}
-	// played has the voice play speech, heard to its end.
-	played := func(conv *fakeConv, speech uint64, text string) {
-		frag := fmt.Sprint("p", speech)
-		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
-		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
-		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
+		conv.answer(t, "c2")
+		return c, conv, s
 	}
 	t.Run("the voice said yes", func(t *testing.T) {
 		t.Parallel()
-		c, conv, s, sentence := propose(t)
-		played(conv, 1, sentence)
-		played(conv, 2, "Yes.")
-		propUtter(t, c, conv, "Yes.")
-		time.Sleep(propQuiet)
-		if got := s.answers(); len(got) != 0 {
-			t.Fatalf("a \"yes\" the voice had just played committed the proposal: %+v", got)
+		c, conv, s := propose(t)
+		p, ok := propHeard(t, c)
+		if !ok {
+			t.Fatal("no proposal waits for an answer")
 		}
-		time.Sleep(echoWindow)
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 2}
+		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 2, Fragment: "p2", Text: "Yes."}
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 2}
+		waitFor(t, "the proposal to be dropped", func() bool { return c.cfg.Functions.ActState(p.id) == StateDropped })
 		propUtter(t, c, conv, "Yes.")
 		time.Sleep(propQuiet)
 		if got := s.answers(); len(got) != 0 {
-			t.Fatalf("a yes after the echo window committed a proposal the voice spoke again after: %+v", got)
+			t.Fatalf("a \"yes\" after the voice's own audio committed the proposal: %+v", got)
 		}
 	})
-	t.Run("right after the proposal", func(t *testing.T) {
+	t.Run("control: right after the proposal", func(t *testing.T) {
 		t.Parallel()
-		c, conv, s, sentence := propose(t)
-		played(conv, 1, sentence)
-		propUtter(t, c, conv, "Yes.")
+		c, conv, s := propose(t)
+		propAnswer(t, c, conv, "Yes.")
 		waitFor(t, "the answer Sami said yes to at once", func() bool { return len(s.answers()) == 1 })
 	})
 }

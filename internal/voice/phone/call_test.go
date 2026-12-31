@@ -179,9 +179,10 @@ func TestAWriteNeedsSamisOwnWordsSinceTheLastNote(t *testing.T) {
 // still only proposed was sent and the call does not correct it (the
 // finding on 61d2dcd: a queued answer counted as written), or if saying
 // the proposal itself draws a correction. It fails too if the proposal
-// still waits once the voice spoke again after it (round 6: a later yes
-// could answer the later words). The control: the proposal, said word for
-// word, is no claim, and one correction comes for the false one.
+// still waits once the voice spoke after Sami heard the program's clip of
+// it (round 6: a later yes could answer the voice's words). The control:
+// the proposal, said word for word, is no claim, and one correction comes
+// for the false one.
 func TestAProposedWriteIsNeverSaidToBeSent(t *testing.T) {
 	s := newStandIn()
 	conv, f := testCall(t, s, 5*time.Second)
@@ -201,9 +202,12 @@ func TestAProposedWriteIsNeverSaidToBeSent(t *testing.T) {
 	if n := conv.told("Correction from the program"); n != 1 {
 		t.Errorf("%d corrections, want 1: the false claim drew one, the proposal none", n)
 	}
-	if st := f.ActState(actOf(r)); st != StateDropped {
-		t.Errorf("the answer is %q, want dropped: the voice spoke again after it, and Sami said no yes", st)
-	}
+	f.mu.Lock()
+	key := f.proposed.Conv
+	f.mu.Unlock()
+	f.clipHeard(key, actOf(r), clipProposal, pageEnd{ok: true})
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 3}
+	waitFor(t, "the proposal to be dropped: the voice spoke after its clip, and Sami said no yes", func() bool { return f.ActState(actOf(r)) == StateDropped })
 }
 
 // TestASentClaimHoldsOnlyForWritesThatSettledSent fails if a claim that a

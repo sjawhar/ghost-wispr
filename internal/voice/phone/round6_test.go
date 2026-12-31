@@ -155,11 +155,8 @@ func TestAnEngineOfPiecesOffersNoWrite(t *testing.T) {
 			case !pieces && sentence == "":
 				t.Fatalf("control: answer_ask = %+v, want a proposal", r)
 			}
-			if sentence != "" {
-				propSay(conv, 1, sentence)
-			}
 			if !pieces {
-				propUtter(t, c, conv, "Yes.")
+				propAnswer(t, c, conv, "Yes.")
 				waitFor(t, "the answer to the whole yes", func() bool { return len(s.answers()) == 1 })
 				return
 			}
@@ -174,7 +171,7 @@ func TestAnEngineOfPiecesOffersNoWrite(t *testing.T) {
 }
 
 // TestARefusalIsNeverIgnored fails if Sami's "No." to a proposal whose own
-// text holds "no", played on the speaker just now, leaves it waiting, so
+// text holds "no", which the program just played, leaves it waiting, so
 // that his "Yes." to the voice's next question sends it (Sol's fifth
 // review: a reply whose words were all played was taken for echo and
 // ignored). The control: a "Yes." after the same proposal sends it.
@@ -192,13 +189,12 @@ func TestARefusalIsNeverIgnored(t *testing.T) {
 			if sentence == "" {
 				t.Fatalf("comment = %+v, want a proposal", r)
 			}
-			r6Play(conv, 1, sentence)
 			if !refuse {
-				propUtter(t, c, conv, "Yes.")
+				propAnswer(t, c, conv, "Yes.")
 				waitFor(t, "the comment Sami said yes to", func() bool { return len(s.sentComments()) == 1 })
 				return
 			}
-			propUtter(t, c, conv, "No.")
+			propAnswer(t, c, conv, "No.")
 			waitFor(t, "Sami's no to drop the proposal", func() bool { return f.ActState(actOf(r)) == StateDropped })
 			r6Play(conv, 2, "Shall I go on to the next ask?")
 			propUtter(t, c, conv, "Yes.")
@@ -225,8 +221,7 @@ func TestAYesToAProposalThatHoldsYesCommitsIt(t *testing.T) {
 	if !strings.Contains(sentence, `"Yes"`) {
 		t.Fatalf("the proposal %q does not hold the option Yes", sentence)
 	}
-	r6Play(conv, 1, sentence)
-	propUtter(t, c, conv, "Yes.")
+	propAnswer(t, c, conv, "Yes.")
 	waitFor(t, "the answer Yes", func() bool { return len(s.answers()) == 1 })
 	if got := s.answers()[0]; got.Ask != "ask-freeze-api" || len(got.Selected) != 1 || got.Selected[0] != "Yes" {
 		t.Errorf("Dispatch was sent %+v; want Yes on the payments API freeze", got)
@@ -234,43 +229,51 @@ func TestAYesToAProposalThatHoldsYesCommitsIt(t *testing.T) {
 }
 
 // TestAProposalIsDroppedWhenTheVoiceSpeaksAgain fails if a yes commits a
-// proposal after the voice said more after it: a question in a later
-// speech, or words after the proposal in its own speech (Sol's fifth
-// review: the yes could answer them). The control: the proposal alone, and
-// a yes after it, send it.
+// proposal after the voice's audio played after the program's clip of it
+// began: a question after the clip, or speech over it (Sol's fifth review:
+// the yes could answer them; round 9: the voice's audio is held while a
+// proposal waits, so audio of it means the hold did not keep it back). The
+// control: the clip alone, and a yes after it, send it.
 func TestAProposalIsDroppedWhenTheVoiceSpeaksAgain(t *testing.T) {
+	speech := func(conv *fakeConv, text string) {
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 2}
+		propSay(conv, 2, text)
+	}
 	for _, tc := range []struct {
 		name  string
-		say   func(conv *fakeConv, sentence string)
+		say   func(t *testing.T, c *Call, conv *fakeConv)
 		sends bool
 	}{
-		{"a later speech", func(conv *fakeConv, sentence string) {
-			propSay(conv, 1, sentence)
-			propSay(conv, 2, "Do you want the rollback plan read too?")
+		{"a speech after the clip", func(t *testing.T, c *Call, conv *fakeConv) {
+			propHeard(t, c)
+			speech(conv, "Do you want the rollback plan read too?")
 		}, false},
-		{"words after it in its speech", func(conv *fakeConv, sentence string) {
-			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "a1", Text: sentence}
-			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "a2", Text: " Shall I also read the rollback plan?"}
-			conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"a1", "a2"}, Outcome: voice.OutcomeConfirmed}
+		{"a speech while the clip played", func(t *testing.T, c *Call, conv *fakeConv) {
+			p, _ := c.cfg.Functions.proposalOf(c.fc.key)
+			c.cfg.Functions.clipBegun(c.fc.key, p.id)
+			speech(conv, "Shall I also read the rollback plan?")
 		}, false},
-		{"control: nothing after it", func(conv *fakeConv, sentence string) { propSay(conv, 1, sentence) }, true},
+		{"control: nothing after it", func(*testing.T, *Call, *fakeConv) {}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := newPropStandIn()
-			c, conv, _ := propCall(t, s, propWait)
+			c, conv, f := propCall(t, s, propWait)
 			r6Inbox(t, conv)
 			propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
 			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-			tc.say(conv, propSentence(conv.answer(t, "c2")))
-			propUtter(t, c, conv, "Yes.")
+			r := conv.answer(t, "c2")
+			tc.say(t, c, conv)
 			if tc.sends {
+				propAnswer(t, c, conv, "Yes.")
 				waitFor(t, "the answer", func() bool { return len(s.answers()) == 1 })
 				return
 			}
+			waitFor(t, "the proposal to be dropped", func() bool { return f.ActState(actOf(r)) == StateDropped })
+			propUtter(t, c, conv, "Yes.")
 			time.Sleep(propQuiet)
 			if got := s.answers(); len(got) != 0 {
-				t.Fatalf("a yes after the voice spoke again after the proposal sent %+v", got)
+				t.Fatalf("a yes after the voice spoke after the proposal's clip sent %+v", got)
 			}
 		})
 	}
@@ -310,67 +313,6 @@ func TestTwoAsksOnOneIssueNeverSoundTheSame(t *testing.T) {
 	if r := run(t, g, "c3", "answer_ask", `{"ask":"a6","option":"1"}`); propSentence(r) == "" {
 		t.Errorf("control: the answer on the ask whose question differs = %+v, want it proposed", r)
 	}
-}
-
-// TestOnlyTheExactPayloadIsHeard fails if "+5" and "-5" in a title sound
-// the same, or if a speech that says a comment's text with "-5" where it
-// holds "+5" counts as the proposal heard, so that a yes sends it (Sol's
-// fifth review: the match dropped the signs). The control: the proposal
-// said as written, and a yes after it, send the text exactly.
-func TestOnlyTheExactPayloadIsHeard(t *testing.T) {
-	if plus, minus := wordsOf(spokenTitle("Use +5 as the offset")), wordsOf(spokenTitle("Use -5 as the offset")); slices.Equal(plus, minus) {
-		t.Errorf("the titles with +5 and -5 are both said as %q", plus)
-	}
-	s := newPropStandIn()
-	c, conv, _ := propCall(t, s, propWait)
-	r6Inbox(t, conv)
-	propUtter(t, c, conv, "Comment on the billing exporter rollout: use plus five as the offset.")
-	conv.call("c2", "comment", `{"issue":"BILL-7","body":"Use +5 as the offset."}`)
-	sentence := propSentence(conv.answer(t, "c2"))
-	if !strings.Contains(sentence, "Use +5 as the offset.") {
-		t.Fatalf("the proposal %q does not hold the comment as written", sentence)
-	}
-	propSay(conv, 1, strings.Replace(sentence, "+5", "-5", 1))
-	propUtter(t, c, conv, "Yes.")
-	time.Sleep(propQuiet)
-	if got := s.sentComments(); len(got) != 0 {
-		t.Fatalf("a speech that said -5 for +5 counted as the proposal, and a yes sent %q", got)
-	}
-	propSay(conv, 2, sentence)
-	propUtter(t, c, conv, "Yes.")
-	waitFor(t, "the comment", func() bool { return len(s.sentComments()) == 1 })
-	if got := s.sentComments()[0]; got != "Use +5 as the offset.\n\n(Sami, confirmed by voice)" {
-		t.Errorf("control: Dispatch was sent %q", got)
-	}
-}
-
-// TestAReplacedProposalsPlaybackConfirmsNothing fails if the speech of a
-// proposal that a newer one with the same effect replaced, played late,
-// counts as the newer one heard, so that a yes sends it (Sol's fifth
-// review: playback was matched by words alone). The proposal's spoken
-// number binds its playback. The control: the newer proposal's own speech,
-// and a yes after it, send it.
-func TestAReplacedProposalsPlaybackConfirmsNothing(t *testing.T) {
-	s := newPropStandIn()
-	c, conv, _ := propCall(t, s, propWait)
-	r6Inbox(t, conv)
-	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
-	conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-	first := propSentence(conv.answer(t, "c2"))
-	conv.call("c3", "answer_ask", `{"ask":"a2","option":"2"}`)
-	second := propSentence(conv.answer(t, "c3"))
-	if !slices.Equal(r6Content(first), r6Content(second)) {
-		t.Fatalf("the two proposals differ in more than their number: %q and %q", first, second)
-	}
-	propSay(conv, 1, first)
-	propUtter(t, c, conv, "Yes.")
-	time.Sleep(propQuiet)
-	if got := s.answers(); len(got) != 0 {
-		t.Fatalf("the late speech of the replaced proposal counted for the newer one, and a yes sent %+v", got)
-	}
-	propSay(conv, 2, second)
-	propUtter(t, c, conv, "Yes.")
-	waitFor(t, "the newer proposal's answer", func() bool { return len(s.answers()) == 1 })
 }
 
 // TestDocumentNamesThatSoundTheSameAreRefused fails if a review is
@@ -448,7 +390,7 @@ func TestASpokenUndoStopsTheWriteBeforeAnyCall(t *testing.T) {
 			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
 			r := conv.answer(t, "c2")
 			before := time.Now()
-			propSay(conv, 1, propSentence(r))
+			propHeard(t, c)
 			waitFor(t, "the write to wait in its undo time", func() bool { return f.ActState(actOf(r)) == StateQueued })
 			if !undo {
 				deadline := time.Now().Add(QueueWait + 5*time.Second)
@@ -511,11 +453,11 @@ func TestAnUndoCancelsOnlyWhatItIsSureOf(t *testing.T) {
 		propUtter(t, c, conv, "Answer the billing exporter rollout with option two.")
 		conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
 		r1 := conv.answer(t, "c2")
-		propSay(conv, 1, propSentence(r1))
+		propHeard(t, c)
 		propUtter(t, c, conv, "Answer the nightly rollout checklist with option one.")
 		conv.call("c3", "answer_ask", `{"ask":"a2","option":"1"}`)
 		r2 := conv.answer(t, "c3")
-		propSay(conv, 2, propSentence(r2))
+		propHeard(t, c)
 		w1, w2 := actOf(r1), actOf(r2)
 		waitFor(t, "both writes to wait in their undo time", func() bool { return f.ActState(w1) == StateQueued && f.ActState(w2) == StateQueued })
 		propUtter(t, c, conv, "Take back the billing one.")
@@ -586,7 +528,7 @@ func TestOneTakeBackOfASentActAtATime(t *testing.T) {
 		propUtter(t, c, conv, "Tell the agent on the billing exporter rollout to pause the backfill.")
 		conv.call("c2", "tell_agent", `{"target":"`+propSession+`","text":"Pause the backfill."}`)
 		r := conv.answer(t, "c2")
-		propSay(conv, 1, propSentence(r))
+		propHeard(t, c)
 		waitFor(t, "the message to be sent", func() bool { return f.ActState(actOf(r)) == StateSent })
 		waitFor(t, "the voice to be told it was sent", func() bool { return conv.told("was sent to Dispatch") > 0 })
 		return c, conv, f, actOf(r)
@@ -610,7 +552,7 @@ func TestOneTakeBackOfASentActAtATime(t *testing.T) {
 		if propSentence(first) == "" {
 			t.Fatalf("undo = %+v, want the withdrawal proposed", first)
 		}
-		propSay(conv, 2, propSentence(first))
+		propHeard(t, c)
 		waitFor(t, "the withdrawal to wait in its undo time", func() bool { return f.ActState(actOf(first)) == StateQueued })
 		propUtter(t, c, conv, "Take back the message to the billing agent.")
 		conv.call("u2", "undo", `{"act":"`+msg+`"}`)
@@ -618,8 +560,8 @@ func TestOneTakeBackOfASentActAtATime(t *testing.T) {
 		if second.Status == tools.StatusOK || propSentence(second) != "" {
 			t.Errorf("a second take-back while the first waits = %+v; want it refused", second)
 		}
-		if again := propSentence(second); again != "" {
-			propSay(conv, 3, again)
+		if propSentence(second) != "" {
+			propHeard(t, c)
 		}
 		time.Sleep(wait + time.Second)
 		if n := withdrawals(s); n != 1 {
@@ -636,7 +578,7 @@ func TestOneTakeBackOfASentActAtATime(t *testing.T) {
 		propUtter(t, c, conv, "Take back that message.")
 		conv.call("u1", "undo", `{"act":"`+msg+`"}`)
 		first := conv.answer(t, "u1")
-		propSay(conv, 2, propSentence(first))
+		propHeard(t, c)
 		waitFor(t, "the withdrawal to fail", func() bool { return f.ActState(actOf(first)) == StateFailed })
 		waitFor(t, "the voice to be told it failed", func() bool { return conv.told("did NOT go through") > 0 })
 		s.standIn.mu.Lock()
@@ -788,10 +730,9 @@ func TestTheReadingVoicesInstructionsOfferNoWrite(t *testing.T) {
 
 // TestAProgramLineIsNeverSamisWords fails if a program line's own words,
 // heard back through the microphone within the echo window (a one-word
-// "Sent.", which echoOf never judges), drop the proposal waiting or count
+// "Sent.", which echoOf never judges), change the proposal waiting or count
 // as Sami's words for the write gate (VoiceAgentFull, round 6). The
-// control: the same words with no such line drop the proposal, and are
-// his.
+// control: the same words with no such line are his.
 func TestAProgramLineIsNeverSamisWords(t *testing.T) {
 	for _, line := range []bool{true, false} {
 		t.Run(fmt.Sprint("line ", line), func(t *testing.T) {
@@ -802,11 +743,7 @@ func TestAProgramLineIsNeverSamisWords(t *testing.T) {
 			propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
 			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
 			r := conv.answer(t, "c2")
-			propSay(conv, 1, propSentence(r))
-			waitFor(t, "the proposal to be heard", func() bool {
-				p, ok := f.proposalOf(c.fc.key)
-				return ok && p.heard
-			})
+			propHeard(t, c)
 			c.context("Program note: test.")
 			if line {
 				c.mu.Lock()
@@ -815,7 +752,6 @@ func TestAProgramLineIsNeverSamisWords(t *testing.T) {
 			}
 			propUtter(t, c, conv, "Sent.")
 			if !line {
-				waitFor(t, "control: the words to drop the proposal", func() bool { return f.ActState(actOf(r)) == StateDropped })
 				if !c.samiSpokeLast() {
 					t.Error("control: Sami's words after the program note are not his")
 				}
@@ -992,11 +928,10 @@ func TestAHeardProposalDroppedGivesANote(t *testing.T) {
 			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
 			r := conv.answer(t, "c2")
 			id := actOf(r)
-			propSay(conv, 1, propSentence(r))
-			waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return ok && p.heard })
+			propHeard(t, c)
 			var got []Note
 			if !ended {
-				propUtter(t, c, conv, "No, not yet.")
+				propAnswer(t, c, conv, "No, not yet.")
 				waitFor(t, "the undone note of the dropped proposal", func() bool {
 					r6Drain(notes, id, &got)
 					return len(got) > 0
@@ -1020,11 +955,11 @@ func TestAHeardProposalDroppedGivesANote(t *testing.T) {
 }
 
 // TestASpokenUndoOfAProposalBeingSaidGivesANote fails if Sami's plain
-// undo drops a proposal the voice has begun to say with no note, so that
+// undo drops a proposal the program has begun to say with no note, so that
 // no "Not sent." plays: in the at-once call at 13:30:15Z the undo dropped
 // w2 and no note went out (VoiceAgentFull, round 6). The control: an undo
-// before the voice said any of it gives no note, since Sami heard nothing
-// of it.
+// before the program's clip of it began gives no note, since Sami heard
+// nothing of it.
 func TestASpokenUndoOfAProposalBeingSaidGivesANote(t *testing.T) {
 	for _, said := range []bool{true, false} {
 		t.Run(fmt.Sprint("said ", said), func(t *testing.T) {
@@ -1038,8 +973,9 @@ func TestASpokenUndoOfAProposalBeingSaidGivesANote(t *testing.T) {
 			r := conv.answer(t, "c2")
 			id := actOf(r)
 			if said {
-				// Its words came; their delivery has not: Sami is hearing it.
-				conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "b1", Text: propSentence(r)}
+				// The program's clip of it began, and has not ended: Sami is
+				// hearing it.
+				f.clipBegun(c.fc.key, id)
 			}
 			propUtter(t, c, conv, "Undo.")
 			waitFor(t, "the proposal to be dropped", func() bool { return f.ActState(id) == StateDropped })
@@ -1062,82 +998,5 @@ func TestASpokenUndoOfAProposalBeingSaidGivesANote(t *testing.T) {
 				t.Fatalf("Dispatch was sent %d answers after Sami said undo", n)
 			}
 		})
-	}
-}
-
-// TestAProposalThatCanNeverBeHeardIsDroppedAtOnce fails if a proposal whose
-// speech was cut or not confirmed played, or ended after its number alone,
-// stays pending: Sami can never hear it to its end, so his yes got 60 s of
-// silence in the at-once call at 13:29Z (VoiceAgentFull, round 6). In both
-// modes it is dropped at once, with a note, the voice is told, and a yes
-// after it sends nothing. The control: a speech that ended while its last
-// fragment still waits for its delivery keeps the proposal, and its
-// delivery confirmed makes it heard and sent.
-func TestAProposalThatCanNeverBeHeardIsDroppedAtOnce(t *testing.T) {
-	type play func(conv *fakeConv, sentence string)
-	cases := []struct {
-		name string
-		say  play
-		lost bool
-	}{
-		{"delivered unknown", func(conv *fakeConv, sentence string) { conv.say(1, sentence, voice.OutcomeUnknown) }, true},
-		{"delivered held", func(conv *fakeConv, sentence string) { conv.say(1, sentence, voice.OutcomeHeld) }, true},
-		{"ended after its number", func(conv *fakeConv, sentence string) {
-			conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
-			conv.say(1, strings.TrimSpace(r6Number.FindString(sentence)), voice.OutcomeConfirmed)
-			conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
-		}, true},
-		{"control: ended with its delivery waiting", func(conv *fakeConv, sentence string) {
-			conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
-			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "w1", Text: sentence}
-			conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
-		}, false},
-	}
-	for _, mode := range []PostMode{PostConfirm, PostAtOnce} {
-		for _, tc := range cases {
-			t.Run(mode.String()+" "+tc.name, func(t *testing.T) {
-				t.Parallel()
-				s := newPropStandIn()
-				c, conv, f := propCallMode(t, s, mode, propWait)
-				notes := r6Notes(t, f)
-				r6Inbox(t, conv)
-				propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
-				conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-				r := conv.answer(t, "c2")
-				id, sentence := actOf(r), propSentence(r)
-				if r6Number.FindString(sentence) == "" {
-					t.Fatalf("the proposal %q does not begin with its number", sentence)
-				}
-				tc.say(conv, sentence)
-				if !tc.lost {
-					time.Sleep(propQuiet)
-					if st := f.ActState(id); st != StateProposed {
-						t.Fatalf("control: the proposal is %s while its delivery waits; want it kept", st)
-					}
-					conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"w1"}, Outcome: voice.OutcomeConfirmed}
-					waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return !ok || p.heard })
-					if mode == PostConfirm {
-						propUtter(t, c, conv, "Yes.")
-					}
-					waitFor(t, "control: the answer", func() bool { return len(s.answers()) == 1 })
-					return
-				}
-				waitFor(t, "the proposal to be dropped", func() bool { return f.ActState(id) == StateDropped })
-				waitFor(t, "the voice to be told", func() bool { return conv.told("was dropped and nothing was sent") > 0 })
-				var got []Note
-				waitFor(t, "the note", func() bool {
-					r6Drain(notes, id, &got)
-					return len(got) > 0
-				})
-				if got[0].Kind != "undone" && got[0].Kind != StateFailed || !strings.Contains(got[0].Text, "not sent") {
-					t.Errorf("the note is %+v; want undone or failed, saying it was not sent", got[0])
-				}
-				propUtter(t, c, conv, "Yes.")
-				time.Sleep(propQuiet)
-				if n := len(s.answers()); n != 0 {
-					t.Fatalf("Dispatch was sent %d answers for a proposal Sami could never hear", n)
-				}
-			})
-		}
 	}
 }

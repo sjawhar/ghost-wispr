@@ -125,9 +125,8 @@ func TestADropOrUndoSamiHeardIsSaidAfterADisconnect(t *testing.T) {
 		notes := filepath.Join(t.TempDir(), "notes.json")
 		f := r7Functions(t, newPropStandIn(), PostConfirm, propWait, outMade(t), notes)
 		first, conv, _ := outCall(t, f)
-		id, sentence := r7Propose(t, first, conv, "c2")
-		propSay(conv, 1, sentence)
-		waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(first.fc.key); return ok && p.heard })
+		id, _ := r7Propose(t, first, conv, "c2")
+		propHeard(t, first)
 		first.Close()
 		waitFor(t, "the proposal to be dropped", func() bool { return f.ActState(id) == StateDropped })
 		n := r7Kept(t, notes, id)
@@ -171,8 +170,8 @@ func TestADropOrUndoSamiHeardIsSaidAfterADisconnect(t *testing.T) {
 	// it returns the write's act once its "Not sent." starts to play.
 	undo := func(t *testing.T, f *Functions, c *Call, conv *fakeConv) string {
 		t.Helper()
-		id, sentence := r7Propose(t, c, conv, "c2")
-		propSay(conv, 1, sentence)
+		id, _ := r7Propose(t, c, conv, "c2")
+		propHeard(t, c)
 		waitFor(t, "the write to wait in its undo time", func() bool { return f.ActState(id) == StateQueued })
 		propUtter(t, c, conv, "Undo.")
 		waitFor(t, "the write to be cancelled", func() bool { return f.ActState(id) == StateCancelled })

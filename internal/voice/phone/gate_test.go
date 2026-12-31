@@ -82,8 +82,14 @@ type gateCall struct {
 }
 
 // gateStart opens a case's call, starts its page and its microphone, and
-// stops them when the test ends.
+// stops them when the test ends. The program's lines are silent.
 func gateStart(t *testing.T, clip gateClip, offset time.Duration, latency *float64) *gateCall {
+	t.Helper()
+	return gateStartLines(t, clip, offset, latency, testOutcomes())
+}
+
+// gateStartLines is gateStart with the program's lines made by outcomes.
+func gateStartLines(t *testing.T, clip gateClip, offset time.Duration, latency *float64, outcomes *Outcomes) *gateCall {
 	t.Helper()
 	srv := httptest.NewServer(newStandIn())
 	t.Cleanup(srv.Close)
@@ -92,7 +98,7 @@ func gateStart(t *testing.T, clip gateClip, offset time.Duration, latency *float
 		t.Fatal(err)
 	}
 	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second,
-		Mode: PostConfirm, Outcomes: testOutcomes(), Logf: t.Logf})
+		Mode: PostConfirm, Outcomes: outcomes, Logf: t.Logf})
 	t.Cleanup(f.Close)
 	g := &gateCall{t: t, f: f, conv: newFakeConv(), clip: clip, start: time.Now(), offset: offset, latency: latency}
 	gateOpen(t, g)

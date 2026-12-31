@@ -678,7 +678,7 @@ func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
 	if heard.Status != tools.StatusOK {
 		t.Fatalf("answer_ask = %+v", heard)
 	}
-	f.proposalHeard("", actOf(heard), time.Now(), 0, 0, false)
+	propYes(t, f, heard)
 	if st := f.ActState(actOf(heard)); st != StateQueued {
 		t.Fatalf("the heard proposal is %s, want queued for its undo time", st)
 	}

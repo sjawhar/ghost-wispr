@@ -43,11 +43,11 @@ func r8Comments(t *testing.T) (c *Call, conv *fakeConv, f *Functions, w1, w2 str
 	propUtter(t, c, conv, "Comment on the nightly rollout checklist: hold staging.")
 	conv.call("c2", "comment", `{"issue":"OPS-4","body":"Hold staging."}`)
 	r1 := conv.answer(t, "c2")
-	propSay(conv, 1, propSentence(r1))
+	propHeard(t, c)
 	propUtter(t, c, conv, "Comment there again: deploy production.")
 	conv.call("c3", "comment", `{"issue":"OPS-4","body":"Deploy production."}`)
 	r2 := conv.answer(t, "c3")
-	propSay(conv, 2, propSentence(r2))
+	propHeard(t, c)
 	w1, w2 = actOf(r1), actOf(r2)
 	if w1 == "" || w2 == "" {
 		t.Fatalf("the comments = %+v and %+v; want both proposed", r1, r2)
@@ -102,57 +102,6 @@ func TestANamedUndoTakesBackOnlyTheCommentSamiQuoted(t *testing.T) {
 			}
 			if st := f.ActState(w1); st != StateQueued {
 				t.Errorf("after %q, the older comment %s is %s; want it still queued", tc.said, w1, st)
-			}
-		})
-	}
-}
-
-// TestAQuotedTextCountsOnlyWhereItIsSaid fails if, on an issue titled "Use
-// C++ for parser", the voice's rendering of a comment whose body is "Use
-// C++" with the body said as "Use C#" counts as heard, so that a yes posts
-// "Use C++" (Sol's seventh review, high: each quoted text was looked for
-// anywhere in the proposal, and the title held the body's text). The
-// control: the body said as written is heard, and a yes posts it.
-func TestAQuotedTextCountsOnlyWhereItIsSaid(t *testing.T) {
-	for _, tc := range []struct {
-		name, body string
-		heard      bool
-	}{
-		{"the body said with another mark", `"Use C#"`, false},
-		{"control: the body as written", `"Use C++"`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			s := newPropStandIn()
-			r6Asks(s, Ask{ID: "ask-parser", IssueKey: "LANG-2", Issue: &IssueRef{Key: "LANG-2", Title: "Use C++ for parser"}, Kind: "question",
-				Question: "Which language should the parser use?", WaitingOn: "human", State: "open", EditedAt: new("2026-12-30T05:00:00Z"),
-				Options: []Option{{ID: "y", Label: "Yes"}, {ID: "n", Label: "No"}}})
-			c, conv, f := propCall(t, s, propWait)
-			r6Inbox(t, conv)
-			propUtter(t, c, conv, "Comment on the parser issue: use C plus plus.")
-			conv.call("c2", "comment", `{"issue":"LANG-2","body":"Use C++"}`)
-			sentence := propSentence(conv.answer(t, "c2"))
-			if !strings.Contains(sentence, "Use C++ for parser") || !strings.Contains(sentence, `"Use C++"`) {
-				t.Fatalf("the proposal %q does not hold the title and the quoted body", sentence)
-			}
-			propSay(conv, 1, strings.Replace(sentence, `"Use C++"`, tc.body, 1))
-			if tc.heard {
-				waitFor(t, "control: Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return ok && p.heard })
-				propUtter(t, c, conv, "Yes.")
-				waitFor(t, "control: the comment", func() bool { return len(s.sentComments()) == 1 })
-				if got := s.sentComments(); !strings.HasPrefix(got[0], "Use C++") {
-					t.Errorf("control: the comment posted is %q; want it to begin with the body Sami heard", got[0])
-				}
-				return
-			}
-			time.Sleep(propQuiet)
-			if p, ok := f.proposalOf(c.fc.key); ok && p.heard {
-				t.Errorf("the playback that said %s for \"Use C++\" counted as heard", tc.body)
-			}
-			propUtter(t, c, conv, "Yes.")
-			time.Sleep(propQuiet)
-			if got := s.sentComments(); len(got) != 0 {
-				t.Fatalf("the playback said %s for the body \"Use C++\", and the yes posted %q", tc.body, got)
 			}
 		})
 	}
@@ -370,10 +319,9 @@ func r8Watch(t *testing.T, s *propStandIn) (*Call, *fakeConv, *Functions, *outPa
 }
 
 // r8Proposal has Sami ask, in a call whose outcome lines play (every line
-// made), for an answer on the hosted query service ask, and the voice say
-// its proposal in one fragment, delivered confirmed; it returns once the
-// call took the proposal as heard to its end, with the call, its
-// conversation, the functions and the act.
+// made), for an answer on the hosted query service ask, and hear the
+// program's clip of its proposal to its end (propHeard); it returns the
+// call, its conversation, the functions and the act.
 func r8Proposal(t *testing.T) (c *Call, conv *fakeConv, f *Functions, id string) {
 	t.Helper()
 	f = outFunctions(t, outMade(t))
@@ -386,9 +334,7 @@ func r8Proposal(t *testing.T) (c *Call, conv *fakeConv, f *Functions, id string)
 	if sentence == "" {
 		t.Fatalf("answer_ask = %+v, want a proposal", r)
 	}
-	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "y1", Text: sentence}
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"y1"}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
-	waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return ok && p.heard })
+	propHeard(t, c)
 	return c, conv, f, actOf(r)
 }
 
@@ -497,7 +443,7 @@ func TestANoWithNothingWaitingIsAnswered(t *testing.T) {
 	t.Run("control: a proposal heard", func(t *testing.T) {
 		t.Parallel()
 		c, conv, f, id := r8Proposal(t)
-		propUtter(t, c, conv, "No, not yet.")
+		propAnswer(t, c, conv, "No, not yet.")
 		waitFor(t, "control: the no to drop the proposal", func() bool { return f.ActState(id) == StateDropped })
 		if heard := outHeard(t, f.cfg.Audit, lineNotSent); heard["heard"] != true {
 			t.Errorf("control: the line %q was not heard to its end: %v", lineNotSent, heard)
@@ -569,8 +515,7 @@ func TestAProposalTheProgramNeverMadeCommitsNothing(t *testing.T) {
 			t.Fatalf("control: the call's proposal is %q; want %q", made, sentence)
 		}
 		propSay(conv, 1, sentence)
-		waitFor(t, "control: Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return !ok || p.heard })
-		propUtter(t, c, conv, "Yes.")
+		propAnswer(t, c, conv, "Yes.")
 		waitFor(t, "control: the approval to be sent", func() bool { return len(s.answers()) == 1 })
 		if events := r8Events(f.cfg.Audit, "proposal_unregistered"); len(events) != 0 {
 			t.Errorf("control: the proposal the call made was audited as never made: %v", events)

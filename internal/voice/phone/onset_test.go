@@ -8,17 +8,13 @@ import (
 	"time"
 )
 
-// The tests of the microphone onset (round 7 of sjawhar/ghost-wispr #361,
-// lane C, INFRA-10431): the speech runs of the page's microphone audio, the
-// clock that stamps them, and the rule that times a yes by them. Their
-// helpers start with on.
+// The tests of the microphone's speech runs on the page clock (round 7 of
+// sjawhar/ghost-wispr #361, lane C; the page clock is round 9's, lane AB,
+// INFRA-10431). Their helpers start with on.
 
-// onT0 is when each test's microphone audio begins.
-var onT0 = time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
-
-// onAt is when sample i of a stream that began at onT0 was heard.
-func onAt(i int) time.Time {
-	return onT0.Add(time.Duration(i) * time.Second / MicRate)
+// onAt is the page time of sample i of a stream that began at 0.
+func onAt(i int) pageTime {
+	return pageTime(time.Duration(i) * time.Second / MicRate)
 }
 
 // onSamples is the number of samples in d.
@@ -35,22 +31,22 @@ func onAdd(sig []float64, rng *rand.Rand, db float64, from, to int) {
 	}
 }
 
-// onFeed gives m sig in 20 ms frames, one a message, each arriving at
-// arrive(k), k its index.
-func onFeed(m *micOnset, sig []float64, arrive func(k int) time.Time) {
+// onFeed gives m sig in 20 ms frames, frame k stamped at(k): its first
+// sample's page time, or none.
+func onFeed(m *micSpeech, sig []float64, at func(k int) (pageTime, bool)) {
 	for k := range len(sig) / micFrame {
 		pcm := make([]int16, micFrame)
 		for i := range pcm {
 			pcm[i] = int16(max(-32768, min(32767, math.Round(sig[k*micFrame+i]))))
 		}
-		m.take(arrive(k), [][]int16{pcm})
+		stamp, ok := at(k)
+		m.take(stamp, ok, pcm)
 	}
 }
 
-// onOnTime is the arrival of frame k of a page that sends each frame as
-// soon as it is whole, with no delay: its stamps are its samples' times.
-func onOnTime(k int) time.Time {
-	return onT0.Add(time.Duration(k+1) * micFrameTime)
+// onOnTime is the page's stamp of frame k of a stream that began at 0.
+func onOnTime(k int) (pageTime, bool) {
+	return onAt(k * micFrame), true
 }
 
 // onRoom is d of a room's noise at -60 dBFS, from rng.
@@ -61,8 +57,8 @@ func onRoom(rng *rand.Rand, d time.Duration) []float64 {
 }
 
 // onStarts is the start of each run m found, stamped.
-func onStarts(m *micOnset) []time.Time {
-	var out []time.Time
+func onStarts(m *micSpeech) []pageTime {
+	var out []pageTime
 	for _, s := range m.spans() {
 		out = append(out, s.start)
 	}
@@ -71,12 +67,12 @@ func onStarts(m *micOnset) []time.Time {
 
 // onEarly reports how far before want the one run m found starts, and an
 // error when m found none or more than one.
-func onEarly(m *micOnset, want time.Time) (time.Duration, error) {
+func onEarly(m *micSpeech, want pageTime) (time.Duration, error) {
 	starts := onStarts(m)
 	if len(starts) != 1 {
 		return 0, fmt.Errorf("found %d speech runs (%v); want one", len(starts), starts)
 	}
-	return want.Sub(starts[0]), nil
+	return want.sub(starts[0]), nil
 }
 
 // onWithin reports why early, how far before the true start a run was
@@ -108,7 +104,7 @@ func TestTheOnsetIsNeverLaterThanTheSpeech(t *testing.T) {
 				return sig
 			}
 			start := onAt(50*micFrame + offset)
-			m := newMicOnset(micRule)
+			m := newMicSpeech(micRule)
 			onFeed(m, sig(), onOnTime)
 			early, err := onEarly(m, start)
 			if err != nil {
@@ -119,7 +115,7 @@ func TestTheOnsetIsNeverLaterThanTheSpeech(t *testing.T) {
 			}
 			faulty := micRule
 			faulty.walkDB = -10
-			f := newMicOnset(faulty)
+			f := newMicSpeech(faulty)
 			onFeed(f, sig(), onOnTime)
 			if early, err := onEarly(f, start); err == nil && onWithin(early) == "" {
 				t.Errorf("control: a run walked back over the room's noise starts %v before the speech, within the bound", early)
@@ -143,7 +139,7 @@ func TestAnEchoBelowTheSpeechDoesNotHideItsStart(t *testing.T) {
 		return sig
 	}
 	start := onAt(100*micFrame + 120)
-	m := newMicOnset(micRule)
+	m := newMicSpeech(micRule)
 	onFeed(m, sig(), onOnTime)
 	early, err := onEarly(m, start)
 	if err != nil {
@@ -154,7 +150,7 @@ func TestAnEchoBelowTheSpeechDoesNotHideItsStart(t *testing.T) {
 	}
 	flat := micRule
 	flat.floorRise = 0
-	f := newMicOnset(flat)
+	f := newMicSpeech(flat)
 	onFeed(f, sig(), onOnTime)
 	if early, err := onEarly(f, start); err == nil && onWithin(early) == "" {
 		t.Errorf("control: with a floor that never rises, the run starts %v before the speech, within the bound", early)
@@ -175,7 +171,7 @@ func TestASoftRiseIsWalkedBack(t *testing.T) {
 		return sig
 	}
 	rise := onAt(50 * micFrame)
-	m := newMicOnset(micRule)
+	m := newMicSpeech(micRule)
 	onFeed(m, sig(), onOnTime)
 	early, err := onEarly(m, rise)
 	if err != nil {
@@ -186,7 +182,7 @@ func TestASoftRiseIsWalkedBack(t *testing.T) {
 	}
 	stiff := micRule
 	stiff.walkDB = math.Inf(1)
-	f := newMicOnset(stiff)
+	f := newMicSpeech(stiff)
 	onFeed(f, sig(), onOnTime)
 	if early, err := onEarly(f, rise); err == nil && onWithin(early) == "" {
 		t.Errorf("control: a run never walked back starts %v before the soft rise, within the bound", early)
@@ -214,7 +210,7 @@ func TestAPauseLongerThanTheHangSplitsTheRuns(t *testing.T) {
 			yes := echo + onSamples(500*time.Millisecond+tc.pause)
 			onAdd(sig, rng, -35, echo, echo+onSamples(500*time.Millisecond))
 			onAdd(sig, rng, -20, yes, yes+onSamples(300*time.Millisecond))
-			m := newMicOnset(micRule)
+			m := newMicSpeech(micRule)
 			onFeed(m, sig, onOnTime)
 			starts := onStarts(m)
 			if len(starts) != tc.runs {
@@ -224,170 +220,79 @@ func TestAPauseLongerThanTheHangSplitsTheRuns(t *testing.T) {
 			if tc.runs == 2 {
 				want = onAt(yes)
 			}
-			if why := onWithin(want.Sub(starts[len(starts)-1])); why != "" {
+			if why := onWithin(want.sub(starts[len(starts)-1])); why != "" {
 				t.Errorf("the last run starts %s", why)
 			}
 		})
 	}
 }
 
-// TestALateBurstKeepsItsFramesStamps fails if frames that a 300 ms stall
-// brings in one burst are stamped by when they came, not by their place in
-// the stream (the brief's stamp test): the speech in them must start at
-// the stream's start, 30 ms of delay, and 55 frames, exactly. The control,
-// stamps by arrival (a base taken over no history, baseWindow 0), puts it
-// 300 ms later.
-func TestALateBurstKeepsItsFramesStamps(t *testing.T) {
-	const delay, stall = 30 * time.Millisecond, 300 * time.Millisecond
-	arrive := func(k int) time.Time {
-		if k < 50 {
-			return onT0.Add(time.Duration(k+1)*micFrameTime + delay)
-		}
-		return onT0.Add(70*micFrameTime + delay + stall)
-	}
+// TestTheStampsPlaceEachFrame fails if a frame is placed by when it came,
+// not by the page's stamp of it: frames that a 300 ms stall brings in one
+// burst keep their place (Sol's eighth review, finding 1: the server's
+// clock moved a yes that overlapped the end 480 ms late). Their speech
+// starts at its sample's page time, and at places a sample by its frame's
+// stamp. The control: a stamp 300 ms late moves the run 300 ms.
+func TestTheStampsPlaceEachFrame(t *testing.T) {
 	sig := func() []float64 {
 		rng := rand.New(rand.NewPCG(5, 5))
 		sig := onRoom(rng, 70*micFrameTime)
 		onAdd(sig, rng, -20, 55*micFrame, len(sig))
 		return sig
 	}
-	want := onT0.Add(delay + 55*micFrameTime)
-	m := newMicOnset(micRule)
-	onFeed(m, sig(), arrive)
-	starts := onStarts(m)
-	if len(starts) != 1 || !starts[0].Equal(want) {
-		t.Fatalf("the speech in the burst starts at %v; want one run at %v, its place in the stream", starts, want)
+	want := onAt(55 * micFrame)
+	m := newMicSpeech(micRule)
+	onFeed(m, sig(), onOnTime)
+	if starts := onStarts(m); len(starts) != 1 || starts[0] != want {
+		t.Fatalf("the speech starts at %v; want one run at %v, its page time", starts, want)
 	}
-	byArrival := micRule
-	byArrival.baseWindow = 0
-	f := newMicOnset(byArrival)
-	onFeed(f, sig(), arrive)
-	if got := onStarts(f); len(got) != 1 || got[0].Sub(want) != stall {
-		t.Errorf("control: stamped by arrival, the speech starts at %v; want %v, %v later", got, want.Add(stall), stall)
+	if at, ok := m.at(10, 160); !ok || at != onAt(10*micFrame+160) {
+		t.Errorf("sample 160 of frame 10 is at %v (%t); want %v", at, ok, onAt(10*micFrame+160))
 	}
-}
-
-// onYes is the microphone of a call whose proposal was audible to its end
-// at end: a room's noise from 3 s before end to now, sent as the page does
-// (onOnTime, with arrive's changes), with speech at -20 dBFS over each of
-// spans (from and to, relative to end).
-func onYes(end, now time.Duration, spans [][2]time.Duration, arrive func(k int) time.Time) *micOnset {
-	rng := rand.New(rand.NewPCG(6, 6))
-	sig := onRoom(rng, now)
-	for _, s := range spans {
-		onAdd(sig, rng, -20, onSamples(end+s[0]), onSamples(end+s[1]))
-	}
-	if arrive == nil {
-		arrive = onOnTime
-	}
-	m := newMicOnset(micRule)
-	onFeed(m, sig, arrive)
-	return m
-}
-
-// TestAYesIsTimedByItsOneRunAfterTheEnd fails if the rule that times a yes
-// against the audible end of what it answers (micOnset.judge, a 300 ms
-// window) commits a yes it must not, or asks again for one it may commit
-// (VoiceAgentFull's change 2 and decision 4): exactly one speech run with a
-// frame at or after 1 s before the end, begun the window after the end,
-// with frames over all of [end, now], commits; a run begun inside the
-// window asks again, and is a yes begun too early when it began at or
-// after the end; a run begun before the end, two runs (a short yes that
-// ended just before the end, and a cough after it), a pause in the frames
-// after the end, no frames near now, a stream that began after the end,
-// and runs a transcript spent, ask again. The controls are the rows that
-// commit: one run at 350 ms, and a yes that ended 1.1 s before the end
-// with a cough at 400 ms, which only the cough counts for.
-func TestAYesIsTimedByItsOneRunAfterTheEnd(t *testing.T) {
-	const (
-		end    = 3 * time.Second
-		now    = 4500 * time.Millisecond
-		window = 300 * time.Millisecond
-		ms     = time.Millisecond
-	)
-	at := onT0.Add
-	for _, tc := range []struct {
-		name   string
-		spans  [][2]time.Duration
-		arrive func(k int) time.Time
-		now    time.Duration
-		spend  bool
-		ok     bool
-		early  bool
-	}{
-		{name: "control: one run at 350 ms", spans: [][2]time.Duration{{350 * ms, 650 * ms}}, ok: true},
-		{name: "one run at 250 ms", spans: [][2]time.Duration{{250 * ms, 550 * ms}}, early: true},
-		{name: "one run from 100 ms before the end", spans: [][2]time.Duration{{-100 * ms, 300 * ms}}},
-		{name: "two runs after the end", spans: [][2]time.Duration{{350 * ms, 550 * ms}, {900 * ms, 1100 * ms}}},
-		{name: "a yes that ended 50 ms before the end, and a cough at 400 ms", spans: [][2]time.Duration{{-350 * ms, -50 * ms}, {400 * ms, 600 * ms}}},
-		{name: "control: a yes that ended 1.1 s before the end, and a cough at 400 ms", spans: [][2]time.Duration{{-1400 * ms, -1100 * ms}, {400 * ms, 600 * ms}}, ok: true},
-		{name: "frames held up 300 ms after the end", spans: [][2]time.Duration{{350 * ms, 650 * ms}}, arrive: func(k int) time.Time {
-			if on := onOnTime(k); on.Before(at(end+200*ms)) || on.After(at(end+500*ms)) {
-				return on
-			}
-			return at(end + 500*ms)
-		}},
-		{name: "no frames in the last 300 ms", spans: [][2]time.Duration{{350 * ms, 650 * ms}}, now: now + 300*ms},
-		{name: "a stream begun after the end", spans: [][2]time.Duration{{350 * ms, 650 * ms}}, arrive: func(k int) time.Time {
-			return onOnTime(k).Add(end + 100*ms)
-		}, now: now + end + 100*ms},
-		{name: "a run a transcript spent", spans: [][2]time.Duration{{350 * ms, 650 * ms}}, spend: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := onYes(end, now, tc.spans, tc.arrive)
-			if tc.spend {
-				m.spend()
-			}
-			to := now
-			if tc.now != 0 {
-				to = tc.now
-			}
-			v := m.judge(at(end), at(to), window)
-			if v.ok != tc.ok || v.early != tc.early {
-				t.Fatalf("judge = %+v; want ok %v, early %v", v, tc.ok, tc.early)
-			}
-			if !tc.ok && v.why == "" {
-				t.Errorf("judge asks again with no reason: %+v", v)
-			}
-		})
+	late := newMicSpeech(micRule)
+	onFeed(late, sig(), func(k int) (pageTime, bool) { at, _ := onOnTime(k); return at.add(300 * time.Millisecond), true })
+	if got := onStarts(late); len(got) != 1 || got[0].sub(want) != 300*time.Millisecond {
+		t.Errorf("control: stamped 300 ms late, the speech starts at %v; want %v", got, want.add(300*time.Millisecond))
 	}
 }
 
-// TestAnUnmutedStreamStartsAgain fails if the stream of a page Sami muted
-// for 5 s keeps its clock across the pause (micOnset.restart): its frames
-// after the pause, stamped from before it, put a yes begun 350 ms after
-// the end 5 s early, so it asks again. The controls: with no restart the
-// yes is stamped 5 s early, so the check can fail; and an end before the
-// restart asks again, as the stream began after it.
-func TestAnUnmutedStreamStartsAgain(t *testing.T) {
-	const (
-		pause  = 5 * time.Second
-		window = 300 * time.Millisecond
-	)
-	play := func(restart bool) *micOnset {
+// TestAPauseInTheStampsBreaksTheStream fails if the frames after a 5 s
+// pause in the microphone audio (Sami muted) join a run from before it,
+// if a frame with no stamp joins one, or if gapIn does not report the
+// pause: a yes cannot be placed over audio that never came. The control:
+// the same audio with no pause is one run, and gapIn reports nothing.
+func TestAPauseInTheStampsBreaksTheStream(t *testing.T) {
+	speech := func(pause time.Duration, unstamped bool) *micSpeech {
 		rng := rand.New(rand.NewPCG(7, 7))
-		m := newMicOnset(micRule)
-		onFeed(m, onRoom(rng, 2*time.Second), onOnTime)
-		if restart {
-			m.restart()
-		}
-		after := onRoom(rng, 3*time.Second)
-		onAdd(after, rng, -20, onSamples(1350*time.Millisecond), onSamples(1650*time.Millisecond))
-		onFeed(m, after, func(k int) time.Time { return onOnTime(k + 100).Add(pause) })
+		sig := onRoom(rng, 2*time.Second)
+		onAdd(sig, rng, -20, onSamples(1700*time.Millisecond), len(sig))
+		m := newMicSpeech(micRule)
+		onFeed(m, sig, onOnTime)
+		after := onRoom(rng, time.Second)
+		onAdd(after, rng, -20, 0, onSamples(300*time.Millisecond))
+		onFeed(m, after, func(k int) (pageTime, bool) {
+			if unstamped && k < 5 {
+				return 0, false
+			}
+			at, _ := onOnTime(k + 100)
+			return at.add(pause), true
+		})
 		return m
 	}
-	end := onT0.Add(2*time.Second + pause + time.Second)
-	now := onT0.Add(5*time.Second + pause)
-	yes := end.Add(350 * time.Millisecond)
-	m := play(true)
-	if v := m.judge(end, now, window); !v.ok {
-		t.Fatalf("after the restart, a yes 350 ms after the end asks again: %+v", v)
+	if n := len(speech(5*time.Second, false).spans()); n != 2 {
+		t.Errorf("speech before and after a 5 s pause is %d runs, want 2", n)
 	}
-	if v := m.judge(onT0.Add(time.Second), now, window); v.ok {
-		t.Errorf("control: an end before the restart commits: %+v", v)
+	if gap := speech(5*time.Second, false).gapIn(onAt(0), onAt(onSamples(7500*time.Millisecond))); gap == "" {
+		t.Error("gapIn reports no pause over a 5 s pause in the microphone audio")
 	}
-	spans := play(false).spans()
-	if len(spans) == 0 || !spans[len(spans)-1].start.Before(yes.Add(-4*time.Second)) {
-		t.Errorf("control: with no restart, the runs are %+v; want the yes, begun at %v, stamped 5 s early", spans, yes)
+	if n := len(speech(0, true).spans()); n != 2 {
+		t.Errorf("speech on either side of frames with no stamp is %d runs, want 2", n)
+	}
+	m := speech(0, false)
+	if n := len(m.spans()); n != 1 {
+		t.Errorf("control: speech with no pause is %d runs, want 1", n)
+	}
+	if gap := m.gapIn(onAt(0), onAt(onSamples(2500*time.Millisecond))); gap != "" {
+		t.Errorf("control: gapIn reports %q over audio with no pause", gap)
 	}
 }
