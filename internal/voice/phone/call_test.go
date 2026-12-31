@@ -175,7 +175,12 @@ func TestAQueuedWriteIsNeverSaidToBeSent(t *testing.T) {
 		t.Fatalf("answer_ask = %+v", r)
 	}
 	at := f.Queue().Items()[0].At
-	fallback := at.Add(5 * time.Second * 5 / 2)
+	// The fallback's send time, as Add set it (Add reads the clock again
+	// after At, so at plus the fallback is not the same instant).
+	fallback := f.Queue().Items()[0].Due
+	if d := fallback.Sub(at); d < 5*time.Second*5/2 || d > 5*time.Second*5/2+time.Second {
+		t.Fatalf("the write was queued to send %v after it was queued, want the fallback", d)
+	}
 	due := func() time.Time { return f.Queue().Items()[0].Due }
 
 	// The receipt, cut: Sami did not hear it to its end.
