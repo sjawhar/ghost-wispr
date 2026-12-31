@@ -725,6 +725,17 @@ func (r *liveRig) timing() []string {
 	return slices.Clone(r.lines)
 }
 
+// count is how many timing lines of event were written.
+func (r *liveRig) count(event string) int {
+	n := 0
+	for _, e := range r.timing() {
+		if e == event {
+			n++
+		}
+	}
+	return n
+}
+
 // writeTap writes n samples of marker base to the tap, in 250 ms buffers.
 func (r *liveRig) writeTap(n int, base int16) {
 	r.t.Helper()

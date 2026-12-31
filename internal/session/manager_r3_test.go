@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -88,33 +89,52 @@ func deleteR3Session(t *testing.T, store *storage.SQLiteStore, id int64) {
 	}
 }
 
+// owedWait bounds one wait for something that a test is owed: a goroutine that starts
+// its work, or a call that returns. The wait ends as soon as that comes, and no test
+// here checks how soon it comes, so the bound only guards a hang: a loaded machine can
+// hold a goroutine for seconds with nothing wrong. It is under two limits of the
+// manager: a summary waits up to 30 s for a refinement, which has no limit of its own,
+// and an index gets 45 s. So a wait fails when what it waits for comes only at one of
+// those. Nothing outside the wait is bounded: not a generateSummary that the test
+// itself calls first, as three of them do, and not the end of the index work in
+// TestR4RealIndexerRunsAfterSummaryFailure.
+const owedWait = 20 * time.Second
+
 func waitR3(t *testing.T, done <-chan struct{}, description string) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(owedWait):
 		t.Fatal(description)
 	}
 }
 
+// The test runs in a testing/synctest bubble. Its clock moves only while every
+// goroutine of the test waits, so a machine that holds up an index's goroutine
+// cannot make the minute pass before that index. The store is opened outside the
+// bubble: a goroutine of its connection pool outlives its Close, and a bubble must
+// end with none left.
 func TestR3StaleSummaryIsRefusedAndNotIndexed(t *testing.T) {
 	store, id := r3SessionStore(t)
-	summary := &r3GateSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
-	indexer := &r3RecordingIndexer{store: store}
-	manager := NewManager(store, nil, summary, nil, nil, 0)
-	manager.SetIndexer(indexer)
-	done := make(chan struct{})
-	go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
-	waitR3(t, summary.entered, "summarizer did not start")
-	deleteR3Session(t, store, id)
-	close(summary.release)
-	waitR3(t, done, "summary did not finish")
-	time.Sleep(300 * time.Millisecond)
-	session, _ := store.GetSession("r3")
-	embeddings, _ := store.GetEmbeddings("r3")
-	if session.Title != "" || len(indexer.calls) != 0 || len(embeddings) != 0 {
-		t.Fatal("stale summary or its index reached the store")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		summary := &r3GateSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+		indexer := &r3RecordingIndexer{store: store}
+		manager := NewManager(store, nil, summary, nil, nil, 0)
+		manager.SetIndexer(indexer)
+		done := make(chan struct{})
+		go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
+		waitR3(t, summary.entered, "summarizer did not start")
+		deleteR3Session(t, store, id)
+		close(summary.release)
+		waitR3(t, done, "summary did not finish")
+		time.Sleep(time.Minute)    // longer than an index gets, so a late one shows
+		endBackgroundWork(manager) // the manager starts no index after this
+		session, _ := store.GetSession("r3")
+		embeddings, _ := store.GetEmbeddings("r3")
+		if session.Title != "" || len(indexer.calls) != 0 || len(embeddings) != 0 {
+			t.Fatal("stale summary or its index reached the store")
+		}
+	})
 }
 
 func TestR3EmbeddingAfterSuccessfulSummaryRacesTheDelete(t *testing.T) {
