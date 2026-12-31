@@ -436,6 +436,28 @@ func TestASendToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
 	})
 }
 
+// TestASendOverTLSToABotThatReadsNothingEndsAtItsDeadline holds that the
+// close after a write that failed adds nothing to the send, over TLS as the
+// bridge serves the socket: a TLS goodbye would wait 5 s for the bot to read it.
+func TestASendOverTLSToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+		sock.Register("nonce-1")
+		srv := audiosocketServe(t, sock)
+		conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+		if err != nil {
+			t.Fatalf("dial the registered bot's socket: %v", err)
+		}
+		clockWaitFor(t, sock.Connected, "Connected after the connection")
+
+		const limit = 2 * time.Second
+		clockLimit(t, limit, func(ctx context.Context) error {
+			defer context.AfterFunc(ctx, func() { closeSocket(conn) })() // the end of a send with no limit
+			return sock.SendBotOutput(audiosocketRamp(480, 1), audiosocketNow.Add(limit))
+		})
+	})
+}
+
 // One call at a time, one bot's socket (PC14): the registration of a newer
 // bot retires the older bot's secret and closes its connection, so the older
 // bot's reconnect is refused and cannot stand in for the newer bot's socket.

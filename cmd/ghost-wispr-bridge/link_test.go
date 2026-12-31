@@ -1025,8 +1025,8 @@ func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
 }
 
 // A dial that gets no answer ends at its limit, so the next can begin: 3 s for
-// the ID token, and 3 s for the connection. The bubble's clock shows each wait
-// exactly.
+// the ID token, 3 s for the connection, and 750 ms for the Pi's hello on it.
+// The bubble's clock shows each wait exactly.
 func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 	// A dial that answers only when its context ends, or when the bubble's
 	// test does: a goroutine still blocked at the end of a bubble is a
@@ -1051,6 +1051,7 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 			l.pi.metadata = &http.Client{Transport: &http.Transport{DialContext: newSilent(t)}}
 		}},
 		{"no connection", "dial", 3 * time.Second, func(t *testing.T, l *linkClient) { l.pi.netDial = newSilent(t) }},
+		{"no hello", "hello", 750 * time.Millisecond, func(*testing.T, *linkClient) {}},
 	} {
 		runInBubble(t, tc.name, func(t *testing.T) {
 			m := startMemLink(t)
@@ -1065,6 +1066,68 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The spec, "Keepalive and a lost link": the bridge dials again at once when
+// the link drops, also when it drops on a write that the Pi never takes. The
+// TLS close would first send a goodbye that finds no more room than the write
+// did, and would give it 5 s: for those the link still counted as up, and no
+// dial began. The bubble's clock shows the wait exactly.
+func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMemLink(t)
+		clk := newFakeClock(botT0)
+		l, logs := newTestLink(m.pi, m.md, clk)
+		m.joinDirect(l)
+		runLink(t, l)
+
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		stop := c.keepAlive() // the Pi still pings, and reads nothing
+		defer stop()
+		clk.Advance(linkRetry) // the next dial is due as soon as this link ends
+		if err := l.Send(linkBridgeHello()); err != nil {
+			t.Fatalf("Send(the bridge's hello): %v", err)
+		}
+		clockWaitFor(t, func() bool { return strings.Contains(logs.String(), `"message":"LINK-WRITE-FAILED"`) }, "a LINK-WRITE-FAILED line")
+		failed := time.Now()
+		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the failed write")
+		down := time.Since(failed)
+		m.pi.next(t)
+		// The test looks for each every few milliseconds.
+		if again := time.Since(failed); down > 10*time.Millisecond || again > 10*time.Millisecond {
+			t.Fatalf("after the write the Pi never took, the link was down after %v and the bridge dialed again after %v; want both at once", down, again)
+		}
+	})
+}
+
+// A bridge that stops tells the Pi so: the Pi reads the close 1001, going away,
+// and not a link that dropped. The bridge writes that close before it closes
+// the socket.
+func TestTheBridgeThatStopsClosesItsLinkAsGoingAway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMemLink(t)
+		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
+		m.join(l)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			l.run(ctx)
+		}()
+
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		stop()
+		clockRecv(t, stopped, clockWaitLimit, "the link's dial loop to end with its context")
+		_ = c.ws.SetReadDeadline(time.Now().Add(clockWaitLimit))
+		if _, data, err := c.ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+			t.Fatalf("after the bridge stopped the Pi read %q, %v; want the close 1001", data, err)
+		}
+	})
 }
 
 // C2: the bridge answers each ping with a pong that echoes its seq and

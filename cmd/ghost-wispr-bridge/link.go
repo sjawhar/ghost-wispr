@@ -326,7 +326,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 		if ctx.Err() != nil {
 			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
 		}
-		_ = conn.Close()
+		closeSocket(conn)
 	}()
 	defer func() {
 		cancel()
@@ -505,6 +505,20 @@ func (l *linkClient) deliver(ctx context.Context, m call.Message) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// closeSocket closes conn's socket, with no TLS goodbye. tls.Conn's Close
+// sends one first and gives it 5 s: a Pi that takes nothing leaves it no room,
+// and the link would stay up, and the next dial wait, for all of them. The
+// link has ended, so the goodbye tells the Pi nothing: with it or without, the
+// Pi reads a connection that broke off. It sets no SetLinger(0), by which a Pi
+// that has read everything would get a reset instead.
+func closeSocket(conn *websocket.Conn) {
+	sock := conn.NetConn()
+	if c, ok := sock.(*tls.Conn); ok {
+		sock = c.NetConn()
+	}
+	_ = sock.Close()
 }
 
 // linkWriter writes one message of the link's queue within linkSilence, and

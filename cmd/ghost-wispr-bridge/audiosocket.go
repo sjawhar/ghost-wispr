@@ -293,7 +293,9 @@ func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(now)))
 	if err := conn.WriteMessage(websocket.TextMessage, s.out); err != nil {
-		_ = conn.Close()
+		// Close would first send a TLS goodbye: a bot that reads nothing would
+		// hold it, and every later send, for 5 s.
+		closeSocket(conn)
 		return fmt.Errorf("write bot output: %w", err)
 	}
 	return nil
