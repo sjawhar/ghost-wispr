@@ -170,8 +170,8 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript of the meeting a segment
-// delete changed.
+// SegmentsDeleted forgets what the voice holds of a meeting that a segment
+// delete or cut removed words from (wireVoiceRecordErased).
 func (l *voiceLink) SegmentsDeleted(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SegmentsDeleted(sessionID)

@@ -13,7 +13,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// scopeStore is a record on its own file that holds recorder sessions ids.
 func scopeStore(t *testing.T, ids ...string) *storage.SQLiteStore {
 	t.Helper()
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "record.db"))
@@ -41,7 +40,6 @@ func eraseSpan(t *testing.T, store *storage.SQLiteStore, session string, from, t
 	}
 }
 
-// saidRows is the text of each said row of session in the store.
 func saidRows(t *testing.T, store *storage.SQLiteStore, session string) []string {
 	t.Helper()
 	items, err := store.VoiceItems(session)
