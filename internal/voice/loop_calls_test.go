@@ -176,10 +176,12 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 	t.Run("B's hook comes first, then A's", func(t *testing.T) {
 		r, _ := open(t)
 		aThenB(r)
+		// B's start means A's meeting stopped: the exchange ends, as A's.
 		r.l.SessionStarted("sess-b", 3)
-		if lines := r.timingLines(); len(lines) != 0 {
-			t.Fatalf("B's hook wrote %+v; the exchange waits for A", lines)
+		if r.exchangeOpen() {
+			t.Fatal("the exchange of A is still open after B's start")
 		}
+		r.allName(t, "sess-a")
 		r.l.SessionStarted("sess-a", 2)
 		r.allName(t, "sess-a")
 	})
@@ -193,7 +195,12 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 	t.Run("a transcript before A's hook", func(t *testing.T) {
 		r, _ := open(t)
 		aThenB(r)
-		r.hear("Wispr, what is happening?", true)
+		// A result once B is current is B's: it ends the exchange, as A's,
+		// and joins none of it. With no wake in it, it opens no exchange.
+		r.hear("what is happening?", true)
+		if r.exchangeOpen() {
+			t.Fatal("the exchange of A is still open after a result of B")
+		}
 		r.allName(t, "sess-a")
 	})
 	t.Run("A's hook never comes", func(t *testing.T) {

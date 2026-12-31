@@ -500,7 +500,7 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	// end may reach the loop later: the exchange hears none of this meeting's
 	// words. A start the exchange opened after reaches the loop late and
 	// changes nothing.
-	if ex := l.ex; ex != nil && seq > ex.openSeq && l.sessionOfExchangeLocked(ex) != cmp.Or(l.sessionOfStart(seq), sessionID) {
+	if ex := l.ex; ex != nil && startsAfter(seq, ex.openSeq) && l.sessionOfExchangeLocked(ex) != cmp.Or(l.sessionOfStart(seq), sessionID) {
 		l.endExchangeLocked(ex, "its recording session ended")
 	}
 }
@@ -911,6 +911,13 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	}
 	if !own {
 		m, wake := l.wakeOf(t)
+		// The session manager handles each result before the voice does, and
+		// can settle the next meeting's start on it: the result is then that
+		// meeting's, though neither its start nor the old meeting's end has
+		// reached the loop yet.
+		if ex := l.ex; ex != nil && l.anotherMeetingLocked(ex, t) {
+			l.endExchangeLocked(ex, "its recording session ended")
+		}
 		switch ex := l.ex; {
 		case ex != nil:
 			l.bindLocked(ex)
@@ -2635,6 +2642,32 @@ func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 		return ex.sessionID
 	}
 	return l.sessionOfStart(ex.openSeq + 1)
+}
+
+// anotherMeetingLocked reports whether the session manager has settled a
+// start of another meeting since ex opened, and placed none of t's words in
+// ex's meeting: ex's meeting has stopped, though its end may not have reached
+// the loop. Between meetings (no session) it reports false, as a result then
+// can still be of ex's meeting's audio, and so it does for a result the
+// manager placed in part in ex's meeting (placedLocked).
+func (l *Loop) anotherMeetingLocked(ex *loopExchange, t *Transcript) bool {
+	session, starts := l.sessionMark()
+	owner := l.sessionOfExchangeLocked(ex)
+	if session == "" || !startsAfter(starts, ex.openSeq) || owner == session {
+		return false
+	}
+	for _, run := range l.placedLocked(t) {
+		if cmp.Or(run.session, l.sessionOfStart(run.starts+1)) == owner {
+			return false
+		}
+	}
+	return true
+}
+
+// startsAfter reports whether start count a comes after b, in the start
+// counter's own wrapping arithmetic (the session manager's startIDs).
+func startsAfter(a, b uint64) bool {
+	return int64(a-b) > 0
 }
 
 // sessionOfTalkLocked is tk's recorder session, or the one its open waits

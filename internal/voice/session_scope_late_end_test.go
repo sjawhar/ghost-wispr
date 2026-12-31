@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -436,6 +437,9 @@ func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *test
 				return
 			}
 			eventually(t, "the delete to refuse the waiting call", func() bool { return len(c.answersNow()) > 0 })
+			if a := c.answersNow(); len(a) != 1 || a[0].callID != "waiting" || a[0].result != Refusal(refusedDeleted) {
+				t.Errorf("the delete answered %+v, want the waiting call refused as deleted", a)
+			}
 		})
 	}
 }
@@ -447,11 +451,13 @@ func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *test
 // next meeting's start reaches the loop before the old end; in "the end came
 // before its own start" the old end reaches the loop before the old start
 // does, and the next start never does; in "opened in its meeting" the
-// exchange opened once the old meeting had settled. The control is the end in
+// exchange opened once the old meeting had settled; in "the words came before
+// both hooks" the session manager settled the next meeting on its first words,
+// which reach the loop before either hook does. The control is the end in
 // order.
 func TestAnExchangeOfAMeetingWhoseEndIsLateHearsNoneOfTheNextMeeting(t *testing.T) {
 	for _, keeps := range []bool{true, false} {
-		for _, order := range []string{"the next start came first", "the end came before its own start", "opened in its meeting", "control: the end in order"} {
+		for _, order := range []string{"the next start came first", "the end came before its own start", "opened in its meeting", "the words came before both hooks", "control: the end in order"} {
 			t.Run(fmt.Sprintf("kept=%v/%s", keeps, order), func(t *testing.T) {
 				lateEndExchange(t, keeps, order)
 			})
@@ -492,6 +498,9 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 		r.setSession("sess-2")
 	case "opened in its meeting":
 		r.startSession("sess-2")
+	case "the words came before both hooks":
+		r.startSession("sess-1")
+		r.setSession("sess-2")
 	default:
 		r.startSession("sess-1")
 		r.l.SessionEnded("sess-1")
@@ -523,5 +532,25 @@ func (c *fakeTalk) quietBarrier(t *testing.T) {
 	t.Helper()
 	if !c.deliver(TalkEvent{Kind: MidAnswerGap}) {
 		t.Fatal("the loop did not read the conversation's events")
+	}
+}
+
+// TestAStartAfterTheCounterWrapsStillComesAfter fails if the loop orders
+// start counts by plain comparison: across the counter's wrap the next start
+// would read as older than the exchange, and an older one as newer.
+func TestAStartAfterTheCounterWrapsStillComesAfter(t *testing.T) {
+	for _, c := range []struct {
+		a, b uint64
+		want bool
+	}{
+		{0, math.MaxUint64, true},
+		{math.MaxUint64, 0, false},
+		{2, 1, true},
+		{1, 1, false},
+		{1, 2, false},
+	} {
+		if got := startsAfter(c.a, c.b); got != c.want {
+			t.Errorf("startsAfter(%d, %d) = %v, want %v", c.a, c.b, got, c.want)
+		}
 	}
 }
