@@ -33,12 +33,19 @@ type Principal struct{ Kind, Name string }
 const (
 	principalNobody  = "nobody"
 	principalInvalid = "invalid"
+	// principalUnknown is the kind of a caller a route found no principal
+	// for, which happens only outside the authorizer: HandlerWithLogger
+	// (server.go) wraps the whole mux in it. A journal line that names it
+	// says the unit could not tell who asked.
+	principalUnknown = "unknown"
 )
 
 var (
 	piPrincipal      = Principal{Kind: config.PrincipalPi, Name: "pi"}
 	nobodyPrincipal  = Principal{Kind: principalNobody, Name: "-"}
 	invalidPrincipal = Principal{Kind: principalInvalid, Name: "-"}
+	// Not in principalKinds; never passed to tally.
+	unknownPrincipal = Principal{Kind: principalUnknown, Name: "-"}
 )
 
 // principalKinds are the kinds, in the order AUTH-COUNT writes them.
@@ -289,7 +296,7 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		domains:   map[string]bool{},
 		validator: v,
 		log:       log,
-		audit:     slog.New(unleveled{log.Handler()}),
+		audit:     logging.Unleveled(log),
 		now:       now,
 	}
 	for _, row := range cfg.Rows {
@@ -529,20 +536,6 @@ func (a *Authorizer) LogCount() {
 		" refused=" + countList(principalKinds[:], count.refused[:]) +
 		" sources=" + countList(rangeNames[:], count.sources[:]))
 }
-
-// unleveled is a handler that writes each record whatever its level: the
-// level of the handler it wraps, which the settings' log_level sets, decides
-// nothing. Its records still reach that handler's writer, so GET /api/logs
-// and the journal see them as any other line.
-type unleveled struct{ slog.Handler }
-
-func (unleveled) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h unleveled) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return unleveled{h.Handler.WithAttrs(attrs)}
-}
-
-func (h unleveled) WithGroup(name string) slog.Handler { return unleveled{h.Handler.WithGroup(name)} }
 
 // countList is "name:count" for each name, joined by commas.
 func countList(names []string, counts []int) string {
