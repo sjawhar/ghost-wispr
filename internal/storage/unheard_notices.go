@@ -3,7 +3,6 @@ package storage
 import (
 	"database/sql"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -65,48 +64,29 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 	return nil
 }
 
-// queueUnheardNotices queues a notice for each held message of session
-// sessionID that an agent sent and the voice never said, in the end's write
-// (clearHeldResults). A message the room heard is held no more
-// (ClearHeldResult). A message still held counts as said, and gets no
-// notice, when the words the voice said after it came in one exchange hold
-// its content (HoldsContent), confirmed or not (saidStatus). The match is
-// per exchange, as the loop's own clear (internal/voice, heardHeldLocked):
-// the words of separate answers never add up to a message. GPT-Live confirms
-// words only after 2 s with no sound, and an end that closes the voice first
-// decides the words not yet confirmed unknown, as a start does after a crash
-// (RecoverStaleSessions). So two messages nobody heard get no notice either,
-// as the record does not tell their words from words that played: one whose
-// words the voice wrote but whose sound the end cut before any of it played,
-// and, with GPT-Live, one the voice said from audio held before a wake,
-// whose text came after the wake under a new speech and is still pending as
-// the end comes. A message whose stored time cannot be read is compared with
-// every word the voice said in each exchange of the meeting, each exchange
-// alone, so that no notice says nobody heard a message the voice said; the
-// end logs it.
+// queueUnheardNotices queues, in tx, a notice for each held message of
+// session sessionID that an agent sent and the voice never said: a reply
+// still held whose said mark is not set. It runs in the end's write
+// (clearHeldResults). The voice loop decides which messages it said, from its
+// own words, and sets their marks before the end's write (SetHeldSaid). A
+// message the room heard is held no more (ClearHeldResult).
 //
 // A test recorder session queues none (noticeableReply).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
-	rows, err := tx.Query(`SELECT target, event_id, COALESCE(text, ''), at FROM voice_record
-		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+noticeableReply, sessionID)
+	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
+		WHERE session_id = ? AND held != 0 AND said = 0 AND kind = 'reply' AND `+noticeableReply, sessionID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
-	type heldReply struct {
-		target, eventID, text string
-		at                    time.Time
-		atErr                 error // why at could not be read
-	}
+	type heldReply struct{ target, eventID string }
 	var replies []heldReply
 	for rows.Next() {
 		var reply heldReply
-		var at string
-		if err := rows.Scan(&reply.target, &reply.eventID, &reply.text, &at); err != nil {
+		if err := rows.Scan(&reply.target, &reply.eventID); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
-		reply.at, reply.atErr = time.Parse(time.RFC3339Nano, at)
 		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
@@ -117,22 +97,8 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
-	if len(replies) == 0 {
-		return nil
-	}
-	exchanges, err := voiceSaid(tx, sessionID)
-	if err != nil {
-		return fmt.Errorf("%s: %w", what, err)
-	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
-		if reply.atErr != nil {
-			slog.Warn("the end compares a held message whose stored time cannot be read with every word the voice said in each exchange of its meeting",
-				"session_id", sessionID, "event_id", reply.eventID, "error", reply.atErr)
-		}
-		if exchanges.said(ContentWords(reply.text), reply.at, reply.atErr == nil) {
-			continue
-		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
 			unheardNoticeKey(reply.eventID), reply.target, reply.eventID, unheardNoticeText, queuedAt); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
@@ -141,135 +107,66 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	return nil
 }
 
-// saidStatus reports whether a said row of delivery status status holds
-// words the voice said to the room: heard (""), not confirmed yet
-// (pending), or never confirmed (unknown). A held row's words never played.
-func saidStatus(status string) bool {
-	return status == "" || status == VoiceDeliveryPending || status == VoiceDeliveryUnknown
+// HeldReply is a held message an agent sent: its row, its words, when it was
+// stored, and whether its said mark is set. At is the zero time when the
+// stored time cannot be read, and AtErr says why.
+type HeldReply struct {
+	ID    int64
+	Text  string
+	At    time.Time
+	AtErr error
+	Said  bool
 }
 
-// saidPiece is a said row's text, and when the voice began it, if its stored
-// time could be read (timed).
-type saidPiece struct {
-	at    time.Time
-	timed bool
-	text  string
-}
-
-// saidRuns are the words the voice said in one exchange (voiceSaid): each
-// run is the rows of one speech that follow each other with no held row
-// between them, in order.
-type saidRuns [][]saidPiece
-
-// saidExchanges are the words the voice said in a session (voiceSaid), the
-// runs of each exchange, in order.
-type saidExchanges []saidRuns
-
-// voiceSaid reads, in tx, the runs of words the voice said in session
-// sessionID (saidStatus), by exchange. A row whose stored time cannot be
-// read joins its run untimed: no message can be placed after it, so it
-// counts as said after every message (said), and the end logs how many
-// there are.
-func voiceSaid(tx *sql.Tx, sessionID string) (saidExchanges, error) {
-	rows, err := tx.Query(`SELECT exchange, speech, at, COALESCE(status, ''), COALESCE(text, '') FROM voice_record
-		WHERE session_id = ? AND kind = 'said' ORDER BY exchange, at, id`, sessionID)
+// HeldReplies are the held messages of session sessionID that an end's write
+// queues a notice for unless their said mark is set (SetHeldSaid), in the
+// order they were stored. One whose stored time cannot be read is listed
+// too, so one bad row hides no message.
+func (s *SQLiteStore) HeldReplies(sessionID string) ([]HeldReply, error) {
+	what := fmt.Sprintf("list the held messages of session %s", sessionID)
+	rows, err := s.db.Query(`SELECT id, COALESCE(text, ''), at, said != 0 FROM voice_record
+		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+noticeableReply+` ORDER BY id`, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("read the words the voice said: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
-	type answer struct {
-		exchange int
-		speech   int64
-	}
-	var exchanges saidExchanges
-	open := make(map[answer]int) // an answer's run still open, as an index of its exchange's runs
-	current := 0                 // the exchange of the rows read last
-	untimed := 0
+	var replies []HeldReply
 	for rows.Next() {
-		var key answer
-		var at, status, text string
-		if err := rows.Scan(&key.exchange, &key.speech, &at, &status, &text); err != nil {
-			return nil, fmt.Errorf("read the words the voice said: %w", err)
+		var reply HeldReply
+		var at string
+		if err := rows.Scan(&reply.ID, &reply.Text, &at, &reply.Said); err != nil {
+			return nil, fmt.Errorf("%s: %w", what, err)
 		}
-		// The rows come in exchange order: a new exchange starts its own runs.
-		if len(exchanges) == 0 || key.exchange != current {
-			exchanges = append(exchanges, nil)
-			current = key.exchange
+		if reply.At, reply.AtErr = time.Parse(time.RFC3339Nano, at); reply.AtErr != nil {
+			reply.At = time.Time{}
 		}
-		if !saidStatus(status) {
-			delete(open, key)
-			continue
-		}
-		began, err := time.Parse(time.RFC3339Nano, at)
-		if err != nil {
-			untimed++
-		}
-		runs := &exchanges[len(exchanges)-1]
-		n, found := open[key]
-		if !found {
-			n = len(*runs)
-			*runs = append(*runs, nil)
-			open[key] = n
-		}
-		(*runs)[n] = append((*runs)[n], saidPiece{at: began, timed: err == nil, text: text})
+		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the words the voice said: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("read the words the voice said: %w", err)
-	}
-	if untimed > 0 {
-		slog.Warn("the end counts said words whose stored time cannot be read as said after every message", "session_id", sessionID, "rows", untimed)
-	}
-	return exchanges, nil
+	return replies, nil
 }
 
-// said reports whether the words one exchange of exchanges said hold content
-// (HoldsContent): the rows the voice began after at, every row when at is
-// not timed (a message whose stored time cannot be read), and always a row
-// whose own time cannot be read (voiceSaid). Each exchange is matched alone,
-// as the loop's own clear matches the words of one exchange (internal/voice,
-// heardHeldLocked), so the words of separate answers never add up to a
-// message. A row is timed by its start, and a row that says a held message
-// starts after the message is stored: the voice is told a message only once
-// its row is in the record (internal/voice, Loop.Deliver), and the loop
-// begins a new row at the first word after a held message is stored, also
-// inside a speech the voice has not decided yet (saidLocked).
-func (exchanges saidExchanges) said(content map[string]bool, at time.Time, timed bool) bool {
-	counts := func(piece saidPiece) bool { return !timed || !piece.timed || piece.at.After(at) }
-	for _, runs := range exchanges {
-		if HoldsContent(runs.words(counts), content) {
-			return true
+// SetHeldSaid sets the said mark of each held message of session sessionID
+// to whether said names it, in one statement: the voice loop decides from its
+// own words which of them the voice said in the room, and the end's write
+// queues a notice for each still held and unmarked (queueUnheardNotices). An
+// id that names no held message of the session changes nothing.
+func (s *SQLiteStore) SetHeldSaid(sessionID string, said []int64) error {
+	mark := "0"
+	var args []any
+	if len(said) > 0 {
+		mark = "id IN (" + strings.TrimSuffix(strings.Repeat("?, ", len(said)), ", ") + ")"
+		for _, id := range said {
+			args = append(args, id)
 		}
 	}
-	return false
-}
-
-// words are the content words of the rows of runs that counts keeps, joined
-// within each run with nothing between them, as a row can end or begin
-// inside a word (HeldResults). A row counts leaves out ends the text joined
-// before it.
-func (runs saidRuns) words(counts func(saidPiece) bool) map[string]bool {
-	words := make(map[string]bool)
-	for _, run := range runs {
-		var text strings.Builder
-		take := func() {
-			for w := range ContentWords(text.String()) {
-				words[w] = true
-			}
-			text.Reset()
-		}
-		for _, piece := range run {
-			if !counts(piece) {
-				take()
-				continue
-			}
-			text.WriteString(piece.text)
-		}
-		take()
+	if _, err := s.db.Exec(`UPDATE voice_record SET said = `+mark+`
+		WHERE session_id = ? AND held != 0 AND kind = 'reply'`, append(args, sessionID)...); err != nil {
+		return fmt.Errorf("mark which held messages of session %s the voice said: %w", sessionID, err)
 	}
-	return words
+	return nil
 }
 
 // queueNoMeetingNotice queues, in tx, the notice of reply row id, which its

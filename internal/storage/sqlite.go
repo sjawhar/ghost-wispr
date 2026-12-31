@@ -1001,11 +1001,14 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// rows heard in its segment
 	// (eraseQuestionsHeardIn). heard_from and heard_to are when the
 	// exchange's words were said, on the wall clock. Each reply event is
-	// stored once across all recording sessions.
+	// stored once across all recording sessions. said is set on a held reply
+	// the voice said in the room, which the end then owes no notice
+	// (SetHeldSaid).
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
 	}
-	if err := addColumns(s.db, "voice_record", `announced_at TEXT`, `reason TEXT`, `arguments TEXT`, `speech INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if err := addColumns(s.db, "voice_record", `announced_at TEXT`, `reason TEXT`, `arguments TEXT`, `speech INTEGER NOT NULL DEFAULT 0`,
+		`said INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
