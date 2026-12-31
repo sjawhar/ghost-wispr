@@ -701,8 +701,11 @@ GPT-Live answers on OpenAI's `voice.gptlive.model`, through its backend model
 (`voice.backend_model`), which has OpenAI's web search and the unit's functions. A wake opens
 GPT-Live's session, seeded with the conversation the unit saved of this recording session and the
 last 2 minutes of the transcript, or unmutes the session already open. As the session opens and at
-each wake, GPT-Live is told the held results the room has not heard, word for word, or that none is
-held, and that the room heard everything else it said: on "Wispr, go ahead" it says only those.
+each wake, GPT-Live is told the held results that the room is not known to have heard, word for
+word, as the unit's record holds them: on "Wispr, go ahead" it says only those. When none is held,
+it is told that, and that its earlier answers are finished. It is told not to say again anything
+else it said unless someone asks for it, and nothing of what the room heard: the record cannot show
+that of every word the voice said.
 The room's audio reaches it only once it was told. GPT-Live sends silence between its answers; the
 unit plays an answer from just before its first voiced audio to 2 s after its last, and plays none
 of the silence between, and the exchange's 10 s count from GPT-Live's last voiced audio. GPT-Live's
@@ -746,14 +749,59 @@ LED 2 flashes green for 60 seconds (see "Recording light"). The voice says a hel
 someone asks for it: ask "Wispr, go ahead" to hear one. Held results stay available until the
 recording session ends, or until the room hears one: once the words of Wispr that the room heard
 after a result was held hold most of the result's words, on "Wispr, go ahead" or in another answer,
-the result waits no more. The words of one answer that the room did not hear are one result,
-however many pieces the voice said them in, also within a word; two late answers of one question
-are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes them
-one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
+the result waits no more. The room can hear the start of a late answer from another session of the
+voice while the first one still says it: then the start waits no more, and what comes after it does.
+The unit judges what the room heard by what that session was told: when the unit told it some of the
+answer, what it says can end only the words that it was told before it began to speak. So when it reads
+the end with `wispr_state` in the middle of its speech, or says the end from what it knows, the next
+"Wispr, go ahead" says the end once more. The words of one answer that the room did not hear are one
+result, however many pieces the voice said them in, also within a word; two late answers of one
+question are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes
+them one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
 words after it, and a reply counts from when it reached the unit. `wispr_state` no longer lists
-it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. Every gate
-closing, a pause or a light hold, ends the recording session, and an ended session's held results
-are never spoken: they stay in writing on that session's page.
+it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. An answer that
+the unit has not decided yet (below) does not keep it flashing. Every gate closing, a pause or a light
+hold, ends the recording session, and an ended session's held results are never spoken: they stay in
+writing on that session's page.
+
+The unit decides whether the room heard a late answer only after its last word: with GPT-Live some
+seconds after it, with Deepgram once all of the reply's audio has come (below). A wake before then
+tells the voice every word that came before it and that the unit's record holds (a write can fail),
+and that it may have been in the middle of its last answer. The unit tries an answer that it could
+not add to the record again each time before it reads the record. Until that works, GPT-Live is told
+nothing at a wake, and `wispr_state` gives an error: neither is told that no result is held. A
+session that opens then, with either voice, is not told that answer; a wake after it is stored is.
+With GPT-Live, that wake also lets the
+rest of the answer play, so the unit cannot tell which words around it the room heard. The words that
+came before the wake stay a held result, so "Wispr, go ahead" can say a word or two twice. A word
+whose text comes after the wake, and that the unit cannot place either, does not wait: it plays
+aloud, and the unit cannot tell it from the voice's reply to the wake. (In the recorded stream, none
+of 742 words started its audio before the last of its text came, and each started it 114 ms or more
+after the first.) The answer sound of an answer that a wake found undecided can come about 2 s after
+the reply that gave the answer.
+
+When the voice's own session ends before that decision, the words that had come stay a held result
+too, with either voice: OpenAI or Deepgram can end the session, its connection can be lost, or a wake
+can close it because `voice.engine` changed. The answer sound plays then, and the next session is told
+those words as it opens. It is also told that it may have been in the middle of its last answer,
+unless a session that is still open was told that or is about to be. The words that had not come are
+lost. A close by a pause, a light hold or the Jabra's Mute button plays no sound, and it ends the
+recording session as well. A line deleted from the meeting's transcript ends the voice's session too.
+The words that had come of an answer stay a held result then as well, unless they were deleted with
+that line.
+
+An answer can also come while no recording session has started. It becomes a held result when one
+starts. A wake before the start tells the voice nothing of it. When the voice's own session has
+closed before the start, the answer is lost. What the room heard before the start ends the answer
+only while the voice session that said it is open. After that, a wake can tell the answer again.
+
+Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
+journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
+and `held`, how many are held. It gives none of their words. A wake that could not tell the voice
+writes none, and neither does a wake that opens a session while an answer that waits cannot be
+stored: the count would leave that answer out. A full journal queue can drop the line, as it can any
+timing line, so a missing line does not say that a wake told the voice nothing. (On the Pi:
+`sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep wake_told`.)
 
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
 open an ask for a person, when a person asks. For an ask, the Pi resolves the person's
@@ -814,18 +862,22 @@ its status, and messages with their replies. GPT-Live's words appear under what 
 the unit has confirmed their audio played: once their answer has gone 2 s with no audio and no
 text, a median of about 9 s after a word plays and longer in a long answer. Until then they read
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
-the room read "not confirmed heard" and do not enter the next session. A late
-answer's words appear under held; after the recording session ends they read "held, not played".
+the room read "not confirmed heard" and do not enter the next session, except a late answer's that
+wait. A late answer's words appear under held once decided; after the recording session ends they
+read "held, not played". Those that a wake or the end of the voice's session left undecided read
+"not confirmed heard" and still wait as a held result, which the voice is told at the next wake.
 After a reconnect, the page clears its cached voice record before reading it again.
 With the Deepgram voice, a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
-the room read "not confirmed heard" and do not enter the next session. A reply that the room
-speaks over before Deepgram has sent all of its
+the room read "not confirmed heard" and do not enter the next session, except a late answer's that
+wait. A reply that the room speaks over before Deepgram has sent all of its
 audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
 session either: Deepgram's text is not aligned to its audio. A reply that never gets its
 AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
-in part, appear under held; after the recording session ends they read "held, not played".
+in part, appear under held; after the recording session ends they read "held, not played". Those that
+the end of Deepgram's session left undecided read "not confirmed heard" and still wait as a held
+result, which the voice is told at the next wake.
 Deepgram names no reply in its text, so text that can belong to more than one reply since the
 room's last turn takes the worst outcome of those replies: after a reply that never gets its
 AgentAudioDone, the voice's later words read "not confirmed heard" until the room's next turn.
@@ -1010,8 +1062,11 @@ What the voice hears, and where the room's words go:
   session starts only at the question's first final transcript. The exchange loop sends
   `voice_record_updated` after each record write, including exchange-end room and Wispr words,
   late transcript fragments and call status changes, so an open session page reads the record again.
-  A held answer's late fragments are written together once 250 ms pass with no new fragment, so
-  each burst is one write and one `voice_record_updated`, not one page reload per fragment.
+  A held answer's late fragments wait until 250 ms pass with no new fragment and no decision on
+  whether the room heard one, or until the next wake, the conversation's close, or a reading of the
+  record to tell a voice what is held, if that comes sooner. Then each run of fragments decided
+  together is one write and one `voice_record_updated`; a reading that comes during a burst adds
+  one more.
   After a segment deletion commits, `voice_record_erased` tells every open page to drop cached words,
   reject reads already in progress and refresh the affected sessions' records.
 - A speech vendor's error message that quotes the text to speak is left out of the journal; the
@@ -1179,6 +1234,53 @@ login, a WebSocket handshake (`/ws`, `/call`) and every `POST`, `PATCH`, `PUT` a
 `Origin` header names another site (or `null`) get `403`. The accepted origins are the host the
 request came to and `public_url`. A client that sends no `Origin`, such as `curl`, an agent or the
 call bridge, is not affected.
+
+### The record of a deleted session
+
+Every delete of a session leaves a record in the journal, in two kinds of line. A reader
+matches them by `session_id` and time, not by `session_id` alone: a restore can bring a deleted
+session's id back, and a second delete of it leaves its own lines.
+
+- `SESSION-DELETED`, one for each session row the delete removed, with `session_id`,
+  `test_session`, `segments_deleted` and `voice_records_deleted`. The store writes it, so a
+  delete through `DELETE /api/sessions/{id}` and the age delete that garbage collection makes
+  both leave it. The counts are read in the delete's own transaction.
+- `SESSION-DELETED-BY`, one for each of the same sessions, with `session_id`, `by` and
+  `principal`: who asked. For a delete the API served, `by` is the kind of the caller's
+  principal and `principal` its name, as [Who may use the API](#who-may-use-the-api)
+  resolves them: `pi` for any process on the unit, a person's or an agent's shell there
+  included, `member` with the login, `account` with the token's email, `nobody` for an
+  admitted caller the unit could not identify, or `invalid` for one whose bearer token failed
+  a test, which a unit that does not enforce its table still serves. The age delete that
+  garbage collection makes is `by=gc`. `by=unknown` means the route ran outside the caller
+  check, which a released build never does. `principal` is `-` for `nobody`, `invalid`,
+  `unknown` and `gc`. On a unit that has an `auth` table and does not enforce it, the
+  `AUTH-WOULD-REFUSE` line just before a delete by `nobody` or `invalid` holds the source
+  address. A unit with no table logs no source for them.
+
+The time is the record's own `timestamp`. No line holds a word of the session: no title,
+transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
+each `AUTH-` line is, so a unit set to `warn` still accounts for every session it removed. On
+the Pi:
+
+```bash
+sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
+```
+
+Four deletes leave all or part of that record out:
+
+- One made outside the app, with the `sqlite3` shell against the database file, writes
+  nothing: the app never sees it.
+- A delete by a release older than this record, after a rollback, writes nothing.
+- A delete the unit stops in the middle of. If it stops between the delete's commit and the
+  `SESSION-DELETED` line, the rows are gone and no line was written. That line is written
+  after the commit on purpose, so that a delete which rolled back leaves no line claiming a
+  recording went; the cost is that window. `SESSION-DELETED-BY` is written after the erase
+  from the database log and backup, so a stop during that erase leaves `SESSION-DELETED` with
+  no caller line.
+- A delete shortly before a power cut. journald writes the journal to the card every 5 minutes
+  (`deploy/pi/files/journald-ghost-wispr.conf`), so a cut in that time can lose both lines of
+  a delete that finished.
 
 ### Envoy events
 

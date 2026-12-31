@@ -553,6 +553,7 @@ func (c *Collector) deleteSession(id string, names names) error {
 	if !deleted {
 		return fmt.Errorf("session changed since GC read it (merged, no longer ended, or waiting to sync a change); kept with its audio")
 	}
+	storage.LogSessionDeletedBy("gc", "-", deletedIDs)
 	deletedSet := make(map[string]bool, len(deletedIDs))
 	for _, deletedID := range deletedIDs {
 		deletedSet[deletedID] = true

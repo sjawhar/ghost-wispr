@@ -68,6 +68,34 @@ func SetDefault(logger *slog.Logger) {
 	slog.SetDefault(logger)
 }
 
+// Unleveled returns logger with each record written whatever its level: the
+// level of the handler logger has, which the settings' log_level sets,
+// decides nothing. Its records still reach that handler's writer, so GET
+// /api/logs and the journal see them as any other line. An audit line uses
+// it, so a log_level cannot drop the record of something that happened: the
+// authorization's AUTH- lines and the segments-read record (internal/server),
+// and the lines each session delete writes (internal/storage).
+func Unleveled(logger *slog.Logger) *slog.Logger {
+	return slog.New(unleveled{logger.Handler()})
+}
+
+// Audit is Unleveled(slog.Default()), read at each call so a logger set later
+// is honoured.
+func Audit() *slog.Logger {
+	return Unleveled(slog.Default())
+}
+
+// unleveled is the handler Unleveled wraps a logger's in.
+type unleveled struct{ slog.Handler }
+
+func (unleveled) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h unleveled) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return unleveled{h.Handler.WithAttrs(attrs)}
+}
+
+func (h unleveled) WithGroup(name string) slog.Handler { return unleveled{h.Handler.WithGroup(name)} }
+
 // googleSDKLogging is the variable that turns on the logging of Google's
 // SDKs (Drive, Google auth).
 const googleSDKLogging = "GOOGLE_SDK_GO_LOGGING_LEVEL"

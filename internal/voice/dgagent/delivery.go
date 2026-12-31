@@ -192,7 +192,8 @@ func (s *session) deliverLocked() {
 	s.undecided = kept
 	now := time.Now()
 	for _, d := range decided {
-		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
+		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome,
+			AtClose: s.ended && d.outcome == voice.OutcomeUnknown, At: now})
 	}
 }
 

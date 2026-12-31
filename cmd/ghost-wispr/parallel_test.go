@@ -56,7 +56,8 @@ const ownProcessEnv = "GHOST_WISPR_TEST_CHILD"
 // parallel slot and runs the test binary again with only t; the child runs
 // t's body. Call it first, in a top-level test: in the parent it returns
 // true, and the test returns. A test that bounds wall time tightly is still
-// best left alone (runParallel).
+// best left alone (runParallel). A child that hangs times out before the
+// parent does (childTimeout), so that the parent prints the child's stacks.
 func runInOwnProcess(t *testing.T) bool {
 	t.Helper()
 	if os.Getenv(ownProcessEnv) == t.Name() {
@@ -65,7 +66,7 @@ func runInOwnProcess(t *testing.T) bool {
 	runParallel(t)
 	args := []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.count=1", "-test.v"}
 	if deadline, ok := t.Deadline(); ok {
-		args = append(args, "-test.timeout="+time.Until(deadline).String())
+		args = append(args, "-test.timeout="+childTimeout(time.Until(deadline)).String())
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 	cmd.Env = append(os.Environ(), ownProcessEnv+"="+t.Name())
@@ -77,4 +78,13 @@ func runInOwnProcess(t *testing.T) bool {
 		t.Fatalf("%s did not run in the process of its own:\n%s", t.Name(), out)
 	}
 	return true
+}
+
+// childTimeout is the time limit of a child runInOwnProcess starts with left
+// until the parent's own: a tenth less, and at least 10 s less, which the child
+// has to start in and, if it hangs, to print its stacks in (2 s was too little
+// on a loaded machine). With under 15 s left the child gets a third of it: the
+// margin is then under 10 s, and a loaded machine can lose the stacks.
+func childTimeout(left time.Duration) time.Duration {
+	return max(left-max(left/10, 10*time.Second), left/3)
 }

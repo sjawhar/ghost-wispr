@@ -44,31 +44,22 @@ func mixerTrace(t *testing.T, stall time.Duration) string {
 // its start and end on the wall clock, in UTC, within the time the capture was
 // made, and what held the mixer; or if it exits 0 on a capture with no slow
 // cycle, which shows nothing. The second capture is read with a bound no
-// cycle reaches, since a loaded machine can make a 5 ms turn slow.
-//
-// A loaded machine can also stop the world for most of the 300 ms turn, and
-// Classify then names the turn for that stop: CI run 53005609475 stopped it
-// for 195.7 ms of 320.6 ms. Such a capture shows nothing of the command, so
-// the test takes a new one, up to three in all, and checks the last.
+// cycle reaches, since a loaded machine can make a 5 ms turn slow. It runs in a
+// process of its own (runInOwnProcess): a trace is of the whole process, and
+// where another test stops the world for most of the 300 ms, the command
+// rightly names that stop and not the sleep.
 func TestSpeakerTraceCommandPrintsTheSlowCycles(t *testing.T) {
-	runParallel(t)
-	var out, errs bytes.Buffer
-	var lines []string
-	var before, after time.Time
-	for range 3 {
-		out.Reset()
-		errs.Reset()
-		before = time.Now()
-		path := mixerTrace(t, 300*time.Millisecond)
-		after = time.Now()
-		if code := runSpeakerTraceCommand([]string{path}, &out, &errs); code != 0 {
-			t.Fatalf("exit %d, want 0; stderr %q", code, errs.String())
-		}
-		lines = strings.Split(out.String(), "\n")
-		if len(lines) < 3 || !strings.Contains(lines[2], "the Go runtime stopped the world") {
-			break
-		}
+	if runInOwnProcess(t) {
+		return
 	}
+	var out, errs bytes.Buffer
+	before := time.Now()
+	path := mixerTrace(t, 300*time.Millisecond)
+	after := time.Now()
+	if code := runSpeakerTraceCommand([]string{path}, &out, &errs); code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, errs.String())
+	}
+	lines := strings.Split(out.String(), "\n")
 	if len(lines) < 3 || !strings.Contains(lines[0], "cycles of the mixer longer than 40ms") || !strings.Contains(lines[1], "assuming the clock did not step") || !strings.Contains(lines[2], "a sleep inside speaker.write") {
 		t.Fatalf("output does not start with the count, the clock's assumption and the 300 ms turn, a sleep inside speaker.write:\n%s", out.String())
 	}
