@@ -37,7 +37,7 @@ type Manager struct {
 	batchTranscriber   transcribe.BatchTranscriber
 	refinementWait     time.Duration
 	refinementWarning  func(sessionID, warning string)
-	sessionSealed      func(sessionID string) error
+	sessionSealed      func(sessionID string) error // SetSessionSealedHook; called concurrently, also for one session
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
 
@@ -1221,7 +1221,9 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // that a newer one overtakes before its claim gives way, at its next call of
 // the sealed hook or at its claim: it calls the hook no more, refines and
 // summarizes nothing, and returns nil, so two Retry presses during the wait
-// for the sealed lines call the hook as one and refine the session once.
+// for the sealed lines refine the session once. The two can still call the
+// hook at the same time until the older one sees the newer one
+// (SetSessionSealedHook).
 // An older one that fails once a newer one has begun records and announces
 // nothing, and its error wraps ErrRefinementSuperseded, for which the caller
 // records no failure either.
@@ -1655,6 +1657,13 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 // f runs for a test session's end as well, which the meeting voice drops
 // itself. The roster of joined agents fixes each join's last range in f,
 // which the refinement of the meeting would otherwise move.
+//
+// f must be safe for concurrent calls, for one session as for two. Two
+// attempts at one session's refinement can call f at the same time: the
+// end's own call and an attempt's first call (sealedForRefinement) do not
+// look for a newer attempt, and an attempt that waits looks only before each
+// call, not during it (awaitSessionSealed). An attempt that a newer one
+// overtook makes no call after it sees the newer one.
 func (m *Manager) SetSessionSealedHook(f func(sessionID string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1685,7 +1694,10 @@ const (
 // It reports false, too, once an attempt at the session's refinement newer
 // than attempt, its own, has begun (beginRefinement): the newer one waits
 // for the hook itself and refines the session, so this one gives way before
-// its next call, and two attempts never call the hook side by side.
+// its next call. The check comes before each call and does not hold during
+// it, and the newer attempt's first call checks nothing, so the two can
+// still call the hook at the same time, which the hook must allow
+// (SetSessionSealedHook).
 // operation names the path that waits, an end or RefineSession, in its log.
 func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string, attempt uint64) bool {
 	wait := sealRetryFirst
