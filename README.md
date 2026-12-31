@@ -790,10 +790,12 @@ project. The review answers yes, no or unsure, and only a yes files:
 The unit checks one thing itself. When the review says yes, but the room's words have the key only as the
 start of a longer word, the voice asks as well: "the Smokehouse project" can be one that Dispatch does not
 have, and is no reason to file in SMOKE. The same check asks about a longer form that does mean the
-project, such as "infrastructure" for INFRA. It is not made when the room also said the key as a word.
-It reads the room's answer too, so "Yes, planning." gets the question again. The question about one project
-comes at most twice. After that the voice does not ask it again: it says that nothing was filed, and has the
-room say the project's key.
+project, such as "infrastructure" for INFRA, and about an issue's key, such as WEB-12. It is not made when
+the room also said the key as a word.
+It reads the room's answer too, so "Yes, planning." gets the question again. The unit sends the voice to ask
+about one project at most twice. Then it tells the voice not to ask that again, to say that nothing was
+filed, and to have the room say the project's key; the voice's model can still ask once more by itself. A
+filing starts the count again.
 
 The recorder's last words can come after the voice's call. When some do, the review is made once more,
 with them, and has 15 seconds again. When still more come during that second review, its yes counts as
@@ -819,13 +821,14 @@ project keys or with the 30 of a real Dispatch, where keys are also common words
 | project named, "Do you mean ...?" asked first | 118 of 744 | 110 of 744 |
 | filed once after a yes to the question | 407 of 407 | 193 of 197 |
 
-The 2 are one request for a project that Dispatch does not have, whose name has the same first letters as a
-key. "Do you mean ...?" mostly comes first when the room uses a longer form of the key ("the planning
-project"), when the recorder writes no pause between the project and the title, or when the room corrects
-itself. Deepgram's model ended 36 of those 2,724 conversations without a word before it filed or asked. The
-review adds about 1.5 seconds to a filing, and 3.2 or more to one in 20. The counts hold for the phrases
-that were measured. What the recorder makes of a spoken key, and what GPT-Live's speaking model does, is
-not measured.
+The 2 are one request, filed in 2 of its 6 conversations, for a project that Dispatch does not have, whose
+name has the same first letters as a key. "Do you mean ...?" mostly comes first when the room uses a longer
+form of the key ("the planning project"), when the recorder writes no pause between the project and the
+title, or when the room corrects itself. Deepgram's model ended 36 of those 2,724 conversations without a
+word before it filed or asked, and said nothing after 72 of 921 answers to the question, 3 of them a yes.
+The review adds about 1.5 seconds to a filing, and 3.2 or more to one in 20. The counts hold for the phrases
+that were measured. What the recorder makes of a spoken key, and what GPT-Live's speaking model does, is not
+measured.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
