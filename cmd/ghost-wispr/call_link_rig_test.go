@@ -393,10 +393,14 @@ func (r *linkRig) waitCallInput(n int) *fakeCallInput {
 	})
 	s := r.link.state
 	s.change.Lock()
+	count := len(r.speaker.made())
 	s.mu.Lock()
 	kept := s.input == in
 	s.mu.Unlock()
 	s.change.Unlock()
+	if count != n {
+		r.t.Fatalf("call inputs once the change that made call input %d is over = %d, want %d", n, count, n)
+	}
 	if !kept {
 		r.t.Fatalf("once the change that made call input %d is over, the call state does not play the call mix on it; the call is %+v", n, r.link.State())
 	}

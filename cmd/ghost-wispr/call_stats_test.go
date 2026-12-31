@@ -277,6 +277,10 @@ func TestTheStatusGivesTheLongestPingAndEachLinkDownGap(t *testing.T) {
 	r.clock.Advance(100 * time.Millisecond)
 	b.pong(p1)
 	r.waitLink(call.LinkUp)
+	// Each return of the link waits until the gate's release is carried out,
+	// so the waitHeld at the next loss waits for that loss's hold, not for
+	// the hold this return releases.
+	r.link.state.waitKept()
 	// Two more pings, answered in 20 ms and 15 ms. The clock moves only once
 	// the Pi has read each pong, which it times by its clock when it reads it.
 	r.clock.Advance(150 * time.Millisecond)
@@ -305,8 +309,7 @@ func TestTheStatusGivesTheLongestPingAndEachLinkDownGap(t *testing.T) {
 	r.clock.Advance(1500 * time.Millisecond)
 	b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
 	r.waitLink(call.LinkUp)
-	// The gate's release at the link's return is carried out, so the
-	// waitHeld after the next loss sees that loss's hold, not this one's.
+	// As at the pong: the gate's release is carried out before the next loss.
 	r.link.state.waitKept()
 	stats = r.statusStats()
 	if got := linkDownGaps(t, stats); !equalInts(got, []int{100, 1500}) {
