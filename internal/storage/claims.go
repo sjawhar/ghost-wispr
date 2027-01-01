@@ -176,7 +176,7 @@ type SummaryFields struct {
 // session has. An empty one moves neither, so a summary Envoy already has is
 // not sent again. The title is written only while the session still has the
 // title the start read: a person's edit made while the summary ran stays.
-func (s *SQLiteStore) UpdateSummary(claim SummaryClaim, read SummaryRead, f SummaryFields) error {
+func (s *SQLiteStore) UpdateSummary(claim SummaryClaim, read SummaryRead, f SummaryFields) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin summary update for session %s: %w", claim.sessionID, err)
@@ -190,7 +190,7 @@ func (s *SQLiteStore) UpdateSummary(claim SummaryClaim, read SummaryRead, f Summ
 	if err != nil {
 		return err
 	}
-	bumpVersion := f.Summary != "" && (claim.delivered || summaryChangesDelivered(&current, claim, f))
+	bumpVersion := f.Summary != "" && (claim.delivered || summaryChangesDelivered(&current, claim, &f))
 	res, err := tx.Exec(
 		`UPDATE sessions
 		 SET title = CASE WHEN ? != '' AND title = ? THEN ? ELSE title END,
@@ -236,7 +236,7 @@ func (s *SQLiteStore) UpdateSummary(claim SummaryClaim, read SummaryRead, f Summ
 // summary or Envoy publishing of it was attempted, and the write changes its
 // text, preset, speaker names or model, or its title (written only over the
 // title claim's start read).
-func summaryChangesDelivered(current *Session, claim SummaryClaim, f SummaryFields) bool {
+func summaryChangesDelivered(current *Session, claim SummaryClaim, f *SummaryFields) bool {
 	if current.Summary == "" && current.EnvoyPublishStatus == EnvoyPublishPending {
 		return false
 	}
@@ -733,7 +733,7 @@ type RefinementWarning struct {
 }
 
 // Exhausted reports whether the session's automatic retry was cut off.
-func (w RefinementWarning) Exhausted() bool { return w.Resume == refinementResumeExhausted }
+func (w *RefinementWarning) Exhausted() bool { return w.Resume == refinementResumeExhausted }
 
 // RefinementWarnings lists, oldest first, the sessions whose refinement the
 // page warns of: a failed refinement, a no_audio one with a reason (its

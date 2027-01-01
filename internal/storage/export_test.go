@@ -50,25 +50,6 @@ func claimedRefinementForTest(t *testing.T, store *SQLiteStore, id string) Refin
 	return claimed
 }
 
-// completedRefinementForTest refines session id through a start, a claim
-// and a publish of transcript, as one word, and returns the summary claim
-// the publish started.
-func completedRefinementForTest(t *testing.T, store *SQLiteStore, id, transcript string) SummaryClaim {
-	t.Helper()
-	claim := claimedRefinementForTest(t, store, id)
-	session, err := store.GetSession(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	words := []RefinedWord{{RecordingPath: session.AudioPath, RecordingSHA256: "sha", Text: transcript, Start: 0, End: 1}}
-	segments := []RefinedSegment{{RecordingPath: session.AudioPath, RecordingSHA256: "sha", Text: transcript, Start: 0, End: 1}}
-	_, summary, err := store.PublishRefinement(claim, transcript, "refiner", words, segments)
-	if err != nil {
-		t.Fatalf("publish the refinement of session %s: %v", id, err)
-	}
-	return summary
-}
-
 // completedSummaryForTest stores title and text as session id's summary
 // through a start and its claim, and returns the claim.
 func completedSummaryForTest(t *testing.T, store *SQLiteStore, id, title, text string) SummaryClaim {
@@ -98,7 +79,7 @@ func readForTest(t *testing.T, store *SQLiteStore, id string) SummaryRead {
 // claim at the session's transcript generation now, with no summarized
 // revision (SummaryReadAt), so an empty summary stays owed. It returns the
 // error of the first step the store refused.
-func storeSummaryForTest(store *SQLiteStore, id string, f SummaryFields) error {
+func storeSummaryForTest(store *SQLiteStore, id string, f SummaryFields) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	generation, err := store.DeletionGeneration(id)
 	if err != nil {
 		return err
@@ -110,7 +91,7 @@ func storeSummaryForTest(store *SQLiteStore, id string, f SummaryFields) error {
 // at transcript generation generation: once a deletion has moved the
 // generation, the start still takes the summary and the write stores
 // nothing (ErrSuperseded).
-func storeSummaryAtForTest(store *SQLiteStore, id string, f SummaryFields, generation int) error {
+func storeSummaryAtForTest(store *SQLiteStore, id string, f SummaryFields, generation int) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	claim, err := store.StartSummary(id, nil)
 	if err != nil {
 		return err
