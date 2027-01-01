@@ -156,9 +156,9 @@ type r12Say struct {
 	act               string
 }
 
-// r12Marked is a mark step: the line it marked, and why the truth says it
+// r12MarkStep is a mark step: the line it marked, and why the truth says it
 // was not heard ("" when it was).
-type r12Marked struct {
+type r12MarkStep struct {
 	id, truth string
 }
 
@@ -204,8 +204,8 @@ type r12World struct {
 	lastSay time.Duration
 
 	notes       map[string]bool
-	marking     *r12Marked
-	noteMarking *r12Marked
+	marking     *r12MarkStep
+	noteMarking *r12MarkStep
 	v1, v2, v7  string
 
 	// Shared with the hook points, under mu.
@@ -732,7 +732,7 @@ func (w *r12World) promptTruth(l *r12Line) string {
 func (w *r12World) mark(*rand.Rand) string {
 	l := w.line
 	truth := w.promptTruth(l)
-	w.marking = &r12Marked{id: l.id, truth: truth}
+	w.marking = &r12MarkStep{id: l.id, truth: truth}
 	why := r12Mark(l.ctx, w.c, l.id, clipProposal, &l.place)
 	l.cancel()
 	w.line = nil
@@ -766,7 +766,7 @@ func (w *r12World) noteTruth(l *r12Line) string {
 func (w *r12World) noteMark(*rand.Rand) string {
 	l := w.line
 	truth := w.noteTruth(l)
-	w.noteMarking = &r12Marked{id: l.id, truth: truth}
+	w.noteMarking = &r12MarkStep{id: l.id, truth: truth}
 	pl := r12PlaceAt(w.s, l.first, l.last)
 	why := "its place is not known"
 	if pl.ok {
