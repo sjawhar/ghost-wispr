@@ -10,16 +10,17 @@ import (
 
 // readRefinements returns sessions with each refinement as a response reads
 // it. On a unit that refines recordings (ControlHooks.RefinesRecordings) each
-// reads as its row holds it. On one that does not (the hook false, or unset),
-// a pending refinement that no attempt holds (storage.RefinementMarkHolds)
-// reads off (gwstatus.RefinementOff): nothing on the unit will refine it,
-// since a new attempt refuses there (session.Manager.RefineSession). One an
-// attempt holds stays pending: that attempt began before a reload turned
-// refinement off, and can still refine it. The reading is computed on each
-// response and never written: the row still holds pending. sessions is not
-// changed; a changed reading comes back in a copy.
+// reads as its row holds it. On one that does not (the hook false or unset,
+// or no control hooks at all), a pending refinement that no attempt holds
+// (storage.RefinementMarkHolds) reads off (gwstatus.RefinementOff): nothing
+// on the unit will refine it, since a new attempt refuses there
+// (session.Manager.RefineSession). One an attempt holds stays pending: that
+// attempt began before a reload turned refinement off, and can still refine
+// it. The reading is computed on each response and never written: the row
+// still holds pending. sessions is not changed; a changed reading comes back
+// in a copy.
 func readRefinements(store SessionStore, controls *ControlHooks, sessions []storage.Session) ([]storage.Session, error) {
-	if controls.RefinesRecordings != nil && controls.RefinesRecordings() {
+	if controls != nil && controls.RefinesRecordings != nil && controls.RefinesRecordings() {
 		return sessions, nil
 	}
 	var pending []string
