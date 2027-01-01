@@ -40,10 +40,10 @@ var notOutcome = map[string]string{
 
 // startupCallers are the functions allowed to call a start-up-only function;
 // each of them is itself called only from this set (TestStartUpRecoveryRunsOnlyAtStartUp).
-var startupCallers = []string{"main", "recoverAtStart", "recoverStaleSessions", "openSQLiteStore", "RecoverStaleSessions"}
+var startupCallers = []string{"main", "recoverAtStart", "recoverStaleSessions", "openSQLiteStore", "RecoverStaleSessions", "backfillEmptyTitles"}
 
 // startupCallees are the functions that must run only at start-up.
-var startupCallees = []string{"RecoverInterruptedSummaries", "RecoverStaleRefinements", "RecoverStaleSessions", "endStaleSession", "recoverAtStart", "recoverStaleSessions", "FillEmptyTitle"}
+var startupCallees = []string{"RecoverInterruptedSummaries", "RecoverStaleRefinements", "RecoverStaleSessions", "endStaleSession", "recoverAtStart", "recoverStaleSessions", "FillEmptyTitle", "backfillEmptyTitles"}
 
 // deletionWrites are the statements of a segment deletion, named one by
 // one: they move deletion_generation, which every attempt's write names, so

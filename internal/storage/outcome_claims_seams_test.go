@@ -19,6 +19,7 @@ package storage
 // LegacySummaryClaim, are not claim methods here: step 6 deletes them.
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -322,6 +323,17 @@ func seamClaimReaders() map[string]seamClaimRead {
 	}
 }
 
+// seamClaimRecorders are the claim methods that keep claims, as their
+// starts returned them, for a later write under each, and write no session
+// column; each has its check (seamCheckSummaryBatchRecord).
+func seamClaimRecorders() map[string]func(*testing.T, reflect.Method) {
+	return map[string]func(*testing.T, reflect.Method){
+		// RecordSummaryBatch: a batch job's claims, kept for the results
+		// (SummaryBatchSessions), also after a restart.
+		"RecordSummaryBatch": seamCheckSummaryBatchRecord,
+	}
+}
+
 // seamTakesAClaim reports whether type in is, or holds, a claim: a claim, or
 // a pointer, slice, array or map of one (StartSummary's under; a batch's
 // claims).
@@ -372,15 +384,15 @@ func seamCall(s *SQLiteStore, m reflect.Method, args []reflect.Value) []reflect.
 }
 
 // TestEachClaimMethodLandsOnlyUnderTheCurrentClaim: every *SQLiteStore
-// method that takes a claim is on seamClaimWrites or seamClaimReaders, or
-// fails here. A write under a superseded claim, or under a claim no start
+// method that takes a claim is on seamClaimWrites, seamClaimReaders or
+// seamClaimRecorders, or fails here. A write under a superseded claim, or under a claim no start
 // made, changes nothing; its control is the same write, with the same
 // arguments, under the current claim, which must change the row, or the
 // refusals show nothing (UNKNOWN). A second write under one claim changes
 // nothing, but where notOnce says why not. A reader reports true under the
 // current claim and false under the others, and changes nothing.
 func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
-	writes, readers := seamClaimWrites(), seamClaimReaders()
+	writes, readers, recorders := seamClaimWrites(), seamClaimReaders(), seamClaimRecorders()
 	st := reflect.TypeOf(&SQLiteStore{})
 	var found []string
 	for i := range st.NumMethod() {
@@ -393,15 +405,18 @@ func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
 		typ := m.Type.In(param)
 		w, isWrite := writes[m.Name]
 		r, isReader := readers[m.Name]
+		rec, isRecorder := recorders[m.Name]
 		switch {
-		case isWrite && isReader:
-			t.Errorf("%s is on both seamClaimWrites and seamClaimReaders", m.Name)
+		case btoi(isWrite)+btoi(isReader)+btoi(isRecorder) > 1:
+			t.Errorf("%s is on more than one of seamClaimWrites, seamClaimReaders and seamClaimRecorders", m.Name)
 		case isWrite:
 			seamCheckWrite(t, m, typ, w)
 		case isReader:
 			seamCheckReader(t, m, typ, r)
+		case isRecorder:
+			rec(t, m)
 		default:
-			t.Errorf("%s takes a claim (%v) and is on neither seamClaimWrites nor seamClaimReaders: give it a setup and an argument list, or a reader check", m.Name, typ)
+			t.Errorf("%s takes a claim (%v) and is on none of seamClaimWrites, seamClaimReaders and seamClaimRecorders: give it a setup and an argument list, a reader check, or a recorder check", m.Name, typ)
 		}
 	}
 	if len(found) == 0 {
@@ -412,6 +427,9 @@ func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
 		listed = append(listed, name)
 	}
 	for name := range readers {
+		listed = append(listed, name)
+	}
+	for name := range recorders {
 		listed = append(listed, name)
 	}
 	sort.Strings(listed)
@@ -527,4 +545,94 @@ func seamCheckReader(t *testing.T, m reflect.Method, typ reflect.Type, r seamCla
 			}
 		}
 	})
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// seamCheckSummaryBatchRecord: RecordSummaryBatch keeps a batch job's summary
+// claims as their starts returned them and writes no session column, under
+// any claim. A kept claim that a newer start overtook writes nothing later:
+// UpdateSummary and FailSummary under it return ErrSuperseded and leave the
+// row. Control: the kept claim with no newer start writes.
+func seamCheckSummaryBatchRecord(t *testing.T, m reflect.Method) {
+	// record keeps claim in batch and checks that the session row did not
+	// change; it returns the method's error.
+	record := func(t *testing.T, s *SQLiteStore, batch string, claim SummaryClaim) error {
+		t.Helper()
+		before := claimRow(t, s, ownedClaimSession)
+		out := seamCall(s, m, []reflect.Value{reflect.ValueOf(batch), reflect.ValueOf("provider"), reflect.ValueOf([]SummaryClaim{claim})})
+		err, _ := out[len(out)-1].Interface().(error)
+		if after := claimRow(t, s, ownedClaimSession); after != before {
+			t.Errorf("%s changed the session row: %q -> %q", m.Name, before, after)
+		}
+		return err
+	}
+	mustRecord := func(t *testing.T, s *SQLiteStore, batch string, claim SummaryClaim) {
+		t.Helper()
+		if err := record(t, s, batch, claim); err != nil {
+			t.Fatalf("UNKNOWN: %s of a started claim: %v", m.Name, err)
+		}
+	}
+	kept := func(t *testing.T, s *SQLiteStore, batch string) SummaryBatchSession {
+		t.Helper()
+		sessions, err := s.SummaryBatchSessions(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, ok := sessions[ownedClaimSession]
+		if !ok {
+			t.Fatalf("UNKNOWN: batch %s keeps no claim for session %s (%v)", batch, ownedClaimSession, sessions)
+		}
+		return b
+	}
+	fields := SummaryFields{Title: "batch title", Summary: "batch summary", Preset: "preset", Model: "model"}
+	t.Run(m.Name+"/recorder-writes-no-session-column", func(t *testing.T) {
+		s := openClaimStore(t)
+		stale := seamStartSummary(t, s, ownedClaimSession)
+		current := seamStartSummary(t, s, ownedClaimSession)
+		// The zero claim names no session, so the store may refuse to keep
+		// it; either way the session row stays as it was.
+		for _, kind := range []string{"current", "stale", "zero", "unstarted"} {
+			claim := map[string]SummaryClaim{"current": current, "stale": stale, "zero": {}, "unstarted": {sessionID: ownedClaimSession}}[kind]
+			t.Logf("%s of the %s claim: %v", m.Name, kind, record(t, s, "batches/"+kind, claim))
+		}
+	})
+	for _, write := range []string{"UpdateSummary", "FailSummary"} {
+		call := func(s *SQLiteStore, b SummaryBatchSession) error {
+			if write == "UpdateSummary" {
+				return s.UpdateSummary(b.Claim, b.Read(), fields)
+			}
+			_, err := s.FailSummary(b.Claim, "the batch failed")
+			return err
+		}
+		t.Run(m.Name+"/overtaken-"+write, func(t *testing.T) {
+			s := openClaimStore(t)
+			mustRecord(t, s, "batches/b-1", seamStartSummary(t, s, ownedClaimSession))
+			seamStartSummary(t, s, ownedClaimSession) // a newer start overtakes it
+			before := claimRow(t, s, ownedClaimSession)
+			err := call(s, kept(t, s, "batches/b-1"))
+			if !errors.Is(err, ErrSuperseded) {
+				t.Errorf("%s under a kept claim a newer start overtook returned %v; want ErrSuperseded", write, err)
+			}
+			if after := claimRow(t, s, ownedClaimSession); after != before {
+				t.Errorf("%s under a kept claim a newer start overtook changed the row: %q -> %q", write, before, after)
+			}
+		})
+		t.Run(m.Name+"/control-kept-claim-"+write, func(t *testing.T) {
+			s := openClaimStore(t)
+			mustRecord(t, s, "batches/b-1", seamStartSummary(t, s, ownedClaimSession))
+			before := claimRow(t, s, ownedClaimSession)
+			if err := call(s, kept(t, s, "batches/b-1")); err != nil {
+				t.Fatalf("UNKNOWN: %s under the kept current claim: %v", write, err)
+			}
+			if after := claimRow(t, s, ownedClaimSession); after == before {
+				t.Errorf("UNKNOWN: %s under the kept current claim changed nothing (%q), so the overtaken case cannot show a refusal", write, before)
+			}
+		})
+	}
 }

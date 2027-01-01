@@ -170,6 +170,12 @@ func TestSol2MergedSummaryReleaseAfterNewerAttempt(t *testing.T) {
 	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
 		t.Fatal(err)
 	}
+	// A merged row's refinement is pending (MergeSessions sets it so on the
+	// row it inserts); the merge's summary starts under the merge's
+	// refinement claim only while that refinement is pending or running.
+	if _, err := s.db.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementPending, s.id); err != nil {
+		t.Fatal(err)
+	}
 	sums := &sol2HeldReportedSummary{entered: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan struct{})
 	go func() {
@@ -271,7 +277,13 @@ func TestRTStartBackfillFailureAfterTheAutomaticRetry(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	u.passes(ctx)
+	// The start's backfill reaches its model call before the automatic retry
+	// starts, so its call outlasts the retry. (The other order refuses the
+	// backfill's start: the retry's mark takes the session out of the
+	// backlog.)
+	u.backfillPass(ctx)
+	rtEntered(t, "the start's backfill's summary call of the live words", old.entered)
+	u.retryAtStart(ctx)
 	rtMust(t, "the automatic retry's completion", func() bool {
 		s := u.state(rtID)
 		return s.Refinement == storage.RefinementCompleted && s.SummaryStatus == storage.SummaryCompleted && s.Title == "refined title"
@@ -323,7 +335,13 @@ func TestRTOlderSummaryLandsThenARealStop(t *testing.T) {
 			})
 			ctx, stopApp := newAppContext()
 			defer stopApp()
-			u.passes(ctx)
+			// The start's backfill reaches its model call before the
+			// automatic retry starts: the interleaving in which its older
+			// summary could land. (The other order refuses the backfill's
+			// start: the retry's mark takes the session out of the backlog.)
+			u.backfillPass(ctx)
+			rtEntered(t, "the start's backfill's summary call of the live words", old.entered)
+			u.retryAtStart(ctx)
 			rtEntered(t, "the automatic retry's summary call", newer.entered)
 			if lands {
 				close(old.release)

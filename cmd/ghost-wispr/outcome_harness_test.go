@@ -149,12 +149,18 @@ func rtStart(t *testing.T, dbPath, dir string, o *rtOptions) *rtUnit {
 // passes starts the start's summary backfill and automatic retries, in
 // main's order.
 func (u *rtUnit) passes(ctx context.Context) {
+	u.backfillPass(ctx)
+	u.retryAtStart(ctx)
+}
+
+// backfillPass starts the start's summary backfill in the background, as
+// main does.
+func (u *rtUnit) backfillPass(ctx context.Context) {
 	startSummaryBackfill(ctx, u.manager, summaryBackfill{
 		store:     u.db,
 		online:    newOnlineSummaries(u.db, fixedSummarizerOf(u.sum), u.hub, func(string) {}),
 		pollEvery: time.Second,
 	})
-	u.retryAtStart(ctx)
 }
 
 // retryAtStart starts the start's automatic retries alone.
