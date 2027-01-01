@@ -194,29 +194,6 @@ type inbound struct {
 	Gen    int64  `json:"gen"`
 	Frames int64  `json:"frames"`
 	On     bool   `json:"on"`
-	Act    string `json:"act"`
-	// ID is the note an ack is for.
-	ID string `json:"id"`
-	// Input, Output and Base are a latency message's latencies, in
-	// seconds: the microphone's input latency, and the audio context's
-	// output and base latencies (nil for one the browser did not give).
-	Input  *float64 `json:"input"`
-	Output *float64 `json:"output"`
-	Base   *float64 `json:"base"`
-	// At and Now are a play report's stamps, on the page's AudioContext
-	// clock: when the last frame it reports rendered is audible, and when
-	// the page made the report (nil from a page that sends none; Report).
-	// Stamped is a mic_format message's word that each microphone message
-	// begins with its stamp (Call.Mic).
-	// Idle is a play report's seconds of its generation that the page's
-	// output played nothing of what it was sent (ReportIdle).
-	At      *float64 `json:"at"`
-	Now     *float64 `json:"now"`
-	Idle    *float64 `json:"idle"`
-	Stamped bool     `json:"stamped"`
-	// Route is a route message's report of the page's audio route
-	// (Call.Route).
-	Route *routeReport `json:"route"`
 }
 
 type outbound struct {
@@ -338,27 +315,17 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 		}
 		switch m.Type {
 		case "played":
-			call.Speaker().ReportIdle(m.Gen, m.Frames, m.At, m.Now, m.Idle)
-		case "mic_format":
-			call.StampMic(m.Stamped)
+			call.Speaker().Played(m.Gen, m.Frames)
 		case "flushed":
 			call.Speaker().Flushed(m.Gen, m.Frames)
-		case "pause":
-			call.Speaker().Pause(m.On)
 		case "mute":
 			call.Mute(m.On)
-		case "latency":
-			call.Latency(m.Input, m.Output, m.Base)
-		case "route":
-			if m.Route != nil {
-				call.Route(m.Route)
-			}
-		case "route_changing":
-			call.RouteChanging()
-		case "undo":
-			call.Undo(m.Act)
-		case "ack":
-			call.Ack(m.ID)
+		case "mic_format":
+			// A page opened before this build, whose microphone messages
+			// have another form.
+			call.page(&pageMessage{Type: "error", Text: "Reload this page: the voice was updated."})
+			time.Sleep(200 * time.Millisecond) // for the writer to send it
+			return
 		}
 	}
 }
