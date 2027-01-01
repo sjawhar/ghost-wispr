@@ -138,6 +138,71 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 // weakTalk is tk, not kept, and its channel that closes as it is gone.
 func weakTalk(tk *talk) (w weak.Pointer[talk], gone <-chan struct{}) { return weak.Make(tk), tk.gone }
 
+// A pause leaves no word of a conversation that had no session: not in its
+// exchanges, which wait to write them, and not in the notes for the next wake. So
+// it is for an answer that waited, also when another conversation takes the next
+// start before this one is gone, and for words that the room heard. The control:
+// the voice turned off and on, which keeps the answer.
+func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name string
+		do   func(t *testing.T, r *loopRig, c *fakeTalk, keys []string)
+		kept bool
+	}{
+		{"its close outlasts the next start", func(t *testing.T, r *loopRig, c *fakeTalk, _ []string) {
+			closed := c.gate(func(g chan struct{}) { c.closeGate = g })
+			r.closeGate()
+			openAnother(t, r, true)
+			r.startSession("sess-1")
+			closed()
+		}, false},
+		{"the room heard it after a wake", func(t *testing.T, r *loopRig, c *fakeTalk, keys []string) {
+			goAhead(t, r, c, true)
+			decide(t, r, c, OutcomeConfirmed, keys...)
+			r.closeGate()
+		}, false},
+		{"the room just heard it", func(t *testing.T, r *loopRig, c *fakeTalk, keys []string) {
+			c.send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: OutcomeConfirmed})
+			c.barrier(t)
+			r.closeGate()
+		}, false},
+		{"control: the voice off and on", func(_ *testing.T, r *loopRig, _ *fakeTalk, _ []string) {
+			r.setEnabled(false)
+			r.setEnabled(true)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, c := lateAnswerRig(t, true, noSession)
+			keys := sayUndecided(t, c, 3301, unboundAnswer)
+			tk := r.talkOf(t, c)
+			tc.do(t, r, c, keys)
+			<-tk.gone
+			r.l.mu.Lock()
+			defer r.l.mu.Unlock()
+			var left []string
+			for _, ex := range tk.exchanges {
+				for _, said := range ex.said {
+					left = append(left, "said: "+said.joined())
+				}
+				if ex.saidTimer != nil {
+					left = append(left, "a timer that writes it")
+				}
+			}
+			for session, cut := range r.l.cutNotes {
+				for f := range cut {
+					if tk.fragments[f.key] == f {
+						left = append(left, fmt.Sprintf("a note of %+v: %s", session, f.text))
+					}
+				}
+			}
+			if kept := len(left) > 0; kept != tc.kept {
+				t.Errorf("the loop holds %q of the conversation, want some: %v", left, tc.kept)
+			}
+		})
+	}
+}
+
 // The loop's notes for the next wake hold no word of a deleted session, whether
 // the conversation that left the word undecided is gone at the deletion or still
 // closes. The control: nothing is deleted.

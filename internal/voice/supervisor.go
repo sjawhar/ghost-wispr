@@ -1942,11 +1942,12 @@ func (l *Loop) writeDecidedLocked(ex *loopExchange) {
 // row that an erasure removed.
 func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 	rec := l.cfg.Recorder
-	cut := l.cutNotes[ex.talk.session()]
 	for _, said := range ex.said {
 		for _, f := range said.fragments {
 			f.row = nil
-			delete(cut, f)
+			for _, cut := range l.cutNotes { // another conversation that took a start moved them (takeSessionLocked)
+				delete(cut, f)
+			}
 		}
 		if rec == nil || ex.deleted || said.row == nil || said.publishedStatus != storage.VoiceDeliveryPending {
 			continue
@@ -2952,11 +2953,11 @@ func (l *Loop) talkGoneLocked(tk *talk) {
 // what stopped tk's voice (consentLocked). After that they are dropped. No
 // record holds them, so the log says so.
 func (l *Loop) awaitStartLocked(tk *talk) {
-	if !tk.awaitsStart() {
-		return
-	}
 	if why := tk.consent.reason; why != "" {
 		l.dropAnswerLocked(tk, why)
+		return
+	}
+	if !tk.awaitsStart() {
 		return
 	}
 	tk.startBy = l.now().Add(loopIdleClose)
@@ -2982,17 +2983,22 @@ func (tk *talk) awaitsStart() bool {
 // its words.
 const answerDropped = "voice: dropped an answer that waited for a recording session: %s"
 
-// dropAnswerLocked drops the words of tk that wait for a start, and logs why.
+// dropAnswerLocked drops what was said in tk with no recorder session. It logs
+// why, if words there waited for a start.
 func (l *Loop) dropAnswerLocked(tk *talk, why string) {
-	l.logf(answerDropped, why)
+	if tk.awaitsStart() {
+		l.logf(answerDropped, why)
+	}
 	l.forgetAnswerLocked(tk)
 }
 
-// forgetAnswerLocked lets go of what was said in tk, which then waits for no
-// start.
+// forgetAnswerLocked lets go of what was said in tk with no recorder session: tk
+// then waits for no start.
 func (l *Loop) forgetAnswerLocked(tk *talk) {
 	for _, ex := range tk.exchanges {
-		l.abandonSaidLocked(ex)
+		if ex.sessionID == "" {
+			l.abandonSaidLocked(ex)
+		}
 	}
 }
 
