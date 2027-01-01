@@ -63,7 +63,8 @@ type Manager struct {
 	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
 	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
 	resumes                        int                     // capture resumes so far
-	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	closings                       []*closing              // sessions ended whose last takes have not run; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	sealedClose                    sealedClose             // the close of the last session whose last take has run: a word from before it that no closing takes is lost (keptLocked)
 	pausedWords                    []transcribe.Word       // words finalized during a pause that its resume found while the current session ended: they go to it (takeWordsLocked)
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
@@ -218,8 +219,10 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	if stream == nil {
 		stream = m.stream
 	}
-	kept := m.keptLocked(stream, mr)
+	kept, lost := m.keptLocked(stream, mr)
+	sealed := m.sealedClose.id
 	m.mu.Unlock()
+	m.logLostAfterSeal(sealed, lost)
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
@@ -232,7 +235,8 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	// may have moved the floor since, and buffer a final's, in one step under
 	// m.mu, which ResumeCapture and the end also hold.
 	m.mu.Lock()
-	kept = m.keptLocked(stream, kept)
+	kept, lost = m.keptLocked(stream, kept)
+	sealed = m.sealedClose.id
 	resumes := m.resumes
 	if kept != nil && mr.IsFinal {
 		words := liveWords(kept)
@@ -244,6 +248,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		m.buffer.AddWords(words)
 	}
 	m.mu.Unlock()
+	m.logLostAfterSeal(sealed, lost)
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
@@ -990,14 +995,12 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// flush stores its words, until a take finds none. In that hold it ends
 	// the session and raises the floor, which would drop the words captured
 	// before the close that Deepgram finalizes later, and no session may
-	// start for those it finalizes while capture is paused. Until the end
-	// returns both go to the session instead (closeLocked,
-	// givePausedLocked): the end stores them after its segment count, so
-	// that its short-session decision counts them, and once more as its last
-	// step, and only then do they stop going to it (finishClosing). A store
-	// that fails, as every store does once the stop's limit has cut the ends
-	// (cutStore), ends the stores: the words it held and those taken after
-	// it are lost, and logged.
+	// start for those it finalizes while capture is paused. Until the end's
+	// last take, which seals the session, both go to the session instead
+	// (closeLocked, givePausedLocked); from then the floor drops them, with
+	// a line (keptLocked). A store that fails, as every store does once the
+	// stop's limit has cut the ends (cutStore), ends the stores: the words it
+	// held and those taken after it are lost, and logged.
 	var loss lateLoss
 	m.storeLateLocked(ctx, sessionID, m.takeWordsLocked, &loss)
 	m.moveSessionLocked("")
@@ -1012,36 +1015,50 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
-	// Deferred first, so it runs last, once the next session has opened.
-	defer m.finishClosing(ctx, closing, &loss)
+	// lastTake is the end's last take (finishClosing), which seals the
+	// session; it runs once. Deferred first, so that an end cut short still
+	// runs it, last.
+	taken := false
+	lastTake := func() (stored int) {
+		if taken {
+			return 0
+		}
+		taken = true
+		return m.finishClosing(ctx, closing, &loss)
+	}
+	defer lastTake()
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession(ctx)
 
-	// Check if session meets minimum segment threshold: the segments stored,
-	// with those the end stores once the count has returned.
+	// The end's steps, in order: the segment count; the session-ended
+	// broadcast; the last take, which stores every word from before the close
+	// finalized by then, and seals the session; then the short-session
+	// decision, on a count that includes the last take's words; then the
+	// discard, or the refinement and the summary, which so read every word
+	// the session keeps.
+	count, countErr := 0, error(nil)
 	if minSegs > 0 {
-		count, err := m.db().CountSegments(sessionID)
-		m.mu.Lock()
-		count += m.storeLateLocked(ctx, sessionID, m.takeFor(closing), &loss)
-		m.mu.Unlock()
-		if err == nil && count < minSegs {
-			if m.hub != nil {
-				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-			}
-			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
-				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
-			} else {
-				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
-			}
-			return nil
-		}
+		count, countErr = m.db().CountSegments(sessionID)
 	}
-
 	if m.hub != nil {
 		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 	}
+	count += lastTake()
+	// Work that must see every word the session keeps, before anything can
+	// replace or drop them, runs here: after the last take, and before the
+	// short-session decision, the session-ended publish, the discard, the
+	// refinement and the summary.
+	if minSegs > 0 && countErr == nil && count < minSegs {
+		m.publishSessionEnded(sessionID, test)
+		if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
+			m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
+		} else {
+			m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
+		}
+		return nil
+	}
+
 	m.publishSessionEnded(sessionID, test)
 	if test {
 		// A test session's words never leave the unit (ArmTestSessions): no
@@ -2246,9 +2263,9 @@ func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word) bool {
 
 // closeLocked raises the floor to the close of session id's recording
 // (raiseFloorToCloseLocked) as its end ends it, and returns the session's
-// closing: until the end returns, the words from before that close, and
-// from after the floor it found, go to it, as do those finalized while
-// capture is paused. It must be called with m.mu held.
+// closing: until the end's last take (finishClosing), the words from before
+// that close, and from after the floor it found, go to it, as do those
+// finalized while capture is paused. It must be called with m.mu held.
 func (m *Manager) closeLocked(id string) *closing {
 	c := &closing{id: id, stream: m.stream, from: m.floor}
 	m.closings = append(m.closings, c)
@@ -2263,19 +2280,33 @@ func (m *Manager) closeLocked(id string) *closing {
 	return c
 }
 
-// finishClosing is the last step of the end of c's session: it stores the
-// words from before the close that Deepgram finalized since the end ended
-// the session, until a take finds none, and in that hold stops them going
-// to it: from then the floor drops them. It logs the words the end's stores
-// lost (loss).
-func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) {
+// finishClosing is the last take of the end of c's session, which seals it:
+// it stores the words from before the close that Deepgram finalized since
+// the end ended the session, and those finalized while capture is paused,
+// until a take finds none, and in that hold stops them going to it: from
+// then the floor drops them, with a line (keptLocked). It returns how many
+// segments it stored or left to the flush ahead of it, and logs the words
+// the end's stores lost (loss).
+func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) (stored int) {
 	m.mu.Lock()
-	m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
+	stored = m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
 	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
+	if c.at > 0 && (m.sealedClose.stream != c.stream || m.sealedClose.at < c.at) {
+		m.sealedClose = sealedClose{id: c.id, stream: c.stream, at: c.at}
+	}
 	m.mu.Unlock()
 	if loss.segments > 0 {
 		m.logger.Warn("could not store the words of the session finalized while it ended; they are lost", "operation", "end_session", "session_id", c.id, "segments", loss.segments, "error", loss.err)
 	}
+	return stored
+}
+
+// sealedClose is where the recording of a sealed session closed, on its live
+// stream's count.
+type sealedClose struct {
+	id     string
+	stream LiveStream
+	at     time.Duration
 }
 
 // lateLoss counts the segments whose store an end began and that failed,
@@ -2370,19 +2401,26 @@ func (m *Manager) afterFloorLocked(stream LiveStream, mr *api.MessageResponse) *
 // keptLocked is afterFloorLocked, and gives the words of a final result
 // that it drops, and that a session's end still waits for, to that session
 // (closing): words captured before its recording closed, finalized before
-// its end returns. It must be called with m.mu held.
-func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.MessageResponse {
-	kept := m.afterFloorLocked(stream, mr)
-	if kept == mr || !mr.IsFinal || len(m.closings) == 0 {
-		return kept
+// its last take. It also returns how many of the dropped words were captured
+// before the close of a session whose last take has run, which no session
+// holds: they are lost (sealedClose). It must be called with m.mu held.
+func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, lost int) {
+	kept = m.afterFloorLocked(stream, mr)
+	if kept == mr || !mr.IsFinal {
+		return kept, 0
+	}
+	keep := func(word transcribe.Word) {
+		if !m.keepLocked(stream, word) && stream == m.sealedClose.stream && word.CapturedMid < m.sealedClose.at {
+			lost++
+		}
 	}
 	alternative := mr.Channel.Alternatives[0]
 	if len(alternative.Words) == 0 {
 		// No word timings: one word for the whole result, placed by its
 		// start, as afterFloorLocked places it.
 		at := stream.CapturedBefore(time.Duration(mr.Start * float64(time.Second)))
-		m.keepLocked(stream, transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at})
-		return kept
+		keep(transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at})
+		return kept, lost
 	}
 	dropped := len(alternative.Words)
 	if kept != nil {
@@ -2394,7 +2432,17 @@ func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.Me
 	}
 	m.timeCapturedLocked(stream, words)
 	for _, word := range words {
-		m.keepLocked(stream, word)
+		keep(word)
 	}
-	return kept
+	return kept, lost
+}
+
+// logLostAfterSeal logs the words keptLocked found lost: finalized after
+// the last take of session id, the session whose recording holds them. It
+// runs without m.mu, so a log writer that blocks holds back no flush, pause
+// or end.
+func (m *Manager) logLostAfterSeal(id string, words int) {
+	if words > 0 {
+		m.logger.Warn("words captured before a session's recording closed were finalized after its end took its last words; they are lost", "operation", "end_session", "session_id", id, "words", words)
+	}
 }

@@ -213,7 +213,7 @@ func TestAWordFinalizedWhileAnEndStoresItsLateWordsIsStored(t *testing.T) {
 					}
 					synctest.Wait()
 					if text := segmentText(t, store.storeMock, id); text != "Mid More" {
-						t.Errorf("the ended session %s holds %q, want %q: both words were captured before its recording closed and finalized before its end returned, and the end dropped one", id, text, "Mid More")
+						t.Errorf("the ended session %s holds %q, want %q: both words were captured before its recording closed and finalized before its end's last take, and the end dropped one", id, text, "Mid More")
 					}
 					if text := store.wordsAtCount(id); text != "Mid More" {
 						t.Errorf("session %s held %q when its end counted its segments, want %q: the end stores every word it takes before it counts them", id, text, "Mid More")

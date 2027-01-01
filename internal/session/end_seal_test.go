@@ -1,0 +1,306 @@
+package session
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+// TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged fails if a
+// word captured before a session's recording closed, and finalized once the
+// session's end has taken its last words (finishClosing), reaches a session,
+// or is lost with no line. The end's last take seals the session: its
+// short-session decision, its discard, its refinement and its summary come
+// after it, and the recording's later words belong to no other session. The
+// word, "Late", comes with "Post", captured after the close, which must open
+// the next session, and must not count as lost. The control finalizes them
+// during the segment count, before the last take: Late then reaches the
+// ending session, and no loss is logged.
+func TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		minSegs int
+		when    string
+	}{
+		{"control: the words come during the segment count, before the last take", 1, "count"},
+		{"the words come during the discard of a short session", 3, "discard"},
+		{"the words come during the summary of a kept session", 1, "summary"},
+		{"the words come once the end has returned", 1, "returned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := &endStepStore{storeMock: newStoreMock()}
+					summarizer := &heldSummarizer{hold: tc.when == "summary", entered: make(chan struct{}), release: make(chan struct{})}
+					logs := newHeldLogWriter(false)
+					manager := NewManager(store, &closingRecorder{recorderMock: &recorderMock{}}, summarizer, nil, NewDetector(time.Hour), tc.minSegs, warningsTo(logs))
+					defer manager.detector.OnSpeech()
+					manager.SetLiveStream(tenSecondStream{})
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					say := func(speaker int, at time.Duration, word string) {
+						if _, err := manager.MessageKept(spokenBy(t, speaker, at, word)); err != nil {
+							t.Error(err)
+						}
+					}
+					say(0, time.Second, "Base")
+					// The stream has captured 10 s, and the recording closes at
+					// its end: Late, at 5 s, is from before the close; Post, at
+					// 12 s, from after it.
+					words := func() {
+						say(1, 5*time.Second, "Late")
+						say(0, 12*time.Second, "Post")
+						if err := manager.UtteranceEnd(nil); err != nil {
+							t.Error(err)
+						}
+					}
+					switch tc.when {
+					case "count":
+						store.afterCount = words
+					case "discard":
+						store.afterDiscard = words
+					}
+					if err := manager.ForceEndSession(context.Background()); err != nil {
+						t.Fatalf("the end = %v", err)
+					}
+					switch tc.when {
+					case "summary":
+						<-summarizer.entered
+						words()
+					case "returned":
+						synctest.Wait()
+						words()
+					}
+					close(summarizer.release)
+					synctest.Wait()
+					wantEnding, wantLost := "Base", true
+					why := "a word from before the close finalized once the last take has sealed the session reaches no session"
+					if tc.when == "count" {
+						wantEnding, wantLost = "Base Late", false
+						why = "control: a word from before the close finalized during the segment count, before the last take, reaches the ending session"
+					}
+					if got := segmentText(t, store.storeMock, id); got != wantEnding {
+						t.Errorf("the ending session holds %q, want %q: %s", got, wantEnding, why)
+					}
+					var next []string
+					store.mu.Lock()
+					for sid := range store.segments {
+						if sid != id {
+							next = append(next, sid)
+						}
+					}
+					store.mu.Unlock()
+					if len(next) != 1 {
+						t.Fatalf("sessions other than the ending one: %v, want one, opened by Post", next)
+					}
+					if got := segmentText(t, store.storeMock, next[0]); got != "Post" {
+						t.Errorf("the next session holds %q, want %q: a word captured after the close opens it, and no word from before the close reaches it", got, "Post")
+					}
+					line := "words captured before a session's recording closed were finalized after its end took its last words; they are lost"
+					logged := logs.text()
+					switch {
+					case wantLost && (strings.Count(logged, line) != 1 || !strings.Contains(logged, "session_id="+id) || !strings.Contains(logged, "words=1")):
+						t.Errorf("the log holds %q, want one line %q for session %s, with words=1: a word the last take missed is lost, and logged", logged, line, id)
+					case !wantLost && strings.Contains(logged, line):
+						t.Errorf("control: the log holds %q, though the word reached its session", logged)
+					}
+					if err := manager.StopBackground(context.Background()); err != nil {
+						t.Error(err)
+					}
+				})
+			})
+		})
+	}
+}
+
+// TestTheRefinementAndTheSummaryReadTheLastTakesWords fails if the end
+// starts its refinement or its summary before its last take has stored its
+// words. The refinement replaces the session's words with those it
+// transcribes from the recording: a word the last take stores once the
+// refinement's words are in is kept twice. The summary reads the session's
+// words once: a word stored after that read is missing from the summary.
+// The word, "Late", captured before the recording closed, is finalized as
+// the hub announces the end, before the last take; its store then waits for
+// the refinement to publish its words, and the summary to read, up to a
+// minute. With a refinement, which transcribes "Base Late", the session
+// must hold Late once; with none, the summary must read Late. The controls
+// finalize Late before the end.
+func TestTheRefinementAndTheSummaryReadTheLastTakesWords(t *testing.T) {
+	for _, tc := range []struct {
+		late, refine bool
+	}{{false, true}, {true, true}, {false, false}, {true, false}} {
+		name := "the word comes as the hub announces the end"
+		if !tc.late {
+			name = "control: the word comes before the end"
+		}
+		name += map[bool]string{true: ", with a refinement", false: ", with no refinement"}[tc.refine]
+		t.Run(name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					recording := filepath.Join(t.TempDir(), "session.mp3")
+					if err := os.WriteFile(recording, []byte("audio"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					summarizer := &heldSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+					close(summarizer.release)
+					store := &readOrderStore{storeMock: newStoreMock(), published: make(chan struct{}), summarized: summarizer.entered}
+					if !tc.refine {
+						close(store.published)
+					}
+					hub := &hubMock{}
+					manager := NewManager(store, &closingRecorder{recorderMock: &recorderMock{recordingPath: recording}}, summarizer, hub, NewDetector(time.Hour), 1)
+					defer manager.detector.OnSpeech()
+					if tc.refine {
+						manager.SetBatchTranscriber(batchTranscriberMock{transcript: "Base Late", model: "nova-3"})
+					}
+					manager.SetLiveStream(tenSecondStream{})
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					say := func(at time.Duration, word string) {
+						if _, err := manager.MessageKept(spokenBy(t, 0, at, word)); err != nil {
+							t.Error(err)
+						}
+					}
+					say(time.Second, "Base")
+					if tc.late {
+						var once sync.Once
+						hub.endedHook = func(string) {
+							once.Do(func() {
+								store.hold.Store(true)
+								say(5*time.Second, "Late")
+							})
+						}
+					} else {
+						say(5*time.Second, "Late")
+					}
+					if err := manager.ForceEndSession(context.Background()); err != nil {
+						t.Fatalf("the end = %v", err)
+					}
+					synctest.Wait()
+					if err := manager.StopBackground(context.Background()); err != nil {
+						t.Error(err)
+					}
+					store.mu.Lock()
+					lates, refined := 0, 0
+					var texts []string
+					for _, segment := range store.segments[id] {
+						texts = append(texts, segment.Text)
+						lates += strings.Count(segment.Text, "Late")
+						if segment.TranscriptRevision > 0 {
+							refined++
+						}
+					}
+					store.mu.Unlock()
+					if tc.refine && refined == 0 {
+						t.Fatalf("the session holds %q, and no refined segment: the refinement did not replace its words", texts)
+					}
+					switch {
+					case lates == 0:
+						t.Errorf("the session holds %q, without Late, want it once: the end dropped Late, finalized before its last take", texts)
+					case lates > 1:
+						t.Errorf("the session holds %q, with Late %d times, want once: the refinement replaced the session's words before the last take stored Late", texts, lates)
+					}
+					summarizer.mu.Lock()
+					read := strings.Join(summarizer.read, " | ")
+					summarizer.mu.Unlock()
+					if !strings.Contains(read, "Late") {
+						reason := "the summary read the session before the last take stored Late"
+						if lates == 0 {
+							reason = "the end dropped Late"
+						}
+						t.Errorf("the summary read %q, want Late in it: %s", read, reason)
+					}
+				})
+			})
+		})
+	}
+}
+
+// endStepStore is storeMock that runs afterCount once, after the first
+// CountSegments, and afterDiscard once, after the first DiscardSession.
+type endStepStore struct {
+	*storeMock
+	afterCount, afterDiscard func()
+}
+
+func (s *endStepStore) CountSegments(id string) (int, error) {
+	n, err := s.storeMock.CountSegments(id)
+	if f := s.afterCount; f != nil {
+		s.afterCount = nil
+		f()
+	}
+	return n, err
+}
+
+func (s *endStepStore) DiscardSession(id string) error {
+	err := s.storeMock.DiscardSession(id)
+	if f := s.afterDiscard; f != nil {
+		s.afterDiscard = nil
+		f()
+	}
+	return err
+}
+
+// readOrderStore is storeMock whose store of a segment holding "Late", once
+// hold is set, waits until the refinement's words are published and the
+// summary is read (summarized closes), or a minute has passed.
+type readOrderStore struct {
+	*storeMock
+	hold                  atomic.Bool
+	published, summarized chan struct{}
+	once                  sync.Once
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *readOrderStore) AppendSegment(id string, segment transcribe.Segment) error {
+	if strings.Contains(segment.Text, "Late") && s.hold.Load() {
+		deadline := time.Now().Add(time.Minute)
+		for _, c := range []chan struct{}{s.published, s.summarized} {
+			select {
+			case <-c:
+			case <-time.After(time.Until(deadline)):
+			}
+		}
+	}
+	return s.storeMock.AppendSegment(id, segment)
+}
+
+func (s *readOrderStore) PublishRefinementAtGeneration(id, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error) {
+	revision, err := s.storeMock.PublishRefinementAtGeneration(id, transcript, model, words, segments, generation)
+	s.once.Do(func() { close(s.published) })
+	return revision, err
+}
+
+// heldSummarizer records what it reads, closes entered at its first call,
+// and, when hold is set, returns only once release closes.
+type heldSummarizer struct {
+	hold             bool
+	entered, release chan struct{}
+	once             sync.Once
+	mu               sync.Mutex
+	read             []string
+}
+
+func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (string, string, string, string, error) {
+	s.mu.Lock()
+	s.read = append(s.read, transcript)
+	s.mu.Unlock()
+	s.once.Do(func() { close(s.entered) })
+	if s.hold {
+		<-s.release
+	}
+	return "title", "summary", "default", "{}", nil
+}
