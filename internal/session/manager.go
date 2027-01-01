@@ -45,24 +45,24 @@ type Manager struct {
 	currentStartedAt               time.Time
 	manualSession                  bool
 	prevTimeout                    time.Duration
-	capturePaused                  bool              // no session may start while true
-	sessionStarts                  int               // session starts under way
-	startsBegun                    uint64            // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
-	storedWordsGrace               time.Duration     // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
-	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
-	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
-	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
-	endingSession                  bool              // an end of the current session is under way
-	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
-	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
-	flushQueue                     []*takenWords     // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
-	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
-	failedEnd                      sessionEnd        // how far an end of the current session that failed got
-	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
-	lastIDTime                     time.Time         // the start second the latest session ID names
-	stream                         LiveStream        // the live transcription's audio stream (SetLiveStream); nil until set
-	floor                          time.Duration     // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
-	resumes                        int               // capture resumes so far
+	capturePaused                  bool                    // no session may start while true
+	sessionStarts                  int                     // session starts under way
+	startsBegun                    uint64                  // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
+	storedWordsGrace               time.Duration           // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
+	sessionSeq                     uint64                  // settled session starts so far; each start's sequence number (SessionMark)
+	starts                         map[uint64]settledStart // the last startIDsKept settled starts, by sequence number (SessionOfStart, StartSettledAt)
+	startsDone                     *sync.Cond              // signalled (with mu) when a session start finishes
+	endingSession                  bool                    // an end of the current session is under way
+	endsDone                       *sync.Cond              // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
+	endsRunning                    int                     // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
+	flushQueue                     []*takenWords           // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
+	sealedSession                  string                  // a session whose end is writing it: no flush takes words for it (endSession)
+	failedEnd                      sessionEnd              // how far an end of the current session that failed got
+	finalizeWaiter                 chan struct{}           // closed by Deepgram's next Finalize reply; see AwaitFinalize
+	lastIDTime                     time.Time               // the start second the latest session ID names
+	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
+	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
+	resumes                        int                     // capture resumes so far
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -1718,6 +1718,12 @@ func (m *Manager) SetSessionStartedHook(hook func(sessionID string, seq uint64))
 	m.sessionStarted = hook
 }
 
+// settledStart is a session start that is done: the id it settled on, and when.
+type settledStart struct {
+	id string
+	at time.Time
+}
+
 // startIDsKept is how many settled starts' ids SessionOfStart can still name:
 // far more than can start during one exchange, which lasts minutes at most.
 const startIDsKept = 64
@@ -1741,7 +1747,15 @@ func (m *Manager) SessionMark() (sessionID string, starts uint64) {
 func (m *Manager) SessionOfStart(seq uint64) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startIDs[seq]
+	return m.starts[seq].id
+}
+
+// StartSettledAt is when that start settled, on this process's own clock (its
+// monotonic reading); zero where SessionOfStart names no session.
+func (m *Manager) StartSettledAt(seq uint64) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.starts[seq].at
 }
 
 func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
@@ -2067,14 +2081,14 @@ func (m *Manager) finishSessionStart() {
 	if id != "" {
 		m.sessionSeq++
 		seq = m.sessionSeq
-		if m.startIDs == nil {
-			m.startIDs = map[uint64]string{}
+		if m.starts == nil {
+			m.starts = map[uint64]settledStart{}
 		}
-		m.startIDs[seq] = id
+		m.starts[seq] = settledStart{id: id, at: time.Now()}
 		// The start startIDsKept back, in the counter's own wrapping
 		// arithmetic: before that many starts it names none, and across the
 		// counter's wrap it names the start the record must drop.
-		delete(m.startIDs, seq-startIDsKept)
+		delete(m.starts, seq-startIDsKept)
 	}
 	m.mu.Unlock()
 	if hook != nil && id != "" {

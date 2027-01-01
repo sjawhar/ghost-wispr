@@ -791,9 +791,14 @@ The words that had come of an answer stay a held result then as well, unless the
 that line.
 
 An answer can also come while no recording session has started. It becomes a held result when one
-starts. A wake before the start tells the voice nothing of it. When the voice's own session has
-closed before the start, the answer is lost. What the room heard before the start ends the answer
-only while the voice session that said it is open. After that, a wake can tell the answer again.
+starts. A wake before the start tells the voice nothing of it. When the voice's own session closes
+before the start, the answer waits on, for a recording that starts before 2 minutes have passed. Else
+it is dropped: it is on no page, and the journal says that an answer was dropped, without its words. A
+pause, a light hold, the Jabra's Mute button or a stop of the unit before the start drops it at once,
+in the same way. A full journal queue can lose that line, as it can any other, and then only counts it
+in the line `voice: journal dropped N lines`. What the room heard before the start ends the answer only
+while the voice session that said it is open, or has an answer that waits for the start itself. After
+that, a wake can tell the answer again.
 
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
@@ -1128,7 +1133,7 @@ release run; to keep the Pi on an older release, revert the change on main.
   from the release. A run that finds the release current reads its files from the copy of the
   release's tarball that the update keeps, and downloads them only when it has no such copy. Once a
   run of the timer installs the release or finds it current, the timer's later runs that night end
-  before they ask GitHub anything.
+  before they ask GitHub anything, as long as the installed files are still the verified set.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).

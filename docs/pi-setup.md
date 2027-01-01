@@ -1362,9 +1362,13 @@ run joins that run.
 
 The first run of the timer that installs the release, or finds it current and refreshes its
 secrets (steps 3 and 6), writes the night's local date to `/opt/ghost-wispr/update.night-done`. The
-night's later runs of the timer then print
+night's later runs of the timer, while the installed files are still the set
+`/opt/ghost-wispr/deploy.verified` lists, then print
 `ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded (/opt/ghost-wispr/update.night-done names <date>); this run reads no release`
-and end before they read the release or the recorder's status. A run that finds the recorder busy,
+and end before they read the release or the recorder's status. When a file of the set has changed
+since, as an update started by hand and cut short in its swap leaves it, the run prints
+`ghost-wispr update: /opt/ghost-wispr/update.night-done names tonight, but the installed files are not the set /opt/ghost-wispr/deploy.verified lists, so this run reads the release`
+and installs the release again. A run that finds the recorder busy,
 holds a release or fails writes no date, so the next run of the night tries again. Only a run of
 the timer reads or writes the date. `update.sh` counts a run as the timer's when it is the run that
 `ghost-wispr-update.service` runs now (its `INVOCATION_ID` is the unit's `InvocationID`, and the

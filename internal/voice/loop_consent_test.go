@@ -2,6 +2,7 @@ package voice
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -164,6 +165,31 @@ func TestNoFunctionRunsAfterAPause(t *testing.T) {
 			}
 			c.endEvents()
 		})
+	}
+}
+
+// TestAPauseRecordsNoCallOfAConversationGoneBeforeIt fails if a call that comes
+// after a pause gets a row, though its conversation was gone before the pause.
+func TestAPauseRecordsNoCallOfAConversationGoneBeforeIt(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, pause := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/a pause %v", lc.name, pause), func(t *testing.T) {
+				r, rec, c := lateAnswerRig(t, lc.keeps, func(r *loopRig) { r.voice.lingers = true })
+				workDone(r, c)
+				eventually(t, "the conversation gone", r.noTalks)
+				if pause {
+					r.closeGate()
+				}
+				c.call(t, "late", r.clock.Now())
+				c.barrier(t)
+				drainRecord(t, r)
+				if rows := rec.rows("call"); len(rows) > 0 {
+					t.Errorf("the late call has the rows %+v, want none", rows)
+				}
+				c.endEvents()
+			})
+		}
 	}
 }
 
