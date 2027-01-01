@@ -3996,6 +3996,26 @@ count_requests
 expect_run 'a file put back during the download' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_night 'a file put back during the download' 1 2 1
 expect_once 'a file put back during the download: the tarball download never put pi.env back' test ! -e "$state/copy-at-tarball"
+# The reverse: the set is current when the run starts, the kept tarball is missing, and a person
+# edits a file of the set while the tarball downloads. The run installs the release again that
+# night, which puts the file back.
+new_pi
+install_set b
+rm -f -- "$opt/deploy.verified.tar.gz" "$opt/deploy.verified.tar.gz.sha256"
+cp -p -- "$opt/pi.env" "$work_dir/pi.env.edited"
+printf '# edited on the Pi during the download\n' >>"$work_dir/pi.env.edited"
+printf '%s\n' "$work_dir/pi.env.edited" "$opt/pi.env" >"$state/copy-at-tarball"
+: >"$state/curl.log"
+: >"$state/pi-secrets.log"
+timer_start
+release=b run_update
+count_requests
+expect_run 'a file edited during the download' 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_night 'a file edited during the download' 1 4 1
+expect_once 'a file edited during the download: the tarball download never edited pi.env' test ! -e "$state/copy-at-tarball"
+edit_kept=no
+if grep -Fq '# edited on the Pi during the download' "$opt/pi.env"; then edit_kept=yes; fi
+expect_once 'a file edited during the download: pi.env kept the edit' test "$edit_kept" == no
 # A Pi whose kept tarball is missing, of another release, not the bytes its checksum names (the
 # update before this one kept none), or the same release's files packed again (other bytes, a valid
 # tarball of the right commit, which only the checksum tells apart): one download of the tarball and

@@ -1275,8 +1275,8 @@ nightly() {
   asset_url binary_url ghost-wispr-linux-arm64
   asset_url binary_checksum_url ghost-wispr-linux-arm64.sha256
 
-  # Whether the release is current needs its commit alone; a current release's set comes from the
-  # tarball kept when it was installed, and a download only fills a gap there.
+  # A set that is current before the download can use the tarball kept when it was installed, with
+  # no download. The decision whether to install comes after the set is checked, below.
   if release_is_current; then current=true; fi
   make_stage
   if $current && kept_tarball_is_release; then
@@ -1292,10 +1292,10 @@ nightly() {
   check_asset "$stage/ghost-wispr-pi-deploy.tar.gz" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" ghost-wispr-pi-deploy.tar.gz
   extract_set
   check_manifest
-  # A set that was not current before the download can be current after it (a person put back an
-  # edited file while it ran): the check runs again, so that run installs nothing and downloads no
-  # binary.
-  if ! $current && release_is_current; then current=true; fi
+  # The check runs again on the set as it is now: a person can edit a file of the set, or put an
+  # edited file back, while the tarball downloads. So a set edited in that time is installed again
+  # that night, and a set put back installs nothing and downloads no binary.
+  if release_is_current; then current=true; else current=false; fi
 
   if $current; then
     $kept || keep_tarball

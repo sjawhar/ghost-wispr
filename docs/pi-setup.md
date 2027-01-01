@@ -1426,7 +1426,8 @@ A run of `update.sh`:
    on a Pi that an older `update.sh` updated, the run downloads the two and keeps them. A release
    that is not current is downloaded. The run checks the tarball against its `.sha256`, and each
    file against `manifest.json` and the manifest against the release's commit. It installs nothing
-   when one does not match.
+   when one does not match. Then it finds again whether the release is current, on the installed
+   files as they are now, since a person can edit or put back one of them during the download.
 3. When the release is current, prints `ghost-wispr update: already current at commit <sha>`. The
    release is current when `/opt/ghost-wispr/deploy.verified` names its commit and each installed
    file but `ghost-wispr.yaml` has the SHA-256 that `deploy.verified` lists. Then, unless step 5
