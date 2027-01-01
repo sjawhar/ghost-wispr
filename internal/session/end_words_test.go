@@ -228,6 +228,83 @@ func TestAWordFinalizedWhileAnEndStoresItsLateWordsIsStored(t *testing.T) {
 	}
 }
 
+// TestAnEndWhoseLateStorePanicsStillEndsTheSession fails if a panic in the
+// store of the words an end takes once it has written the session's end
+// escapes the end, as a store write can panic on a bug: the end would leave
+// the session current and ending, and its caller would get the panic.
+// "Late" is finalized while the end is written, and its store panics. The
+// end must return nil with the session ended and none current, and lose
+// the word. The control's store does not panic, and stores it.
+func TestAnEndWhoseLateStorePanicsStillEndsTheSession(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		name := "control: the late store does not panic"
+		if panics {
+			name = "the late store panics"
+		}
+		t.Run(name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := &endWordsStore{storeMock: newStoreMock(), endEntered: make(chan struct{}), endRelease: make(chan struct{})}
+					manager := NewManager(store, &closingRecorder{recorderMock: &recorderMock{}}, nil, nil, NewDetector(time.Hour), 0)
+					defer manager.detector.OnSpeech()
+					manager.SetLiveStream(tenSecondStream{})
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					type result struct {
+						err      error
+						panicked any
+					}
+					done := make(chan result, 1)
+					go func() {
+						var got result
+						defer func() {
+							got.panicked = recover()
+							done <- got
+						}()
+						got.err = manager.ForceEndSession(context.Background())
+					}()
+					<-store.endEntered
+					if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Late")); err != nil {
+						t.Fatal(err)
+					}
+					if panics {
+						store.appendHook = func() { panic("the late store panicked") }
+					}
+					close(store.endRelease)
+					got := <-done
+					if got.panicked != nil {
+						t.Fatalf("the end panicked from its store of the words it took after it wrote the session's end: %v", got.panicked)
+					}
+					if got.err != nil {
+						t.Errorf("the end = %v, want nil: the session's end was written", got.err)
+					}
+					manager.mu.Lock()
+					current, ending := manager.currentSessionID, manager.endingSession
+					manager.mu.Unlock()
+					store.mu.Lock()
+					status := store.status[id]
+					store.mu.Unlock()
+					if current != "" || ending || status != "ended" {
+						t.Errorf("after the end: current session %q, ending %t, the session %q; want no session current, none ending, and the session ended", current, ending, status)
+					}
+					want := "Late"
+					if panics {
+						want = ""
+					}
+					if words := store.words(id); words != want {
+						t.Errorf("the session holds %q, want %q", words, want)
+					}
+					if err := manager.StopBackground(context.Background()); err != nil {
+						t.Error(err)
+					}
+				})
+			})
+		})
+	}
+}
+
 // endWordsStore is storeMock that holds its first CreateSession until
 // createRelease is closed, when createEntered is set, its first EndSession
 // until endRelease is closed, when endEntered is set, and its first append
