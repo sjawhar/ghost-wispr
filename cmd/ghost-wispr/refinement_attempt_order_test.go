@@ -1640,10 +1640,19 @@ func (r *orderRun) fixture(u *orderUnit) {
 		summaryStatus = storage.SummaryFailed
 	}
 	if _, err := db.DB().Exec(`UPDATE sessions SET refinement_status = ?, refinement_resume = '', summary = ?, summary_status = ?, title = ?,
-		summarized_revision = refined_revision, envoy_publish_status = 'published', summary_version = 1,
-		sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder-order' WHERE id = ?`,
-		refinement, text, summaryStatus, title, storage.SyncSynced, storage.SyncStateSynced, r.id); err != nil {
+		summarized_revision = refined_revision, envoy_publish_status = 'published', summary_version = 1 WHERE id = ?`,
+		refinement, text, summaryStatus, title, r.id); err != nil {
 		t.Fatal(err)
+	}
+	// The session is synced to Drive as it now is. A write of its documents
+	// on a synced row sets the sync pending again (the sessions_documents_changed
+	// trigger), so the sync is its own write, after them.
+	if _, err := db.DB().Exec(`UPDATE sessions SET sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder-order' WHERE id = ?`,
+		storage.SyncSynced, storage.SyncStateSynced, r.id); err != nil {
+		t.Fatal(err)
+	}
+	if row := r.mustRow(u); row.SyncStatus != storage.SyncSynced {
+		t.Fatalf("harness: the fixture is not synced: sync %s/%s", row.SyncStatus, row.SyncState)
 	}
 	if c.older == orderSweep {
 		if _, err := db.DB().Exec(`UPDATE sessions SET refinement_resume = 'pending', refinement_resume_generation = deletion_generation WHERE id = ?`, r.id); err != nil {
