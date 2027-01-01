@@ -188,8 +188,14 @@ type r12Line struct {
 	checked, cut     bool
 	place            r12Place
 	// plan is what may break it, and broken is set once that happened.
-	plan   r12Plan
-	broken bool
+	// With r12PlanOver, no frame is written after its first loud frame
+	// rendered until the page's clock passes holdUntil: an underrun.
+	plan      r12Plan
+	broken    bool
+	holdUntil float64
+	// firstKey is the page's generation and place of its first loud
+	// frame's write.
+	firstKey [2]int64
 }
 
 // allRendered reports whether each frame of line l was rendered.
@@ -238,8 +244,10 @@ type r12MarkStep struct {
 	id, truth string
 }
 
-// r12Inject raises the route's input latency by by at the next commit of
-// act's answer.
+// r12Inject has the route's input latency read by over the highest
+// reading of act's route at the next commit: one a release step sets
+// (r12World.inject), or once for some proposals (r12World.raise), at the
+// first commit of an answer to them.
 type r12Inject struct {
 	act string
 	by  float64
@@ -278,9 +286,6 @@ type r12World struct {
 	eRep    map[string]float64
 	says    []*r12Say
 	lastSay time.Duration
-	// raise is set for a proposal whose route's input latency reads higher
-	// once, after a yes to it was said and before it was judged.
-	raise, raised bool
 
 	notes       map[string]bool
 	marking     *r12MarkStep
@@ -299,6 +304,7 @@ type r12World struct {
 	stuck    string
 	m3       string
 	inject   *r12Inject
+	raise    *r12Inject
 	input    float64
 	moves    int
 	readings map[string][]pageRoute
@@ -332,7 +338,6 @@ func r12Family() modelFamily[*r12World] {
 			{"release", 8, func(w *r12World) bool { return w.waitingNow() > 0 }, (*r12World).release},
 			{"reading", 3, (*r12World).canRead, (*r12World).reading},
 			{"noteReading", 20, (*r12World).canNoteRead, (*r12World).reading},
-			{"yesReading", 20, (*r12World).canYesRead, (*r12World).yesReading},
 			{"sink", 1, func(w *r12World) bool { return w.on() && !w.changing && w.line == nil }, (*r12World).sink},
 			{"lineSink", 20, (*r12World).canLineSink, (*r12World).sink},
 			{"routeReport", 10, func(w *r12World) bool { return w.on() && w.changing }, (*r12World).routeReport},
@@ -432,11 +437,23 @@ func (w *r12World) hook(point string) {
 		}
 		in := w.inject
 		w.inject = nil
-		if in == nil || w.input+in.by > 0.25 {
+		if in == nil {
+			in, w.raise = w.raise, nil
+		}
+		if in == nil {
 			return
 		}
-		w.input += in.by
-		input := w.input
+		// The input latency reads by over the highest reading of the
+		// act's route.
+		var most time.Duration
+		for _, r := range w.readings[in.act] {
+			most = max(most, r.input)
+		}
+		input := most.Seconds() + in.by
+		if input > 0.25 {
+			return
+		}
+		w.input = input
 		w.mu.Unlock()
 		w.c.Latency(new(input), nil, nil)
 		r, ok := w.c.routeNow()
@@ -553,7 +570,12 @@ func (w *r12World) propose(rng *rand.Rand) string {
 		return "nothing was proposed"
 	}
 	w.act = a
-	w.raise, w.raised = rng.IntN(4) == 0, false
+	w.mu.Lock()
+	w.raise = nil
+	if rng.IntN(2) == 0 {
+		w.raise = &r12Inject{act: a, by: float64(4+rng.IntN(7)) / 1000}
+	}
+	w.mu.Unlock()
 	if line := w.f.routeStart(w.c.fc.key, a); line != "" {
 		return a + ": its clip came up to play on no route"
 	}
@@ -601,7 +623,7 @@ func (w *r12World) begin(kind, id string, frames int, rng *rand.Rand) {
 
 func (w *r12World) canWrite() bool {
 	l := w.line
-	if !w.on() || l == nil || l.cut || l.written >= l.frames {
+	if !w.on() || l == nil || l.cut || l.written >= l.frames || w.pg.clock() < l.holdUntil {
 		return false
 	}
 	d, _ := w.s.Delay()
@@ -618,7 +640,7 @@ func (w *r12World) write(*rand.Rand) string {
 	w.frameAt[key] = r12FrameRef{l, k}
 	first, last := r12Write(w.t, w.s, 1, k >= r12Lead)
 	if k == r12Lead {
-		l.first, l.firstGen, l.breaks = first, key[0], w.drops
+		l.first, l.firstGen, l.breaks, l.firstKey = first, key[0], w.drops, key
 	}
 	if k == l.frames-1 {
 		l.last = last
@@ -636,6 +658,9 @@ func (w *r12World) rendered(gen, from int64, at float64) {
 	}
 	l, k := ref.line, ref.idx
 	l.rendered[k], l.renderAt[k], l.renderGen[k], l.lat[k], l.out[k] = true, at, gen, w.trueLat, w.pgOut
+	if k == r12Lead && l.plan == r12PlanOver {
+		l.holdUntil = at + 0.15
+	}
 	if k == l.frames-1 {
 		l.lastDone, l.lastGen, l.lastEnd = true, gen, from+speakerFrame
 	}
@@ -989,12 +1014,25 @@ func (w *r12World) canSayOver() bool {
 		r12Ceil(w.now()) >= w.lastSay+1300*time.Millisecond
 }
 
-// sayOver has Sami speak for 60 to 200 ms from the next microphone frame
-// on, while the clip's first loud frame waits to be rendered.
+// sayOver has Sami speak while the clip's first loud frame waits to be
+// rendered: for 60 ms, to end 30 to 50 ms after that frame begins to
+// render, where the page's first report after it may place its start
+// late (finding 2); else for 60 to 100 ms from the next microphone frame.
 func (w *r12World) sayOver(rng *rand.Rand) string {
 	w.breaks(r12PlanOver)
+	l := w.line
 	start := max(r12Ceil(w.now()), w.micFed)
-	d := time.Duration(3+rng.IntN(8)) * micFrameTime
+	d := time.Duration(3+rng.IntN(3)) * micFrameTime
+	w.pg.mu.Lock()
+	gen, frames, now := w.pg.gen, w.pg.frames, w.pg.now
+	w.pg.mu.Unlock()
+	if gen == l.firstKey[0] && l.firstKey[1] >= frames {
+		at := now + float64(l.firstKey[1]-frames)/float64(speakerFrame)*r12Frame.Seconds()
+		if s := r12Ceil(r12PageTime(at+0.03)) - 3*micFrameTime; s >= w.micFed {
+			start, d = s, 3*micFrameTime
+		}
+	}
+	start = max(start, w.lastSay+1300*time.Millisecond)
 	words := judgeWords("Wait.", start, false)
 	s := &r12Say{text: "Wait.", start: start, end: max(start+d, time.Duration(words[0].end)), spoke: start + d, voiced: true}
 	w.spans = append(w.spans, [2]time.Duration{start, s.spoke})
@@ -1075,39 +1113,6 @@ func (w *r12World) reading(rng *rand.Rand) string {
 	}
 	w.mu.Unlock()
 	return what
-}
-
-func (w *r12World) canYesRead() bool {
-	return w.on() && !w.changing && w.raise && !w.raised && (w.line == nil || w.line.kind == "prompt") && w.pending() &&
-		slices.ContainsFunc(w.says, func(s *r12Say) bool { return !s.delivered && s.text == "Yes." })
-}
-
-// yesReading has the route's input latency read 4 to 10 ms over the
-// highest reading of the pending proposal's route, after a yes to it was
-// said and before it was judged.
-func (w *r12World) yesReading(rng *rand.Rand) string {
-	w.raised = true
-	w.mu.Lock()
-	var most time.Duration
-	for _, r := range w.readings[w.act] {
-		most = max(most, r.input)
-	}
-	in := most.Seconds() + float64(4+rng.IntN(7))/1000
-	if in > 0.25 {
-		w.mu.Unlock()
-		return "no reading: the input latency is at its highest"
-	}
-	w.input = in
-	w.mu.Unlock()
-	w.c.Latency(new(in), nil, nil)
-	r, ok := w.c.routeNow()
-	w.mu.Lock()
-	w.moves++
-	if ok {
-		w.readings[w.act] = append(w.readings[w.act], r)
-	}
-	w.mu.Unlock()
-	return fmt.Sprintf("the input latency reads %.0f ms", in*1000)
 }
 
 // sink has the page's output move to a sink 240 ms late: the page says
