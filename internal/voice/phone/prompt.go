@@ -83,7 +83,9 @@ type pageWord struct {
 
 // yesVerdict is judgeYes's verdict: the kind, why, the words it judged
 // (text), the start of the answer after the prompt's end (start, when it
-// has one: late), and the threshold it must begin after E (th).
+// has one: late), the threshold it must begin after E (th), and the words
+// of the answer, or of his early words when there is no answer (words),
+// which tie it to the microphone's speech runs (Call.takenLocked).
 type yesVerdict struct {
 	kind  answerKind
 	why   string
@@ -91,6 +93,7 @@ type yesVerdict struct {
 	start pageTime
 	late  bool
 	th    yesThreshold
+	words []pageWord
 }
 
 // judgeYes judges u, one utterance of the program's own speech-to-text, as
@@ -160,6 +163,7 @@ func judgeYes(m *micSpeech, e pageEnd, u utterance, th yesThreshold, verbs [][]s
 		earlyText = ""
 	}
 	if len(answer) == 0 {
+		v.words = early
 		switch {
 		case earlyText == "":
 			v.why = "no words of his after the prompt's end"
@@ -170,6 +174,7 @@ func judgeYes(m *micSpeech, e pageEnd, u utterance, th yesThreshold, verbs [][]s
 		}
 		return v
 	}
+	v.words = answer
 	v.start, v.late = answer[0].start, true
 	if on, ok := m.runAt(answer[0].start, answer[0].end); ok {
 		v.start = min(v.start, on)
@@ -242,6 +247,13 @@ func (c *Call) present(id string) {
 		return
 	}
 	c.holdEngine(true)
+	// In at-once mode no yes is asked for, and the write goes out on its
+	// own: the engine's audio stays held until it settled and its outcome
+	// line played, so the engine cannot say it waits for Sami meanwhile
+	// (holdFor; Sol's tenth review, finding 15).
+	if c.cfg.Functions.Mode() == PostAtOnce {
+		c.holdFor(id)
+	}
 	fns, conv := c.cfg.Functions, c.fc.key
 	c.queueLine(&outcomeSay{act: id, kind: clipProposal, line: p.sentence, stream: true,
 		skip: func() string {
@@ -442,8 +454,11 @@ func (c *Call) judgeHeld(id string) {
 // p, an unsure yes has the program ask again, another answer drops it. It
 // waits until the microphone audio through echoAfter past the prompt's end
 // came, which holds the clip's echo (measureEcho), at most echoWait: a yes
-// judged without it is unsure.
+// judged without it is unsure. A yes is judged on his whole answer
+// (wholeAnswer): words held after a yes with speech after it (holdPrefix)
+// are judged with the words that follow them, as one answer.
 func (c *Call) judge(p *heldProposal, u utterance) {
+	u = c.joinPrefix(p, u)
 	echo, heard := c.echoOf(p.id, p.end)
 	c.mu.Lock()
 	route := c.route
@@ -452,6 +467,24 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 	if !heard && v.kind == answerYes {
 		v.kind, v.why = answerUnsure, "the microphone audio through a second past the prompt's end did not come"
 	}
+	if v.kind == answerYes {
+		why, more := c.wholeAnswer(u)
+		if more {
+			c.holdPrefix(p, u, &v, echo, route)
+			return
+		}
+		if why != "" {
+			v.kind, v.why = answerUnsure, why
+		}
+	}
+	c.auditAnswer(p, u, &v, echo, route)
+	c.decide(p, &v)
+}
+
+// auditAnswer audits verdict v on utterance u, as Sami's answer to the
+// prompt of proposal p, judged on route with echo the prompt clip's echo
+// (answer).
+func (c *Call) auditAnswer(p *heldProposal, u utterance, v *yesVerdict, echo echoFound, route pageRoute) {
 	fields := map[string]any{"act": p.id, "prompt": p.prompt, "end_ok": p.end.ok, "end_lo": p.end.lo.sec(), "end_hi": p.end.hi.sec(),
 		"text": v.text, "words": auditWords(u.words), "verdict": v.kind.String(), "why": v.why, "margin_ms": v.th.t.Milliseconds(),
 		"unended": u.unended, "echo": echo.ok, "answer_start": "none"}
@@ -464,7 +497,6 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 		}
 	}
 	c.cfg.Audit.Write("", "answer", fields)
-	c.decide(p, &v)
 }
 
 // echoAfter is how long past a prompt's audible end the microphone audio
@@ -769,25 +801,24 @@ func (c *Call) echoRefOf(pb *audio.Playback, pcm []byte, lead int) (echoRef, str
 }
 
 // decide acts on v, the verdict on Sami's answer to the prompt of proposal
-// p (Functions.answered), and tells the voice what came of it. A plain yes
-// or no that answered acted on (it committed, dropped, or asked again) is
-// kept with its words (takenAnswer), so the voice's transcript of the same
-// words is known as its copy, not taken for a new turn of his
-// (answerCopyLocked); a verdict that changed nothing, such as one on a
-// stale prompt, keeps nothing (Sol's ninth review, finding 13). It is kept
-// in the same hold of c.mu as the write the answer committed joins his
-// turn: a copy that comes before then is a new turn, whose watch the
-// write's own line ends, or the write on its way holds (watchFired).
+// p (Functions.answered), and tells the voice what came of it. An answer
+// acted on (it committed, dropped, or asked again) is kept with the speech
+// run that holds it (takenLocked), so the voice's transcript of that run is
+// known as its copy, not taken for a new turn of his (answerCopyLocked); a
+// verdict that changed nothing, such as one on a stale prompt, keeps
+// nothing (Sol's ninth review, finding 13). It is kept in the same hold of
+// c.mu as the write the answer committed joins his turn: a copy that came
+// before then was a new turn, whose watch the write's own line ends, or
+// the write on its way holds (watchFired).
 func (c *Call) decide(p *heldProposal, v *yesVerdict) {
 	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, v)
 	committed, made := turnAct{}, false
 	if out.committed != "" {
 		committed, made = c.cfg.Functions.turnActOf(out.committed)
 	}
-	yes := plainYes(v.text, anyVerbs)
 	c.mu.Lock()
-	if out.tell != "" && (yes || plainNo(v.text)) {
-		c.tookAnswer = takenAnswer{words: norm(v.text), yes: yes, at: time.Now()}
+	if out.tell != "" {
+		c.tookAnswer = c.takenLocked(v)
 	}
 	if made {
 		c.turnActs = append(c.turnActs, committed)
@@ -828,7 +859,13 @@ type listenOn struct {
 // the call's life (CallConfig.Listen), a stream at a time: when one ends or
 // falls behind (Mic), it opens another. Each word is placed on the page's
 // clock by the stamp of the frame it began in (wordAt); the words of each
-// utterance go to onUtterance once it ends.
+// utterance go to onUtterance once it ends: with a final result the stream
+// marks as the end of speech, or with a gap notice after the last final
+// word the program holds, when no interim result has words past it. A gap
+// notice about another word (a later one the program does not have as
+// final yet, or an earlier one), or one while an interim result holds words
+// that are not final, ends nothing: the words after it are part of the
+// same answer (Sol's tenth review, finding 6).
 func (c *Call) listen() {
 	wait := time.Duration(0)
 	for {
@@ -853,9 +890,24 @@ func (c *Call) listen() {
 		c.listening = on
 		c.listenMu.Unlock()
 		var words []pageWord
+		lastEnd := -1.0 // the end of the last final word, in seconds of the stream's audio
+		pending := false
 		for r := range s.Results() {
+			switch {
+			case r.Interim:
+				pending = true
+				continue
+			case r.Gap:
+				if len(words) > 0 && !pending && math.Abs(r.LastEnd-lastEnd) <= listenSlack.Seconds() {
+					c.onUtterance(utterance{words: words})
+					words = nil
+				}
+				continue
+			}
+			pending = false
 			for _, w := range r.Words {
 				words = append(words, c.wordAt(on, w))
+				lastEnd = w.End
 			}
 			if r.End && len(words) > 0 {
 				c.onUtterance(utterance{words: words})

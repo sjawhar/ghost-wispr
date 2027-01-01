@@ -58,32 +58,42 @@ func r8Comments(t *testing.T) (c *Call, conv *fakeConv, f *Functions, w1, w2 str
 
 // TestANamedUndoTakesBackOnlyTheCommentSamiQuoted fails if, with two
 // comments on one issue waiting in their undo time, "Undo the comment that
-// says hold staging." lets the voice's undo call cancel the newer comment,
-// whether the call names it or names none (Sol's seventh review, high: the
-// named match read only title, issue and summary, which the two share, and
-// fell back to the newest write); or if an undo call after "Don't undo
-// that." or after words that ask for no undo cancels anything. The
-// controls: "Undo the comment that says deploy production." with the call
-// naming the newer comment cancels it, and a plain "Undo." takes the
-// program's own path and cancels the newer one; the older stays queued.
+// says hold staging." lets the voice's undo call cancel the newer comment
+// (Sol's seventh review, high: the named match read only title, issue and
+// summary, which the two share, and fell back to the newest write); or if
+// an undo call after words that ask for no undo cancels anything. Since
+// round 11 the quoted words take back the older comment they name when the
+// call names none, and are refused when it names the newer; and "Don't
+// undo that." is outside the undo grammar, and stops both (Sol's tenth
+// review, finding 7). The controls: "Undo the comment that says deploy
+// production." with the call naming the newer comment cancels it, and a
+// plain "Undo." takes the program's own path and cancels the newer one;
+// the older stays queued.
 func TestANamedUndoTakesBackOnlyTheCommentSamiQuoted(t *testing.T) {
 	for _, tc := range []struct {
 		name, said string
 		names      bool // the undo call names the newer comment
 		call       bool // the voice makes an undo call
-		cancels    bool // the newer comment is cancelled
+		older      bool // the older comment is cancelled
+		newer      bool // the newer comment is cancelled
 	}{
-		{"the older comment by its words, the call naming the newer", "Undo the comment that says hold staging.", true, true, false},
-		{"the older comment by its words, the call naming none", "Undo the comment that says hold staging.", false, true, false},
-		{"a negated undo", "Don't undo that.", false, true, false},
-		{"words that ask for no undo", "Read me the nightly rollout checklist again.", false, true, false},
-		{"control: the newer comment by its words", "Undo the comment that says deploy production.", true, true, true},
-		{"control: a plain undo", "Undo.", false, false, true},
+		{"the older comment by its words, the call naming the newer", "Undo the comment that says hold staging.", true, true, false, false},
+		{"the older comment by its words, the call naming none", "Undo the comment that says hold staging.", false, true, true, false},
+		{"a negated undo", "Don't undo that.", false, true, true, true},
+		{"words that ask for no undo", "Read me the nightly rollout checklist again.", false, true, false, false},
+		{"control: the newer comment by its words", "Undo the comment that says deploy production.", true, true, false, true},
+		{"control: a plain undo", "Undo.", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c, conv, f, w1, w2 := r8Comments(t)
 			propUtter(t, c, conv, tc.said)
+			state := func(cancelled bool) string {
+				if cancelled {
+					return StateCancelled
+				}
+				return StateQueued
+			}
 			if tc.call {
 				args := `{}`
 				if tc.names {
@@ -91,17 +101,17 @@ func TestANamedUndoTakesBackOnlyTheCommentSamiQuoted(t *testing.T) {
 				}
 				conv.call("u1", "undo", args)
 				u := conv.answer(t, "u1")
-				if !tc.cancels && (u.Status == tools.StatusOK || f.ActState(w2) != StateQueued) {
-					t.Errorf("after %q, the undo %s = %+v left the newer comment %s; want it refused and still queued", tc.said, args, u, f.ActState(w2))
-				}
-				if tc.cancels && (u.Status != tools.StatusOK || f.ActState(w2) != StateCancelled) {
-					t.Errorf("control: after %q, the undo %s = %+v left the newer comment %s; want it cancelled", tc.said, args, u, f.ActState(w2))
+				if done := tc.older || tc.newer; (u.Status == tools.StatusOK) != done {
+					t.Errorf("after %q, the undo %s = %+v; want it done %t", tc.said, args, u, done)
 				}
 			} else {
 				waitFor(t, "control: the plain undo to cancel the newer comment", func() bool { return f.ActState(w2) == StateCancelled })
 			}
-			if st := f.ActState(w1); st != StateQueued {
-				t.Errorf("after %q, the older comment %s is %s; want it still queued", tc.said, w1, st)
+			if st := f.ActState(w1); st != state(tc.older) {
+				t.Errorf("after %q, the older comment %s is %s; want %s", tc.said, w1, st, state(tc.older))
+			}
+			if st := f.ActState(w2); st != state(tc.newer) {
+				t.Errorf("after %q, the newer comment %s is %s; want %s", tc.said, w2, st, state(tc.newer))
 			}
 		})
 	}

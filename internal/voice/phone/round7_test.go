@@ -76,8 +76,11 @@ func TestAPlainUndoNeverPassesTheNewestWrite(t *testing.T) {
 // TestANamedUndoTakesBackOnlyTheWriteSamiNamed fails if "Take back the
 // billing one." cancels the newest write, the one on the nightly rollout
 // checklist, when the voice's undo call names that write or names none
-// (Sol's sixth review: a named undo trusted the call's arguments). The
-// control: "Take back the nightly one." with the same call cancels it.
+// (Sol's sixth review: a named undo trusted the call's arguments). Since
+// round 11 the words take back the billing write they name when the call
+// names none, and are refused when it names the other (Sol's tenth review,
+// finding 7). The control: "Take back the nightly one." with the same call
+// cancels it.
 func TestANamedUndoTakesBackOnlyTheWriteSamiNamed(t *testing.T) {
 	for _, names := range []bool{true, false} {
 		t.Run(fmt.Sprint("the call names the newest write ", names), func(t *testing.T) {
@@ -89,11 +92,15 @@ func TestANamedUndoTakesBackOnlyTheWriteSamiNamed(t *testing.T) {
 			}
 			propUtter(t, c, conv, "Take back the billing one.")
 			conv.call("u1", "undo", args)
-			if u := conv.answer(t, "u1"); u.Status == tools.StatusOK || f.ActState(w2) != StateQueued {
-				t.Errorf("Sami named the billing write, and the undo %s = %+v left the nightly one %s; want it refused and still queued", args, u, f.ActState(w2))
+			if u := conv.answer(t, "u1"); (u.Status == tools.StatusOK) == names || f.ActState(w2) != StateQueued {
+				t.Errorf("Sami named the billing write, and the undo %s = %+v left the nightly one %s; want it done %t and the nightly one still queued", args, u, f.ActState(w2), !names)
 			}
-			if st := f.ActState(w1); st != StateQueued {
-				t.Errorf("the billing write %s is %s; want it still queued", w1, st)
+			want := StateCancelled
+			if names {
+				want = StateQueued
+			}
+			if st := f.ActState(w1); st != want {
+				t.Errorf("the billing write %s is %s; want %s", w1, st, want)
 			}
 			propUtter(t, c, conv, "Take back the nightly one.")
 			conv.call("u2", "undo", args)

@@ -34,11 +34,19 @@ type ListenStream interface {
 	Close() error
 }
 
-// ListenResult is the stream's final words since its last result, and
-// whether Sami's utterance ended with them (End).
+// ListenResult is one message of the stream: its final words since its
+// last result, and whether Sami's utterance ended with them (End); an
+// interim result's words (Interim), which may still change and are no
+// part of any utterance yet; or the stream's notice that no word came for
+// its utterance-end gap (Gap), with the end of the last word it heard
+// (LastEnd, in seconds of the stream's audio). Call.listen decides from
+// these when an utterance ended.
 type ListenResult struct {
-	Words []ListenWord
-	End   bool
+	Words   []ListenWord
+	End     bool
+	Interim bool
+	Gap     bool
+	LastEnd float64
 }
 
 // ListenWord is one word, its start and end in seconds of the stream's
@@ -54,6 +62,17 @@ type ListenWord struct {
 // 1 s). mip_opt_out keeps Sami's audio out of Deepgram's model improvement.
 const listenURL = "wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1" +
 	"&interim_results=true&endpointing=400&utterance_end_ms=1000&punctuate=true&mip_opt_out=true"
+
+// listenGap is the stream's utterance-end gap (utterance_end_ms): the
+// silence after a word that its gap notice (ListenResult.Gap) reports.
+const listenGap = time.Second
+
+// listenSlack is how far a gap notice's last word end may lie from the end
+// of the last final word the program has for it to be a notice of the gap
+// after that word: the same word's end, given twice, rounded. A word is
+// longer than that, so a word the program does not have as final lies
+// further out.
+const listenSlack = 100 * time.Millisecond
 
 // listenBuffer is how many frames a stream holds unsent: 5 s.
 const listenBuffer = 250
@@ -161,7 +180,7 @@ func (s *dgListen) write() {
 	}
 }
 
-// read hands on each final result until the socket ends.
+// read hands on each result until the socket ends.
 func (s *dgListen) read() {
 	defer close(s.results)
 	defer func() { _ = s.Close() }()
@@ -186,14 +205,19 @@ func (s *dgListen) read() {
 }
 
 // parseListen is one Deepgram message as a result: a final Results
-// message's words, ended when it is speech_final, or an UtteranceEnd. A
-// result that is not final, and every other message, is none: an interim
-// result's words may still change.
+// message's words (it may hold none), ended when it is speech_final; a
+// Results message that is not final, as an interim result with its words
+// (no result when it holds none); or an UtteranceEnd, as the notice of a
+// gap after the word that ended at its last_word_end. Deepgram documents a
+// last_word_end of -1 as a stale or repeated notice, and one with none
+// cannot be placed: either is no result, and ends nothing (Sol's tenth
+// review, finding 6). Every other message is none.
 func parseListen(data []byte) (ListenResult, bool) {
 	var m struct {
 		Type        string          `json:"type"`
 		IsFinal     bool            `json:"is_final"`
 		SpeechFinal bool            `json:"speech_final"`
+		LastWordEnd *float64        `json:"last_word_end"`
 		Channel     json.RawMessage `json:"channel"`
 	}
 	if json.Unmarshal(data, &m) != nil {
@@ -201,12 +225,12 @@ func parseListen(data []byte) (ListenResult, bool) {
 	}
 	switch m.Type {
 	case "UtteranceEnd":
-		return ListenResult{End: true}, true
+		if m.LastWordEnd == nil || *m.LastWordEnd < 0 {
+			return ListenResult{}, false
+		}
+		return ListenResult{Gap: true, LastEnd: *m.LastWordEnd}, true
 	case "Results":
 	default:
-		return ListenResult{}, false
-	}
-	if !m.IsFinal {
 		return ListenResult{}, false
 	}
 	var ch struct {
@@ -222,7 +246,7 @@ func parseListen(data []byte) (ListenResult, bool) {
 	if json.Unmarshal(m.Channel, &ch) != nil {
 		return ListenResult{}, false
 	}
-	r := ListenResult{End: m.SpeechFinal}
+	r := ListenResult{End: m.IsFinal && m.SpeechFinal, Interim: !m.IsFinal}
 	if len(ch.Alternatives) > 0 {
 		for _, w := range ch.Alternatives[0].Words {
 			text := strings.TrimSpace(w.Punctuated)
@@ -234,7 +258,7 @@ func parseListen(data []byte) (ListenResult, bool) {
 			}
 		}
 	}
-	if len(r.Words) == 0 && !r.End {
+	if r.Interim && len(r.Words) == 0 {
 		return ListenResult{}, false
 	}
 	return r, true

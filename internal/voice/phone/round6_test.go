@@ -427,8 +427,10 @@ func TestASpokenUndoStopsTheWriteBeforeAnyCall(t *testing.T) {
 // cannot be read takes anything back (Sol's fifth review: the decode error
 // was ignored, so the newest write was dropped), or if an undo that names
 // a queued write other than the newest cancels it on the model's word
-// alone. The controls: read arguments drop the pending proposal, and the
-// newest queued write, named, is cancelled.
+// alone. Sami's words name no write ("Take that back."): since round 11 a
+// write his words name is taken back (Sol's tenth review, finding 7). The
+// controls: read arguments drop the pending proposal, and the newest
+// queued write, named, is cancelled.
 func TestAnUndoCancelsOnlyWhatItIsSureOf(t *testing.T) {
 	t.Run("arguments that cannot be read", func(t *testing.T) {
 		t.Parallel()
@@ -460,7 +462,7 @@ func TestAnUndoCancelsOnlyWhatItIsSureOf(t *testing.T) {
 		propHeard(t, c)
 		w1, w2 := actOf(r1), actOf(r2)
 		waitFor(t, "both writes to wait in their undo time", func() bool { return f.ActState(w1) == StateQueued && f.ActState(w2) == StateQueued })
-		propUtter(t, c, conv, "Take back the billing one.")
+		propUtter(t, c, conv, "Take that back.")
 		conv.call("u1", "undo", `{"act":"`+w1+`"}`)
 		if u := conv.answer(t, "u1"); u.Status == tools.StatusOK {
 			t.Errorf("an undo naming %s, which is not the newest queued write = %+v; want it refused", w1, u)
@@ -584,7 +586,8 @@ func TestOneTakeBackOfASentActAtATime(t *testing.T) {
 		s.standIn.mu.Lock()
 		s.delivery = ""
 		s.standIn.mu.Unlock()
-		propUtter(t, c, conv, "Try to take it back again.")
+		// Words inside the undo grammar (Sol's tenth review, finding 7).
+		propUtter(t, c, conv, "Take it back.")
 		conv.call("u2", "undo", `{"act":"`+msg+`"}`)
 		if retry := conv.answer(t, "u2"); retry.Status != tools.StatusOK || propSentence(retry) == "" {
 			t.Errorf("control: a take-back after the first definitely failed = %+v, want it proposed", retry)

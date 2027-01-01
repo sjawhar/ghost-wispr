@@ -28,33 +28,33 @@ import (
 // for no undo ("Actually, don't undo it."), or one his words both name and
 // exclude (Sol's ninth review, finding 7: a negated undo verb started
 // again what was taken back, and the sentences after the request were read
-// as part of it). A write he names while the words exclude the other is
-// taken back (by voice only the newest queued write is cancelled). The
-// controls: "Undo the nightly answer." and a plain "Undo that." take back
-// w2.
+// as part of it). Since round 11 every such request is outside the undo
+// grammar, and stops both writes (Sol's tenth review, finding 7): so does
+// a write he names while the words exclude the other. The controls: "Undo
+// the nightly answer." and a plain "Undo that." take back w2 alone.
 func TestAnUndoNeverTakesBackAWriteItsWordsExclude(t *testing.T) {
 	for _, tc := range []struct {
 		name, said string
 		older      bool   // the call names w1; else w2
-		cancels    string // "w1", "w2" or "" for none
+		cancels    string // "w2" or "both"
 	}{
-		{"a negated undo verb after a comma", "Undo the last answer, but don't undo the nightly answer.", false, ""},
-		{"a negated undo verb with no comma", "Undo the last answer but do not undo the nightly answer.", false, ""},
-		{"never undo", "Undo the last answer and never undo the nightly answer.", false, ""},
-		{"the negated clause first", "Don't undo the nightly answer, undo the last one.", false, ""},
-		{"a negated undo verb, the call naming the older", "Undo the last answer, but don't undo the nightly answer.", true, ""},
-		{"no need to undo, in the last sentence", "Undo the last answer. No need to undo the nightly answer.", false, ""},
-		{"a negation four words before the verb", "Undo the last answer. I don't want you to undo the nightly answer.", false, ""},
-		{"kept", "Undo the last one and keep the nightly answer.", false, ""},
-		{"left", "Undo the last one, leave the nightly answer.", false, ""},
-		{"a pronoun, then a sentence that names it", "Undo it. The nightly answer was fine.", false, ""},
-		{"a take-back, then a sentence that names it", "Take that back. I meant to send the nightly answer.", false, ""},
-		{"a pronoun, not the nightly one", "Undo that one, not the nightly one.", false, ""},
-		{"the other named, then a sentence that names it", "Undo the billing answer. The nightly answer was fine.", false, ""},
-		{"the request taken back", "Undo the nightly answer. Actually, don't undo it.", false, ""},
-		{"named and set aside", "Don't undo the nightly answer. Undo the nightly answer.", false, ""},
-		{"the other under a negated undo verb", "Undo the nightly answer, but don't undo the billing one.", false, "w2"},
-		{"the other in a sentence after the request", "Undo the nightly answer. The billing answer was fine.", false, "w2"},
+		{"a negated undo verb after a comma", "Undo the last answer, but don't undo the nightly answer.", false, "both"},
+		{"a negated undo verb with no comma", "Undo the last answer but do not undo the nightly answer.", false, "both"},
+		{"never undo", "Undo the last answer and never undo the nightly answer.", false, "both"},
+		{"the negated clause first", "Don't undo the nightly answer, undo the last one.", false, "both"},
+		{"a negated undo verb, the call naming the older", "Undo the last answer, but don't undo the nightly answer.", true, "both"},
+		{"no need to undo, in the last sentence", "Undo the last answer. No need to undo the nightly answer.", false, "both"},
+		{"a negation four words before the verb", "Undo the last answer. I don't want you to undo the nightly answer.", false, "both"},
+		{"kept", "Undo the last one and keep the nightly answer.", false, "both"},
+		{"left", "Undo the last one, leave the nightly answer.", false, "both"},
+		{"a pronoun, then a sentence that names it", "Undo it. The nightly answer was fine.", false, "both"},
+		{"a take-back, then a sentence that names it", "Take that back. I meant to send the nightly answer.", false, "both"},
+		{"a pronoun, not the nightly one", "Undo that one, not the nightly one.", false, "both"},
+		{"the other named, then a sentence that names it", "Undo the billing answer. The nightly answer was fine.", false, "both"},
+		{"the request taken back", "Undo the nightly answer. Actually, don't undo it.", false, "both"},
+		{"named and set aside", "Don't undo the nightly answer. Undo the nightly answer.", false, "both"},
+		{"the other under a negated undo verb", "Undo the nightly answer, but don't undo the billing one.", false, "both"},
+		{"the other in a sentence after the request", "Undo the nightly answer. The billing answer was fine.", false, "both"},
 		{"control: named", "Undo the nightly answer.", false, "w2"},
 		{"control: a plain undo", "Undo that.", false, "w2"},
 	} {
@@ -68,17 +68,14 @@ func TestAnUndoNeverTakesBackAWriteItsWordsExclude(t *testing.T) {
 			propUtter(t, c, conv, tc.said)
 			conv.call("u1", "undo", `{"act":"`+target+`"}`)
 			u := conv.answer(t, "u1")
-			want := map[string]string{w1: StateQueued, w2: StateQueued}
-			switch tc.cancels {
-			case "w1":
+			want := map[string]string{w1: StateQueued, w2: StateCancelled}
+			if tc.cancels == "both" {
 				want[w1] = StateCancelled
-			case "w2":
-				want[w2] = StateCancelled
 			}
 			// A plain undo is taken on Sami's words alone (spokenUndo),
 			// before the call, which then finds the write cancelled.
-			if done := u.Status == tools.StatusOK; !plainUndo(tc.said) && done != (tc.cancels != "") {
-				t.Errorf("after %q, the undo of %s = %+v; want it done %t", tc.said, target, u, tc.cancels != "")
+			if !plainUndo(tc.said) && u.Status != tools.StatusOK {
+				t.Errorf("after %q, the undo of %s = %+v; want it done", tc.said, target, u)
 			}
 			for _, w := range []string{w1, w2} {
 				if st := f.ActState(w); st != want[w] {
@@ -233,22 +230,26 @@ func TestEachClauseOfAClaimNeedsItsOwnWrite(t *testing.T) {
 // new answer inside 3 s gets the watch of its own turn: a "No." after a
 // taken yes, a second "Yes." once the copy of the first came, and a "Yes."
 // after a verdict the program did not act on (its proposal was dropped
-// before). The control: a timely copy of a taken yes gets no line and
-// keeps the write.
+// before). Since round 11 a copy is known by the microphone's speech run
+// it covers (Sol's tenth review, finding 13): the answer's run is fed from
+// 2 s to 2.4 s, and a new answer has a run of its own before its words.
+// The control: a timely copy of a taken yes gets no line and keeps the
+// write.
 func TestTheVoicesCopyOfATakenAnswerIsKnownByItsWords(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		dropped bool          // the proposal is dropped before the yes is judged
 		lag     time.Duration // when the copy comes after the yes was taken
 		then    []string      // what Sami's words the voice heard are
+		fresh   int           // the index of then before which Sami speaks in a new run, or -1
 		line    string        // the watch's line, or "" for none
 		kind    string
 	}{
-		{"a copy of a taken yes 4 s after it", false, 4 * time.Second, []string{"Yes."}, "", ""},
-		{"a no inside 3 s of a taken yes", false, 0, []string{"No."}, r8NoAnswer, "no"},
-		{"a second yes once the copy came", false, 0, []string{"Yes.", "Yes."}, r8NoYes, "yes"},
-		{"a yes after a verdict the program did not act on", true, 0, []string{"Yes."}, r8NoYes, "yes"},
-		{"control: a timely copy of a taken yes", false, 0, []string{"Yes."}, "", ""},
+		{"a copy of a taken yes 4 s after it", false, 4 * time.Second, []string{"Yes."}, -1, "", ""},
+		{"a no inside 3 s of a taken yes", false, 0, []string{"No."}, 0, r8NoAnswer, "no"},
+		{"a second yes once the copy came", false, 0, []string{"Yes.", "Yes."}, 1, r8NoYes, "yes"},
+		{"a yes after a verdict the program did not act on", true, 0, []string{"Yes."}, -1, r8NoYes, "yes"},
+		{"control: a timely copy of a taken yes", false, 0, []string{"Yes."}, -1, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -257,6 +258,8 @@ func TestTheVoicesCopyOfATakenAnswerIsKnownByItsWords(t *testing.T) {
 			if !ok {
 				t.Fatal("no proposal waits for an answer")
 			}
+			m := &r11Mic{c: c}
+			m.speech(2*time.Second, 2400*time.Millisecond)
 			v := propVerdict(&p, "Yes.", 2*time.Second)
 			if tc.dropped {
 				f.answered(c.fc.key, p.id, p.prompt, &yesVerdict{kind: answerOther, text: "Wait."})
@@ -269,7 +272,10 @@ func TestTheVoicesCopyOfATakenAnswerIsKnownByItsWords(t *testing.T) {
 				r8PlayedAt(t, f.cfg.Audit, "Answer sent.")
 			}
 			time.Sleep(time.Until(took.Add(tc.lag)))
-			for _, said := range tc.then {
+			for i, said := range tc.then {
+				if i == tc.fresh {
+					m.speech(m.at+time.Second, m.at+1400*time.Millisecond)
+				}
 				propUtter(t, c, conv, said)
 			}
 			if since := time.Since(took); tc.line != "" && since >= 3*time.Second {

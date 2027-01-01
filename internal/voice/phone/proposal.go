@@ -1435,16 +1435,19 @@ func undoLine(status tools.Status, id, line string) tools.Result {
 }
 
 // undo takes back one write, once per utterance of Sami's: act, or with
-// none his newest write in any state. A proposal is dropped at once; a
-// write in its undo time is cancelled at once, but one named that is not
-// the newest so waiting is refused (the screen's undo button cancels it);
+// none the write his words name, or his newest write in any state. His
+// own words decide first (readUndo, the undo grammar): words with no undo
+// verb take nothing back; words the grammar does not hold, or a name that
+// fits no write or more than one (namedLocked), name no single write, and
+// stop every write of the call not sent yet (stopUnsureLocked). A name
+// takes the one write it fits, an older one too; with none, the write must
+// be his newest that can be taken back (undoTargetLocked): the call's act
+// alone is not trusted. A proposal is dropped at once; a write in its undo
+// time is cancelled at once (by a plain undo, only the newest so waiting);
 // a sent comment or message is taken back through a new proposal to delete
 // or withdraw it, one at a time; anything else is refused, and an act that
-// does not exist is never replaced by another. Before it acts, Sami's own
-// words must ask for an undo, and name that write, or name none and it be
-// his newest write that can be taken back (undoTargetLocked): the call's
-// act alone is not trusted. Arguments that cannot be read take nothing
-// back.
+// does not exist is never replaced by another. Arguments that cannot be
+// read take nothing back.
 func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	var args struct {
 		Act string `json:"act"`
@@ -1473,10 +1476,32 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 		return undoLine(tools.StatusRefused, "", why+" Ask him which other write he wants taken back.")
 	}
 	f.undos[key] = undoRecord{at: now}
+	read, words := readUndo(call.Heard)
+	var named *act
+	switch read {
+	case undoNoAsk:
+		f.mu.Unlock()
+		return undoLine(tools.StatusRefused, "", "Nothing was taken back: Sami's words do not ask to take a write back ("+quoted(cut(call.Heard, 200))+"). Ask him what he wants.")
+	case undoNamed:
+		named = f.namedLocked(words)
+	case undoPlain:
+		// A word for the newest write that names a kind it is not ("that
+		// comment" when the newest is an answer) speaks of some other
+		// write: which one is not known.
+		if w := f.newestLiveLocked(nil); w != nil && !undoKindFits(words, w.Kind) {
+			read = undoUnsure
+		}
+	}
+	if read == undoUnsure || (read == undoNamed && named == nil) {
+		ref, _ := ctx.Value(callRefKey{}).(callRef)
+		return f.stopUnsureLocked(ref.conv, call)
+	}
 	var w *act
 	switch {
 	case want != "":
 		w = f.findLocked(want)
+	case named != nil:
+		w = named
 	case len(f.acts) > 0:
 		w = f.acts[len(f.acts)-1]
 	}
@@ -1490,7 +1515,7 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	what := w.Summary + " on " + w.Title
 	switch f.stateLocked(w) {
 	case StateProposed:
-		if why := f.undoTargetLocked(w, call.Heard); why != "" {
+		if why := f.undoTargetLocked(w, named); why != "" {
 			f.mu.Unlock()
 			return undoLine(tools.StatusRefused, w.ID, why)
 		}
@@ -1502,11 +1527,11 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 		f.mu.Unlock()
 		return undoLine(tools.StatusRefused, w.ID, "The proposed "+what+" was already dropped: nothing was sent.")
 	case StateQueued:
-		if !f.newestQueuedLocked(w.ID) {
+		if named == nil && !f.newestQueuedLocked(w.ID) {
 			f.mu.Unlock()
-			return undoLine(tools.StatusRefused, w.ID, "Nothing was taken back: the "+what+" is not the newest write in its undo time, and by voice only the newest is cancelled. Sami can cancel it with its undo button on the screen.")
+			return undoLine(tools.StatusRefused, w.ID, "Nothing was taken back: the "+what+" is not the newest write in its undo time, and an undo that names no write cancels only the newest. Sami can name it, or cancel it with its undo button on the screen.")
 		}
-		if why := f.undoTargetLocked(w, call.Heard); why != "" {
+		if why := f.undoTargetLocked(w, named); why != "" {
 			f.mu.Unlock()
 			return undoLine(tools.StatusRefused, w.ID, why)
 		}
@@ -1539,7 +1564,7 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 		f.mu.Unlock()
 		return undoLine(tools.StatusRefused, w.ID, "The "+what+" already went out; Dispatch cannot take it back.")
 	}
-	if why := f.undoTargetLocked(w, call.Heard); why != "" {
+	if why := f.undoTargetLocked(w, named); why != "" {
 		f.mu.Unlock()
 		return undoLine(tools.StatusRefused, w.ID, why)
 	}
@@ -1567,85 +1592,19 @@ func (f *Functions) undoableLocked(w *act) bool {
 }
 
 // undoTargetLocked is why the voice's undo call may not take back act w,
-// given heard, Sami's words, or "" if it may. His last undo request
-// (undoScope) must ask for an undo, and not ask for none ("Don't undo
-// that.", "Undo it. Actually, don't.": undoRequest). Each write that can be
-// taken back (undoableLocked), and w, has its own words: those of its
-// title, its issue, its summary, its text (a comment's body, a message's
-// words) and its agent's title that no other such write holds. The one
-// write whose own words a clause of his last request that asks for an undo
-// names (undoNames) is the one he asks to take back, and it must be w.
-// Words in any other clause, or after a "not" or a negated undo verb, set
-// a write aside, and it is never taken back: "Undo the last answer, but
-// don't undo the nightly answer.", "Undo it. The nightly answer was fine."
-// Words that name two writes ("the billing one, no, the nightly one" may
-// correct or contrast), or set one aside and name none other, or name and
-// set aside one write, take back nothing (Sol's eighth review: the write
-// named last was taken, and its "not" ignored; Sol's ninth, finding 7: a
-// negated undo verb, or a sentence after the request, made the write it
-// excluded the one named). When he said no own word of any, w must be his
-// newest such write, and his words an undo that names no write but by its
-// kind (unqualifiedUndo): "Undo the comment that says hold staging." names
-// a write whose own words the voice may have misheard, and is refused,
-// never taken as the newest (Sol's seventh review: two comments on one
-// issue share title, issue and summary, and such words took back the
-// newer). f.mu is held.
-func (f *Functions) undoTargetLocked(w *act, heard string) string {
-	switch asked, negated := undoRequest(undoScope(heard)); {
-	case negated:
-		return "Nothing was taken back: Sami's words ask for no undo (" + quoted(cut(heard, 200)) + "). Ask him what he wants."
-	case !asked:
-		return "Nothing was taken back: Sami's words do not ask to take a write back (" + quoted(cut(heard, 200)) + "). Ask him what he wants."
-	}
-	var live []*act
-	for _, a := range f.acts {
-		if a == w || f.undoableLocked(a) {
-			live = append(live, a)
-		}
-	}
-	stems := make([]map[string]bool, len(live))
-	holders := map[string]int{}
-	for i, a := range live {
-		stems[i] = nameStems(spokenTitle(a.Title) + " " + a.Issue + " " + a.Summary + " " + a.Text + " " + a.agent)
-		for s := range stems[i] {
-			holders[s]++
-		}
-	}
-	// The writes Sami's words name by words no other such write holds, as
-	// his last undo request takes them, or any of his words since the
-	// voice last spoke set them aside (undoNames).
-	saidNamed, saidAside := undoNames(heard)
-	var named, aside []*act
-	for i, a := range live {
-		in, out := false, false
-		for s := range stems[i] {
-			if holders[s] == 1 {
-				in, out = in || saidNamed[s], out || saidAside[s]
-			}
-		}
-		if in {
-			named = append(named, a)
-		}
-		if out {
-			aside = append(aside, a)
-		}
-	}
+// or "" if it may, once Sami's words were read as an undo (readUndo) that
+// names write named (nil for a plain undo, which names none). A write his
+// words name is the one taken back, and the call must ask for it. A plain
+// undo takes only his newest write that can be taken back
+// (undoableLocked): "Undo that." never reaches past it (Sol's sixth and
+// seventh reviews). f.mu is held.
+func (f *Functions) undoTargetLocked(w, named *act) string {
 	what := "the " + w.Summary + " on " + w.Title
 	switch {
-	case len(named) > 1:
-		return "Nothing was taken back: Sami's words name more than one of his writes (" + quoted(cut(heard, 200)) + "). Ask him which one he wants taken back."
-	case len(named) == 1 && slices.Contains(aside, named[0]):
-		return "Nothing was taken back: Sami's words both name and set aside the " + named[0].Summary + " on " + named[0].Title + ". Ask him which one he wants taken back."
-	case len(named) == 0 && len(aside) > 0:
-		return "Nothing was taken back: Sami's words set aside the " + aside[0].Summary + " on " + aside[0].Title + " and name no write to take back. Ask him which one he wants taken back."
-	case len(named) == 1 && named[0] == w:
-		return ""
-	case len(named) == 1:
-		return "Nothing was taken back: Sami's words name the " + named[0].Summary + " on " + named[0].Title + ", and the call asked to take back " + what + ". Ask him which one he wants taken back."
-	case live[len(live)-1] != w:
+	case named != nil && named != w:
+		return "Nothing was taken back: Sami's words name the " + named.Summary + " on " + named.Title + ", and the call asked to take back " + what + ". Ask him which one he wants taken back."
+	case named == nil && f.newestLiveLocked(w) != w:
 		return "Nothing was taken back: Sami's words name none of his writes, and " + what + " is not his newest write that can be taken back. Ask him which one he wants taken back."
-	case !unqualifiedUndo(heard, w.Kind):
-		return "Nothing was taken back: Sami's words do not tell which write he means (" + quoted(cut(heard, 200)) + "), and they are not a plain undo of his newest write, " + what + ". Ask him which one he wants taken back."
 	}
 	return ""
 }

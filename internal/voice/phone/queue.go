@@ -54,6 +54,9 @@ type Pending struct {
 	timer stopper
 	gen   int // the timer's generation: a timer of an older one does nothing
 	key   string
+	// publishing is set from its send's start until done returned: its
+	// outcome is not published before then (settling).
+	publishing bool
 }
 
 // errNotSent marks a send's error as one from before any request went out,
@@ -144,6 +147,7 @@ func (q *Queue) fire(p *Pending, gen int) {
 		return
 	}
 	p.State = StateSending
+	p.publishing = true
 	q.ending++
 	q.mu.Unlock()
 	// One key for the act: a send Dispatch took but whose answer was lost
@@ -171,6 +175,7 @@ func (q *Queue) fire(p *Pending, gen int) {
 	}
 	q.mu.Lock()
 	q.ending--
+	p.publishing = false
 	q.mu.Unlock()
 }
 
@@ -230,6 +235,21 @@ func (q *Queue) Holds(act string) bool {
 	for _, item := range q.items {
 		if item.Act == act {
 			return true
+		}
+	}
+	return false
+}
+
+// settling reports whether write act is still on its way: queued, being
+// sent, or sent with its outcome not yet published (done has not returned).
+// Its outcome line answers the turn that made it (Call.onWay), and the
+// engine's audio stays held for it in at-once mode (Call.holdingFor).
+func (q *Queue) settling(act string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, item := range q.items {
+		if item.Act == act {
+			return item.State == StateQueued || item.State == StateSending || item.publishing
 		}
 	}
 	return false

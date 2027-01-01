@@ -23,26 +23,26 @@ import (
 // nightly one"), or one of two writes he named in one request ("the
 // billing one, no, the nightly one"), which may be a correction or a
 // contrast (Sol's eighth review, high: the write whose own word he said
-// last was taken, and its "not" ignored). "Undo the nightly answer, not
-// the billing one." takes back w2 alone (by voice only the newest queued
-// write is cancelled). The controls: "Undo the nightly one.", "No, undo
-// the nightly one." and two requests in a row whose last names w2 take
-// back w2.
+// last was taken, and its "not" ignored). Since round 11 such words are
+// outside the undo grammar, and stop both writes (Sol's tenth review,
+// finding 7): so do "No, undo the nightly one." ("no" is not one of the
+// grammar's fillers) and two requests in a row. The control: "Undo the
+// nightly one." takes back w2 alone.
 func TestAnUndoThatSetsAWriteAsideNeverTakesItBack(t *testing.T) {
 	for _, tc := range []struct {
 		name, said string
 		older      bool   // the call names w1; else w2
-		cancels    string // "w1", "w2" or "" for none
+		cancels    string // "w2" or "both"
 	}{
-		{"set aside with not", "Undo the billing answer, not the nightly one.", false, ""},
-		{"set aside with but", "Undo everything but the nightly one.", false, ""},
-		{"kept", "Undo the billing answer and keep the nightly one.", false, ""},
-		{"two named", "Take back the billing one, no, the nightly one.", false, ""},
-		{"two named, the call naming the older", "Take back the billing one, no, the nightly one.", true, ""},
-		{"the one not set aside", "Undo the nightly answer, not the billing one.", false, "w2"},
+		{"set aside with not", "Undo the billing answer, not the nightly one.", false, "both"},
+		{"set aside with but", "Undo everything but the nightly one.", false, "both"},
+		{"kept", "Undo the billing answer and keep the nightly one.", false, "both"},
+		{"two named", "Take back the billing one, no, the nightly one.", false, "both"},
+		{"two named, the call naming the older", "Take back the billing one, no, the nightly one.", true, "both"},
+		{"the one not set aside", "Undo the nightly answer, not the billing one.", false, "both"},
+		{"named after a no", "No, undo the nightly one.", false, "both"},
+		{"the last of two requests", "Take back the billing one. Take back the nightly one.", false, "both"},
 		{"control: named", "Undo the nightly one.", false, "w2"},
-		{"control: named after a no", "No, undo the nightly one.", false, "w2"},
-		{"control: the last of two requests", "Take back the billing one. Take back the nightly one.", false, "w2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -54,15 +54,12 @@ func TestAnUndoThatSetsAWriteAsideNeverTakesItBack(t *testing.T) {
 			propUtter(t, c, conv, tc.said)
 			conv.call("u1", "undo", `{"act":"`+target+`"}`)
 			u := conv.answer(t, "u1")
-			want := map[string]string{w1: StateQueued, w2: StateQueued}
-			switch tc.cancels {
-			case "w1":
+			want := map[string]string{w1: StateQueued, w2: StateCancelled}
+			if tc.cancels == "both" {
 				want[w1] = StateCancelled
-			case "w2":
-				want[w2] = StateCancelled
 			}
-			if ok := u.Status == tools.StatusOK; ok != (tc.cancels != "") {
-				t.Errorf("after %q, the undo of %s = %+v; want it done %t", tc.said, target, u, tc.cancels != "")
+			if u.Status != tools.StatusOK {
+				t.Errorf("after %q, the undo of %s = %+v; want it done", tc.said, target, u)
 			}
 			for _, w := range []string{w1, w2} {
 				if st := f.ActState(w); st != want[w] {

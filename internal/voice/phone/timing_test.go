@@ -961,7 +961,11 @@ func TestAYesTheStreamNeverEndedIsNotSent(t *testing.T) {
 			}
 			yes := end + 1
 			tc.speak(gateSpan{yes, yes + 0.4})
-			tc.speak(gateSpan{yes + 0.6, yes + 1.0})
+			// Speech after the yes holds it for the words that follow
+			// (Sol's tenth review, finding 6): the control has none.
+			if !ended {
+				tc.speak(gateSpan{yes + 0.6, yes + 1.0})
+			}
 			tc.through(yes + 0.4)
 			s := timingSay(t, tc.gateCall, "Yes.", yes, yes+0.4, ended)
 			if !ended {

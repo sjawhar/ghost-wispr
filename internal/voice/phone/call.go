@@ -218,8 +218,14 @@ type Call struct {
 	// time package's. answeredAt is when the voice's speech last began: a
 	// watch line still waiting to play then is skipped. madeUp is the
 	// newest speech that said a proposal the program never made
-	// (checkMadeUp). tookAnswer is the last plain answer of Sami's the
-	// program took itself as his answer to a prompt (Call.decide).
+	// (checkMadeUp). tookAnswer is the last answer of Sami's the program
+	// took itself as his answer to a prompt and acted on (Call.decide).
+	// coverFrom is the first microphone frame a speech run must begin at to
+	// be covered by the engine's next transcript of his speech
+	// (coverRunsLocked). prefix is the plain yes held while the words after
+	// it may still come (holdPrefix). heldFor is each write proposed in
+	// at-once mode that the engine's audio is held for, with whether its
+	// outcome line waits to play (holdFor, holdNote).
 	watch      watchTimer
 	watchGen   uint64
 	watchCalls map[string]bool
@@ -230,6 +236,9 @@ type Call struct {
 	answeredAt time.Time
 	madeUp     uint64
 	tookAnswer takenAnswer
+	coverFrom  int64
+	prefix     *answerPrefix
+	heldFor    map[string]bool
 	turnAt     time.Time // when the watch last took a turn of Sami's
 	firstAudio bool
 	closed     bool
@@ -746,12 +755,13 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		return
 	}
 	c.mu.Lock()
-	// The voice's transcript of a plain answer the program took itself is
-	// the same words, not a new turn of Sami's (answerCopyLocked): the
-	// write the answer committed stays his turn's (turnActs), so the
-	// voice's true "it was sent" after it is no false claim, and the
-	// answer's own line answers it (watchTurn).
-	copied := c.answerCopyLocked(text, now)
+	// The voice's transcript of an answer the program took itself is not a
+	// new turn of Sami's (answerCopyLocked): the write the answer committed
+	// stays his turn's (turnActs), so the voice's true "it was sent" after
+	// it is no false claim, and the answer's own line answers it
+	// (watchTurn). It is known by the speech runs it covers, which a
+	// transcript judged echo above covers none of (coverRunsLocked).
+	copied := c.answerCopyLocked(c.coverRunsLocked())
 	if c.voiceSince && !copied {
 		c.heard, c.voiceSince = "", false
 		c.turnActs = nil
@@ -841,41 +851,45 @@ func (c *Call) watchClockLocked() watchClock {
 	return c.clock
 }
 
-// answerHeardLag is how long after the program took Sami's plain answer to
-// a prompt, on its own speech-to-text, the voice's transcript of the same
-// words may come (answerCopyLocked). In the round 9 smoke call it came
-// 290 ms after; the voice ends a turn on its own silence rule, and a copy
-// later than 3 s must not be taken for a new turn (Sol's ninth review,
-// finding 13).
-const answerHeardLag = 8 * time.Second
-
-// takenAnswer is a plain answer of Sami's that the program took itself and
-// acted on (Call.decide): its words as norm gives them, whether it is a yes
-// (else a no), when it was taken, and whether the voice's transcript of it
-// came (answerCopyLocked).
+// takenAnswer is an answer of Sami's that the program took itself and
+// acted on (Call.decide): the speech run of the microphone that holds its
+// first word (run, the index of the run's first frame, if runOK), the end
+// of its last word on the page's clock, and whether the voice's transcript
+// of it came (answerCopyLocked).
 type takenAnswer struct {
-	words  string
-	yes    bool
-	at     time.Time
-	copied bool
+	run     int64
+	runOK   bool
+	lastEnd pageTime
+	copied  bool
 }
 
-// answerCopyLocked reports whether text, words of Sami's the voice heard
-// at now, is the voice's transcript of the plain answer the program took
-// last (Call.decide), and takes it as that answer's copy: a plain yes or a
-// plain no, the same one, in the same words, within answerHeardLag after
-// it was taken, and only once. Any other words are a new turn of his: a
-// "No." after a taken yes, or a second yes once its copy came (Sol's ninth
-// review, finding 13: a time alone took a new answer for the copy, and a
-// copy that came late for a new turn). c.mu is held.
-func (c *Call) answerCopyLocked(text string, now time.Time) bool {
+// answerCopyLocked reports whether the voice's transcript that covers the
+// speech runs covered (coverRunsLocked) is its copy of the answer the
+// program took last (Call.decide), and takes it as that copy: it covers
+// the run that holds the answer's first word, once, and no run that began
+// after the answer's last word (a run with no stamp may have: it is a new
+// turn). Its words and when it came do not count: the voice may hear
+// "Yep" for "Yes", and take 8 s to say what it heard. A transcript that
+// covers a later run is Sami's new turn, and gets the watch of its own
+// (Sol's tenth review, finding 13: a new "Yes" 3 s after a copy that came
+// before the program's decision was taken for the copy, and got no line).
+// c.mu is held.
+func (c *Call) answerCopyLocked(covered []runRef) bool {
 	a := &c.tookAnswer
-	yes := plainYes(text, anyVerbs)
-	if a.at.IsZero() || a.copied || now.Sub(a.at) >= answerHeardLag || !yes && !plainNo(text) || yes != a.yes || norm(text) != a.words {
+	if !a.runOK || a.copied {
 		return false
 	}
-	a.copied = true
-	return true
+	holds := false
+	for _, r := range covered {
+		switch {
+		case r.start == a.run:
+			holds = true
+		case r.start > a.run && (!r.ok || r.startAt > a.lastEnd):
+			return false
+		}
+	}
+	a.copied = holds
+	return holds
 }
 
 // watchTurn arms the watch on text, a turn of Sami's judged no echo, which
@@ -1014,10 +1028,12 @@ func (c *Call) newestSpeechLocked() uint64 {
 // (watchLines) queued on the outcome path, never given to the voice, whose
 // words could come back as a turn of Sami's. The line is skipped if the
 // voice's speech begins or Sami speaks again before it
-// plays. It is no proposal, and makes no write. While a write waits in its
-// undo time or is being sent, its own outcome line answers the turn, and
-// the watch says nothing. A watch fires once: the calls that held it end
-// with it, and a call's result after it arms nothing (releaseWatch).
+// plays. It is no proposal, and makes no write. While a write of this
+// turn waits for its yes or in its undo time, is being sent, or its
+// outcome line waits to play, that line answers the turn, and the watch
+// says nothing (onWay); a write of an earlier turn does not. A watch fires
+// once: the calls that held it end with it, and a call's result after it
+// arms nothing (releaseWatch).
 func (c *Call) watchFired(gen uint64, text, kind string, armed time.Time) {
 	c.mu.Lock()
 	if gen != c.watchGen || c.ctx.Err() != nil {
@@ -1026,9 +1042,11 @@ func (c *Call) watchFired(gen uint64, text, kind string, armed time.Time) {
 	}
 	c.disarmWatchLocked()
 	fired := c.watchClockLocked().now()
+	acts := slices.Clone(c.turnActs)
 	c.mu.Unlock()
-	if c.cfg.Functions.Queue().inFlight() {
-		c.cfg.Audit.Write("", "turn_watch_held", map[string]any{"text": text, "kind": kind, "why": "a write is on its way, and its outcome line answers the turn"})
+	if act := c.onWay(acts); act != "" {
+		c.cfg.Audit.Write("", "turn_watch_held", map[string]any{"text": text, "kind": kind, "act": act,
+			"why": "a write of this turn is on its way, and its outcome line answers the turn"})
 		return
 	}
 	line := watchLines[kind]
@@ -1289,8 +1307,19 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 			}
 		}
 	}
+	// While the engine's audio is held for a write proposed in at-once mode
+	// (holdFor), its words do not reach the page either: Sami hears and
+	// reads nothing of it before the write's outcome line (Sol's tenth
+	// review, finding 15: "It goes out when you say so." of a write in its
+	// undo time).
+	hidden := c.held && len(c.heldFor) > 0
 	c.mu.Unlock()
-	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
+	if hidden {
+		c.cfg.Audit.Write("", "said_held", map[string]any{"speech": e.Speech, "text": e.Text,
+			"why": "the engine's audio is held until a write proposed in at-once mode settled and its outcome line played"})
+	} else {
+		c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
+	}
 	c.checkClaim(e.Speech)
 	c.checkMadeUp(e.Speech)
 }
@@ -1431,45 +1460,60 @@ func claimsIn(text string, labels []string) (sent, write bool) {
 	return sent, sent || write
 }
 
-// askClaim is one clause of a claim: the kinds of write it names
-// (claimKinds), the verdicts (claimVerdicts), and the ask it speaks of,
-// or "" for none: then any write of its kinds and verdicts.
+// askClaim is one claim of a clause: the kinds of write it names
+// (claimKinds), the verdict it names, if any (one at most: claimTuples),
+// and the ask it speaks of, or "" for none: then any write of its kinds
+// and verdict.
 type askClaim struct {
 	kinds, verdicts []string
 	ask             string
 }
 
-// askClaims are the claims of text, one for each clause that claims a
-// write (ClaimsSent, ClaimsWrite) or, in a sentence that claims one
-// (claimsIn), holds a claim verb (claimVerbIn), and one for each ask that
-// clause names. A clause takes the kinds and the verdicts it names, or,
-// when it names none, those of the clause before it in its sentence, else
-// the clause after it, else the claim's. A clause that names no ask speaks
-// of the asks the clause before it in its sentence spoke of ("I requested
-// changes on the release checklist and I approved it": "it" is the
-// checklist), and with none before it of any write ("I requested changes
-// and approved it"). An ask named that no claim speaks of takes one of
-// every kind and verdict of the claim, as does a claim with no clause that
-// claims a write. Each stays a claim of its own, which a write must hold
-// (Sol's sixth review: a claim's verdicts were pooled across the asks it
-// names, so swapped verdicts passed; Sol's seventh: a comment fitted any
-// verdict; Sol's eighth: one ask's verdicts were pooled, so one sent
-// verdict held both clauses; Sol's ninth, finding 12: a clause that did
-// not repeat its ask's name was no claim, and with no ask named any
-// verdict of the claim held every clause).
+// askClaims are the claims of text, for each clause that claims a write
+// (ClaimsSent, ClaimsWrite) or, in a sentence that claims one (claimsIn),
+// holds a claim verb (claimVerbIn), and for each ask that clause names. A
+// clause makes one claim for each verdict word it holds (claimTuples), or
+// one of the kinds it names; when it names neither, it takes the claims of
+// the clause before it in its sentence, else the clause after it, else the
+// claim's. A clause that names no ask speaks of the asks the clause before
+// it in its sentence spoke of ("I requested changes on the release
+// checklist and I approved it": "it" is the checklist), and with none
+// before it of any write ("I requested changes and approved it"). An ask
+// named that no claim speaks of takes the claim's claims, as does a claim
+// with no clause that claims a write. Each stays a claim of its own, which
+// a write must hold (Sol's sixth review: a claim's verdicts were pooled
+// across the asks it names, so swapped verdicts passed; Sol's seventh: a
+// comment fitted any verdict; Sol's eighth: one ask's verdicts were
+// pooled, so one sent verdict held both clauses; Sol's ninth, finding 12:
+// a clause that did not repeat its ask's name was no claim, and with no ask
+// named any verdict of the claim held every clause; Sol's tenth, finding
+// 12: two verdicts in one clause were alternatives, whatever joined them).
 func (c *Call) askClaims(text string, named []string, labels map[string][]string) []askClaim {
 	fns := c.cfg.Functions
 	var all []string
 	for _, l := range labels {
 		all = append(all, l...)
 	}
-	allKinds, allVerdicts := claimKinds(text), claimVerdicts(text)
+	whole := claimTuples(text)
+	if len(whole) == 0 {
+		whole = []askClaim{{}}
+	}
 	var out []askClaim
+	add := func(claims []askClaim, ask string) {
+		for _, cl := range claims {
+			cl.ask = ask
+			if !slices.ContainsFunc(out, func(x askClaim) bool {
+				return x.ask == cl.ask && slices.Equal(x.kinds, cl.kinds) && slices.Equal(x.verdicts, cl.verdicts)
+			}) {
+				out = append(out, cl)
+			}
+		}
+	}
 	for _, sentence := range claimSentence.Split(text, -1) {
 		_, claims := claimsIn(sentence, all)
 		parts := claimClause.Split(sentence, -1)
 		asks := make([][]string, len(parts))
-		kinds, verdicts := make([][]string, len(parts)), make([][]string, len(parts))
+		own := make([][]askClaim, len(parts))
 		for i, part := range parts {
 			asks[i] = fns.NamedAsks(part)
 			for _, ask := range optionAsks(part, labels) {
@@ -1477,15 +1521,18 @@ func (c *Call) askClaims(text string, named []string, labels map[string][]string
 					asks[i] = append(asks[i], ask)
 				}
 			}
-			kinds[i], verdicts[i] = claimKinds(part), claimVerdicts(part)
+			own[i] = claimTuples(part)
 		}
-		near := func(of [][]string, i int) []string {
-			v := of[i]
+		near := func(i int) []askClaim {
+			v := own[i]
 			if len(v) == 0 && i > 0 {
-				v = of[i-1]
+				v = own[i-1]
 			}
 			if len(v) == 0 && i+1 < len(parts) {
-				v = of[i+1]
+				v = own[i+1]
+			}
+			if len(v) == 0 {
+				v = whole
 			}
 			return v
 		}
@@ -1497,28 +1544,21 @@ func (c *Call) askClaims(text string, named []string, labels map[string][]string
 			if !ClaimsSent(part) && !ClaimsWrite(part, all) && (!claims || !claimVerbIn(part)) {
 				continue
 			}
-			k, v := near(kinds, i), near(verdicts, i)
-			if len(k) == 0 {
-				k = allKinds
-			}
-			if len(v) == 0 {
-				v = allVerdicts
-			}
 			if len(spoken) == 0 {
-				out = append(out, askClaim{kinds: k, verdicts: v})
+				add(near(i), "")
 			}
 			for _, ask := range spoken {
-				out = append(out, askClaim{kinds: k, verdicts: v, ask: ask})
+				add(near(i), ask)
 			}
 		}
 	}
 	for _, ask := range named {
 		if !slices.ContainsFunc(out, func(cl askClaim) bool { return cl.ask == ask }) {
-			out = append(out, askClaim{kinds: allKinds, verdicts: allVerdicts, ask: ask})
+			add(whole, ask)
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, askClaim{kinds: allKinds, verdicts: allVerdicts})
+		add(whole, "")
 	}
 	return out
 }
@@ -1574,55 +1614,82 @@ var stateNow = map[string]string{
 // not in now, with the state it is in, or none: that a proposal waits for
 // Sami's yes (claimWaiting), which holds only in confirm mode while one is
 // pending that the words can speak of, or that a write has not gone out
-// (claimNotSent), which holds until it was sent. The words speak of the
-// newest of acts, the writes of Sami's turn, whose kind they name
-// (claimKinds), or of the newest when they name none; with no such write
-// they are not checked: "Say yes to approve it." can be the voice's own
-// question before it proposes. A live call in at-once mode had the voice
-// say "The proposal is still waiting for your answer. Say yes to approve
-// it or undo to stop it." of a write in its undo time: Sami's silence
-// would have let it go.
+// (claimNotSent), which holds until it was sent. Each clause that says so
+// is checked against each write it speaks of (stateTargets): of acts, the
+// writes of Sami's turn, and of the call's writes not settled yet
+// (Functions.liveActsOf), those on the asks it names, or those the clause
+// before it named when it speaks of them by a pronoun, else all of them.
+// It is false if any of those writes is in another state (Sol's tenth
+// review, finding 15: only the newest write of the turn was checked, so
+// "On the nightly rollout checklist, it hasn't been sent yet." passed of a
+// sent write while a newer one waited). With no such write they are not
+// checked: "Say yes to approve it." can be the voice's own question before
+// it proposes. A live call in at-once mode had the voice say "The proposal
+// is still waiting for your answer. Say yes to approve it or undo to stop
+// it." of a write in its undo time: Sami's silence would have let it go.
 func (c *Call) stateFault(text string, acts []turnAct) claimFault {
-	t := norm(text)
-	waiting, notSent := stateSays(claimWaiting, t), stateSays(claimNotSent, t)
-	if !waiting && !notSent {
+	if t := norm(text); !stateSays(claimWaiting, t) && !stateSays(claimNotSent, t) {
 		return claimFault{}
 	}
-	kinds := claimKinds(text)
-	spoken := func(a turnAct) bool { return len(kinds) == 0 || slices.Contains(kinds, a.kind) }
-	i := len(acts) - 1
-	for i >= 0 && !spoken(acts[i]) {
-		i--
-	}
-	if i < 0 {
-		return claimFault{}
-	}
-	a := acts[i]
 	fns := c.cfg.Functions
-	state := a.state
-	if state == "" {
-		state = fns.ActState(a.act)
-	}
-	if waiting && fns.Mode() == PostConfirm {
-		// The words speak of the pending proposal unless they name a kind
-		// that it, a write of this turn, is not.
-		if p, ok := fns.proposalOf(c.fc.key); ok && !slices.ContainsFunc(acts, func(x turnAct) bool { return x.act == p.id && !spoken(x) }) {
-			waiting = false
+	pool := slices.Clone(acts)
+	for _, a := range fns.liveActsOf(c.fc.key) {
+		if !slices.ContainsFunc(pool, func(x turnAct) bool { return x.act == a.act }) {
+			pool = append(pool, a)
 		}
+	}
+	if len(pool) == 0 {
+		return claimFault{}
+	}
+	labels := fns.Labels()
+	pending, waits := fns.proposalOf(c.fc.key)
+	stateOf := func(a turnAct) string {
+		if a.state != "" {
+			return a.state
+		}
+		return fns.ActState(a.act)
 	}
 	const tell = "Tell Sami plainly at once, in one sentence, what is true."
-	switch {
-	case waiting:
-		why, ok := stateNow[state]
-		if !ok {
-			why = "nothing waits for Sami's answer."
+	var prev []string // the asks the nearest clause before named
+	for _, sentence := range claimSentence.Split(text, -1) {
+		for _, part := range claimClause.Split(sentence, -1) {
+			asks := fns.NamedAsks(part)
+			for _, ask := range optionAsks(part, labels) {
+				if !slices.Contains(asks, ask) {
+					asks = append(asks, ask)
+				}
+			}
+			t := norm(part)
+			waiting, notSent := stateSays(claimWaiting, t), stateSays(claimNotSent, t)
+			targets := c.stateTargets(part, asks, prev, pool)
+			if len(asks) > 0 {
+				prev = asks
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			// In confirm mode the words hold while the proposal pending is
+			// among the writes they speak of.
+			if waiting && !(fns.Mode() == PostConfirm && waits && slices.ContainsFunc(targets, func(a turnAct) bool { return a.act == pending.id })) {
+				why, ok := stateNow[stateOf(targets[len(targets)-1])]
+				if !ok {
+					why = "nothing waits for Sami's answer."
+				}
+				return claimFault{why: why, warn: "The voice said a proposal waits for Sami's yes; ", tell: tell, said: "a proposal was waiting for Sami's yes"}
+			}
+			if !notSent {
+				continue
+			}
+			for i := len(targets) - 1; i >= 0; i-- {
+				switch stateOf(targets[i]) {
+				case StateSent:
+					return claimFault{why: "it was already sent: Dispatch has it.", warn: "The voice said it was not sent; ", tell: tell, said: "it had not gone out"}
+				case StateUnknown:
+					return claimFault{why: "Dispatch gave no clear answer, so it may or may not have reached Dispatch: Sami must check it there.",
+						warn: "The voice said it was not sent; ", tell: tell, said: "it had not gone out"}
+				}
+			}
 		}
-		return claimFault{why: why, warn: "The voice said a proposal waits for Sami's yes; ", tell: tell, said: "a proposal was waiting for Sami's yes"}
-	case notSent && state == StateSent:
-		return claimFault{why: "it was already sent: Dispatch has it.", warn: "The voice said it was not sent; ", tell: tell, said: "it had not gone out"}
-	case notSent && state == StateUnknown:
-		return claimFault{why: "Dispatch gave no clear answer, so it may or may not have reached Dispatch: Sami must check it there.",
-			warn: "The voice said it was not sent; ", tell: tell, said: "it had not gone out"}
 	}
 	return claimFault{}
 }
@@ -1916,15 +1983,21 @@ func (c *Call) answer(call *tools.Call, r tools.Result) {
 // onNote takes a note of the functions: the page shows it, the program
 // says the outcome line of a write's note itself (sayOutcome), and the
 // engine is told of it, with the line, so that it need not say it again.
+// For a write the engine's audio is held for in at-once mode (holdFor),
+// the engine is told only once its outcome line played, and its audio
+// comes back then (releaseFor): what it says of the write before then
+// cannot say a state the write left (Sol's tenth review, finding 15).
 func (c *Call) onNote(n *Note) {
 	c.page(&pageMessage{Type: "note", Note: n})
+	hold := c.holdNote(n)
 	c.sendQueue()
-	said := ""
+	said, spoke := "", false
 	if line, ok := outcomeLine(n); ok {
 		if n.Replayed {
 			c.sayAway(n)
 		}
 		if c.sayOutcome(n, line) {
+			spoke = true
 			said = " The program says this to Sami itself now, in the words \"" + line + "\": do not say it again; answer what he asks of it."
 			if n.Replayed {
 				said = " This came while no call was on." + said
@@ -1941,37 +2014,53 @@ func (c *Call) onNote(n *Note) {
 		}
 		return otherwise
 	}
+	msg := ""
 	switch n.Kind {
 	case "sent":
-		line := "Program note: the " + n.Text + " on " + n.Title + " was sent to Dispatch."
+		msg = "Program note: the " + n.Text + " on " + n.Title + " was sent to Dispatch."
 		if n.Detail != "" {
-			line += " Its delivery: " + n.Detail + "."
+			msg += " Its delivery: " + n.Detail + "."
 		}
-		go c.context(line + said)
+		msg += said
 	case "failed":
-		go c.context("Program note: the write on " + n.Title + " did NOT go through: " + n.Text + "." + tell(" Tell Sami at once, in one sentence."))
+		msg = "Program note: the write on " + n.Title + " did NOT go through: " + n.Text + "." + tell(" Tell Sami at once, in one sentence.")
 	case "unknown":
-		go c.context("Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + "." +
-			tell(" Tell Sami at once, in one sentence, to check it in Dispatch."))
+		msg = "Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + "." +
+			tell(" Tell Sami at once, in one sentence, to check it in Dispatch.")
 	case "undone":
 		// A live undo or drop is told by the path that made it; one that
 		// came while no call was on is told here.
 		if n.Replayed {
-			go c.context("Program note: on " + n.Title + ", " + n.Text + "." + tell(" Tell Sami at once, in one sentence, that it was not sent."))
+			msg = "Program note: on " + n.Title + ", " + n.Text + "." + tell(" Tell Sami at once, in one sentence, that it was not sent.")
 		}
 	case "agent_reply":
-		go c.context("Program note: " + n.Title + " replied to Sami's message: " + n.Text + "\nTell Sami a reply came; read it when he asks.")
+		msg = "Program note: " + n.Title + " replied to Sami's message: " + n.Text + "\nTell Sami a reply came; read it when he asks."
+	}
+	switch {
+	case hold && spoke:
+		// After the outcome line in the line queue: it comes up once that
+		// line played, was cut, or was skipped.
+		act := n.Act
+		c.queueLine(&outcomeSay{act: act, kind: "engine_release", skip: func() string {
+			go c.releaseFor(act, msg)
+			return "the write's outcome line is done: the engine is told of it, and its audio comes back"
+		}})
+	case hold:
+		go c.releaseFor(n.Act, msg)
+	case msg != "":
+		go c.context(msg)
 	}
 }
 
 // sendQueue shows the page the pending proposal and the queue's writes.
 // Each change of the pending proposal (made, heard, answered, asked again,
 // dropped, replaced, undone, cancelled, ended) is followed by it, so it
-// also releases the engine's audio once no proposal of the call waits
-// (holdEngine), and cuts a prompt clip whose proposal no longer waits for
-// it (cutStalePrompt).
+// also releases the engine's audio once no proposal of the call waits and
+// no write proposed in at-once mode holds it (holdEngine, holdingFor), and
+// cuts a prompt clip whose proposal no longer waits for it
+// (cutStalePrompt).
 func (c *Call) sendQueue() {
-	if _, waiting := c.cfg.Functions.proposalOf(c.fc.key); !waiting {
+	if _, waiting := c.cfg.Functions.proposalOf(c.fc.key); !waiting && !c.holdingFor() {
 		c.holdEngine(false)
 	}
 	c.cutStalePrompt()

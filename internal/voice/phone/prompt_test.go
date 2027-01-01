@@ -342,18 +342,19 @@ func TestAProposalNoAnswerCameToIsDropped(t *testing.T) {
 // waits: in the round 9 smoke call, "Nothing is waiting for a yes."
 // followed "Approved.". The copy comes once the answer's own line began,
 // as there: a watch armed before that line's start is ended by it
-// (playLine), and would test nothing. The control: the voice's transcript
-// of a plain yes that comes once answerHeardLag has passed, with nothing
-// waiting, still gets the line.
+// (playLine), and would test nothing. The microphone holds the answer's
+// speech from 2 s to 2.4 s: since round 11 the copy is known by the run it
+// covers (Sol's tenth review, finding 13). The control: a plain yes of his
+// in a new speech run, with nothing waiting, still gets the line.
 func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer, line string
-		lag                time.Duration
+		fresh              bool // Sami speaks again, in a new speech run, before the words come
 		quiet              bool
 	}{
-		{"a yes the program committed", "Yes.", "Answer sent.", 0, true},
-		{"a no the program took", "No.", lineNotSent, 0, true},
-		{"control: a yes once the lag passed", "Yes.", "Answer sent.", answerHeardLag + 200*time.Millisecond, false},
+		{"a yes the program committed", "Yes.", "Answer sent.", false, true},
+		{"a no the program took", "No.", lineNotSent, false, true},
+		{"control: a new yes in a new speech run", "Yes.", "Answer sent.", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -362,12 +363,15 @@ func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 			if !ok {
 				t.Fatal("no proposal waits for an answer")
 			}
+			m := &r11Mic{c: c}
+			m.speech(2*time.Second, 2400*time.Millisecond)
 			v := propVerdict(&p, tc.answer, 2*time.Second)
-			took := time.Now()
 			c.decide(&p, &v)
 			waitFor(t, "the answer to end the proposal", func() bool { return f.ActState(id) != StateProposed })
 			r8PlayedAt(t, f.cfg.Audit, tc.line)
-			time.Sleep(time.Until(took.Add(tc.lag)))
+			if tc.fresh {
+				m.speech(5*time.Second, 5400*time.Millisecond)
+			}
 			propUtter(t, c, conv, tc.answer)
 			if tc.quiet {
 				time.Sleep(r8Nothing + time.Second)
@@ -384,17 +388,18 @@ func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 // transcript of Sami's plain yes, which comes after the program committed
 // the proposal on its own judgment, starts a new turn of his that holds no
 // write: the voice's true "Your answer was sent." is then flagged a false
-// claim, and the voice is told to say it was not done. The control: a
-// plain yes of his once answerHeardLag has passed is a new turn, and the
+// claim, and the voice is told to say it was not done. The microphone
+// holds the yes from 2 s to 2.4 s (Sol's tenth review, finding 13). The
+// control: a plain yes of his in a new speech run is a new turn, and the
 // same claim is flagged.
 func TestTheVoicesTranscriptOfATakenYesKeepsItsWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		lag     time.Duration
+		fresh   bool
 		flagged bool
 	}{
-		{"its transcript at once", 0, false},
-		{"control: a yes once the lag passed", answerHeardLag + 200*time.Millisecond, true},
+		{"its transcript at once", false, false},
+		{"control: a new yes in a new speech run", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -403,10 +408,14 @@ func TestTheVoicesTranscriptOfATakenYesKeepsItsWrite(t *testing.T) {
 			if !ok {
 				t.Fatal("no proposal waits for an answer")
 			}
+			m := &r11Mic{c: c}
+			m.speech(2*time.Second, 2400*time.Millisecond)
 			v := propVerdict(&p, "Yes.", 2*time.Second)
 			c.decide(&p, &v)
 			waitFor(t, "the answer to be sent", func() bool { return f.ActState(id) == StateSent })
-			time.Sleep(tc.lag)
+			if tc.fresh {
+				m.speech(5*time.Second, 5400*time.Millisecond)
+			}
 			propUtter(t, c, conv, "Yes.")
 			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 100, Fragment: "u100", Text: "Your answer was sent."}
 			rcptSync(t, c, conv)
