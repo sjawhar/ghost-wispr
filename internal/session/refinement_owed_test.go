@@ -128,10 +128,17 @@ func openStore(t *testing.T, name string) *storage.SQLiteStore {
 
 // endedWithRecording stores session id, ended with a saved recording and
 // its refinement pending, as one RefineSession refines, and returns the
-// recording's path. opts are the end's options: with
-// storage.OwesRefinement the end is one a unit with batch transcription on
-// makes, and its own write marks the refinement it owes.
+// recording's path. Its live lines hold no words. opts are the end's
+// options: with storage.OwesRefinement the end is one a unit with batch
+// transcription on makes, and its own write marks the refinement it owes.
 func endedWithRecording(t *testing.T, store *storage.SQLiteStore, id string, opts ...storage.EndOption) string {
+	t.Helper()
+	return endedWithWords(t, store, id, "", opts...)
+}
+
+// endedWithWords is endedWithRecording for a session whose live line holds
+// words; none when words is empty.
+func endedWithWords(t *testing.T, store *storage.SQLiteStore, id, words string, opts ...storage.EndOption) string {
 	t.Helper()
 	audio := filepath.Join(t.TempDir(), id+".mp3")
 	if err := os.WriteFile(audio, []byte("recorded audio"), 0o600); err != nil {
@@ -140,6 +147,11 @@ func endedWithRecording(t *testing.T, store *storage.SQLiteStore, id string, opt
 	started := time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)
 	if err := store.CreateSession(id, started); err != nil {
 		t.Fatalf("CreateSession: %v", err)
+	}
+	if words != "" {
+		if err := store.AppendSegment(id, transcribe.Segment{Text: words, StartTime: 0, EndTime: 1, Timestamp: started}); err != nil {
+			t.Fatalf("AppendSegment: %v", err)
+		}
 	}
 	if err := store.EndSession(id, started.Add(time.Minute), audio, "", opts...); err != nil {
 		t.Fatalf("EndSession: %v", err)

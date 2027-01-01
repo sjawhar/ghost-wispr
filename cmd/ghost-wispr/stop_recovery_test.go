@@ -476,6 +476,9 @@ func TestTheStopWaitsForASessionEndsSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A session with no words gets an empty summary and no summarizer call
+	// (summarizeUnder): each session here has a line, so its end calls it.
+	lineSpoken(t, store, id)
 	if err := manager.ForceEndSession(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -498,9 +501,11 @@ func TestTheStopWaitsForASessionEndsSummary(t *testing.T) {
 		t.Fatalf("the next start's backfill takes %v, want session %s", ids, id)
 	}
 
-	if _, err := manager.ManualStartSession(t.Context(), ""); err != nil {
+	after, err := manager.ManualStartSession(t.Context(), "")
+	if err != nil {
 		t.Fatal(err)
 	}
+	lineSpoken(t, store, after)
 	summarizer.entered = make(chan struct{})
 	summarizer.once = sync.Once{}
 	if err := manager.ForceEndSession(t.Context()); err != nil {
@@ -523,6 +528,14 @@ func (s *heldSummarizer) SummarizeReported(ctx context.Context, sessionID, trans
 func (s *heldSummarizer) SummarizeWithPreset(ctx context.Context, sessionID, transcript, _ string) (string, string, string, error) {
 	title, summary, _, speakers, err := s.Summarize(ctx, sessionID, transcript)
 	return title, summary, speakers, err
+}
+
+// lineSpoken stores one line of words in session id, which is open.
+func lineSpoken(t *testing.T, store *storage.SQLiteStore, id string) {
+	t.Helper()
+	if err := store.AppendSegment(id, transcribe.Segment{Text: "synthetic words, no room audio", StartTime: 0, EndTime: 1, Timestamp: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // endedSessionWithWords is session id, ended, with one segment of words and

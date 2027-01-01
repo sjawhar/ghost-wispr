@@ -84,7 +84,7 @@ func TestAnEndThatLostItsRefinementMakesNoSummarizerCall(t *testing.T) {
 func TestAnEndWhoseRefinementOutlastsTheWaitSummarizesItsLiveText(t *testing.T) {
 	db := openStore(t, "end-summary-fallback.db")
 	const id = "20261120080131"
-	endedWithRecording(t, db, id)
+	endedWithWords(t, db, id, "the live words")
 	summaries := &countingSummaries{}
 	manager := NewManager(db, nil, summaries, nil, NewDetector(time.Hour), 0)
 	manager.SetRefinementWaitTimeout(200 * time.Millisecond)

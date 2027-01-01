@@ -194,7 +194,7 @@ func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *t
 func TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary(t *testing.T) {
 	db := openStore(t, "older-failure.db")
 	const id = "20261120080131"
-	audio := endedWithRecording(t, db, id)
+	audio := endedWithWords(t, db, id, "the live words")
 	summarizer := &countingSummarizer{}
 	manager := NewManager(db, nil, summarizer, nil, NewDetector(time.Hour), 0)
 	transcriber := &heldFirstTranscriber{entered: make(chan struct{}), release: make(chan struct{}), transcript: "the newer attempt's lines"}

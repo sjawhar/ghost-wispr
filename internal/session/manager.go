@@ -1386,7 +1386,9 @@ func (m *Manager) testSessionNotSummarized(sessionID string) bool {
 // caller started (storage's StartSummary, or the start a refinement's commit
 // made in its own write): it reads the canonical transcript after the start,
 // summarizes it, and stores, announces, indexes, syncs and publishes the
-// summary. Every write names claim (UpdateSummary, FailSummary), so once a
+// summary. A transcript with no words gets an empty completed summary and no
+// summarizer call (completeEmptySummary), as a backlog gives it.
+// Every write names claim (UpdateSummary, FailSummary), so once a
 // newer start took the summary, or a segment deletion changed the text, it
 // writes nothing. A run that stored neither its summary nor its failure puts
 // the summary back to pending (ReleaseSummary), except one the stop cut off,
@@ -1424,29 +1426,21 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 		return
 	}
 
-	if summarizer == nil {
+	switch {
+	case summarizer == nil:
 		// Without a summarizer the summary completes empty, which keeps the
 		// session's summary as it is and leaves it owed, so the first backlog
 		// with a summarizer makes it: it is stored as a read of no transcript
-		// revision (storage.SummaryReadAt), which owedEmptySummary takes. An
-		// empty write leaves the summary version and Envoy delivery state
-		// alone, so a summary Envoy already has is not sent again.
-		if err := m.store.UpdateSummary(claim, storage.SummaryReadAt(read.Generation), storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				// A newer start took the summary, or the text changed: that
-				// run completes and syncs it.
-				m.logger.Warn("discarded an empty summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
-				return
-			}
-			// The Drive sync this path owes still runs, with what the
-			// session has; nothing was stored, so nothing is indexed (D8).
-			m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
-			m.triggerDriveSync(syncer, sessionID)
-			return
-		}
-		stored = true
-		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
-		m.triggerDriveSync(syncer, sessionID)
+		// revision (storage.SummaryReadAt), which owedEmptySummary takes.
+		stored = m.completeEmptySummary(sessionID, claim, storage.SummaryReadAt(read.Generation), transcript, syncer)
+		return
+	case strings.TrimSpace(transcript) == "":
+		// A session with no words gets an empty completed summary, as a
+		// backlog gives it: no model is sent an empty transcript, and no
+		// summary is made up for it. It is the summary of the revision read,
+		// so it is owed again (owedEmptySummary) only once a refinement
+		// replaces that text.
+		stored = m.completeEmptySummary(sessionID, claim, read, transcript, syncer)
 		return
 	}
 
@@ -1516,6 +1510,30 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 			}
 		})
 	}
+}
+
+// completeEmptySummary completes, empty, the summary claim started, as the
+// summary of the text read with read (storage's UpdateSummary), then indexes
+// and syncs the session, and reports whether the store took it. An empty
+// write leaves the summary version and Envoy delivery state alone, so a
+// summary Envoy already has is not sent again. Once a newer start took the
+// summary, or the text changed since it was read, it stores nothing: that
+// run completes and syncs it. A write the store refused otherwise still runs
+// the Drive sync this path owes, with what the session has; nothing was
+// stored, so nothing is indexed (D8).
+func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryClaim, read storage.SummaryRead, transcript string, syncer SessionSyncer) bool {
+	if err := m.store.UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			m.logger.Warn("discarded an empty summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
+			return false
+		}
+		m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		m.triggerDriveSync(syncer, sessionID)
+		return false
+	}
+	m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
+	m.triggerDriveSync(syncer, sessionID)
+	return true
 }
 
 // failSummary records, under claim, that making session sessionID's summary

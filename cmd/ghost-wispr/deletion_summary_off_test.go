@@ -20,6 +20,13 @@ import (
 // and the summary pending. It returns the store and the audio directory.
 func deletionOwingItsSummary(t *testing.T, id string) (*storage.SQLiteStore, string) {
 	t.Helper()
+	return deletionLeavingOwingItsSummary(t, id, "the words the deletion left")
+}
+
+// deletionLeavingOwingItsSummary is deletionOwingItsSummary with the words
+// the deletion left, words; with none when words is empty.
+func deletionLeavingOwingItsSummary(t *testing.T, id, words string) (*storage.SQLiteStore, string) {
+	t.Helper()
 	dir := t.TempDir()
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "deletion-summary.db"))
 	at := time.Date(2026, 11, 20, 8, 1, 25, 0, time.UTC)
@@ -30,8 +37,10 @@ func deletionOwingItsSummary(t *testing.T, id string) (*storage.SQLiteStore, str
 	if err := store.CreateSession(id, at); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AppendSegment(id, transcribe.Segment{Text: "the words the deletion left", StartTime: 0, EndTime: 1, Timestamp: at}); err != nil {
-		t.Fatal(err)
+	if words != "" {
+		if err := store.AppendSegment(id, transcribe.Segment{Text: words, StartTime: 0, EndTime: 1, Timestamp: at}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := store.EndSession(id, at.Add(21*time.Second), recording, ""); err != nil {
 		t.Fatal(err)
@@ -106,7 +115,8 @@ func summaryMade(t *testing.T, store *storage.SQLiteStore, id string, wait time.
 // (ErrRefinementNotOwed). That recovery must make the summary, on both of
 // its paths: a deletion whose splice was done (refineUnfinishedDeletion) and
 // one whose splice the start finished (refineAfterDeletion); and with one
-// summarizer call when summaries are turned on after that start. On a unit
+// summarizer call when summaries are turned on after that start; a deletion
+// that left no words gets an empty summary with no summarizer call. On a unit
 // that refines, the recovery refines the session again, and the
 // refinement's commit makes the summary.
 func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testing.T) {
@@ -155,6 +165,21 @@ func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testin
 		t.Logf("after the start's deletion recovery: summary %q %q, %d summarizer calls", got.SummaryStatus, got.Summary, summarizer.calls.Load())
 		if !made || summarizer.calls.Load() != 1 {
 			t.Errorf("FAULT: the recovery left the summary %q after %d summarizer calls; want it made by one", got.SummaryStatus, summarizer.calls.Load())
+		}
+	})
+
+	t.Run("a deletion that left no words: an empty summary, with no summarizer call", func(t *testing.T) {
+		store, dir := deletionLeavingOwingItsSummary(t, id, "")
+		summarizer := &countingSummarizer{}
+		runner := deletionRunnerOf(t, store, noBatch(t, store, summarizer), dir)
+		runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+		got, made := summaryMade(t, store, id, 0)
+		t.Logf("after the start's deletion recovery: summary %q %q, %d summarizer calls, drive_replace_pending %v", got.SummaryStatus, got.Summary, summarizer.calls.Load(), got.DriveReplacePending)
+		if calls := summarizer.calls.Load(); calls != 0 {
+			t.Errorf("FAULT: the summarizer was called %d times for a session the deletion left with no words; want none", calls)
+		}
+		if !made || got.SummaryStatus != storage.SummaryCompleted || got.Summary != "" {
+			t.Errorf("FAULT: the summary is %q %q; want it completed and empty, so the Drive replacement goes on", got.SummaryStatus, got.Summary)
 		}
 	})
 
