@@ -228,6 +228,32 @@ func (q *Queue) Undo(act string) (Pending, error) {
 	}
 }
 
+// stopAll cancels each write of acts that is still queued, in one hold of
+// the queue's lock, and returns those it cancelled. A due timer decides
+// under the same lock (fire), so no write queued when the stop took the
+// lock is sent after it: an undo that names no write exactly stops them
+// all as one step (Sol's eleventh review, finding 7: one write was
+// cancelled, then another's timer sent it before the stop reached it).
+func (q *Queue) stopAll(acts []string) []Pending {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []Pending
+	for _, act := range acts {
+		for _, p := range q.items {
+			if p.Act != act || p.State != StateQueued {
+				continue
+			}
+			if h := modelHook; h != nil {
+				h("words.stop.undo")
+			}
+			p.State = StateCancelled
+			p.timer.Stop()
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
 // Holds reports whether act names a write the queue holds, in any state.
 func (q *Queue) Holds(act string) bool {
 	q.mu.Lock()

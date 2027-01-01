@@ -248,15 +248,20 @@ const undoUnsureWhy = "Sami's words do not name one write exactly"
 // write (readUndo, namedLocked): every write of conversation conv not sent
 // yet is stopped, its proposal waiting dropped and each write in its undo
 // time cancelled, each with its undone note, so Sami hears "Not sent." for
-// each; no write sent, or being sent, is taken back. The result tells the
-// voice which writes were stopped, so that it can propose again any he
-// still wants. f.mu is held, and is released.
+// each; no write sent, or being sent, is taken back. The writes in their
+// undo time are cancelled in one step of the queue (Queue.stopAll), so no
+// due timer sends one of them once the stop began (Sol's eleventh review,
+// finding 7: they were cancelled one at a time, and a timer that fired
+// between two cancels sent the second). The result tells the voice which
+// writes were stopped, so that it can propose again any he still wants.
+// f.mu is held, and is released.
 func (f *Functions) stopUnsureLocked(conv string, call *tools.Call) tools.Result {
 	type stop struct {
 		w *act
 		n *Note
 	}
 	var stopped []stop
+	var queued []*act
 	for _, w := range f.acts {
 		if w.Conv != conv {
 			continue
@@ -265,13 +270,19 @@ func (f *Functions) stopUnsureLocked(conv string, call *tools.Call) tools.Result
 		case StateProposed:
 			stopped = append(stopped, stop{w, f.dropLocked(w, undoUnsureWhy, true)})
 		case StateQueued:
-			p, err := f.queue.Undo(w.ID)
-			if err != nil {
-				continue
-			}
-			stopped = append(stopped, stop{w, undoneNote(&p, undoUnsureWhy)})
+			queued = append(queued, w)
 		}
 	}
+	ids := make([]string, len(queued))
+	for i, w := range queued {
+		ids[i] = w.ID
+	}
+	cancelled := f.queue.stopAll(ids)
+	for i := range cancelled {
+		p := &cancelled[i]
+		stopped = append(stopped, stop{queued[slices.Index(ids, p.Act)], undoneNote(p, undoUnsureWhy)})
+	}
+	slices.SortStableFunc(stopped, func(a, b stop) int { return slices.Index(f.acts, a.w) - slices.Index(f.acts, b.w) })
 	f.mu.Unlock()
 	heard := quoted(cut(call.Heard, 200))
 	if len(stopped) == 0 {

@@ -216,10 +216,13 @@ func joinWords(words []pageWord) string {
 
 // utterance is one utterance of the program's own speech-to-text: its
 // words, placed on the page's clock where they can be; unended is set when
-// the stream ended with no end of the utterance (listen).
+// the stream ended with no end of the utterance, and uncovered when the
+// stream did not cover the audio after its last word within wholeWait
+// (listenStream). An utterance built with neither set is a covered one.
 type utterance struct {
-	words   []pageWord
-	unended bool
+	words     []pageWord
+	unended   bool
+	uncovered bool
 }
 
 // present has the program say proposal id itself, once its call made it:
@@ -440,21 +443,15 @@ func (c *Call) judgeHeld(id string, prompt int, held []utterance) {
 // another answer drops it. It waits until the microphone audio through
 // echoAfter past the prompt's end came, which holds the clip's echo
 // (measureEcho), at most echoWait: a yes judged without it is unsure. A
-// yes is judged on his whole answer (wholeAnswer): words held after a yes
-// with speech after it (holdPrefix) are judged with the words that follow
-// them, as one answer.
+// yes is judged on his whole answer only (wholeAnswer): the stream covered
+// the audio after it, and the microphone heard no speech after it that has
+// no word.
 func (c *Call) judge(p *heldProposal, u utterance) {
-	u = c.joinPrefix(p, u)
 	echo, heard := c.echoOf(p.id, p.end)
 	route := p.route
 	v := judgeAnswer(c.micRuns, p, u, echo, heard)
 	if v.kind == answerYes {
-		why, more := c.wholeAnswer(u)
-		if more {
-			c.holdPrefix(p, u, &v, echo, route)
-			return
-		}
-		if why != "" {
+		if why := c.wholeAnswer(u); why != "" {
 			v.kind, v.why = answerUnsure, why
 		}
 	}
@@ -902,15 +899,8 @@ type listenOn struct {
 
 // listen runs the program's own speech-to-text of the microphone audio for
 // the call's life (CallConfig.Listen), a stream at a time: when one ends or
-// falls behind (Mic), it opens another. Each word is placed on the page's
-// clock by the stamp of the frame it began in (wordAt); the words of each
-// utterance go to onUtterance once it ends: with a final result the stream
-// marks as the end of speech, or with a gap notice after the last final
-// word the program holds, when no interim result has words past it. A gap
-// notice about another word (a later one the program does not have as
-// final yet, or an earlier one), or one while an interim result holds words
-// that are not final, ends nothing: the words after it are part of the
-// same answer (Sol's tenth review, finding 6).
+// falls behind (Mic), it opens another, and listenStream takes its
+// results.
 func (c *Call) listen() {
 	wait := time.Duration(0)
 	for {
@@ -934,40 +924,7 @@ func (c *Call) listen() {
 		c.listenMu.Lock()
 		c.listening = on
 		c.listenMu.Unlock()
-		var words []pageWord
-		lastEnd := -1.0 // the end of the last final word, in seconds of the stream's audio
-		pending := false
-		for r := range s.Results() {
-			switch {
-			case r.Interim:
-				pending = true
-				continue
-			case r.Gap:
-				if len(words) > 0 && !pending && math.Abs(r.LastEnd-lastEnd) <= listenSlack.Seconds() {
-					c.onUtterance(utterance{words: words})
-					words = nil
-				}
-				continue
-			}
-			pending = false
-			for _, w := range r.Words {
-				words = append(words, c.wordAt(on, w))
-				lastEnd = w.End
-			}
-			if r.End && len(words) > 0 {
-				c.onUtterance(utterance{words: words})
-				words = nil
-			}
-		}
-		// The words of an utterance the stream ended in, with no end of it
-		// (the socket closed, a read failed, or the stream fell behind and
-		// was dropped: sendListen), may be only its first words: they are
-		// judged as unended, and no yes among them commits (Sol's ninth
-		// review, finding 6). The next stream counts its words from its own
-		// first frame (listenOn.base).
-		if len(words) > 0 {
-			c.onUtterance(utterance{words: words, unended: true})
-		}
+		c.listenStream(on)
 		c.listenMu.Lock()
 		if c.listening == on {
 			c.listening = nil
@@ -975,6 +932,141 @@ func (c *Call) listen() {
 		c.listenMu.Unlock()
 		_ = s.Close()
 	}
+}
+
+// listenStream takes the results of stream on. Each word is placed on the
+// page's clock by the stamp of the frame it began in (wordAt). An
+// utterance ends with a final result the stream marks as the end of
+// speech, or with a gap notice after the last final word the program
+// holds, when no interim result has words past it; a gap notice about
+// another word, or one while an interim result holds words that are not
+// final, ends nothing (Sol's tenth review, finding 6). An utterance that
+// ended goes to onUtterance only once the stream covered the audio after
+// it (coveredFor): through the end of the microphone's speech run that
+// holds its last word, and the stream's utterance-end gap after that.
+// Until then it waits, and every word the stream gives joins it, so a
+// short "no" after a "Yes" in the same speech run is part of the answer,
+// whichever result it comes in (Sol's eleventh review, finding 6). One the
+// stream does not cover within wholeWait of its end goes as uncovered, and
+// no yes in it commits.
+func (c *Call) listenStream(on *listenOn) {
+	var words []pageWord
+	var last ListenWord // the utterance's last final word, in seconds of the stream's audio
+	lastEnd := -1.0     // the end of the last final word
+	covered := 0.0      // how far the stream's results reached
+	pending, ending := false, false
+	var bound *time.Timer
+	var due <-chan time.Time
+	stop := func() {
+		if bound != nil {
+			bound.Stop()
+		}
+		bound, due = nil, nil
+	}
+	defer stop()
+	hand := func(uncovered, unended bool) {
+		stop()
+		if len(words) > 0 {
+			c.onUtterance(utterance{words: words, unended: unended, uncovered: uncovered || unended})
+		}
+		words, ending = nil, false
+	}
+	results := on.s.Results()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-due:
+			hand(true, false)
+			continue
+		case r, ok := <-results:
+			if !ok {
+				// The words of an utterance the stream ended in, with no
+				// end of it (the socket closed, a read failed, or the stream
+				// fell behind and was dropped: sendListen), may be only its
+				// first words: they are judged as unended, and no yes among
+				// them commits (Sol's ninth review, finding 6). The next
+				// stream counts its words from its own first frame
+				// (listenOn.base).
+				hand(true, true)
+				return
+			}
+			if h := modelHook; h != nil {
+				h("words.listen.result")
+			}
+			covered = max(covered, r.Covered)
+			switch {
+			case r.Interim:
+				if len(r.Words) > 0 {
+					pending = true
+				}
+			case r.Gap:
+				if len(words) > 0 && !pending && math.Abs(r.LastEnd-lastEnd) <= listenSlack.Seconds() {
+					ending = true
+					// No word came for the gap after the last word: the
+					// stream covered it.
+					covered = max(covered, r.LastEnd+listenGap.Seconds())
+				}
+			default:
+				pending = false
+				for _, w := range r.Words {
+					words = append(words, c.wordAt(on, w))
+					last, lastEnd = w, w.End
+				}
+				switch {
+				case len(r.Words) > 0:
+					ending = r.End
+				case r.End && len(words) > 0:
+					ending = true
+				}
+			}
+		}
+		if !ending || len(words) == 0 {
+			stop()
+			continue
+		}
+		if !pending && c.coveredFor(on, covered, last) {
+			hand(false, false)
+			continue
+		}
+		if bound == nil {
+			bound = time.NewTimer(wholeWait)
+			due = bound.C
+		}
+	}
+}
+
+// streamFrame is the microphone frame that second sec of a stream whose
+// first frame is base lies in, and whether it can be placed.
+func streamFrame(base int64, sec float64) (int64, bool) {
+	if base < 0 || math.IsNaN(sec) || sec < 0 || sec > pageClockMax.Seconds() {
+		return 0, false
+	}
+	return base + int64(math.Floor(sec*MicRate/micFrame)), true
+}
+
+// coveredFor reports whether the results of stream on, which reached
+// covered seconds of its audio, covered the audio after last, an
+// utterance's last word: through the last speech frame of the
+// microphone's speech run that holds the word (the word's own end when
+// none does), and the stream's utterance-end gap after it. While that run
+// is still open, more speech may join it: the audio after it is not
+// covered yet.
+func (c *Call) coveredFor(on *listenOn, covered float64, last ListenWord) bool {
+	c.listenMu.Lock()
+	base := on.base
+	c.listenMu.Unlock()
+	k1, ok1 := streamFrame(base, last.Start)
+	k2, ok2 := streamFrame(base, last.End)
+	reach, ok3 := streamFrame(base, covered)
+	if !ok1 || !ok2 || !ok3 || k2 < k1 {
+		return false
+	}
+	end, open := c.micRuns.runEnd(k1, k2)
+	if open {
+		return false
+	}
+	return reach >= max(k2, end)+1+int64(listenGap/micFrameTime)
 }
 
 // wordAt is w, a word of stream on, on the page's clock: its start and

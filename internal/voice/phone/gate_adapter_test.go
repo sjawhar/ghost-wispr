@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -168,7 +169,7 @@ type gateListen struct {
 }
 
 func (l *gateListen) open(context.Context) (ListenStream, error) {
-	s := &gateStream{g: l.g, first: -1, results: make(chan ListenResult, 16)}
+	s := &gateStream{g: l.g, first: -1, results: make(chan ListenResult, 256)}
 	l.mu.Lock()
 	l.streams = append(l.streams, s)
 	l.mu.Unlock()
@@ -220,6 +221,20 @@ func (s *gateStream) Send([]byte) error {
 	}
 	if s.first < 0 {
 		s.first = s.g.sending.Load()
+	}
+	// As Deepgram's interim results do, the stream says how far its results
+	// cover its audio as each frame comes, with no words for silence: the
+	// program judges an utterance only once the stream covered the audio
+	// after it (Call.listenStream; Sol's eleventh review, finding 6). Send
+	// never blocks, so a report the listener is behind on is dropped; the
+	// next frame's report covers it.
+	covered := float64(s.g.sending.Load()-s.first+1) * micFrame / MicRate
+	msg := fmt.Sprintf(`{"type":"Results","is_final":false,"start":0,"duration":%.3f,"channel":{"alternatives":[{"words":[]}]}}`, covered)
+	if r, ok := parseListen([]byte(msg)); ok {
+		select {
+		case s.results <- r:
+		default:
+		}
 	}
 	return nil
 }

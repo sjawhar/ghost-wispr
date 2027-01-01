@@ -8,9 +8,10 @@ import (
 
 // The program's own ground truth for what Sami's free words mean (round 11
 // of sjawhar/ghost-wispr #361, lane Words, INFRA-10431; invariant I3): a
-// yes is judged only on his whole answer, as the microphone's speech runs
-// after its last word show (Call.wholeAnswer; Sol's tenth review, finding
-// 6); the engine's transcript of his speech is tied to the runs it covers,
+// yes is judged only on his whole answer: the stream covered the audio
+// after it, and the microphone's speech runs after its last word hold no
+// speech the stream gave no word for (Call.wholeAnswer; Sol's tenth and
+// eleventh reviews, finding 6); the engine's transcript of his speech is tied to the runs it covers,
 // not to its words or when it came (Call.coverRuns; finding 13); only the
 // outcome of a write of his turn stands in for the watch's line (Call.onWay;
 // finding 11); each verdict a claim names is a claim of its own
@@ -23,40 +24,37 @@ import (
 // utterance-end gap after a yes's last word (wholeAnswer).
 const wholeWait = 3 * time.Second
 
-// restWait bounds how long a yes held for the words that follow it waits
-// for them (holdPrefix): the stream ends an utterance at most listenGap
-// after its last word, and the network adds.
-const restWait = 4 * time.Second
+// wholeTail is how far past a yes's last word the microphone's speech may
+// go and still be that word's sound: speech that goes on further has no
+// word of the stream for it, and may be a short "no" that speech-to-text
+// never gave (Call.wholeAnswer; Sol's eleventh review, finding 6).
+const wholeTail = 150 * time.Millisecond
 
-// speechAfter reports whether the microphone holds speech of Sami's after
-// at, up to to: a run that begins in (at, to], a run that began before at
-// whose last speech frame is micHang or more past it (his speech went on
-// past the word that ended at at), or a run with no stamp after the last
-// stamped run that ended before at, which cannot be placed.
-func (m *micSpeech) speechAfter(at, to pageTime) bool {
+// runEnd is the last speech frame of the newest speech run with a speech
+// frame in frames [k1, k2], or k2 when no run has one, and whether that run
+// is still open: more speech may join it.
+func (m *micSpeech) runEnd(k1, k2 int64) (int64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := len(m.runs) - 1; i >= 0; i-- {
-		switch r := m.runs[i]; {
-		case !r.ok:
-			return true
-		case r.lastAt < at:
-			return false // it, and each run before it, ended before at
-		case r.startAt > at && r.startAt <= to:
-			return true
-		case r.startAt <= at && r.lastAt >= at.add(micHang):
-			return true
+		if r := m.runs[i]; r.start <= k2 && r.last >= k1 {
+			return r.last, m.open && i == len(m.runs)-1
 		}
 	}
-	return false
+	return k2, false
 }
 
-// newestAt is the stamp of the newest frame the microphone took, and
-// whether it took one: how far its audio came.
-func (m *micSpeech) newestAt() (pageTime, bool) {
+// runThrough is the end of the last speech frame of the newest stamped
+// speech run with a speech frame in [from, to], and whether one has.
+func (m *micSpeech) runThrough(from, to pageTime) (pageTime, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.newest, m.newestOK
+	for i := len(m.runs) - 1; i >= 0; i-- {
+		if r := m.runs[i]; r.ok && r.startAt <= to && r.lastAt.add(micFrameTime) > from {
+			return r.lastAt.add(micFrameTime), true
+		}
+	}
+	return 0, false
 }
 
 // runRef is a speech run as the copy check takes it (Call.coverRuns): the
@@ -98,91 +96,40 @@ func (m *micSpeech) runOf(from, to pageTime) (int64, bool) {
 	return 0, false
 }
 
-// wholeAnswer judges whether u, an utterance judgeYes took as a plain yes,
-// is all of Sami's answer, by the microphone (Sol's tenth review, finding
-// 6: the stream can end an utterance, or give a final result, before his
-// answer ends, as when "Yes" is followed by "but wait"). Its frames must
-// come through listenGap past the end of u's last word, within wholeWait,
-// and cover that span, to the newest frame when it is later, with no pause
-// over micGap; else the yes is unsure, and why says so. Speech after that
-// end (speechAfter) means u may be only the first words of the answer:
-// more is set, and u is held for the words that follow (holdPrefix).
-func (c *Call) wholeAnswer(u utterance) (why string, more bool) {
+// wholeAnswer is why u, an utterance judgeYes took as a plain yes, may not
+// be all of Sami's answer, or "". The stream must have covered the audio
+// after it (u.uncovered is not set: Call.listenStream), and the microphone
+// audio must have come through listenGap past the end of the speech run
+// that holds its last word, within wholeWait, with no pause over micGap
+// from the word's end. Speech of the microphone more than wholeTail past
+// the last word's end, up to then, has no word of the stream: it may be a
+// short correction speech-to-text never gave, so the yes is unsure, never
+// a yes (Sol's eleventh review, finding 6: "Yes" and a short "no" in the
+// same run, with the "no" in a later result or in none).
+func (c *Call) wholeAnswer(u utterance) string {
+	if u.uncovered {
+		return "the speech-to-text stream did not cover the audio after the yes, so more words of the answer may follow it"
+	}
 	if len(u.words) == 0 {
-		return "the answer has no words", false
+		return "the answer has no words"
 	}
-	last := u.words[len(u.words)-1].end
+	last := u.words[len(u.words)-1]
 	m := c.micRuns
-	if !m.waitThrough(c.ctx, last.add(listenGap), wholeWait) {
-		return "the microphone audio through the stream's utterance-end gap after the yes did not come", false
+	end := last.end
+	if at, ok := m.runThrough(last.start, last.end); ok {
+		end = max(end, at)
 	}
-	to, _ := m.newestAt()
-	to = max(to, last.add(listenGap))
-	if gap := m.gapIn(last, to); gap != "" {
-		return gap, false
+	through := end.add(listenGap)
+	if !m.waitThrough(c.ctx, through, wholeWait) {
+		return "the microphone audio through the stream's utterance-end gap after the yes did not come"
 	}
-	return "", m.speechAfter(last, to)
-}
-
-// answerPrefix is a plain yes held because speech came after it
-// (wholeAnswer): the next utterance judged for the same prompt joins it
-// (joinPrefix), and if none comes within restWait it is unsure
-// (prefixLapsed). What it was judged with is kept for that.
-type answerPrefix struct {
-	p     heldProposal
-	u     utterance
-	v     yesVerdict
-	echo  echoFound
-	route pageRoute
-	timer *time.Timer
-}
-
-// holdPrefix holds u, judged a plain yes (v) to the prompt of p with speech
-// after it, until the words that follow it come (joinPrefix), at most
-// restWait. It decides nothing yet.
-func (c *Call) holdPrefix(p *heldProposal, u utterance, v *yesVerdict, echo echoFound, route pageRoute) {
-	h := &answerPrefix{p: *p, u: u, v: *v, echo: echo, route: route}
-	c.mu.Lock()
-	if old := c.prefix; old != nil {
-		old.timer.Stop()
+	if gap := m.gapIn(last.end, through); gap != "" {
+		return gap
 	}
-	c.prefix = h
-	h.timer = time.AfterFunc(restWait, func() { c.prefixLapsed(h) })
-	c.mu.Unlock()
-	c.cfg.Audit.Write("", "answer_held", map[string]any{"act": p.id, "prompt": p.prompt, "text": v.text, "words": auditWords(u.words),
-		"why": "the microphone heard speech after the yes, so it may be only the first words of the answer"})
-}
-
-// joinPrefix is u with the words of the yes held for the same prompt of p
-// before it (holdPrefix), which is then no longer held: the words that came
-// after a yes are judged with it, as one answer.
-func (c *Call) joinPrefix(p *heldProposal, u utterance) utterance {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	h := c.prefix
-	if h == nil || h.p.id != p.id || h.p.prompt != p.prompt {
-		return u
+	if m.speechIn(last.end.add(wholeTail), through) > 0 {
+		return "the microphone heard speech after the yes's last word that no word of the stream holds"
 	}
-	h.timer.Stop()
-	c.prefix = nil
-	return utterance{words: slices.Concat(h.u.words, u.words), unended: u.unended}
-}
-
-// prefixLapsed takes the yes h held as unsure once no words came after it
-// within restWait: speech came after it, and what that speech said is not
-// known, so it is never a yes.
-func (c *Call) prefixLapsed(h *answerPrefix) {
-	c.mu.Lock()
-	if c.prefix != h || c.ctx.Err() != nil {
-		c.mu.Unlock()
-		return
-	}
-	c.prefix = nil
-	c.mu.Unlock()
-	v := h.v
-	v.kind, v.why = answerUnsure, "speech came after the yes, and the words of that speech did not come"
-	c.auditAnswer(&h.p, h.u, &v, h.echo, h.route)
-	c.decide(&h.p, &v)
+	return ""
 }
 
 // coverRunsLocked is the speech runs the engine's transcript that comes now

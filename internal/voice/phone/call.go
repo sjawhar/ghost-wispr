@@ -217,10 +217,9 @@ type Call struct {
 	// took itself as his answer to a prompt and acted on (Call.decide).
 	// coverFrom is the first microphone frame a speech run must begin at to
 	// be covered by the engine's next transcript of his speech
-	// (coverRunsLocked). prefix is the plain yes held while the words after
-	// it may still come (holdPrefix). heldFor is each write proposed in
-	// at-once mode that the engine's audio is held for, with whether its
-	// outcome line waits to play (holdFor, holdNote).
+	// (coverRunsLocked). heldFor is each write proposed in at-once mode
+	// that the engine's audio is held for, with whether its outcome line
+	// waits to play (holdFor, holdNote).
 	watch      watchTimer
 	watchGen   uint64
 	watchCalls map[string]bool
@@ -232,7 +231,6 @@ type Call struct {
 	madeUp     uint64
 	tookAnswer takenAnswer
 	coverFrom  int64
-	prefix     *answerPrefix
 	heldFor    map[string]bool
 	turnAt     time.Time // when the watch last took a turn of Sami's
 	firstAudio bool

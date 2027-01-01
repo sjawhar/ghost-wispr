@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -39,14 +40,17 @@ type ListenStream interface {
 // interim result's words (Interim), which may still change and are no
 // part of any utterance yet; or the stream's notice that no word came for
 // its utterance-end gap (Gap), with the end of the last word it heard
-// (LastEnd, in seconds of the stream's audio). Call.listen decides from
-// these when an utterance ended.
+// (LastEnd, in seconds of the stream's audio). Covered is how far into the
+// stream's audio a result reaches, in seconds (its start and duration): the
+// stream has given every word it will give of the audio before that, final
+// or interim. Call.listen decides from these when an utterance ended.
 type ListenResult struct {
 	Words   []ListenWord
 	End     bool
 	Interim bool
 	Gap     bool
 	LastEnd float64
+	Covered float64
 }
 
 // ListenWord is one word, its start and end in seconds of the stream's
@@ -206,18 +210,23 @@ func (s *dgListen) read() {
 
 // parseListen is one Deepgram message as a result: a final Results
 // message's words (it may hold none), ended when it is speech_final; a
-// Results message that is not final, as an interim result with its words
-// (no result when it holds none); or an UtteranceEnd, as the notice of a
-// gap after the word that ended at its last_word_end. Deepgram documents a
-// last_word_end of -1 as a stale or repeated notice, and one with none
-// cannot be placed: either is no result, and ends nothing (Sol's tenth
-// review, finding 6). Every other message is none.
+// Results message that is not final, as an interim result with its words,
+// or with none; or an UtteranceEnd, as the notice of a gap after the word
+// that ended at its last_word_end. Deepgram documents a last_word_end of
+// -1 as a stale or repeated notice, and one with none cannot be placed:
+// either is no result, and ends nothing (Sol's tenth review, finding 6).
+// A Results message covers the audio to its start plus its duration
+// (Covered), words or none: Call.listen judges a yes only once the stream
+// covered the audio after it (Sol's eleventh review, finding 6). Every
+// other message is none.
 func parseListen(data []byte) (ListenResult, bool) {
 	var m struct {
 		Type        string          `json:"type"`
 		IsFinal     bool            `json:"is_final"`
 		SpeechFinal bool            `json:"speech_final"`
 		LastWordEnd *float64        `json:"last_word_end"`
+		Start       float64         `json:"start"`
+		Duration    float64         `json:"duration"`
 		Channel     json.RawMessage `json:"channel"`
 	}
 	if json.Unmarshal(data, &m) != nil {
@@ -247,6 +256,9 @@ func parseListen(data []byte) (ListenResult, bool) {
 		return ListenResult{}, false
 	}
 	r := ListenResult{End: m.IsFinal && m.SpeechFinal, Interim: !m.IsFinal}
+	if c := m.Start + m.Duration; m.Duration > 0 && c > 0 && !math.IsInf(c, 0) && !math.IsNaN(c) {
+		r.Covered = c
+	}
 	if len(ch.Alternatives) > 0 {
 		for _, w := range ch.Alternatives[0].Words {
 			text := strings.TrimSpace(w.Punctuated)
@@ -258,7 +270,7 @@ func parseListen(data []byte) (ListenResult, bool) {
 			}
 		}
 	}
-	if r.Interim && len(r.Words) == 0 {
+	if r.Interim && len(r.Words) == 0 && r.Covered == 0 {
 		return ListenResult{}, false
 	}
 	return r, true
