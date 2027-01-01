@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -529,6 +530,38 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 	r := call(t, testFunctions(t, newStandIn()), "dispatch_routes", `{"query":"change an issue's status"}`)
 	if !strings.Contains(r.Output, "status-change") || strings.Contains(r.Output, "/people") {
 		t.Fatalf("dispatch_routes = %+v, want the status route alone", r)
+	}
+}
+
+// TestTheVoiceHasOnlyTheFunctionsNamed fails if a function that the
+// configuration does not name is declared or runs, or if a name with no
+// function is not reported. Names of both function sets are in it.
+func TestTheVoiceHasOnlyTheFunctionsNamed(t *testing.T) {
+	s := newStandIn()
+	for _, tc := range []struct{ names, declared, missing []string }{
+		{[]string{"inbox", "dispatch_read", "no_such"}, []string{"dispatch_read", "inbox"}, []string{"no_such"}},
+		{[]string{"inbox"}, []string{"inbox"}, nil},
+	} {
+		f := testFunctions(t, s)
+		records, err := dispatch.NewClient("http://dispatch.test", "token", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.Set = tools.New(&tools.Config{Records: records})
+		if all := f.Only(nil); all != nil || len(f.Functions()) < 15 {
+			t.Fatalf("control: with no name, %q is missing and %d are declared", all, len(f.Functions()))
+		}
+		missing := f.Only(tc.names)
+		var declared []string
+		for _, fn := range f.Functions() {
+			declared = append(declared, fn.Name)
+		}
+		if !slices.Equal(declared, tc.declared) || !slices.Equal(missing, tc.missing) {
+			t.Errorf("%q declares %q and misses %q", tc.names, declared, missing)
+		}
+		if r := call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`); r.Status != tools.StatusError || len(s.took()) > 0 {
+			t.Errorf("%q: comment = %+v, want no such function", tc.names, r)
+		}
 	}
 }
 
