@@ -299,24 +299,27 @@ const lineLead = 250 * time.Millisecond
 // (present, sayAgain) sets the rest: stream has the line's audio made as it
 // plays, from its text on the call's warm speech socket (Call.streamLine);
 // begun is called once its audio starts to queue; heard takes its audible
-// end on the page's clock (lineAudible) once the page reported it played
-// to its end; failed takes why it ended before that, while the call is up.
+// end on the page's clock (lineAudible), its stream record and its
+// context once its check found it played to its end, and returns why its
+// mark did not take it as heard after all (Call.heardClip), or "";
+// failed takes why it ended before that, while the call is up.
 type outcomeSay struct {
 	act, kind, write, line, id string
 	pcm                        []byte
 	stream                     bool
 	skip                       func() string
 	begun                      func()
-	heard                      func(e pageEnd)
+	heard                      func(h *clipHeardAt) string
 	failed                     func(why string)
 }
 
 // linePlay is the line playing now (Call.playing): cut cuts it, for why.
 // lead is the frames of silence before its audio. loud is where in its
 // audio, in frames, its first loud window begins (-1 until one came;
-// sawAudio), start its audible start on the page's clock, once placed
-// (Call.lineStartOf), and end a prompt clip's audible end, once its heard
-// check placed it (Call.promptCheck).
+// sawAudio), rec its stream record, with a lower bound of its audible
+// start on the page's clock, once placed (Call.lineStartOf), and end a
+// prompt clip's audible end, once its heard check placed it
+// (Call.promptCheck).
 type linePlay struct {
 	say    *outcomeSay
 	pb     *audio.Playback
@@ -327,7 +330,7 @@ type linePlay struct {
 	mu      sync.Mutex
 	loud    int
 	scanned int // the frames of its audio sawAudio judged, in whole windows
-	start   pageEnd
+	rec     streamRecord
 	end     pageEnd
 }
 
@@ -488,6 +491,9 @@ func (c *Call) playLine(say *outcomeSay) {
 	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
 		"at": start.UTC(), "ms": length})
 	seq := c.said(say, until)
+	// A note's line is heard only if the page's audio route stayed as it
+	// is now until its receipt (lineNow).
+	route := c.cfg.Functions.routeMark(c.fc.key)
 	format := audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16}
 	err := pb.WriteAll(ctx, make([]byte, 2*lead), format)
 	if err == nil && say.begun != nil {
@@ -506,22 +512,37 @@ func (c *Call) playLine(say *outcomeSay) {
 		err = pb.WaitSettled(ctx, int64(lead+len(pcm)/2))
 	}
 	// A prompt clip is heard only once the page reported its last frame
-	// audible, with no speech of Sami's over it (promptCheck); a note's
-	// line once the page reported it audible (lineReceipt).
-	var e pageEnd
+	// audible, in the clip's own unbroken stream, with no speech of Sami's
+	// over it (promptCheck); a note's line once the page reported it
+	// audible in its own unbroken stream (lineReceipt). Each is marked
+	// heard only if its conditions still hold in the hold of the
+	// proposals' lock that marks it: a check done before is no licence
+	// (Sol's eleventh review, findings 8 and 16).
+	var pl clipPlace
 	switch {
 	case err == nil && say.heard != nil:
 		var why string
-		if e, why = c.promptCheck(ctx, play, pcm); why != "" {
+		if pl, why = c.promptCheck(ctx, play, pcm); why != "" {
 			err = errors.New(why)
 		}
 	case err == nil && say.id != "":
-		err = c.lineReceipt(ctx, play, pcm)
+		pl, err = c.lineReceipt(ctx, play, pcm)
 	}
-	if err == nil && say.id != "" && !c.cfg.Functions.lineHeard(say.id, c.live) {
-		err = errors.New("the call ended")
+	if h := modelHook; h != nil {
+		h("timing.heard")
 	}
 	unplay()
+	refused := false
+	switch {
+	case err == nil && say.id != "":
+		if why := c.cfg.Functions.lineHeard(say.id, c.lineNow(ctx, &pl.rec, route)); why != "" {
+			err = errors.New(why)
+		}
+	case err == nil && say.heard != nil:
+		if why := say.heard(&clipHeardAt{e: pl.e, rec: pl.rec, ctx: ctx}); why != "" {
+			err, refused = errors.New(why), true
+		}
+	}
 	end := time.Now()
 	c.saidUntil(seq, end)
 	fields := map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "heard": err == nil, "played_ms": pb.Played().Milliseconds(),
@@ -532,13 +553,11 @@ func (c *Call) playLine(say *outcomeSay) {
 		fields["why"] = why
 	}
 	if err == nil && say.heard != nil {
-		fields["end_ok"], fields["end_lo"], fields["end_hi"] = e.ok, e.lo.sec(), e.hi.sec()
+		fields["end_ok"], fields["end_lo"], fields["end_hi"] = pl.e.ok, pl.e.lo.sec(), pl.e.hi.sec()
 	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
-	switch {
-	case err == nil && say.heard != nil:
-		say.heard(e)
-	case err != nil && say.failed != nil && c.ctx.Err() == nil:
+	// A clip its mark refused was dealt with there (Call.heardClip).
+	if err != nil && !refused && say.failed != nil && c.ctx.Err() == nil {
 		say.failed(why)
 	}
 }
@@ -557,23 +576,54 @@ func promptMost(text string) time.Duration {
 const promptMostCap = 90 * time.Second
 
 // lineReceipt waits for the page's clock receipt of line play's last
-// frame, pcm its audio (Speaker.heardThrough): a report of the same stream
-// generation made at or past the time that frame is audible, with
-// receiptMore more when the page reported no output latency, while the
-// call is up and with no flush or close since. The Output's settlement of
-// the line is no receipt: rendered frames wait in the output's buffer,
-// where a hang-up loses them (Sol's tenth review, finding 16). It returns
-// why the line was not heard, or nil.
-func (c *Call) lineReceipt(ctx context.Context, play *linePlay, pcm []byte) error {
-	pos, ok := c.linePos(play.pb, int64(play.lead+len(pcm)/2-1))
-	if !ok {
-		return errors.New("the place of its last frame in the play order is not known")
+// frame, pcm its audio (noteReceipt), and returns where it played
+// (placeLine), or why it was not heard. The Output's settlement of the
+// line is no receipt: rendered frames wait in the output's buffer, where
+// a hang-up loses them (Sol's tenth review, finding 16).
+func (c *Call) lineReceipt(ctx context.Context, play *linePlay, pcm []byte) (clipPlace, error) {
+	pl, why := c.placeLine(play, pcm)
+	if why != "" {
+		return pl, errors.New(why)
 	}
+	err := c.noteReceipt(ctx, &pl)
+	return pl, err
+}
+
+// noteReceipt waits for the page's clock receipt of the last frame of a
+// note's line placed at pl (Speaker.heardThrough): a report of the
+// generation of the line's first loud frame made at or past the time that
+// frame is audible, with receiptMore more when the page reported no
+// output latency, while the call is up and with no flush, close or
+// underrun since that frame (Sol's eleventh review, finding 16). It
+// returns why the line was not heard, or nil.
+func (c *Call) noteReceipt(ctx context.Context, pl *clipPlace) error {
 	route, _ := c.routeNow()
-	if _, err := c.speaker.heardThrough(ctx, pos, thresholdOf(route, echoFound{}).m, receiptWait); err != nil {
+	if _, err := c.speaker.heardThrough(ctx, pl.pos, thresholdOf(route, echoFound{}).m, receiptWait, &pl.rec); err != nil {
 		return fmt.Errorf("the page did not report it audible to its end: %w", err)
 	}
 	return nil
+}
+
+// lineNow is the check of a note's line heard mark that the proposals'
+// lock runs in the hold that makes it (Functions.lineHeard): heardNow's
+// (the call up, the line not cut, its stream unbroken since its first
+// loud frame), and the page's audio route as it was when the line began
+// (mark): no route_changing, no new generation and no latency reading
+// since, as a sink that changed may not have played the line's end by
+// the receipt the page's old latencies gave (Sol's eleventh review,
+// finding 16). It returns why the line is not heard, or "": it stays for
+// the next call.
+func (c *Call) lineNow(ctx context.Context, rec *streamRecord, mark routeMark) func() string {
+	now := c.heardNow(ctx, rec)
+	return func() string {
+		if why := now(); why != "" {
+			return why
+		}
+		if r := c.cfg.Functions.routeMarkLocked(c.fc.key); r != mark || r.changing {
+			return "the page's audio route changed, or was changing, while it played"
+		}
+		return ""
+	}
 }
 
 // lineMost bounds how long a streamed line is taken to last in the echo
@@ -816,18 +866,20 @@ func (f *Functions) saveNotesLocked() {
 func (f *Functions) Heard(id string) { f.doneWith(id, func(n *Note) { n.heard = true }) }
 
 // lineHeard takes the page's clock receipt of the line of note id, heard
-// to its end (Call.lineReceipt), while the call whose page gave it is live
-// (live): the look at the call and the mark are under one hold of f.mu, so
-// a call that ended marks nothing (Sol's tenth review, findings 3 and 16).
-// It reports whether the call was live.
-func (f *Functions) lineHeard(id string, live func() bool) bool {
+// to its end (Call.noteReceipt), and marks it heard if check, the call's
+// (Call.lineNow), finds every condition of it true now: the check and the
+// mark are under one hold of f.mu, so a call that ended, a line cut, a
+// stream broken or a route changed marks nothing (Sol's tenth review,
+// findings 3 and 16, and eleventh, finding 16). It returns why it marked
+// nothing, or "".
+func (f *Functions) lineHeard(id string, check func() string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !live() {
-		return false
+	if why := check(); why != "" {
+		return why
 	}
 	f.doneWithLocked(id, func(n *Note) { n.heard = true })
-	return true
+	return ""
 }
 
 // doneWith marks kept note id with mark, and drops it once the page has

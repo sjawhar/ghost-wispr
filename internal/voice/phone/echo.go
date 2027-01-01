@@ -50,12 +50,6 @@ const (
 	echoLobe      = 2
 )
 
-// routeLatencySlack is how far a latency may move between two of the
-// page's reports of one route and the route stay the same (pageRoute.same):
-// the browser reads a device's latency again each time, and the reading
-// moves by a few ms.
-const routeLatencySlack = 10 * time.Millisecond
-
 // bluetoothLabel matches the label of a Bluetooth output device.
 var bluetoothLabel = regexp.MustCompile(`(?i)bluetooth|airpods|hands-?free|\bbuds\b`)
 
@@ -115,22 +109,16 @@ func routeOf(r *routeReport) pageRoute {
 	return p
 }
 
-// same reports whether r and o are one route: the same key, each latency
-// reported in both or in neither, within routeLatencySlack, and T with no
-// echo (thresholdOf) within routeLatencySlack too. A reading that moves a
-// latency less than the slack but moves T more (W's 300 ms crossed, the
-// Bluetooth label) is a change of the route: a yes to a proposal is timed
-// by the T of the route its clip came up on, and T is never lowered for it
-// (Sol's tenth review, finding 14: 305 ms then 296 ms of output gave T =
-// 905 ms, then 600 ms). A reading within the slack that raises T a little
-// raises the pending proposal's T with it (Functions.setRoute).
+// same reports whether r and o are one route: the same devices and
+// processing (key) and the same Bluetooth label. A change of the latencies
+// alone is no new route: it is a reading of the same one, which the
+// pending proposal keeps, and its yes is timed by the highest threshold of
+// every reading (Functions.setRoute, maxThreshold), so no reading lowers T
+// for it and one that raises T holds its commit (Sol's eleventh review,
+// finding 14). The slack a reading could move within and keep the route
+// is gone with it: the highest T needs none.
 func (r *pageRoute) same(o *pageRoute) bool {
-	near := func(a, b time.Duration, aok, bok bool) bool {
-		return aok == bok && (!aok || (a-b).Abs() <= routeLatencySlack)
-	}
-	return r.key == o.key && r.bluetooth == o.bluetooth && near(r.input, o.input, r.inputOK, o.inputOK) &&
-		near(r.base, o.base, r.baseOK, o.baseOK) && near(r.output, o.output, r.outputOK, o.outputOK) &&
-		(thresholdOf(*r, echoFound{}).t-thresholdOf(*o, echoFound{}).t).Abs() <= routeLatencySlack
+	return r.key == o.key && r.bluetooth == o.bluetooth
 }
 
 // wordAlign is what T takes more for a yes whose first word no speech run

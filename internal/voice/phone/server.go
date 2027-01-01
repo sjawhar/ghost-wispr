@@ -208,8 +208,11 @@ type inbound struct {
 	// the page made the report (nil from a page that sends none; Report).
 	// Stamped is a mic_format message's word that each microphone message
 	// begins with its stamp (Call.Mic).
+	// Idle is a play report's seconds of its generation that the page's
+	// output played nothing of what it was sent (ReportIdle).
 	At      *float64 `json:"at"`
 	Now     *float64 `json:"now"`
+	Idle    *float64 `json:"idle"`
 	Stamped bool     `json:"stamped"`
 	// Route is a route message's report of the page's audio route
 	// (Call.Route).
@@ -335,7 +338,7 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 		}
 		switch m.Type {
 		case "played":
-			call.Speaker().Report(m.Gen, m.Frames, m.At, m.Now)
+			call.Speaker().ReportIdle(m.Gen, m.Frames, m.At, m.Now, m.Idle)
 		case "mic_format":
 			call.StampMic(m.Stamped)
 		case "flushed":
