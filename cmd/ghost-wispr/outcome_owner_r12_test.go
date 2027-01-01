@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -422,36 +423,36 @@ func TestRTRetrySummaryReplacesALaterRequestedOne(t *testing.T) {
 	}
 }
 
-// R6a. A failed Retry's warning is on /api/status, and the person presses
-// Retry again: the recording is there, and the transcription fails. The
-// refinement is still failed, so the warning must stay (or be this
-// failure's).
+// R6a, in its row form (plan part 6, R6). A Retry whose transcription fails
+// commits Failed with its reason on the row, which the status warning is
+// read from (step 5). The person presses Retry again: the recording is there,
+// and the transcription fails again. The row must stay failed and keep this
+// failure's reason, so the warning stays. Under decision D2 a press whose
+// start fails is answered before any work, so both failures here come after
+// a start. Control (plan R6 (2)): a Failed commit that stores no reason.
 func TestRTFailedRetryClearsTheFailureWarning(t *testing.T) {
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, false)
 	var transcriptions atomic.Int32
-	starts := probeStartFails(1)
 	u := rtStart(t, dbPath, dir, &rtOptions{
 		tr: func(context.Context, string) (transcribe.BatchResult, error) {
-			transcriptions.Add(1)
-			return transcribe.BatchResult{}, errors.New("the transcription provider is down")
+			n := transcriptions.Add(1)
+			return transcribe.BatchResult{}, fmt.Errorf("the transcription provider is down (press %d)", n)
 		},
-		sum:   func(_ context.Context, transcript, _ string) (string, error) { return rtTitle(transcript), nil },
-		store: starts.store,
+		sum: func(_ context.Context, transcript, _ string) (string, error) { return rtTitle(transcript), nil },
 	})
-	t.Logf("at the start: %q", u.statusWarnings())
-	u.post(rtPath(rtID, "retry-refinement"), "")
-	rtMust(t, "the first Retry's warning", func() bool { return probeRetryFailed(u.statusWarnings(), rtID) })
-	t.Logf("after the first Retry fails:  %+v %q", u.state(rtID), u.statusWarnings())
-	u.post(rtPath(rtID, "retry-refinement"), "")
-	rtMust(t, "the second Retry's end", func() bool {
+	t.Logf("at the start: %+v %q", u.state(rtID), u.statusWarnings())
+	for press := int32(1); press <= 2; press++ {
+		u.post(rtPath(rtID, "retry-refinement"), "")
+		rtMust(t, fmt.Sprintf("Retry %d's end", press), func() bool {
+			s := u.state(rtID)
+			return transcriptions.Load() == press && s.Refinement == storage.RefinementFailed && s.Resume == "" && s.SummaryStatus == storage.SummaryCompleted
+		})
 		s := u.state(rtID)
-		return transcriptions.Load() == 1 && s.Refinement == storage.RefinementFailed && s.SummaryStatus == storage.SummaryCompleted
-	})
-	cleared := within(2*time.Second, func() bool { return len(u.statusWarnings()) == 0 })
-	t.Logf("after the second Retry fails: %+v %q", u.state(rtID), u.statusWarnings())
-	if cleared {
-		t.Errorf("FAULT: the refinement is still %s, and the failed Retry took its warning off /api/status", u.state(rtID).Refinement)
+		t.Logf("after Retry %d fails: %+v %q", press, s, u.statusWarnings())
+		if !strings.Contains(s.RefinementError, fmt.Sprintf("press %d", press)) {
+			t.Errorf("FAULT: after Retry %d failed, the row keeps no reason of this failure (refinement_error %q): the status warning read from the row cannot tell of it", press, s.RefinementError)
+		}
 	}
 }
 
@@ -691,8 +692,13 @@ func TestRTRetryDuringAnOlderAttemptsSummaryIsDropped(t *testing.T) {
 	}
 }
 
-// R9a. An attempt transcribes; the person presses Retry; the store refuses the
-// Retry's claim once. The older attempt then finishes with a good transcript.
+// R9a, in its form under decision D2 (plan part 6, rows R7 and R9). An
+// attempt (the person's Retry) transcribes; the person presses Retry again.
+// The older attempt holds the row (running), so the press is refused with
+// 409 before any start or claim, and the older attempt's good transcript
+// stands. The fault seam still fails the second claim, as R9 had it: a press
+// that were accepted would start, supersede the older attempt, and fail its
+// claim. Control: a start that does not refuse a running refinement.
 func TestRTNewerClaimFailsAndTheOlderTranscriptIsDropped(t *testing.T) {
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, false)
@@ -710,21 +716,27 @@ func TestRTNewerClaimFailsAndTheOlderTranscriptIsDropped(t *testing.T) {
 	})
 	u.post(rtPath(rtID, "retry-refinement"), "")
 	rtEntered(t, "the older attempt's transcription", old.entered)
-	u.post(rtPath(rtID, "retry-refinement"), "")
-	rtMust(t, "the newer attempt's claim", func() bool { return claims.calls.Load() == 2 })
-	time.Sleep(time.Second) // the newer attempt's summary wait (300 ms) and its summary
-	t.Logf("the newer attempt has ended:  %+v %q", u.state(rtID), u.statusWarnings())
+	before := u.state(rtID)
+	code, answer := u.request(http.MethodPost, rtPath(rtID, "retry-refinement"), "")
+	t.Logf("the press during the transcription: %d %s; row %+v -> %+v; claims %d", code, strings.TrimSpace(answer), before, u.state(rtID), claims.calls.Load())
+	if code != http.StatusConflict || !strings.Contains(answer, "is running") {
+		t.Errorf("FAULT: the press while the older attempt transcribes is answered %d %s; want 409 with decision D2's text, and no start", code, strings.TrimSpace(answer))
+	}
 	close(old.release)
 	completed := within(3*time.Second, func() bool { return u.state(rtID).Refinement == storage.RefinementCompleted })
 	t.Logf("the older attempt has ended:  %+v %q", u.state(rtID), u.statusWarnings())
 	if !completed {
-		t.Errorf("FAULT: no attempt runs, the refinement reads %q, a good transcript was dropped, and /api/status says %q", u.state(rtID).Refinement, u.statusWarnings())
+		t.Errorf("FAULT: the older attempt's good transcript does not stand; the refinement reads %q", u.state(rtID).Refinement)
 	}
 }
 
-// R9b. An attempt refined the session and its summary is at the model; the
-// person presses Retry, whose start the store refuses once. The older
-// attempt's summary then lands.
+// R9b, in its row form under decision D2 (plan part 6, R9). An attempt
+// refined the session and its summary is at the model; the person presses
+// Retry, whose start the store refuses once. The press is answered 500
+// before any work, a failed start takes nothing (the row, its numbers
+// included, is as it was), and the older attempt's summary then lands.
+// Control: a start that takes the attempt and then reports the store error
+// supersedes the older summary.
 func TestRTNewerMarkFailsAndTheOlderSummaryIsDropped(t *testing.T) {
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, false)
@@ -738,10 +750,28 @@ func TestRTNewerMarkFailsAndTheOlderSummaryIsDropped(t *testing.T) {
 		},
 		store: starts.store,
 	})
+	numbers := func() string {
+		var refinement, summary int
+		if err := u.db.DB().QueryRow(`SELECT refinement_attempt, summary_attempt FROM sessions WHERE id = ?`, rtID).Scan(&refinement, &summary); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("refinement_attempt %d, summary_attempt %d", refinement, summary)
+	}
 	u.post(rtPath(rtID, "retry-refinement"), "")
 	rtEntered(t, "the older attempt's summary", old.entered)
-	u.post(rtPath(rtID, "retry-refinement"), "")
-	rtMust(t, "the newer attempt's failure", func() bool { return u.state(rtID).Refinement == storage.RefinementFailed })
+	before, beforeNumbers := u.state(rtID), numbers()
+	code, answer := u.request(http.MethodPost, rtPath(rtID, "retry-refinement"), "")
+	after, afterNumbers := u.state(rtID), numbers()
+	t.Logf("the press whose start fails: %d %s; row %+v (%s) -> %+v (%s)", code, strings.TrimSpace(answer), before, beforeNumbers, after, afterNumbers)
+	if code != http.StatusInternalServerError {
+		t.Errorf("FAULT: the press whose start failed is answered %d %s; want 500 before any work (decision D2)", code, strings.TrimSpace(answer))
+	}
+	if starts.calls.Load() != 2 {
+		t.Fatalf("UNKNOWN: %d refinement starts; the second press's start was not the one the seam failed", starts.calls.Load())
+	}
+	if after != before || afterNumbers != beforeNumbers {
+		t.Errorf("FAULT: the failed start changed the row: %+v (%s) -> %+v (%s)", before, beforeNumbers, after, afterNumbers)
+	}
 	close(old.release)
 	stored := within(3*time.Second, func() bool { return u.state(rtID).SummaryStatus == storage.SummaryCompleted })
 	t.Logf("the older attempt has ended: %+v %q", u.state(rtID), u.statusWarnings())
@@ -751,20 +781,30 @@ func TestRTNewerMarkFailsAndTheOlderSummaryIsDropped(t *testing.T) {
 }
 
 // R10a. A session with a failed refinement warns; the person merges it into
-// another. The page no longer shows it, and it can be refined no more.
+// another. The page no longer shows it, and it can be refined no more. The
+// Retry fails at its transcription, after its start: under decision D2 a
+// press whose start fails is answered before any work and records nothing.
 func TestRTMergedAwaySessionKeepsItsRetryWarning(t *testing.T) {
 	const other = "20261120090131"
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, false)
 	rtSession(t, dbPath, dir, other, false)
-	starts := probeStartFails(1)
+	var transcriptions atomic.Int32
 	u := rtStart(t, dbPath, dir, &rtOptions{
-		tr:    func(context.Context, string) (transcribe.BatchResult, error) { return rtWords("refined words") },
-		sum:   func(_ context.Context, transcript, _ string) (string, error) { return rtTitle(transcript), nil },
-		store: starts.store,
+		tr: func(context.Context, string) (transcribe.BatchResult, error) {
+			if transcriptions.Add(1) == 1 {
+				return transcribe.BatchResult{}, errors.New("the transcription provider is down")
+			}
+			return rtWords("refined words")
+		},
+		sum: func(_ context.Context, transcript, _ string) (string, error) { return rtTitle(transcript), nil },
 	})
 	u.post(rtPath(rtID, "retry-refinement"), "")
-	rtMust(t, "the Retry's warning", func() bool { return probeRetryFailed(u.statusWarnings(), rtID) })
+	rtMust(t, "the Retry's failure on the row", func() bool {
+		s := u.state(rtID)
+		return s.Refinement == storage.RefinementFailed && s.RefinementError != "" && s.Resume == ""
+	})
+	t.Logf("before the merge: %+v %q", u.state(rtID), u.statusWarnings())
 	u.post("/api/sessions/merge", `{"session_ids":["`+rtID+`","`+other+`"]}`)
 	source, err := u.db.GetSession(rtID)
 	if err != nil {

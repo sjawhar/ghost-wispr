@@ -95,11 +95,10 @@ func probeRetryRunner(store *storage.SQLiteStore, audioDir func() string, ensure
 func probeWireStoreWork(hooks *server.ControlHooks, manager *session.Manager, store *storage.SQLiteStore, runner *segmentDeleteRunner, summarizer unitSummarizer, hub summaryBroadcaster, cfgStore *config.Store) {
 	wireStoreWork(hooks, &storeWork{
 		manager: manager, store: store, drive: &driveSync{}, deletion: runner,
-		summarizer:                    fixedSummarizerOf(summarizer),
-		hub:                           hub,
-		publishSummaryReady:           func(string) {},
-		recordMergedRefinementFailure: newMergedRefinementFailureRecorder(store),
-		cfgStore:                      cfgStore,
+		summarizer:          fixedSummarizerOf(summarizer),
+		hub:                 hub,
+		publishSummaryReady: func(string) {},
+		cfgStore:            cfgStore,
 	})
 }
 
@@ -107,7 +106,7 @@ func probeWireStoreWork(hooks *server.ControlHooks, manager *session.Manager, st
 // own attempt at its refinement does (summarizeMergedSession), and returns
 // when it has ended.
 func probeSummarizeMergedSession(ctx context.Context, manager *session.Manager, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, id string) {
-	ctx, _ = manager.StartRefinementAttempt(ctx, id)
+	ctx, _ = manager.StartRefinement(ctx, id)
 	summarizeMergedSession(ctx, store, summarizer, &recordingBroadcaster{}, func(string) {}, id)
 }
 

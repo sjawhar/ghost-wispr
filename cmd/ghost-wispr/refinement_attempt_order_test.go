@@ -304,7 +304,7 @@ func newOrderHarness(t *testing.T, db *storage.SQLiteStore, n int, removed, swee
 	t.Cleanup(func() { _ = h.manager.StopBackground(context.Background()) })
 	h.runner = retryRunner(h.db, func() string { return dir }, h.restore, h.manager.RefineSession, h.warnings)
 	h.runner.background = h.manager
-	h.merge = mergedSessionHook(h.manager, h.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, h.runner.retryRefinement, newMergedRefinementFailureRecorder(h.db))
+	h.merge = mergedSessionHook(h.manager, h.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, h.runner.retryRefinement)
 	return h
 }
 

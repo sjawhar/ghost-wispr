@@ -128,6 +128,7 @@ func rtStart(t *testing.T, dbPath, dir string, o *rtOptions) *rtUnit {
 	if err != nil {
 		t.Fatal(err)
 	}
+	u.recovery.retryRefused = u.runner.automaticRetryRefused // as main wires it
 	if o.ensure != nil {
 		u.runner.ensureRecordings = o.ensure
 	}
@@ -217,7 +218,7 @@ func (u *rtUnit) statusWarnings() []string {
 }
 
 type rtState struct {
-	Refinement, Transcript, Resume, SummaryStatus, Title, SummaryError string
+	Refinement, Transcript, Resume, SummaryStatus, Title, SummaryError, RefinementError string
 }
 
 func (u *rtUnit) state(id string) rtState {
@@ -226,7 +227,7 @@ func (u *rtUnit) state(id string) rtState {
 	if err != nil {
 		u.t.Fatal(err)
 	}
-	st := rtState{Refinement: s.RefinementStatus, Transcript: s.RefinedTranscript, SummaryStatus: s.SummaryStatus, Title: s.Title, SummaryError: s.SummaryError}
+	st := rtState{Refinement: s.RefinementStatus, Transcript: s.RefinedTranscript, SummaryStatus: s.SummaryStatus, Title: s.Title, SummaryError: s.SummaryError, RefinementError: s.RefinementError}
 	if err := u.db.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&st.Resume); err != nil {
 		u.t.Fatal(err)
 	}
