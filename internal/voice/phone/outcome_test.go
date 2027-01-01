@@ -439,8 +439,12 @@ func TestAFailingSynthesizerTurnsWritesOff(t *testing.T) {
 // voice while the program says an outcome cuts the line, or ducks it under
 // the voice: the line is on the chime input, which the call's barge-in
 // (a Cancel of the voice input) does not cut, and the Output plays again
-// what the flush took back, so the line is still heard whole. The
-// control: the same barge-in cuts the voice's own speech.
+// what the flush took back. The flush starts a new generation of the
+// page's stream inside the line, so the line is not taken as heard, and
+// its note stays for the page to play again (Sol's eleventh review,
+// finding 3: a receipt of the new generation stood for a line that opened
+// in the old one). The control: the same barge-in cuts the voice's own
+// speech.
 func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
 	f := outFunctions(t, outMade(t))
 	c, conv, _ := outCall(t, f)
@@ -481,8 +485,16 @@ func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
 		return false
 	})
 	fields := outHeard(t, c.cfg.Audit, line)
-	if fields["heard"] != true {
+	if why, _ := fields["why"].(string); fields["heard"] != true && !strings.Contains(why, errStreamBroken.Error()) {
 		t.Errorf("the barge-in cut the outcome line: %v", fields)
+	}
+	if fields["heard"] != true {
+		f.mu.Lock()
+		kept := slices.ContainsFunc(f.pending, func(n Note) bool { return !n.heard })
+		f.mu.Unlock()
+		if !kept {
+			t.Errorf("the outcome line was not heard, and its note is not kept to play again: %v", fields)
+		}
 	}
 	// The barge-in came while the line played, or the test proves nothing.
 	order := []string{}

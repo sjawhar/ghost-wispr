@@ -58,6 +58,11 @@ var errSpeakerClosed = errors.New("phone speaker closed")
 // it holds for speakerStuck.
 var errSpeakerStalled = errors.New("the phone page stopped playing its audio")
 
+// errStreamBroken is why a clip is not heard when its stream did not play
+// it as one: a flush or a close of the stream, or a new generation, since
+// its first loud frame (Speaker.unbroken).
+var errStreamBroken = errors.New("the page's stream was flushed, closed or restarted after the clip began")
+
 // speakerLoudDB is the level, in dBFS, above which a window of a clip the
 // program plays is loud (speakerLoudWindow, loudEnd): a word's sound, not
 // the silence or the breath around it. It is the microphone's speech floor
@@ -83,16 +88,23 @@ const speakerMarks = 4096
 // audio there is audible, on its AudioContext clock (paged when it has
 // one), the page's stamp of when it made the report (made, when madeOK),
 // the generation the report was of (gen), and the flushes and closes the
-// speaker had made by then (drops).
+// speaker had made by then (drops). A play report's raw is the frames of
+// its generation the page rendered, and idle the time in that generation
+// its output played nothing of what it was sent (Speaker.stamps); a
+// write's raw is where in its generation it ends, and rawFrom where it
+// begins (Speaker.writes).
 type speakerMark struct {
-	at     time.Time
-	pos    int64
-	page   pageTime
-	paged  bool
-	made   pageTime
-	madeOK bool
-	gen    int64
-	drops  int64
+	at      time.Time
+	pos     int64
+	page    pageTime
+	paged   bool
+	made    pageTime
+	madeOK  bool
+	gen     int64
+	drops   int64
+	raw     int64
+	rawFrom int64
+	idle    time.Duration
 }
 
 // Speaker is a browser page's speaker as an audio.PlaybackStream: each
@@ -143,6 +155,11 @@ type Speaker struct {
 	made   pageTime
 	madeOK bool
 	drops  int64
+	// stamps is every play report, whether it moved the play order or
+	// not, with its raw count, its stamp of when it was made and its idle
+	// time: they give a clip's stream record (recordAt; Sol's eleventh
+	// review, findings 2 and 3).
+	stamps []speakerMark
 }
 
 var (
@@ -218,14 +235,23 @@ func (s *Speaker) Played(gen, frames int64) { s.Report(gen, frames, nil, nil) }
 // audible at t (Report).
 func (s *Speaker) PlayedAt(gen, frames int64, t *float64) { s.Report(gen, frames, t, nil) }
 
-// Report takes the page's play report: it has rendered frames of
+// Report takes the page's play report with no idle time (ReportIdle).
+func (s *Speaker) Report(gen, frames int64, at, now *float64) {
+	s.ReportIdle(gen, frames, at, now, nil)
+}
+
+// ReportIdle takes the page's play report: it has rendered frames of
 // generation gen, the raw count, which paces Write; the last of them is
 // audible at at, and it made the report at now, each in seconds on its
-// AudioContext clock (nil when it could not tell). at times what Sami
-// heard (Call.lineAudible), on the clock that stamps his microphone audio;
-// now is the page's word that its clock reached a time (heardThrough);
-// when the report came times nothing.
-func (s *Speaker) Report(gen, frames int64, at, now *float64) {
+// AudioContext clock (nil when it could not tell); its output played
+// nothing of what it was sent for idle seconds of this generation, an
+// underrun or a pause, once the generation's first audio came (nil when
+// the page gave no count). at times what Sami heard (Call.lineAudible),
+// on the clock that stamps his microphone audio; now is the page's word
+// that its clock reached a time (heardThrough); when the report came
+// times nothing. Every report is kept with its raw count and idle time
+// (stamps): the stream record of a clip takes them (recordAt).
+func (s *Speaker) ReportIdle(gen, frames int64, at, now, idle *float64) {
 	var page, made pageTime
 	paged, madeOK := false, false
 	if at != nil {
@@ -233,6 +259,14 @@ func (s *Speaker) Report(gen, frames int64, at, now *float64) {
 	}
 	if now != nil {
 		made, madeOK = pageAt(*now)
+	}
+	// A report with no idle time cannot bound a clip's start by the frames
+	// it counts (recordAt): -1 marks it.
+	quiet := time.Duration(-1)
+	if idle != nil {
+		if d, ok := pageAt(*idle); ok {
+			quiet = time.Duration(d)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -248,6 +282,7 @@ func (s *Speaker) Report(gen, frames int64, at, now *float64) {
 	if madeOK && gen == s.gen && (!s.madeOK || made > s.made) {
 		s.made, s.madeOK = made, true
 	}
+	s.markStampLocked(&speakerMark{at: s.reportAt, raw: frames, made: made, madeOK: madeOK, gen: gen, drops: s.drops, idle: quiet})
 	s.markReportLocked(&speakerMark{at: s.reportAt, pos: s.voicedBase + s.order.through(s.played), page: page, paged: paged,
 		made: made, madeOK: madeOK, gen: gen, drops: s.drops})
 	s.signal()
@@ -344,9 +379,11 @@ func (s *Speaker) Write(frame []int16) error {
 		// The page held nothing: a stall counts from now.
 		s.moved = s.now()
 	}
+	mark := speakerMark{gen: s.gen, drops: s.drops, rawFrom: s.written}
 	s.written += n
 	s.order.add(s.written, n, voiced)
-	pos := s.voicedBase + s.order.voicedWritten
+	mark.raw = s.written
+	mark.pos = s.voicedBase + s.order.voicedWritten
 	s.mu.Unlock()
 	data := make([]byte, 2*len(frame))
 	for i, v := range frame {
@@ -356,7 +393,8 @@ func (s *Speaker) Write(frame []int16) error {
 		return err
 	}
 	s.mu.Lock()
-	s.markWriteLocked(s.now(), pos)
+	mark.at = s.now()
+	s.markWriteLocked(&mark)
 	s.mu.Unlock()
 	return nil
 }
@@ -513,18 +551,30 @@ func (s *Speaker) markReportLocked(m *speakerMark) {
 	}
 }
 
-// markWriteLocked records that a write was sent at at, with the play
-// order's queued end at pos: only a write past the one before counts, and
-// none a flush took back since. s.mu is held.
-func (s *Speaker) markWriteLocked(at time.Time, pos int64) {
+// markWriteLocked records m, a write sent at m.at, with the play order's
+// queued end at m.pos, its generation, the flushes and closes by then,
+// and where in its generation it begins and ends: only a write past the
+// one before counts, and none a flush or a close took back since. s.mu is
+// held.
+func (s *Speaker) markWriteLocked(m *speakerMark) {
 	last := int64(0)
 	if n := len(s.writes); n > 0 {
 		last = s.writes[n-1].pos
 	}
-	if pos <= last || pos > s.voicedBase+s.order.voicedWritten {
+	if m.pos <= last || m.pos > s.voicedBase+s.order.voicedWritten || m.gen != s.gen {
 		return
 	}
-	s.writes, _ = trimMarks(append(s.writes, speakerMark{at: at, pos: pos}))
+	s.writes, _ = trimMarks(append(s.writes, *m))
+}
+
+// markStampLocked records m, a play report, whatever it played (stamps).
+// s.mu is held.
+func (s *Speaker) markStampLocked(m *speakerMark) {
+	s.stamps = append(s.stamps, *m)
+	if len(s.stamps) > speakerMarks {
+		cut := len(s.stamps) - speakerMarks/2
+		s.stamps = append(s.stamps[:0], s.stamps[cut:]...)
+	}
 }
 
 // dropMarksLocked forgets the writes a flush took back, whose places in
@@ -565,32 +615,78 @@ func (s *Speaker) audibleAt(pos int64) pageEnd {
 	return pageEnd{lo: s.reports[j-1].page, hi: s.reports[i].page, ok: true}
 }
 
-// audibleFrom is when, on the page's clock, the stream frame that ends at
-// pos in the play order was audible: from lo, its start, to hi, its end.
-// Both come from the page's first play report at or past pos, less the
-// frames it counts past them, which the page rendered together. Unlike
-// audibleAt it needs no report before the frame: the play order counts
-// only frames with sound, so the last report before the first frame of a
-// clip that follows silence is that of the sound before the silence,
-// seconds earlier, or none in a call with no sound before it
-// (Call.lineStartOf). It is not ok when no report reached pos yet, the
-// record of it is forgotten, it has no stamp, or it counts more than a
-// tenth of a second past the frame's start: the page may have paused
-// between.
-func (s *Speaker) audibleFrom(pos int64) pageEnd {
+// streamRecord is a clip's stream as it was when the stream took the
+// clip's first loud frame: the page's generation (gen) and the speaker's
+// flushes and closes (drops: every flush of the Output's shared stream,
+// an engine-input cancellation's too, is a Drop). from is a lower bound,
+// on the page's clock, of when that frame was audible, which no underrun
+// or pause of the page can move (Speaker.recordAt). It is ok once placed.
+// The clip played as one stream only while gen and drops stay as they
+// were (unbroken; Sol's eleventh review, findings 2 and 3).
+type streamRecord struct {
+	gen, drops int64
+	from       pageTime
+	ok         bool
+}
+
+// recordAt is the stream record of a clip whose first loud frame the
+// stream took at at (Playback.SampleTaken): the write that held it
+// (queuedAt's) and its generation, and a lower bound of when the page
+// rendered the write's first frame, which is before that frame was
+// audible. The bound is the stamp of the page's last report of that
+// generation whose raw count is at or before the write's start: the page
+// made it before it rendered any of the write. With no such report (the
+// generation began with the clip, or its record is forgotten), it is the
+// stamp of the page's first report past the write's start, less the time
+// the frames it counts past that start take to play and the time the page
+// played nothing of what it was sent (an underrun, a pause): whatever the
+// page did between, the write's first frame was rendered no earlier
+// (Sol's eleventh review, finding 2: an estimate that took the frames
+// alone placed the start after an underrun, past speech over it). It is
+// not ok when no write or report places it.
+func (s *Speaker) recordAt(at time.Time) streamRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i, ok, err := s.reportAtOrPastLocked(pos)
-	if err != nil || !ok {
-		return pageEnd{}
+	i, _ := slices.BinarySearchFunc(s.writes, at, func(m speakerMark, t time.Time) int {
+		if m.at.After(t) {
+			return 1
+		}
+		return -1
+	})
+	if i == 0 {
+		return streamRecord{}
 	}
-	r := s.reports[i]
-	start := pos - speakerFrame
-	if !r.paged || r.pos-start > SpeakerRate/10 {
-		return pageEnd{}
+	w := s.writes[i-1]
+	for j := len(s.stamps) - 1; j >= 0; j-- {
+		if m := &s.stamps[j]; m.gen == w.gen && m.madeOK && m.raw <= w.rawFrom {
+			return streamRecord{gen: w.gen, drops: w.drops, from: m.made, ok: true}
+		}
 	}
-	at := func(p int64) pageTime { return r.page.add(-time.Duration(r.pos-p) * time.Second / SpeakerRate) }
-	return pageEnd{lo: at(start), hi: at(pos), ok: true}
+	for j := range s.stamps {
+		m := &s.stamps[j]
+		if m.gen != w.gen || m.raw <= w.rawFrom {
+			continue
+		}
+		if !m.madeOK || m.idle < 0 {
+			return streamRecord{}
+		}
+		took := time.Duration(m.raw-w.rawFrom+1) * time.Second / SpeakerRate
+		return streamRecord{gen: w.gen, drops: w.drops, from: m.made.add(-took - m.idle), ok: true}
+	}
+	return streamRecord{}
+}
+
+// unbroken reports whether the stream is still the one of rec: the same
+// generation, and no flush or close since.
+func (s *Speaker) unbroken(rec *streamRecord) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unbrokenLocked(rec)
+}
+
+// unbrokenLocked is unbroken with s.mu held.
+func (s *Speaker) unbrokenLocked(rec *streamRecord) bool {
+	return rec.ok && s.gen == rec.gen && s.drops == rec.drops
 }
 
 // queuedAt is where the play order's queued end was at at: that of the last
@@ -645,19 +741,19 @@ func (s *Speaker) reportAtOrPastLocked(pos int64) (int, bool, error) {
 // report that it rendered pos is no receipt: rendered audio waits in the
 // output's buffer for the output latency, and a hang-up then loses it. The
 // first report at or past pos gives the audible time (its stamp, at); it
-// fails when that report has none. Only a report of the same generation
-// as that one shows the clock after it (Sol's tenth review, finding 3: an
-// idle close started a new generation, whose report then passed as the
-// receipt), so the stream must not close while a line waits for its
-// receipt (Call.playLine holds it open). It fails when ctx ends (the call
-// ended or the line was cut), on a flush or a close since that first
-// report (drops), when the generation changed, and when the clock is not
-// shown past the time within bound of when it should be: each is checked
-// before a success is taken.
-func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.Duration) (pageTime, error) {
+// fails when that report has none, or is of another generation than the
+// clip's stream record rec. Only a report of rec's generation shows the
+// clock after it, and the stream must be rec's all along: it fails on a
+// flush or a close since the clip's first loud frame, or a new generation
+// (Speaker.unbroken; Sol's eleventh review, finding 3: a clip that opened
+// in one generation and ended in the next passed), so the stream must not
+// close while a line waits for its receipt (Call.playLine holds it open). It fails too when ctx ends (the
+// call ended or the line was cut), and when the clock is not shown past
+// the time within bound of when it should be: each is checked before a
+// success is taken.
+func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.Duration, rec *streamRecord) (pageTime, error) {
 	deadline := time.Now().Add(bound)
 	var audible pageTime
-	var drops, gen int64
 	placed := false
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -666,6 +762,10 @@ func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.
 		if err := ctx.Err(); err != nil {
 			s.mu.Unlock()
 			return 0, context.Cause(ctx)
+		}
+		if !s.unbrokenLocked(rec) {
+			s.mu.Unlock()
+			return 0, errStreamBroken
 		}
 		if !placed {
 			i, ok, err := s.reportAtOrPastLocked(pos)
@@ -679,7 +779,11 @@ func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.
 					s.mu.Unlock()
 					return 0, errors.New("the page's report of it gave no audible time")
 				}
-				audible, drops, gen, placed = r.page.add(more), r.drops, r.gen, true
+				if r.gen != rec.gen {
+					s.mu.Unlock()
+					return 0, errStreamBroken
+				}
+				audible, placed = r.page.add(more), true
 				wait := audible.sub(r.page)
 				if s.madeOK {
 					wait = max(0, audible.sub(s.made))
@@ -687,19 +791,9 @@ func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.
 				deadline = time.Now().Add(bound + wait)
 			}
 		}
-		if placed {
-			if s.drops != drops {
-				s.mu.Unlock()
-				return 0, errors.New("the page flushed its audio, or its stream closed, before it was audible")
-			}
-			if s.gen != gen {
-				s.mu.Unlock()
-				return 0, errors.New("the page's stream started a new generation before it was audible")
-			}
-			if s.madeOK && s.made >= audible {
-				s.mu.Unlock()
-				return audible, nil
-			}
+		if placed && s.madeOK && s.made >= audible {
+			s.mu.Unlock()
+			return audible, nil
 		}
 		s.mu.Unlock()
 		if time.Now().After(deadline) {

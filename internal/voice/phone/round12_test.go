@@ -63,6 +63,11 @@ func TestAYesWithMoreOfTheAnswerInItsSpeechRunIsNotSent(t *testing.T) {
 			w.settle()
 			if got := w.sent("ask-exporter"); got != tc.sent {
 				t.Errorf("the answer was sent to Dispatch: %t; want %t (the proposal is %s)", got, tc.sent, w.f.ActState(w.acts["exporter"]))
+				for _, e := range w.c.cfg.Audit.Events() {
+					if e.Event == "answer" || e.Event == "proposal_dropped" {
+						t.Logf("%s: %v", e.Event, e.Fields)
+					}
+				}
 			}
 		})
 	}

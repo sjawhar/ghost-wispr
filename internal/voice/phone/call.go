@@ -188,8 +188,8 @@ type Call struct {
 	// and each prompt clip's echo (echoes, by act: measureEcho) set the
 	// threshold a yes must begin after (thresholdOf). held is set while the
 	// engine's audio is held (holdEngine). holdHook, a test's, runs in
-	// onUtterance before it holds the utterance or takes it to judge
-	// (Functions.holdAnswer).
+	// onUtterance before it queues the utterance for the proposal's answers
+	// (Functions.queueAnswer).
 	micRuns  *micSpeech
 	echoes   map[string]*clipEcho
 	held     bool
@@ -217,10 +217,9 @@ type Call struct {
 	// took itself as his answer to a prompt and acted on (Call.decide).
 	// coverFrom is the first microphone frame a speech run must begin at to
 	// be covered by the engine's next transcript of his speech
-	// (coverRunsLocked). prefix is the plain yes held while the words after
-	// it may still come (holdPrefix). heldFor is each write proposed in
-	// at-once mode that the engine's audio is held for, with whether its
-	// outcome line waits to play (holdFor, holdNote).
+	// (coverRunsLocked). heldFor is each write proposed in at-once mode
+	// that the engine's audio is held for, with whether its outcome line
+	// waits to play (holdFor, holdNote).
 	watch      watchTimer
 	watchGen   uint64
 	watchCalls map[string]bool
@@ -232,7 +231,6 @@ type Call struct {
 	madeUp     uint64
 	tookAnswer takenAnswer
 	coverFrom  int64
-	prefix     *answerPrefix
 	heldFor    map[string]bool
 	turnAt     time.Time // when the watch last took a turn of Sami's
 	firstAudio bool
@@ -472,8 +470,8 @@ func (c *Call) Mute(on bool) {
 // Latency takes the latencies the page reported, in seconds (nil for one
 // the browser did not give), into the call's audio route (setRoute): they
 // set the threshold a yes must begin after the prompt's end (thresholdOf),
-// and a change of one past routeLatencySlack, or one that changes that
-// threshold, is a change of the route. A negative, NaN or infinite value
+// and a pending proposal keeps each reading, timing its yes by the highest
+// threshold of them (maxThreshold). A negative, NaN or infinite value
 // is ignored. A latency message alone makes no route: only the page's
 // route report does (Route).
 func (c *Call) Latency(input, output, base *float64) {

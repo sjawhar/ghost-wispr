@@ -82,9 +82,11 @@ type pageWord struct {
 
 // yesVerdict is judgeYes's verdict: the kind, why, the words it judged
 // (text), the start of the answer after the prompt's end (start, when it
-// has one: late), the threshold it must begin after E (th), and the words
-// of the answer, or of his early words when there is no answer (words),
-// which tie it to the microphone's speech runs (Call.takenLocked).
+// has one: late), the threshold it must begin after E (th), the words of
+// the answer, or of his early words when there is no answer (words),
+// which tie it to the microphone's speech runs (Call.takenLocked), and
+// the prompt clip's echo it was judged with (echo): the commit times a
+// yes again by it (Functions.answered).
 type yesVerdict struct {
 	kind  answerKind
 	why   string
@@ -93,6 +95,7 @@ type yesVerdict struct {
 	late  bool
 	th    yesThreshold
 	words []pageWord
+	echo  echoFound
 }
 
 // judgeYes judges u, one utterance of the program's own speech-to-text, as
@@ -216,10 +219,13 @@ func joinWords(words []pageWord) string {
 
 // utterance is one utterance of the program's own speech-to-text: its
 // words, placed on the page's clock where they can be; unended is set when
-// the stream ended with no end of the utterance (listen).
+// the stream ended with no end of the utterance, and uncovered when the
+// stream did not cover the audio after its last word within wholeWait
+// (listenStream). An utterance built with neither set is a covered one.
 type utterance struct {
-	words   []pageWord
-	unended bool
+	words     []pageWord
+	unended   bool
+	uncovered bool
 }
 
 // present has the program say proposal id itself, once its call made it:
@@ -260,7 +266,7 @@ func (c *Call) present(id string) {
 			return ""
 		},
 		begun:  func() { c.promptBegun(); fns.clipBegun(conv, id) },
-		heard:  func(e pageEnd) { c.clipHeard(id, clipProposal, e) },
+		heard:  func(h *clipHeardAt) string { return c.heardClip(id, clipProposal, h) },
 		failed: func(why string) { c.clipLost(id, clipProposal, why) }})
 }
 
@@ -286,7 +292,7 @@ func (c *Call) sayAgain(id, line string) {
 			return "the proposal it asks about no longer waits for it"
 		},
 		begun:  c.promptBegun,
-		heard:  func(e pageEnd) { c.clipHeard(id, clipAgain, e) },
+		heard:  func(h *clipHeardAt) string { return c.heardClip(id, clipAgain, h) },
 		failed: func(why string) { c.clipLost(id, clipAgain, why) }})
 }
 
@@ -315,33 +321,77 @@ func (c *Call) holdEngine(on bool) {
 	c.cfg.Audit.Write("", "engine_audio_held", map[string]any{"on": on})
 }
 
-// clipHeard takes the prompt clip of kind for proposal id as heard to its
-// end, with audible end e: from then Sami's answer is judged against e,
-// with the utterances held for the proposal while no prompt of it was
-// ready, which Functions.clipHeard hands over once (judgeHeld), and one
-// that does not come within answerWindow drops the proposal (armAnswer).
-// In at-once mode the proposal's undo time starts instead. A call that
-// ended is not live: its clip marks nothing, under the lock that would
-// mark it (Sol's tenth review, finding 3). A clip whose audible end cannot
-// be placed (no loud window, silence, no stamp) was not heard: it is lost,
-// in either mode, and no later line can stand in for it (Sol's ninth
-// review, finding 1).
-func (c *Call) clipHeard(id, kind string, e pageEnd) {
-	if !e.ok {
-		c.clipLost(id, kind, "its audible end cannot be placed on the page's clock")
-		return
+// clipHeardAt is a prompt clip its check found heard to its end
+// (promptCheck): its audible end, its stream record, and the line's own
+// context, which its deadline and a cut end. The mark checks the record
+// and the context again under the proposals' lock (heardNow).
+type clipHeardAt struct {
+	e   pageEnd
+	rec streamRecord
+	ctx context.Context
+}
+
+// heardClip takes the prompt clip of kind for proposal id as heard to its
+// end, once its check found it so (heard), and returns why it was not marked
+// heard after all, or "". The mark checks every condition again in the
+// hold of the proposals' lock that makes it (Functions.clipHeard): the
+// call is up, the line's context is not done (Sol's eleventh review,
+// finding 8: the deadline fired after the check and before the mark), its
+// stream is unbroken since its first loud frame (findings 2 and 3), and
+// its route is the one it came up to play on. From then Sami's answers
+// are judged against its audible end e, in the order his speech-to-text
+// ended them, those that came before it too, by one drain
+// (drainAnswers), and no clear answer within answerWindow drops the
+// proposal (armAnswer). In at-once mode the proposal's undo time starts
+// instead. A clip not marked is lost, and its proposal drops
+// (clipLost). A clip whose audible end cannot be placed (no loud window,
+// silence, no stamp) was not heard, in either mode, and no later line can
+// stand in for it (Sol's ninth review, finding 1).
+func (c *Call) heardClip(id, kind string, heard *clipHeardAt) string {
+	if !heard.e.ok {
+		why := "its audible end cannot be placed on the page's clock"
+		c.clipLost(id, kind, why)
+		return why
 	}
-	prompt, held := c.cfg.Functions.clipHeard(c.fc.key, id, kind, e, c.live)
+	prompt, mark := c.cfg.Functions.clipHeard(c.fc.key, id, kind, heard.e, c.heardNow(heard.ctx, &heard.rec))
 	c.sendQueue()
-	if prompt == 0 {
-		return
+	if mark.why != "" {
+		// The call's end drops the proposal (Conversation.End).
+		if c.ctx.Err() == nil {
+			c.clipLost(id, kind, mark.why)
+		}
+		return mark.why
 	}
-	c.armAnswer(id, prompt)
-	if len(held) > 0 {
+	if prompt > 0 {
+		c.armAnswer(id, prompt)
+	}
+	if mark.drain {
 		if h := modelHook; h != nil {
 			h("timing.drain.spawn")
 		}
-		go c.judgeHeld(id, prompt, held)
+		go c.drainAnswers(id)
+	}
+	return ""
+}
+
+// heardNow is the check of a line's heard mark that the proposals' lock
+// runs in the hold that makes it (Functions.clipHeard, lineHeard): why
+// the line is not heard now, or "". The call must be up, the line's own
+// context ctx not done (its deadline, a cut), and the stream the one of
+// rec since the line's first loud frame (Speaker.unbroken). It takes the
+// speaker's lock under the proposals' one; the speaker never takes the
+// proposals'.
+func (c *Call) heardNow(ctx context.Context, rec *streamRecord) func() string {
+	return func() string {
+		switch {
+		case !c.live():
+			return "the call ended"
+		case ctx.Err() != nil:
+			return "the call cut it: " + context.Cause(ctx).Error()
+		case !c.speaker.unbroken(rec):
+			return errStreamBroken.Error()
+		}
+		return ""
 	}
 }
 
@@ -390,16 +440,13 @@ func (c *Call) cutStalePrompt() {
 	}
 }
 
-// onUtterance takes an utterance of the program's own speech-to-text. With
-// a proposal waiting whose prompt is ready for an answer (heard, and no
-// line that asks again waits), it is judged as Sami's answer (judge); else
-// it is held for the proposal until a prompt of it is heard, which hands
-// it over to be judged (judgeHeld): a yes said over the prompt is early,
-// never lost. The look at the prompt and the hold are one step under the
-// proposals' lock (Functions.holdAnswer), as the hand-over is
-// (Functions.clipHeard), so each utterance is held at most once, taken
-// once and judged once, and none is put back (Sol's tenth review, finding
-// 9).
+// onUtterance takes an utterance of the program's own speech-to-text.
+// With a proposal waiting, it goes at the end of the proposal's one queue
+// of answers (Functions.queueAnswer), whether a prompt of it is ready for
+// an answer or not: one drain judges them in the order his speech-to-text
+// ended them, each decided before the next is taken (drainAnswers), so a
+// later answer never overtakes an earlier one (Sol's eleventh review,
+// finding 9). A yes said over the prompt is early, never lost.
 func (c *Call) onUtterance(u utterance) {
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
 	fields := map[string]any{"text": joinWords(u.words), "words": auditWords(u.words), "proposal": "none", "unended": u.unended}
@@ -413,23 +460,26 @@ func (c *Call) onUtterance(u utterance) {
 	if c.holdHook != nil {
 		c.holdHook()
 	}
-	p, ok, held := c.cfg.Functions.holdAnswer(c.fc.key, u)
-	if !ok || held {
-		return
+	if queued, drain := c.cfg.Functions.queueAnswer(c.fc.key, u); queued && drain {
+		if h := modelHook; h != nil {
+			h("timing.drain.spawn")
+		}
+		go c.drainAnswers(p.id)
 	}
-	c.judge(&p, u)
 }
 
-// judgeHeld judges held, the utterances that were held for proposal id
-// until its prompt-th prompt was heard, in order, each once: they are in
-// its hands alone, and none goes back to be held (Sol's tenth review,
-// finding 9). Once the proposal is no longer pending, a later prompt of it
-// was heard, or one of them had the program ask again, the rest answer
-// nothing: each ended before that line, so none can be a yes after it.
-func (c *Call) judgeHeld(id string, prompt int, held []utterance) {
-	for _, u := range held {
-		p, ok := c.cfg.Functions.proposalOf(c.fc.key)
-		if !ok || p.id != id || p.prompt != prompt || p.asking {
+// drainAnswers judges the answers queued for proposal id
+// (Functions.queueAnswer), the oldest first, one at a time, each against
+// the proposal's last prompt as it is when it is taken, and decided
+// (judge) before the next is taken (Functions.nextAnswer). It ends once
+// the proposal is no longer pending, no prompt of it is ready for an
+// answer (a line that asks again waits), or no answer is left: the next
+// prompt heard, or the next answer, starts it again. Answers queued while
+// a line asked again are judged against that line's end: early words.
+func (c *Call) drainAnswers(id string) {
+	for {
+		p, u, ok := c.cfg.Functions.nextAnswer(c.fc.key, id)
+		if !ok {
 			if h := modelHook; h != nil {
 				h("timing.drain.idle")
 			}
@@ -440,9 +490,6 @@ func (c *Call) judgeHeld(id string, prompt int, held []utterance) {
 		}
 		c.judge(&p, u)
 	}
-	if h := modelHook; h != nil {
-		h("timing.drain.idle")
-	}
 }
 
 // judge judges utterance u as Sami's answer to the prompt of proposal p
@@ -452,21 +499,15 @@ func (c *Call) judgeHeld(id string, prompt int, held []utterance) {
 // another answer drops it. It waits until the microphone audio through
 // echoAfter past the prompt's end came, which holds the clip's echo
 // (measureEcho), at most echoWait: a yes judged without it is unsure. A
-// yes is judged on his whole answer (wholeAnswer): words held after a yes
-// with speech after it (holdPrefix) are judged with the words that follow
-// them, as one answer.
+// yes is judged on his whole answer only (wholeAnswer): the stream covered
+// the audio after it, and the microphone heard no speech after it that has
+// no word.
 func (c *Call) judge(p *heldProposal, u utterance) {
-	u = c.joinPrefix(p, u)
 	echo, heard := c.echoOf(p.id, p.end)
 	route := p.route
 	v := judgeAnswer(c.micRuns, p, u, echo, heard)
 	if v.kind == answerYes {
-		why, more := c.wholeAnswer(u)
-		if more {
-			c.holdPrefix(p, u, &v, echo, route)
-			return
-		}
-		if why != "" {
+		if why := c.wholeAnswer(u); why != "" {
 			v.kind, v.why = answerUnsure, why
 		}
 	}
@@ -495,24 +536,69 @@ func (c *Call) auditAnswer(p *heldProposal, u utterance, v *yesVerdict, echo ech
 // judgeAnswer is the verdict on utterance u as Sami's answer to the prompt
 // of proposal p, with m the call's microphone and echo the prompt clip's
 // echo, heard when the microphone audio through echoAfter past the
-// prompt's end came: judgeYes's, with the threshold of the audio route the
-// clip came up to play on (thresholdOf: p.route, the route's snapshot;
-// Sol's tenth review, finding 14). A yes judged without that audio is
-// unsure. A yes is unsure, too, when a speech run of the microphone began
-// within the capture allowance A after the prompt's end: speech the
-// capture delay moved past the end may have been said over the prompt,
-// and T > A, so such a run never comes before a yes that commits (Sol's
-// tenth review, finding 2).
+// prompt's end came: judgeYes's, with the highest threshold any reading of
+// the audio route the clip came up to play on gives (maxThreshold: p's
+// readings, from the route's snapshot on; Sol's tenth review, finding 14,
+// and eleventh, finding 14). A yes judged without that audio is unsure. A
+// yes is unsure, too, when a speech run of the microphone began within
+// the capture allowance A after the prompt's end: speech the capture delay
+// moved past the end may have been said over the prompt, and T > A, so
+// such a run never comes before a yes that commits (Sol's tenth review,
+// finding 2).
 func judgeAnswer(m *micSpeech, p *heldProposal, u utterance, echo echoFound, heard bool) yesVerdict {
-	th := thresholdOf(p.route, echo)
+	readings := readingsOf(p.route, p.readings)
+	th := maxThreshold(readings, echo)
 	v := judgeYes(m, p.end, u, th, p.verbs, p.said)
+	v.echo = echo
 	if !heard && v.kind == answerYes {
 		v.kind, v.why = answerUnsure, "the microphone audio through a second past the prompt's end did not come"
 	}
-	if v.kind == answerYes && m.speechIn(p.end.hi, p.end.hi.add(th.a+1)) > 0 {
-		v.kind, v.why = answerUnsure, fmt.Sprintf("the microphone heard speech begin within %d ms after the prompt's end, where speech over it may lie", th.a.Milliseconds())
+	if a := maxAllowance(readings, echo); v.kind == answerYes && m.speechIn(p.end.hi, p.end.hi.add(a+1)) > 0 {
+		v.kind, v.why = answerUnsure, fmt.Sprintf("the microphone heard speech begin within %d ms after the prompt's end, where speech over it may lie", a.Milliseconds())
 	}
 	return v
+}
+
+// readingsOf is the readings a proposal's yes is timed by: readings, or
+// its route's snapshot alone when it kept none (a test's proposal).
+func readingsOf(snapshot pageRoute, readings []pageRoute) []pageRoute {
+	if len(readings) == 0 {
+		return []pageRoute{snapshot}
+	}
+	return readings
+}
+
+// maxThreshold is the highest threshold any of readings gives with echo
+// (thresholdOf), with its parts: no reading of a route lowers T for a
+// proposal timed by it (Sol's eleventh review, finding 14).
+func maxThreshold(readings []pageRoute, echo echoFound) yesThreshold {
+	var th yesThreshold
+	for i := range readings {
+		if t := thresholdOf(readings[i], echo); i == 0 || t.t > th.t {
+			th = t
+		}
+	}
+	return th
+}
+
+// maxAllowance is the highest capture allowance A any of readings gives
+// with echo, and maxMore the highest M: the checks of a prompt clip take
+// them, as its yes takes maxThreshold.
+func maxAllowance(readings []pageRoute, echo echoFound) time.Duration {
+	var a time.Duration
+	for i := range readings {
+		a = max(a, thresholdOf(readings[i], echo).a)
+	}
+	return a
+}
+
+// maxMore is the highest M any of readings gives (maxAllowance).
+func maxMore(readings []pageRoute) time.Duration {
+	var m time.Duration
+	for i := range readings {
+		m = max(m, thresholdOf(readings[i], echoFound{}).m)
+	}
+	return m
 }
 
 // heardOver is why the microphone m shows that Sami may have spoken over a
@@ -560,13 +646,15 @@ type clipEcho struct {
 
 // measureEcho measures the echo of prompt clip say, ref as placed by the
 // page's render stamps (echoRefOf; why when it could not be), heard with
-// audible end e, on route, the audio route the clip came up to play on:
-// once the microphone audio through echoAfter past e came, it finds the
-// clip in it (findEcho), and audits clip_echo with the loop delay, the
-// part the page's reported latencies do not show, and the threshold it
-// gives (thresholdOf). The check that Sami heard the clip (promptCheck)
-// and the judge of an answer to it (echoOf) wait for it.
-func (c *Call) measureEcho(say *outcomeSay, ref echoRef, why string, e pageEnd, route pageRoute) *clipEcho {
+// audible end e, on the readings of the audio route the clip came up to
+// play on (its snapshot first): once the microphone audio through
+// echoAfter past e came, it finds the clip in it (findEcho), and audits
+// clip_echo with the loop delay, the part the page's reported latencies
+// do not show, and the highest threshold it gives (maxThreshold). The
+// check that Sami heard the clip (promptCheck) and the judge of an answer
+// to it (echoOf) wait for it.
+func (c *Call) measureEcho(say *outcomeSay, ref echoRef, why string, e pageEnd, readings []pageRoute) *clipEcho {
+	route := readings[0]
 	ce := &clipEcho{end: e.hi, done: make(chan struct{})}
 	c.mu.Lock()
 	if c.echoes == nil {
@@ -585,7 +673,7 @@ func (c *Call) measureEcho(say *outcomeSay, ref echoRef, why string, e pageEnd, 
 		default:
 			ce.found = findEcho(ref, c.micRuns.envelope(ref.at, ref.end().add(echoMaxLag+echoHop)))
 		}
-		th := thresholdOf(route, ce.found)
+		th := maxThreshold(readings, ce.found)
 		fields := map[string]any{"act": say.act, "kind": say.kind, "end_hi": e.hi.sec(), "echo": ce.found.ok, "lag_ms": "none",
 			"mic_db": "none", "mic_before_db": "none"}
 		if ce.found.ok {
@@ -638,70 +726,111 @@ const receiptWait = 2 * time.Second
 // the output's delay is then in no stamp.
 const receiptMore = 300 * time.Millisecond
 
+// clipPlace is where a line of the program's played (placeLine): its
+// audible end E on the page's clock (a prompt clip's), its stream record
+// (Speaker.recordAt: the generation, the flushes and the underruns as the
+// stream took its first loud frame, and a lower bound of its audible
+// start), and the place of its last frame in the speaker's play order.
+type clipPlace struct {
+	e   pageEnd
+	rec streamRecord
+	pos int64
+}
+
 // promptCheck decides whether Sami heard prompt clip play, pcm its audio,
-// once the page reported every frame of it rendered, and returns its
-// audible end E, or why it was not heard:
-//   - E must be placed (lineAudible; Sol's ninth review, finding 1).
+// once the page reported every frame of it rendered, and returns where it
+// played, or why it was not heard:
+//   - E must be placed (lineAudible; Sol's ninth review, finding 1), and
+//     so must its stream record (lineStartOf).
 //   - The page's report that it rendered the last frame is no receipt: the
 //     frame can still wait in the output's buffer, where a hang-up loses
 //     it. The page must report a time on its clock at or past the time
 //     that frame is audible, with M more when it reported no output
-//     latency, from the clip's own stream generation, while the call is up
-//     and with no flush or close since (Speaker.heardThrough; finding 3).
-//   - Sami must not have spoken over it, on the capture clock: the
-//     microphone's stamps can be late of his voice by up to the capture
-//     allowance A (thresholdOf, of the route the clip came up to play on
-//     and the clip's echo, so the check waits for the echo's measurement),
-//     so the clip could have been audible to him until E.hi + A on that
-//     clock. The check waits until the microphone audio through E.hi + A
-//     and micGap came, at most micArbitrate, and the clip fails when it
-//     did not, when a hole in that audio could hide speech (holeIn), when
-//     a speech run lies in [its audible start, E.hi), and, in at-once
-//     mode, when one begins in [E.hi, E.hi + A] (Sol's tenth review,
-//     finding 2). In confirm mode a run that begins after E.hi is judged
-//     as his answer, which cannot commit: it began inside T (judge).
+//     latency, in the generation of the clip's first loud frame, with no
+//     flush, close or underrun since that frame, while the call is up
+//     (Speaker.heardThrough; Sol's tenth review, finding 3, and eleventh,
+//     findings 2 and 3).
+//   - Sami must not have spoken over it, on the capture clock, from a
+//     lower bound of its audible start (the page's last report before it
+//     rendered its first loud frame: no estimate an underrun can move;
+//     Sol's eleventh review, finding 2): the microphone's stamps can be
+//     late of his voice by up to the capture allowance A (thresholdOf, the
+//     highest of the readings of the route the clip came up to play on,
+//     with the clip's echo, so the check waits for the echo's
+//     measurement), so the clip could have been audible to him until
+//     E.hi + A on that clock. The check waits until the microphone audio
+//     through E.hi + A and micGap came, at most micArbitrate, and the clip
+//     fails when it did not, when a hole in that audio could hide speech
+//     (holeIn), when a speech run lies in [its audible start, E.hi), and,
+//     in at-once mode, when one begins in [E.hi, E.hi + A] (Sol's tenth
+//     review, finding 2). In confirm mode a run that begins after E.hi is
+//     judged as his answer, which cannot commit: it began inside T
+//     (judge).
 //
 // The engine's event that he began to speak, and its transcript, can come
 // after the page's last report, and an event for speech before the clip
 // can come while it plays: the stamps alone decide. A cut on such an event
 // (overPrompt) may come first; either way the proposal drops, before any
-// path can take it as heard.
-func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (pageEnd, string) {
-	e := c.lineAudible(play.pb, pcm, play.lead)
-	if !e.ok {
-		return e, "its audible end cannot be placed on the page's clock"
+// path can take it as heard. The heard mark checks the stream and the
+// line again, under the lock that makes it (Call.heardClip).
+func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (clipPlace, string) {
+	play.sawAudio(pcm, true)
+	pl, why := c.placeLine(play, pcm)
+	if why != "" {
+		return pl, why
 	}
 	play.mu.Lock()
-	play.end = e
+	play.end = pl.e
 	play.mu.Unlock()
-	play.sawAudio(pcm, true)
-	start := c.lineStartOf(play)
-	if !start.ok {
-		return e, "its audible start cannot be placed on the page's clock"
+	readings, ok := c.cfg.Functions.promptRoute(c.fc.key, play.say.act)
+	if !ok {
+		return pl, "the proposal it asks about no longer waits, or its clip came up to play on no audio route"
+	}
+	ref, refWhy := c.echoRefOf(play.pb, pcm, play.lead)
+	ce := c.measureEcho(play.say, ref, refWhy, pl.e, readings)
+	why = c.checkClip(ctx, &pl, readings, ce)
+	return pl, why
+}
+
+// placeLine places line play, pcm its audio (clipPlace): its audible end
+// (lineAudible), its stream record (lineStartOf) and the place of its
+// last frame in the play order (linePos), or why one cannot be placed.
+func (c *Call) placeLine(play *linePlay, pcm []byte) (clipPlace, string) {
+	e := c.lineAudible(play.pb, pcm, play.lead)
+	if !e.ok {
+		return clipPlace{e: e}, "its audible end cannot be placed on the page's clock"
+	}
+	rec := c.lineStartOf(play)
+	if !rec.ok {
+		return clipPlace{e: e}, "its audible start cannot be placed on the page's clock"
 	}
 	pos, ok := c.linePos(play.pb, int64(play.lead+len(pcm)/2-1))
 	if !ok {
-		return e, "the place of its last frame in the play order is not known"
+		return clipPlace{e: e, rec: rec}, "the place of its last frame in the play order is not known"
 	}
-	route, ok := c.cfg.Functions.promptRoute(c.fc.key, play.say.act)
-	if !ok {
-		return e, "the proposal it asks about no longer waits, or its clip came up to play on no audio route"
+	return clipPlace{e: e, rec: rec, pos: pos}, ""
+}
+
+// checkClip is the heard check of prompt clip pl once placed (promptCheck):
+// the page's receipt of its last frame in its own unbroken stream
+// (Speaker.heardThrough), its echo ce, and the microphone through E.hi + A
+// with no speech of Sami's over it (heardOver), with A and M the highest
+// of readings, the readings of the route it came up to play on. It
+// returns why it was not heard, or "".
+func (c *Call) checkClip(ctx context.Context, pl *clipPlace, readings []pageRoute, ce *clipEcho) string {
+	if _, err := c.speaker.heardThrough(ctx, pl.pos, maxMore(readings), receiptWait, &pl.rec); err != nil {
+		return "the page did not report it audible to its end: " + err.Error()
 	}
-	if _, err := c.speaker.heardThrough(ctx, pos, thresholdOf(route, echoFound{}).m, receiptWait); err != nil {
-		return e, "the page did not report it audible to its end: " + err.Error()
-	}
-	ref, why := c.echoRefOf(play.pb, pcm, play.lead)
-	ce := c.measureEcho(play.say, ref, why, e, route)
 	select {
 	case <-ce.done:
 	case <-ctx.Done():
-		return e, "the call ended before its echo was measured"
+		return "the call ended before its echo was measured"
 	}
-	a := thresholdOf(route, ce.found).a
-	if !c.micRuns.waitThrough(ctx, e.hi.add(a+micGap), micArbitrate) {
-		return e, "the microphone audio through its end and the capture allowance did not come"
+	a := maxAllowance(readings, ce.found)
+	if !c.micRuns.waitThrough(ctx, pl.e.hi.add(a+micGap), micArbitrate) {
+		return "the microphone audio through its end and the capture allowance did not come"
 	}
-	return e, heardOver(c.micRuns, start.lo, e, a, c.cfg.Functions.Mode() == PostAtOnce)
+	return heardOver(c.micRuns, pl.rec.from, pl.e, a, c.cfg.Functions.Mode() == PostAtOnce)
 }
 
 // overPrompt cuts the prompt clip playing now when the microphone shows
@@ -723,7 +852,7 @@ func (c *Call) overPrompt(by string) {
 	if play == nil || play.say.heard == nil {
 		return
 	}
-	start := c.lineStartOf(play)
+	rec := c.lineStartOf(play)
 	play.mu.Lock()
 	end := play.end
 	play.mu.Unlock()
@@ -731,7 +860,7 @@ func (c *Call) overPrompt(by string) {
 	if end.ok {
 		to = end.hi
 	}
-	if !start.ok || c.micRuns.speechIn(start.lo, to) == 0 {
+	if !rec.ok || c.micRuns.speechIn(rec.from, to) == 0 {
 		return
 	}
 	c.cfg.Audit.Write("", "prompt_barge_in", map[string]any{"act": play.say.act, "kind": play.say.kind, "by": by})
@@ -784,23 +913,22 @@ func (c *Call) linePos(pb *audio.Playback, k int64) (int64, bool) {
 	return c.speaker.queuedAt(at)
 }
 
-// lineStartOf is when, on the page's clock, the stream frame that holds
-// the first loud window of line play was audible (Speaker.audibleFrom),
-// kept once placed: the playback keeps the places of its last 10 s only.
-// The first loud window, not the first sample: the speaker's play order
-// counts only frames with sound, so a silent frame's place is that of the
-// sound before it, which may be the voice's, before words of Sami's the
-// clip answers. Its lo is the frame's start: speech of his from then on is
-// over the clip (promptCheck, overPrompt).
-func (c *Call) lineStartOf(play *linePlay) pageEnd {
+// lineStartOf is the stream record of line play (Speaker.recordAt), kept
+// once placed: the playback keeps the places of its last 10 s only. It is
+// taken at the stream's write of the line's first loud window, not of its
+// first sample: the speaker's play order counts only frames with sound, so
+// a silent frame's place is that of the sound before it, which may be the
+// voice's. Its from, a lower bound of when that window was audible, is
+// where speech of Sami's over the line begins (promptCheck, overPrompt).
+func (c *Call) lineStartOf(play *linePlay) streamRecord {
 	play.mu.Lock()
 	defer play.mu.Unlock()
-	if !play.start.ok && play.loud >= 0 {
-		if pos, ok := c.linePos(play.pb, int64(play.lead+play.loud)); ok {
-			play.start = c.speaker.audibleFrom(pos)
+	if !play.rec.ok && play.loud >= 0 {
+		if at, _, ok := play.pb.SampleTaken(int64(play.lead + play.loud)); ok {
+			play.rec = c.speaker.recordAt(at)
 		}
 	}
-	return play.start
+	return play.rec
 }
 
 // renderedAt is when, on the page's clock, the page rendered sample k of
@@ -917,15 +1045,8 @@ type listenOn struct {
 
 // listen runs the program's own speech-to-text of the microphone audio for
 // the call's life (CallConfig.Listen), a stream at a time: when one ends or
-// falls behind (Mic), it opens another. Each word is placed on the page's
-// clock by the stamp of the frame it began in (wordAt); the words of each
-// utterance go to onUtterance once it ends: with a final result the stream
-// marks as the end of speech, or with a gap notice after the last final
-// word the program holds, when no interim result has words past it. A gap
-// notice about another word (a later one the program does not have as
-// final yet, or an earlier one), or one while an interim result holds words
-// that are not final, ends nothing: the words after it are part of the
-// same answer (Sol's tenth review, finding 6).
+// falls behind (Mic), it opens another, and listenStream takes its
+// results.
 func (c *Call) listen() {
 	wait := time.Duration(0)
 	for {
@@ -949,43 +1070,7 @@ func (c *Call) listen() {
 		c.listenMu.Lock()
 		c.listening = on
 		c.listenMu.Unlock()
-		var words []pageWord
-		lastEnd := -1.0 // the end of the last final word, in seconds of the stream's audio
-		pending := false
-		for r := range s.Results() {
-			if h := modelHook; h != nil {
-				h("words.listen.result")
-			}
-			switch {
-			case r.Interim:
-				pending = true
-				continue
-			case r.Gap:
-				if len(words) > 0 && !pending && math.Abs(r.LastEnd-lastEnd) <= listenSlack.Seconds() {
-					c.onUtterance(utterance{words: words})
-					words = nil
-				}
-				continue
-			}
-			pending = false
-			for _, w := range r.Words {
-				words = append(words, c.wordAt(on, w))
-				lastEnd = w.End
-			}
-			if r.End && len(words) > 0 {
-				c.onUtterance(utterance{words: words})
-				words = nil
-			}
-		}
-		// The words of an utterance the stream ended in, with no end of it
-		// (the socket closed, a read failed, or the stream fell behind and
-		// was dropped: sendListen), may be only its first words: they are
-		// judged as unended, and no yes among them commits (Sol's ninth
-		// review, finding 6). The next stream counts its words from its own
-		// first frame (listenOn.base).
-		if len(words) > 0 {
-			c.onUtterance(utterance{words: words, unended: true})
-		}
+		c.listenStream(on)
 		c.listenMu.Lock()
 		if c.listening == on {
 			c.listening = nil
@@ -993,6 +1078,141 @@ func (c *Call) listen() {
 		c.listenMu.Unlock()
 		_ = s.Close()
 	}
+}
+
+// listenStream takes the results of stream on. Each word is placed on the
+// page's clock by the stamp of the frame it began in (wordAt). An
+// utterance ends with a final result the stream marks as the end of
+// speech, or with a gap notice after the last final word the program
+// holds, when no interim result has words past it; a gap notice about
+// another word, or one while an interim result holds words that are not
+// final, ends nothing (Sol's tenth review, finding 6). An utterance that
+// ended goes to onUtterance only once the stream covered the audio after
+// it (coveredFor): through the end of the microphone's speech run that
+// holds its last word, and the stream's utterance-end gap after that.
+// Until then it waits, and every word the stream gives joins it, so a
+// short "no" after a "Yes" in the same speech run is part of the answer,
+// whichever result it comes in (Sol's eleventh review, finding 6). One the
+// stream does not cover within wholeWait of its end goes as uncovered, and
+// no yes in it commits.
+func (c *Call) listenStream(on *listenOn) {
+	var words []pageWord
+	var last ListenWord // the utterance's last final word, in seconds of the stream's audio
+	lastEnd := -1.0     // the end of the last final word
+	covered := 0.0      // how far the stream's results reached
+	pending, ending := false, false
+	var bound *time.Timer
+	var due <-chan time.Time
+	stop := func() {
+		if bound != nil {
+			bound.Stop()
+		}
+		bound, due = nil, nil
+	}
+	defer stop()
+	hand := func(uncovered, unended bool) {
+		stop()
+		if len(words) > 0 {
+			c.onUtterance(utterance{words: words, unended: unended, uncovered: uncovered || unended})
+		}
+		words, ending = nil, false
+	}
+	results := on.s.Results()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-due:
+			hand(true, false)
+			continue
+		case r, ok := <-results:
+			if !ok {
+				// The words of an utterance the stream ended in, with no
+				// end of it (the socket closed, a read failed, or the stream
+				// fell behind and was dropped: sendListen), may be only its
+				// first words: they are judged as unended, and no yes among
+				// them commits (Sol's ninth review, finding 6). The next
+				// stream counts its words from its own first frame
+				// (listenOn.base).
+				hand(true, true)
+				return
+			}
+			if h := modelHook; h != nil {
+				h("words.listen.result")
+			}
+			covered = max(covered, r.Covered)
+			switch {
+			case r.Interim:
+				if len(r.Words) > 0 {
+					pending = true
+				}
+			case r.Gap:
+				if len(words) > 0 && !pending && math.Abs(r.LastEnd-lastEnd) <= listenSlack.Seconds() {
+					ending = true
+					// No word came for the gap after the last word: the
+					// stream covered it.
+					covered = max(covered, r.LastEnd+listenGap.Seconds())
+				}
+			default:
+				pending = false
+				for _, w := range r.Words {
+					words = append(words, c.wordAt(on, w))
+					last, lastEnd = w, w.End
+				}
+				switch {
+				case len(r.Words) > 0:
+					ending = r.End
+				case r.End && len(words) > 0:
+					ending = true
+				}
+			}
+		}
+		if !ending || len(words) == 0 {
+			stop()
+			continue
+		}
+		if !pending && c.coveredFor(on, covered, last) {
+			hand(false, false)
+			continue
+		}
+		if bound == nil {
+			bound = time.NewTimer(wholeWait)
+			due = bound.C
+		}
+	}
+}
+
+// streamFrame is the microphone frame that second sec of a stream whose
+// first frame is base lies in, and whether it can be placed.
+func streamFrame(base int64, sec float64) (int64, bool) {
+	if base < 0 || math.IsNaN(sec) || sec < 0 || sec > pageClockMax.Seconds() {
+		return 0, false
+	}
+	return base + int64(math.Floor(sec*MicRate/micFrame)), true
+}
+
+// coveredFor reports whether the results of stream on, which reached
+// covered seconds of its audio, covered the audio after last, an
+// utterance's last word: through the last speech frame of the
+// microphone's speech run that holds the word (the word's own end when
+// none does), and the stream's utterance-end gap after it. While that run
+// is still open, more speech may join it: the audio after it is not
+// covered yet.
+func (c *Call) coveredFor(on *listenOn, covered float64, last ListenWord) bool {
+	c.listenMu.Lock()
+	base := on.base
+	c.listenMu.Unlock()
+	k1, ok1 := streamFrame(base, last.Start)
+	k2, ok2 := streamFrame(base, last.End)
+	reach, ok3 := streamFrame(base, covered)
+	if !ok1 || !ok2 || !ok3 || k2 < k1 {
+		return false
+	}
+	end, open := c.micRuns.runEnd(k1, k2)
+	if open {
+		return false
+	}
+	return reach >= max(k2, end)+1+int64(listenGap/micFrameTime)
 }
 
 // wordAt is w, a word of stream on, on the page's clock: its start and

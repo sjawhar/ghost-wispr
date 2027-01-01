@@ -230,8 +230,9 @@ async function start() {
       // A report's frames are the raw count the worklet rendered, which
       // paces the server; now is when it made the report and at when the
       // last frame counted is audible, on the context clock the
-      // microphone's stamps share (worklet.js).
-      if (m.type === "played") send({ type: "played", gen: m.gen, frames: m.frames, now: m.now, at: m.at });
+      // microphone's stamps share; idle the time of its generation the
+      // output played nothing of what it was sent (worklet.js).
+      if (m.type === "played") send({ type: "played", gen: m.gen, frames: m.frames, now: m.now, at: m.at, idle: m.idle });
       else if (m.type === "flushed") send({ type: "flushed", gen: m.gen, frames: m.frames });
     };
     mic.port.onmessage = (e) => {
@@ -343,6 +344,11 @@ async function route(sock, audio, track, changing) {
     if (out) outputLabel = out.label;
   } catch {}
   if (seq !== sock.routeSeq || ctx !== audio || ws !== sock || sock.readyState !== 1) return;
+  // The player takes the new route's latencies at once, before the route
+  // goes: its play reports' stamps add them, and a sink that changed would
+  // otherwise be timed by the old ones until the next poll (Sol's eleventh
+  // review, finding 16).
+  latency(sock, audio, track);
   const r = { ...now, output_label: outputLabel };
   const full = JSON.stringify(r);
   if (full === sock.route) return;

@@ -425,11 +425,19 @@ func (w *wordsWorld) give(msgs ...string) {
 	}
 }
 
-// settle fires each queued write's timer that is due at once (confirm
-// mode's sends); each send ends before its timer returns. It does not wait
-// for the program's lines, which play in real time: M2 and M4 read only
-// the writes' states and what the stand-in Dispatch holds.
+// settle waits until no drain of a proposal's answers runs
+// (Call.drainAnswers), so each answer the listener queued was judged and
+// decided, and then fires each queued write's timer that is due at once
+// (confirm mode's sends); each send ends before its timer returns. It does
+// not wait for the program's lines, which play in real time: M2 and M4
+// read only the writes' states and what the stand-in Dispatch holds.
 func (w *wordsWorld) settle() {
+	w.t.Helper()
+	w.wait("the drain of the proposal's answers to end", func() bool {
+		w.f.mu.Lock()
+		defer w.f.mu.Unlock()
+		return !slices.ContainsFunc(w.f.acts, func(a *act) bool { return a.draining })
+	})
 	for {
 		w.timers.mu.Lock()
 		due := -1
