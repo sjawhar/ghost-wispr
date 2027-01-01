@@ -380,6 +380,11 @@ type loopExchange struct {
 	// the 10 s quiet counts from there.
 	working  bool
 	workedAt time.Time
+	// held says its quiet last found a call that waits for a delete. outlived
+	// says its quiet has run out, and only such calls kept it open: from then on
+	// it takes no words of another recording (OnTranscript).
+	held     bool
+	outlived bool
 	timer    loopTimer
 	// tapDrops is the tap's count of dropped frames when its room audio
 	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
@@ -1102,7 +1107,9 @@ func (l *Loop) cutAnswerSoundsLocked() {
 // --- the transcript ---
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
-// result while one is open is its heard text and keeps its input open.
+// result while one is open is its heard text and keeps its input open. An exchange
+// that only calls held by a delete keep open (outlived) takes none from another
+// recording: a wake there ends it and opens its own, as if it had ended in time.
 func (l *Loop) OnTranscript(t *Transcript) {
 	// A Finalize reply, or a result that arrived while the gate was closed,
 	// is about audio from before a stop.
@@ -1121,7 +1128,14 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	}
 	if !own {
 		m, wake := l.wakeOf(t)
-		switch ex := l.ex; {
+		ex := l.ex
+		if ex != nil && ex.outlived && ex.sessionID != l.sessionNow() && (!wake || !ex.isOwnWake(t, m)) {
+			if wake {
+				l.endExchangeLocked(ex, "a wake in another recording")
+			}
+			ex = nil
+		}
+		switch {
 		case ex != nil:
 			l.bindLocked(ex)
 			// The exchange's own wake result (the final of the interim that
@@ -2619,7 +2633,7 @@ func (l *Loop) armQuietLocked(ex *loopExchange) {
 		return
 	}
 	d := max(ex.deadline().Sub(l.now()), 0)
-	if ex.working {
+	if ex.working || ex.held {
 		d = min(d, loopCheckEvery)
 	}
 	ex.timer = l.after(d, weakly(ex, l.quietWaited))
@@ -2653,19 +2667,24 @@ func (ex *loopExchange) lastSpeech() time.Time {
 	return ex.lastRoom
 }
 
-// calling reports whether a call of ex has not settled: it runs (a write the
-// room asked for among them, which runs inside its call), waits for ex's
-// session or for a delete of it under way, or its answer has not reached the voice.
-func (ex *loopExchange) calling() bool {
+// calling reports whether a call of ex has not settled: busy, if one runs (a write
+// the room asked for among them, which runs inside its call), waits for ex's
+// session, or its answer has not reached the voice; held, if one waits for a delete
+// of that session under way (HoldCalls).
+func (ex *loopExchange) calling() (busy, held bool) {
 	if ex.talk == nil {
-		return false
+		return false, false
 	}
 	for _, c := range ex.talk.calls {
-		if c.ex == ex {
-			return true
+		switch {
+		case c.ex != ex:
+		case ex.bound && slices.Contains(ex.waiting, c):
+			held = true
+		default:
+			busy = true
 		}
 	}
-	return false
+	return busy, held
 }
 
 // weakly is a timer's function that runs f on p and holds p only weakly:
@@ -2695,7 +2714,9 @@ func weakly[T any](p *T, f func(*T)) func() {
 // loopCheckEvery, and the quiet counts from the first check that finds the
 // work done. The conversation's pending work counts whole: an older
 // exchange's answer kept back for ex's end holds ex open up to loopWorkWait,
-// as no count says which pending work is whose.
+// as no count says which pending work is whose. A call held by a delete holds ex
+// open as long, and its voice can count it as pending work: that count is then taken
+// as the held call's. Once the quiet ran out with no other work, ex is outlived.
 func (l *Loop) quietWaited(ex *loopExchange) {
 	l.mu.Lock()
 	var conv Conversation
@@ -2710,19 +2731,28 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		return
 	}
 	now := l.now()
-	working := ex.calling() || pending
-	if ex.working && !working {
+	busy, held := ex.calling()
+	working := busy || pending && !held
+	if ex.working && !working || ex.held && !held && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
 	}
+	ex.held = held
 	if !ex.working {
 		if d := ex.deadline().Sub(now); d > 0 {
+			if held {
+				d = min(d, loopCheckEvery)
+			}
 			ex.timer = l.after(d, weakly(ex, l.quietWaited))
 			return
 		}
 	}
-	if working {
+	if working || held {
 		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
-			ex.working, ex.workedAt = true, now
+			if working {
+				ex.working, ex.workedAt = true, now
+			} else {
+				ex.outlived = true
+			}
 			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
 			return
 		}
