@@ -750,7 +750,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 			}
 		}
 	}
-	for _, tk := range l.unstarted {
+	for _, tk := range slices.Concat(l.talks, l.unstarted) {
 		if slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) {
 			l.forgetAnswerLocked(tk)
 		}

@@ -205,26 +205,43 @@ func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
 
 // The loop's notes for the next wake hold no word of a deleted session, whether
 // the conversation that left the word undecided is gone at the deletion or still
-// closes. The control: nothing is deleted.
+// closes, and whether the loop knows by then that the session started. The
+// controls: nothing is deleted.
 func TestADeletedSessionLeavesNoNoteOfItsWords(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name            string
 		closes, deleted bool
+		early           bool // the deletion comes before the loop is told of the session's start
 		notes           int
 	}{
-		{"its conversation is gone", false, true, 0},
-		{"its conversation still closes", true, true, 0},
-		{"control: no deletion", false, false, 1},
+		{"its conversation is gone", false, true, false, 0},
+		{"its conversation still closes", true, true, false, 0},
+		{"control: no deletion", false, false, false, 1},
+		{"its conversation is gone, its start not known yet", false, true, true, 0},
+		{"its conversation still closes, its start not known yet", true, true, true, 0},
+		{"control: no deletion, its start not known yet", true, false, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, c := lateAnswerRig(t, true)
+			var changes []func(*loopRig)
+			if tc.early {
+				changes = append(changes, noSession)
+			}
+			r, _, c := lateAnswerRig(t, true, changes...)
 			sayUndecided(t, c, 3301, "A late answer.")
 			closed := c.gate(func(g chan struct{}) { c.closeGate = g })
+			if tc.early {
+				tk := r.talkOf(t, c)
+				c.endEvents()
+				<-tk.eventsDone
+			}
 			if !tc.closes {
 				closed()
 				c.endEvents()
 				eventually(t, "the conversation gone", r.noTalks)
+			}
+			if tc.early {
+				startSettles(r)
 			}
 			if tc.deleted {
 				r.l.SessionsDeleted([]string{"sess-1"})
@@ -232,13 +249,16 @@ func TestADeletedSessionLeavesNoNoteOfItsWords(t *testing.T) {
 			closed()
 			eventually(t, "the conversation gone", r.noTalks)
 			r.l.mu.Lock()
-			notes := 0
+			notes, waiting := 0, len(r.l.unstarted)
 			for _, cut := range r.l.cutNotes {
 				notes += len(cut)
 			}
 			r.l.mu.Unlock()
 			if notes != tc.notes {
 				t.Errorf("the loop has %d notes, want %d", notes, tc.notes)
+			}
+			if tc.deleted && waiting != 0 {
+				t.Errorf("%d conversations still wait for the deleted session's start", waiting)
 			}
 		})
 	}
