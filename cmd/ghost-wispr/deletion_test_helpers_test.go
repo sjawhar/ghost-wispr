@@ -12,7 +12,9 @@ import (
 	"google.golang.org/api/drive/v3"
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -47,6 +49,25 @@ func newDeletionTestStore(t *testing.T, recording string) (*storage.SQLiteStore,
 	return store, segments[1].ID, started
 }
 
+// claimForTestRefine is the claim a test's refine function, in place of
+// session.Manager.RefineSession, refines under: the attempt ctx carries
+// (session.WithRefinementClaim), or else one it starts itself on a unit
+// that refines, as RefineSession does with none; then that attempt's claim
+// of audioPath. It reports false when the session no longer names
+// audioPath.
+func claimForTestRefine(ctx context.Context, store *storage.SQLiteStore, sessionID, audioPath string) (storage.RefinementClaim, bool, error) {
+	claim, carried, err := session.RefinementClaimOf(ctx, sessionID)
+	if err != nil {
+		return storage.RefinementClaim{}, false, err
+	}
+	if !carried {
+		if claim, err = store.StartRefinement(sessionID, storage.OwesRefinement); err != nil {
+			return storage.RefinementClaim{}, false, err
+		}
+	}
+	return store.ClaimRefinement(claim, audioPath)
+}
+
 func deleteRefinedAudioForTest(t *testing.T, store *storage.SQLiteStore, sessionID string, liveSegmentID int64, span *storage.DeletedSpan) error {
 	t.Helper()
 	live, err := store.GetSegments(sessionID)
@@ -76,11 +97,7 @@ func deleteRefinedAudioForTest(t *testing.T, store *storage.SQLiteStore, session
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(sessionID)
-	if err != nil {
-		return err
-	}
-	revision, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "test", words, refined, generation)
+	revision, _, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		return err
 	}

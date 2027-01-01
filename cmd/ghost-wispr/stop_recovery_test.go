@@ -21,6 +21,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/storeguard"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -81,14 +82,19 @@ func endedResumeSession(t *testing.T, store *storage.SQLiteStore, dir, id string
 }
 
 // cutOffRefinement leaves session id's refinement running, as a stop inside
-// it does.
-func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string) int {
+// it does: an attempt's start and its claim of the recording at path. It
+// returns the claim.
+func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string) storage.RefinementClaim {
 	t.Helper()
-	generation, claimed, err := store.ClaimRefinementLegacy(id, path)
+	claim, err := store.StartRefinement(id, storage.OwesRefinement)
+	if err != nil {
+		t.Fatalf("start the refinement of %s: %v", id, err)
+	}
+	claim, claimed, err := store.ClaimRefinement(claim, path)
 	if err != nil || !claimed {
 		t.Fatalf("claim the refinement of %s: claimed=%t, %v", id, claimed, err)
 	}
-	return generation
+	return claim
 }
 
 // app is one run of the app's start and stop on a store, as main makes them:
@@ -223,8 +229,11 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 	cutOff, done := "20261120080131", "20261120000356"
 	cutOffRefinement(t, store, cutOff, endedResumeSession(t, store, dir, cutOff))
 	endedResumeSession(t, store, dir, done)
-	if err := store.UpdateRefinementAtGeneration(done, "", storage.RefinementCompleted, "", 0); err != nil {
-		t.Fatal(err)
+	// A completed refinement, whose commit's summary is left pending, as
+	// the session's summary was.
+	_, summary := storagetest.Refine(t, store, done, "", "", nil, nil)
+	if released, err := store.ReleaseSummary(summary); err != nil || !released {
+		t.Fatalf("release the summary the refinement started: %t, %v", released, err)
 	}
 
 	transcriber := &transcriptions{}
@@ -1047,8 +1056,8 @@ func TestTheStartsRetryKeepsATextDeletion(t *testing.T) {
 				{RecordingPath: path, RecordingSHA256: hash, Ordinal: 1, Text: "synthetic-secret", Speaker: 1, Start: 1, End: 1.5},
 				{RecordingPath: path, RecordingSHA256: hash, Ordinal: 2, Text: "neighbor", Speaker: 0, Start: 2, End: 2.5},
 			}
-			generation := cutOffRefinement(t, store, "recorded", path)
-			if _, err := store.PublishRefinementAtGeneration("recorded", storage.RefinedTranscript(words), "fixture", words, storage.BuildRefinedSegments(words), generation); err != nil {
+			claim := cutOffRefinement(t, store, "recorded", path)
+			if _, _, err := store.PublishRefinement(claim, storage.RefinedTranscript(words), "fixture", words, storage.BuildRefinedSegments(words)); err != nil {
 				t.Fatal(err)
 			}
 			if deleteText {

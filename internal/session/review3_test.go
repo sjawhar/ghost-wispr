@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -82,7 +83,7 @@ func noSummarizerStore(t *testing.T) *storage.SQLiteStore {
 // no summarizer is configured.
 func TestNoSummarizerDoesNotRepublishAnOldSummary(t *testing.T) {
 	store := noSummarizerStore(t)
-	if err := store.UpdateSummaryAtGeneration("s", "Title", "The summary a summarizer made.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "s", storage.SummaryFields{Title: "Title", Summary: "The summary a summarizer made.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := store.GetSession("s")

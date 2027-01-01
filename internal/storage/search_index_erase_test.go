@@ -44,10 +44,10 @@ func indexedSummarySession(t *testing.T, store *SQLiteStore, id string, started 
 	if err := store.EndSession(id, started.Add(time.Minute), "/audio/"+id+".mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateRefinementAtGeneration(id, "", RefinementCompleted, "", 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, id, "", "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Title", summary, SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: "Title", Summary: summary, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 }

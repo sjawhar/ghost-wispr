@@ -189,9 +189,11 @@ func auditedSession(t *testing.T, store *SQLiteStore, id string, test bool, segm
 	if err := store.EndSession(id, started.Add(time.Minute), "/audio/"+id+".mp3", ""); err != nil {
 		t.Fatalf("end session %s: %v", id, err)
 	}
-	if err := store.UpdateRefinementAtGeneration(id, "", RefinementCompleted, "", 0); err != nil {
-		t.Fatalf("finish the refinement of %s: %v", id, err)
-	}
+	// A refinement an earlier build finished, which kept the live segments
+	// (refined_revision 0): a refinement now replaces them with its own,
+	// and none runs on a test session, so the row is written as that build
+	// left it.
+	setRowForTest(t, store, id, `refinement_status = ?`, RefinementCompleted)
 	if !test {
 		// A test session never leaves the unit, so it cannot be synced
 		// (ErrTestSession); only the age delete needs a synced session.

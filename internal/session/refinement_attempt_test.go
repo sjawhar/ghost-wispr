@@ -308,6 +308,7 @@ func (h *heldTwoTranscriptions) Transcribe(ctx context.Context, audioPath string
 // refinement), and the older attempt's commit is refused.
 func TestANewerFailureSurvivesAnOlderSuccessfulRefinement(t *testing.T) {
 	store, segmentID := r3SessionStore(t)
+	deleteSegment := r3Deletion(t, store, segmentID)
 	summarizer := &countingSummarizer{}
 	manager := NewManager(store, nil, summarizer, nil, NewDetector(time.Hour), 0)
 	manager.SetRefinementWaitTimeout(time.Millisecond)
@@ -317,7 +318,7 @@ func TestANewerFailureSurvivesAnOlderSuccessfulRefinement(t *testing.T) {
 	older, newer := make(chan error, 1), make(chan error, 1)
 	go func() { older <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{}) }()
 	<-transcriber.firstEntered
-	deleteR3Session(t, store, segmentID)
+	deleteSegment()
 	go func() { newer <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{}) }()
 	<-transcriber.secondEntered
 	close(transcriber.releaseSecond)

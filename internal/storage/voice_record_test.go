@@ -682,7 +682,7 @@ func TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime(t *testing.T) {
 		{RecordingPath: "/audio/first.mp3", RecordingSHA256: "first", RecordingOrdinal: 0, Ordinal: 0, Text: "Alpha words.", Start: 30, End: 31},
 		{RecordingPath: "/audio/second.mp3", RecordingSHA256: "second", RecordingOrdinal: 1, Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1},
 	}
-	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func TestUntimedSegmentDeleteErasesTheWordsHeardInIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/audio/with-recording.mp3", RecordingSHA256: "recording", Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.DeleteRefinedSegmentText("merged", segmentID(t, store, "merged", "alpha words"), 0); err != nil {

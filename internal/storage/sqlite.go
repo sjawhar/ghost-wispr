@@ -428,14 +428,15 @@ var sessionColumns = []string{
 	`sample_rate INTEGER NOT NULL DEFAULT 0`,
 	// The automatic retry of a refinement a stop cut off: 'pending' while
 	// the next start owes it, 'attempted' from its claim until it ends,
-	// 'exhausted' once a stop cut that retry off too, 'seal_wait' while the
-	// refinement waits to start for its lines to be sealed
-	// (MarkRefinementSealWait), '' otherwise (RecoverStaleRefinements,
-	// ClaimRefinementResumeLegacy).
+	// 'exhausted' once a stop cut that retry off too; 'seal_wait' while a
+	// refinement owed is not yet claimed (the write that made it pending, or
+	// an attempt's start, StartRefinement), 'restoring' while an attempt's
+	// start waits for its recording to come back from Drive, '' otherwise
+	// (RecoverStaleRefinements, ClaimRefinementResume).
 	`refinement_resume TEXT NOT NULL DEFAULT ''`,
 	// The deletion generation the refinement a stop cut off was at when the
 	// start found it: its owed retry is for that transcript, and a deletion
-	// since ends it (ClaimRefinementResumeLegacy).
+	// since ends it (ClaimRefinementResume).
 	`refinement_resume_generation INTEGER NOT NULL DEFAULT 0`,
 	// When an end of the active session closed its recording
 	// (RecordSessionClose), '' before one has: the next start ends a session
@@ -1334,8 +1335,9 @@ func (s *SQLiteStore) CreateSession(id string, startedAt time.Time, opts ...Crea
 // CreateTestSession is CreateSession for a test session: one an acceptance
 // step records the room in, reads and deletes (POST /api/resume with
 // test_session). Its words never leave the unit: no summary reads them
-// (CanonicalizeForSummaryAt), no refinement or Drive sync claims it
-// (ClaimRefinementLegacy, ClaimSync), no Envoy event is queued for it
+// (CanonicalizeForSummaryAt), no refinement starts or claims it and no
+// Drive sync claims it (StartRefinement, ClaimRefinement, ClaimSync), no
+// Envoy event is queued for it
 // (EnqueueEnvoyLifecycleEvent), no merge takes it, and every pass that lists
 // sessions for that work leaves it out.
 func (s *SQLiteStore) CreateTestSession(id string, startedAt time.Time, opts ...CreateOption) error {
@@ -1435,9 +1437,9 @@ func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
 
 // EndOption is something more a write that leaves a session's refinement
 // pending says in that write's own statement: the end of a session
-// (EndSession), a merge (MergeSessions), the recording kept for a session
-// that ended without one (RecordKeptRecordingLegacy) and the recordings restored
-// for a person's Retry (RestoreAudioForRefinementLegacy).
+// (EndSession), a merge (MergeSessions) and the recording kept for a session
+// that ended without one (RecordKeptRecording); an attempt's start
+// (StartRefinement) takes it too, and starts nothing without it.
 type EndOption int
 
 // OwesRefinement says the write owes the session a refinement it has not
@@ -1445,17 +1447,17 @@ type EndOption int
 // (session.Manager.RefinesRecordings), which only the caller knows (the
 // column refinement_status is pending by default also on a unit with no
 // batch transcriber). The write marks it (refinement_resume seal_wait, as
-// MarkRefinementSealWait does), so a process exit or a stop before the
-// refinement's claim (ClaimRefinementLegacy), which alone clears the mark while
-// the session is still refined, leaves it owed the next start's automatic
-// retry: that start's recovery writes the retry in the mark's place
-// (RecoverStaleRefinements). A discard clears it with the session
+// an attempt's start, StartRefinement, does), so a process exit or a stop
+// before the refinement's claim (ClaimRefinement), which alone clears the
+// mark while the session is still refined, leaves it owed the next start's
+// automatic retry: that start's recovery writes the retry in the mark's
+// place (RecoverStaleRefinements). A discard clears it with the session
 // (DiscardSession). It marks nothing for a test session, or with no
 // recording. Without it the end, the merge and the kept recording leave the
 // refinement pending with no retry owed, which is how the refinements of a
-// unit that refines nothing read; the Retry's restore then leaves a
-// refinement as it found it, but for a no_audio one, which becomes failed
-// since its recording is back (RestoreAudioForRefinementLegacy).
+// unit that refines nothing read; the Retry's restore there
+// (RestoreAudioUnrefined) leaves a refinement as it found it, but for a
+// no_audio one, which becomes failed since its recording is back.
 const OwesRefinement EndOption = 1
 
 // RefinementOwed is the option a write takes when owed says this unit
@@ -1533,7 +1535,7 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 
 // DiscardSession retires session id: it keeps no meeting, and nothing refines
 // it. The same write clears the mark of a refinement owed and not yet claimed
-// (OwesRefinement, MarkRefinementSealWait), which nothing will run, and ends
+// (OwesRefinement, StartRefinement), which nothing will run, and ends
 // the hold of the session's held results (clearHeldResults), as an end's
 // write does: nothing will say them now.
 func (s *SQLiteStore) DiscardSession(id string) error {
@@ -1645,11 +1647,12 @@ func (e *sessionRefusal) Unwrap() error { return e.sentinel }
 // any recording among them, the merged session's refinement is pending.
 // With OwesRefinement, which the caller gives when this unit refines a
 // recording (session.Manager.RefinesRecordings), the same write marks that
-// refinement owed (refinement_resume seal_wait, as MarkRefinementSealWait
-// does), so a process exit or a stop before the app claims it leaves it to
-// the next start's automatic retry (RecoverStaleRefinements). Without it
-// the merged refinement stays pending and owes nothing, as every refinement
-// does on a unit that refines none.
+// refinement owed (refinement_resume seal_wait, as an attempt's start,
+// StartRefinement, does), so a process exit or a stop before the app
+// claims it leaves it to the next start's automatic retry
+// (RecoverStaleRefinements). Without it the merged refinement stays
+// pending and owes nothing, as every refinement does on a unit that
+// refines none.
 func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time, opts ...EndOption) error {
 	owesRefinement := slices.Contains(opts, OwesRefinement)
 	if strings.TrimSpace(newID) == "" {
@@ -1846,8 +1849,9 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 
 	if len(audioPaths) > 0 {
 		// With OwesRefinement the same write marks the refinement it
-		// makes pending (as MarkRefinementSealWait does): the app claims
-		// that refinement after this transaction commits
+		// makes pending (as an attempt's start, StartRefinement, does):
+		// the app starts and claims that refinement after this
+		// transaction commits
 		// (cmd/ghost-wispr, onSessionMerged), and a mark written after
 		// this write would leave a window in which a process exit or a
 		// stop finds the refinement pending, not running and not marked,
@@ -2188,134 +2192,6 @@ func getSession(q querier, id string) (Session, error) {
 	return sess, nil
 }
 
-// UpdateSummaryAtGeneration stores session id's summary, its status, preset,
-// speaker names and the model its provider reported, and its title unless
-// title is "", only while generation, the transcript generation the writer
-// read with the text it summarized, is still the session's and the
-// session's summary run started at it. Otherwise it stores nothing and
-// returns sql.ErrNoRows.
-//
-// An empty summary never replaces the one the session has: its summary,
-// preset, speaker names and model stay (a session with none keeps none). A
-// completed summary clears the error of the attempt before. Starting a
-// summary and recording one that failed are StartSummaryLegacy and
-// FailSummaryAtGeneration, which keep the last good summary.
-//
-// It records no summarized transcript revision (noSummarizedRevision): its
-// writer read none with the text, so an empty summary stays owed
-// (owedEmptySummary). A summarizer's summary is UpdateSummaryAtRead.
-//
-// A changed completed summary not started by StartSummaryLegacy (a batch result)
-// gets a new summary version when the session's current version may already
-// have been sent to Envoy, so Envoy does not drop it as a duplicate delivery.
-func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
-}
-
-// UpdateSummaryAtRead is UpdateSummaryAtGeneration at read.Generation for a
-// summary a summarizer made of the text read with read
-// (CanonicalizeForSummaryAt). It records read.Revision as the transcript
-// revision summarized (summarized_revision): an empty summary, the title
-// alone a summarizer gives a transcript too short to summarize, is that
-// revision's summary, which no backlog makes again until a refinement
-// replaces the text (owedEmptySummary). The revision is the one read with
-// the text, not the session's at the write: a refinement published while the
-// summarizer ran has text it never read.
-//
-// It never replaces a summary of a newer revision: when the session's
-// summary is of a revision past read.Revision (a refinement published
-// while this summarizer ran, and that refinement's own summary stored
-// first), it stores nothing and returns sql.ErrNoRows, as for a changed
-// generation.
-func (s *SQLiteStore) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read, ` AND summarized_revision <= ?`, read.Revision)
-}
-
-// CompleteWithoutSummarizerAtGeneration completes session id's summary with
-// no text, as an app with no summarizer does (StartEmptySummary), at
-// generation as UpdateSummaryAtGeneration stores one: the session keeps its
-// summary, and still owes one (owedEmptySummary), which the first backlog
-// with a summarizer makes.
-func (s *SQLiteStore) CompleteWithoutSummarizerAtGeneration(id string, generation int) error {
-	return s.updateSummary(id, "", "", SummaryCompleted, "", "{}", "", SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
-}
-
-// UpdateSummaryAtClaim is UpdateSummaryAtGeneration for a summary batch
-// job's result: it stores it only while claim, the job's claim of the
-// session's summary (StartBatchSummaryLegacy), is still the session's summary
-// attempt, at the generation the job read. A summary started since (the
-// start's backlog after a restart, a Resummarize) is the session's: the
-// result stores nothing and returns sql.ErrNoRows. A batch job submits no
-// empty transcript, so it records no summarized transcript revision.
-func (s *SQLiteStore) UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim LegacySummaryClaim) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: claim.Generation, Revision: noSummarizedRevision}, ` AND summary_attempt = ?`, claim.Attempt)
-}
-
-// updateSummary is UpdateSummaryAtGeneration at read.Generation of a session
-// that also meets the SQL condition extra ("" for none, else
-// " AND <condition>"), with its arguments, recording read.Revision as the
-// summarized transcript revision (summarized_revision).
-func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead, extra string, extraArgs ...any) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("begin summary update for session %s: %w", sessionID, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	current, err := getSession(tx, sessionID)
-	if err != nil {
-		return err
-	}
-	if current.Status == SessionMerged {
-		return sql.ErrNoRows
-	}
-	bumpVersion := summaryVersionChanges(&current, title, summary, status, preset, speakerNames, model)
-	args := append([]any{
-		title, title,
-		summary, preset,
-		summary, speakerNames,
-		summary, summary,
-		summary, model, model,
-		bumpVersion,
-		bumpVersion, EnvoyPublishPending,
-		status,
-		status, SummaryCompleted,
-		read.Revision,
-		sessionID,
-		read.Generation,
-		SessionMerged,
-	}, extraArgs...)
-	res, err := tx.Exec(
-		`UPDATE sessions
-		 SET title = CASE WHEN ? != '' THEN ? ELSE title END,
-		     summary_preset = CASE WHEN ? != '' THEN ? ELSE summary_preset END,
-		     speaker_names = CASE WHEN ? != '' THEN ? ELSE speaker_names END,
-		     summary = CASE WHEN ? != '' THEN ? ELSE summary END,
-		     summary_model = CASE WHEN ? != '' AND ? != '' THEN ? ELSE summary_model END,
-		     summary_version = CASE WHEN ? THEN summary_version + 1 ELSE summary_version END,
-		     envoy_publish_status = CASE WHEN ? THEN ? ELSE envoy_publish_status END,
-		     summary_status = ?,
-		     summary_error = CASE WHEN ? = ? THEN '' ELSE summary_error END,
-		     summarized_revision = ?
-		 WHERE id = ? AND summary_generation = deletion_generation AND deletion_generation = ? AND status != ?`+extra,
-		args...,
-	)
-	if err != nil {
-		return fmt.Errorf("update summary for session %s: %w", sessionID, err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("update summary rows affected: %w", err)
-	}
-	if rows == 0 {
-		return sql.ErrNoRows
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit summary update for session %s: %w", sessionID, err)
-	}
-	return nil
-}
-
 // DeletionGeneration returns the current transcript generation for sessionID.
 func (s *SQLiteStore) DeletionGeneration(sessionID string) (int, error) {
 	var generation int
@@ -2327,8 +2203,8 @@ func (s *SQLiteStore) DeletionGeneration(sessionID string) (int, error) {
 
 // GetSessionWithGeneration reads session id and its transcript generation in
 // one transaction, so a writer that derives a summary from the session can
-// store it only at the generation of the text it read
-// (UpdateSummaryAtGeneration).
+// store it only at the generation of the text it read (UpdateSummary, at
+// SummaryReadAt of that generation).
 func (s *SQLiteStore) GetSessionWithGeneration(id string) (Session, int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2344,266 +2220,6 @@ func (s *SQLiteStore) GetSessionWithGeneration(id string) (Session, int, error) 
 		return Session{}, 0, fmt.Errorf("read deletion generation for session %s: %w", id, err)
 	}
 	return sess, generation, nil
-}
-
-func summaryVersionChanges(current *Session, title, summary, status, preset, speakerNames, model string) bool {
-	if status != SummaryCompleted || current.SummaryStatus == SummaryRunning {
-		return false
-	}
-	if current.SummaryStatus != SummaryCompleted && current.Summary == "" && current.EnvoyPublishStatus == EnvoyPublishPending {
-		return false
-	}
-	if title != "" && title != current.Title {
-		return true
-	}
-	// An empty summary keeps the summary the session has, and with it the
-	// model that made it.
-	if summary != "" && model != "" && model != current.SummaryModel {
-		return true
-	}
-	return summary != "" && (summary != current.Summary || preset != current.SummaryPreset || speakerNames != current.SpeakerNames)
-}
-
-// StartSummaryLegacy marks session id's summary running, and not yet published to
-// Envoy. Its title and summary stay as they are until a new summary is
-// stored (UpdateSummaryAtGeneration): a summary that fails, or never ends,
-// takes nothing away. The session gets a new summary version when its
-// current one may already have been sent to Envoy: it is or was completed,
-// or Envoy publishing
-// of it was attempted. Each start is a new summary attempt
-// (summary_attempt), which it returns: a batch job's claim of an earlier one
-// stores nothing (UpdateSummaryAtClaim, FailSummaryAtClaim), and the worker
-// that started it releases it if it ends with nothing stored
-// (ReleaseSummaryLegacy).
-func (s *SQLiteStore) StartSummaryLegacy(id string) (attempt int, err error) {
-	return s.startSummary(id, "")
-}
-
-// startSummary is StartSummaryLegacy of a session that also meets the SQL
-// condition extra ("" for none, else " AND <condition>"), and returns the
-// summary attempt it started; sql.ErrNoRows when it started none.
-func (s *SQLiteStore) startSummary(id, extra string) (int, error) {
-	var attempt int
-	err := s.db.QueryRow(`UPDATE sessions SET summary_status = ?, envoy_publish_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1, summary_version = CASE WHEN summary_status = ? OR summary != '' OR envoy_publish_status != ? THEN summary_version + 1 ELSE summary_version END WHERE id = ? AND status != ?`+extra+` RETURNING summary_attempt`,
-		SummaryRunning, EnvoyPublishPending, SummaryCompleted, EnvoyPublishPending, id, SessionMerged).Scan(&attempt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, sql.ErrNoRows
-	}
-	if err != nil {
-		return 0, fmt.Errorf("start summary of session %s: %w", id, err)
-	}
-	return attempt, nil
-}
-
-// StartEmptySummary marks session id's summary running for the current
-// transcript generation, as StartSummaryLegacy does, for an app with no summarizer:
-// the summary it then completes (CompleteWithoutSummarizerAtGeneration) is
-// empty, which keeps the session's summary as it is. So it neither moves the
-// summary version nor queues the session for Envoy again, and a summary Envoy
-// already has is not sent at a new version. It is a new summary attempt, as
-// StartSummaryLegacy's, which it returns.
-func (s *SQLiteStore) StartEmptySummary(id string) (attempt int, err error) {
-	err = s.db.QueryRow(`UPDATE sessions SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1 WHERE id = ? AND status != ? RETURNING summary_attempt`,
-		SummaryRunning, id, SessionMerged).Scan(&attempt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, sql.ErrNoRows
-	}
-	if err != nil {
-		return 0, fmt.Errorf("start empty summary of session %s: %w", id, err)
-	}
-	return attempt, nil
-}
-
-// StartEmptySummaryAtGeneration marks session id's empty summary running only
-// while generation is still current and no completed summary owns it: one
-// completed while summaries were off still owes one (owedEmptySummary), and
-// is taken. A stale empty writer must leave a newer completion alone. It is a
-// new summary attempt, as StartSummaryLegacy's, which it returns.
-func (s *SQLiteStore) StartEmptySummaryAtGeneration(id string, generation int) (attempt int, err error) {
-	err = s.db.QueryRow(`UPDATE sessions
-		SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1
-		WHERE id = ? AND deletion_generation = ? AND (summary_status IN (?, ?, ?) OR (`+owedEmptySummary+`)) AND status != ?
-		RETURNING summary_attempt`,
-		SummaryRunning, id, generation, SummaryPending, SummaryFailed, SummaryRunning, SessionMerged).Scan(&attempt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, sql.ErrNoRows
-	}
-	if err != nil {
-		return 0, fmt.Errorf("start empty summary of session %s at generation %d: %w", id, generation, err)
-	}
-	return attempt, nil
-}
-
-// ReleaseSummaryLegacy puts session id's summary back to pending while summary
-// attempt attempt is still its own and running, and reports whether it did.
-// The worker that started the attempt calls it when it ends with neither a
-// summary nor a failure stored (the store refused the write, or it
-// panicked): a running summary is one a worker makes now, which no backfill
-// takes (GetSessionsForBackfill), so without it the summary would wait for
-// the next start. A summary or failure stored, or an attempt started since,
-// is left as it is.
-func (s *SQLiteStore) ReleaseSummaryLegacy(id string, attempt int) (bool, error) {
-	res, err := s.db.Exec(`UPDATE sessions SET summary_status = ? WHERE id = ? AND summary_status = ? AND summary_attempt = ?`,
-		SummaryPending, id, SummaryRunning, attempt)
-	if err != nil {
-		return false, fmt.Errorf("release summary attempt %d of session %s: %w", attempt, id, err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("release summary rows affected: %w", err)
-	}
-	return rows > 0, nil
-}
-
-// FailSummaryAtGeneration records that making session id's summary failed,
-// and why (errMsg, in summary_error: error_message keeps the last sync's
-// error), and returns the session as it then is, only while generation, the
-// transcript generation the summary run read, is still the session's and the
-// run started at it; otherwise it records nothing and returns sql.ErrNoRows.
-// The session keeps its title and its last good summary (with its preset and
-// speaker names), the ones Drive holds: a failed summary takes nothing away.
-func (s *SQLiteStore) FailSummaryAtGeneration(id, errMsg string, generation int) (Session, error) {
-	return s.failSummary(id, errMsg, generation, "")
-}
-
-// FailSummaryAtClaim is FailSummaryAtGeneration for a summary batch job: it
-// records the failure only while claim, the job's claim of the session's
-// summary (StartBatchSummaryLegacy), is still the session's summary attempt. A
-// summary started since is the session's: a failure of the job, or its
-// giving up, leaves it as it is and returns sql.ErrNoRows.
-func (s *SQLiteStore) FailSummaryAtClaim(id, errMsg string, claim LegacySummaryClaim) (Session, error) {
-	return s.failSummary(id, errMsg, claim.Generation, ` AND summary_attempt = ?`, claim.Attempt)
-}
-
-// failSummary is FailSummaryAtGeneration of a session that also meets the
-// SQL condition extra ("" for none, else " AND <condition>"), with its
-// arguments.
-func (s *SQLiteStore) failSummary(id, errMsg string, generation int, extra string, extraArgs ...any) (Session, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Session{}, fmt.Errorf("fail summary of session %s: %w", id, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	args := append([]any{SummaryFailed, errMsg, id, generation, SessionMerged}, extraArgs...)
-	res, err := tx.Exec(`UPDATE sessions SET summary_status = ?, summary_error = ? WHERE id = ? AND summary_generation = deletion_generation AND deletion_generation = ? AND status != ?`+extra, args...)
-	if err != nil {
-		return Session{}, fmt.Errorf("fail summary of session %s: %w", id, err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return Session{}, fmt.Errorf("fail summary rows affected: %w", err)
-	}
-	if rows == 0 {
-		return Session{}, sql.ErrNoRows
-	}
-	sess, err := getSession(tx, id)
-	if err != nil {
-		return Session{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Session{}, fmt.Errorf("fail summary of session %s: %w", id, err)
-	}
-	return sess, nil
-}
-
-// UpdateRefinementAtGeneration atomically stores a refinement and the model
-// reported by its provider, only while generation, the transcript generation
-// ClaimRefinementLegacy returned, is still the session's. A refinement of the
-// recording from before a segment deletion is refused (sql.ErrNoRows), also
-// once the deletion's own refinement has claimed the session.
-func (s *SQLiteStore) UpdateRefinementAtGeneration(sessionID, transcript, status, model string, generation int) error {
-	res, err := s.db.Exec(
-		`UPDATE sessions
-		 SET refined_transcript = ?, refinement_status = ?,
-		     refinement_model = CASE WHEN ? != '' THEN ? ELSE refinement_model END
-		 WHERE id = ? AND refinement_generation = deletion_generation AND deletion_generation = ? AND status != ?`,
-		transcript,
-		status,
-		model, model,
-		sessionID,
-		generation,
-		SessionMerged,
-	)
-	if err != nil {
-		return fmt.Errorf("update refinement for session %s: %w", sessionID, err)
-	}
-
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("update refinement rows affected: %w", err)
-	}
-	if rows == 0 {
-		return sql.ErrNoRows
-	}
-
-	return nil
-}
-
-// FailRefinementUnlessCompleted records session sessionID's refinement
-// failed, fenced by generation as UpdateRefinementAtGeneration is, unless the
-// refinement is completed, and reports whether it wrote. It is the write of a
-// failure seen outside any attempt at the refinement (cmd/ghost-wispr's
-// merge hook, whose restore of a recording failed before its own attempt
-// began): an attempt that completed the refinement at that generation
-// meanwhile keeps its transcript. The condition is in the UPDATE, so no
-// completed result can land between a read of the status and the write.
-func (s *SQLiteStore) FailRefinementUnlessCompleted(sessionID string, generation int) (bool, error) {
-	res, err := s.db.Exec(
-		`UPDATE sessions
-		 SET refined_transcript = '', refinement_status = ?
-		 WHERE id = ? AND refinement_generation = deletion_generation AND deletion_generation = ? AND status != ? AND refinement_status != ?`,
-		RefinementFailed,
-		sessionID,
-		generation,
-		SessionMerged,
-		RefinementCompleted,
-	)
-	if err != nil {
-		return false, fmt.Errorf("record the refinement of session %s failed: %w", sessionID, err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("record the refinement of session %s failed: rows affected: %w", sessionID, err)
-	}
-	return rows > 0, nil
-}
-
-// ClaimRefinementLegacy marks session id's refinement running, dropping any earlier
-// refined transcript and its model, only while the session still names
-// audioPath, the recording the refinement will read. Disk pressure changes
-// the audio path before it removes a file (MarkAudioRemoved), so once GC has
-// taken the recording this reports false and the refinement must not start;
-// and GC takes nothing from a session whose refinement is running. It returns
-// the transcript generation it claimed at, the one the refinement stores its
-// result at (UpdateRefinementAtGeneration). A claim by anything but the
-// start's automatic retry ends an owed or exhausted automatic retry, and the
-// mark of a refinement owed and not yet claimed (OwesRefinement,
-// MarkRefinementSealWait), in the claim's own statement: while the session
-// is still refined no other write clears that mark, so a refinement is
-// never pending, not running and unmarked between the two. A discard clears
-// it with the session (DiscardSession), and the next start's recovery
-// replaces it with the automatic retry it then owes
-// (RecoverStaleRefinements). A claim that finds the recording gone changes
-// nothing, the mark included: the next start decides by the row then
-// (RecoverStaleRefinements). The automatic
-// retry's own claim keeps it attempted, so a stop that cuts it off is seen at
-// the next start (RecoverStaleRefinements).
-// A test session's refinement is never claimed (CreateTestSession): its
-// recording never goes to the batch transcriber.
-func (s *SQLiteStore) ClaimRefinementLegacy(id, audioPath string) (generation int, claimed bool, err error) {
-	err = s.db.QueryRow(
-		`UPDATE sessions SET refined_transcript = '', refinement_status = ?, refinement_model = '', refinement_generation = deletion_generation,
-			refinement_resume = CASE WHEN refinement_resume = ? THEN refinement_resume ELSE '' END
-		WHERE id = ? AND audio_path = ? AND audio_path != '' AND status != ? AND test_session = 0 RETURNING refinement_generation`,
-		RefinementRunning, refinementResumeAttempted, id, audioPath, SessionMerged,
-	).Scan(&generation)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("claim refinement of session %s: %w", id, err)
-	}
-	return generation, true, nil
 }
 
 func (s *SQLiteStore) GetRefinement(sessionID string) (string, string, error) {
@@ -2627,7 +2243,7 @@ func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
 // SummaryRead is what a summary's writer read in the same transaction as the
 // text it summarizes: the transcript generation (deletion_generation), which
 // fences its write against a deletion, and revision (refined_revision), the
-// one its summary is of (UpdateSummaryAtRead).
+// one its summary is of (UpdateSummary).
 type SummaryRead struct {
 	Generation, Revision int
 }
@@ -2643,7 +2259,7 @@ const noSummarizedRevision = -1
 // its own after its speaker's label (transcribe.Segment.SpeakerLine), so the
 // model names a speaker by the id the session stores the name under, with
 // the transcript generation and revision read with it, for a summarizer's
-// write (UpdateSummaryAtRead). The canonical transcript, the one stored and
+// write (UpdateSummary). The canonical transcript, the one stored and
 // the one search indexes, has no labels. A refinement published before
 // refinements kept their words (refined_revision 0) left the live segments,
 // which are not its text: such a session is summarized from its refined
@@ -2887,38 +2503,8 @@ const (
 	refinementResumePending   = "pending"   // the next start owes the refinement a stop cut off one automatic retry
 	refinementResumeAttempted = "attempted" // that retry is claimed, and has not ended
 	refinementResumeExhausted = "exhausted" // a stop cut that retry off too: only a person's Retry runs it now
-	refinementResumeSealWait  = "seal_wait" // a refinement is owed and not yet claimed: the write that made it pending owes it (OwesRefinement, MergeSessions, RecordKeptRecordingLegacy, RestoreAudioForRefinementLegacy), or RefineSession is about to run it (MarkRefinementSealWait)
+	refinementResumeSealWait  = "seal_wait" // a refinement is owed and not yet claimed: the write that made it pending owes it (OwesRefinement, MergeSessions, RecordKeptRecording), or an attempt's start holds it and has not claimed it (StartRefinement, or RestoreAudioForRefinement once the recording is back)
 )
-
-// MarkRefinementSealWait records that session id's refinement is owed and
-// not yet claimed: RefineSession writes it before anything that can fail,
-// before its wait for the session's lines to be sealed for everything that
-// counts them (session.Manager.SetSessionSealedHook). Every write that
-// leaves a session's refinement pending with a recording writes it in its
-// own statement instead, where the caller owes it (OwesRefinement): the end
-// of a session (EndSession), a merge (MergeSessions), the recording kept
-// for a session that ended without one (RecordKeptRecordingLegacy) and the
-// recordings restored for a person's Retry (RestoreAudioForRefinementLegacy).
-// A process exit or a stop before the refinement's claim leaves the
-// refinement unstarted; the next start owes it one automatic retry, as it
-// owes one a stop cut off while it ran (RecoverStaleRefinements). Only the
-// refinement's claim clears the
-// mark (ClaimRefinementLegacy), in the claim's own statement, and a discard
-// (DiscardSession); a claim that fails leaves it, so the refinement stays
-// owed. The mark replaces an owed or exhausted automatic retry, as the claim
-// a moment later does: the refinement runs now, the start cannot claim the
-// owed retry while it waits, and a stop during the wait leaves one automatic
-// retry owed. It never replaces the start's own retry (attempted): a stop
-// during that retry's wait leaves it exhausted, as a stop during its run
-// does.
-func (s *SQLiteStore) MarkRefinementSealWait(id string) error {
-	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = ?
-		WHERE id = ? AND refinement_resume != ? AND status != ? AND test_session = 0`,
-		refinementResumeSealWait, id, refinementResumeAttempted, SessionMerged); err != nil {
-		return fmt.Errorf("record that the refinement of session %s is owed: %w", id, err)
-	}
-	return nil
-}
 
 // RecoverStaleRefinements marks failed every refinement left running by an
 // earlier run of the app, which stopped inside it: nothing is running when the
@@ -2926,14 +2512,14 @@ func (s *SQLiteStore) MarkRefinementSealWait(id string) error {
 // audio alone, go on, and offers a Retry. So a stop during a meeting's
 // refinement does not leave it failed until a person presses Retry, the store
 // records that the start owes each such refinement one automatic retry
-// (RefinementResumes, ClaimRefinementResumeLegacy); an owed retry the start has not
-// reached stays owed at the next. A refinement owed and not yet claimed,
+// (RefinementResumes, ClaimRefinementResume); an owed retry the start has
+// not reached stays owed at the next. A refinement owed and not yet claimed,
 // which the stop found waiting for its session's lines to be sealed or
 // which never started, is cut off the same way, and is owed the same retry.
-// The write that made such a refinement pending marked it in its own
-// statement (OwesRefinement, MergeSessions, RecordKeptRecordingLegacy,
-// RestoreAudioForRefinementLegacy, MarkRefinementSealWait), so this reads the
-// mark and not the row's state: a refinement that is merely pending, with
+// The write that made such a refinement pending, or the attempt's start,
+// marked it in its own statement (OwesRefinement, MergeSessions,
+// RecordKeptRecording, StartRefinement, RestoreAudioForRefinement), so this
+// reads the mark and not the row's state: a refinement that is merely pending, with
 // no mark, is one no unit of this app owes, as on a unit with no batch
 // transcriber, and is left as it is. A mark the row no longer bears out
 // owes nothing, and stays as it is: a session merged into another or
@@ -2955,8 +2541,8 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 		// An automatic retry that had not ended: a stop cut it off, while it
 		// ran, or before it started, as when its restore of the recording
 		// made the refinement pending and it then waited for the sealed
-		// lines (RestoreAudioForRefinementLegacy, MarkRefinementSealWait), or GC
-		// then took that recording again (no_audio, which keeps its Retry).
+		// lines (RestoreAudioForRefinement), or GC then took that
+		// recording again (no_audio, which keeps its Retry).
 		// It records why, so the session warns of it: a no_audio one, cut
 		// off in its restore, is no less exhausted.
 		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status IN ('running', 'pending') THEN 'failed' ELSE refinement_status END,
@@ -2991,36 +2577,6 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 	return nil
 }
 
-// RefinementsToRetry lists, oldest first, the sessions whose refinement
-// failed and is owed no automatic retry: only a person's Retry refines them
-// now. A refinement the start retries on its own (refinement_resume
-// 'pending'), or whose automatic retry a stop cut off ('exhausted', which the
-// start warns of with its own words), is not listed, and neither is a test
-// session, nor one merged into another or discarded. The start reads it
-// before anything can start a refinement, so that a warning that tells the
-// person to press Retry outlives a restart: the warning is in memory, the
-// failed refinement is in the store.
-func (s *SQLiteStore) RefinementsToRetry() ([]string, error) {
-	rows, err := s.db.Query(`SELECT id FROM sessions WHERE refinement_status = ? AND refinement_resume NOT IN (?, ?) AND test_session = 0 AND status NOT IN (?, ?) ORDER BY id`,
-		RefinementFailed, refinementResumePending, refinementResumeExhausted, SessionMerged, SessionDiscarded)
-	if err != nil {
-		return nil, fmt.Errorf("list failed refinements to retry: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("list failed refinements to retry: %w", err)
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list failed refinements to retry: %w", err)
-	}
-	return ids, nil
-}
-
 // RefinementResumes returns, oldest first, the sessions whose refinement a
 // stop cut off and the start owes one automatic retry (pending), and those
 // whose automatic retry a stop cut off too (exhausted), which a person's Retry
@@ -3047,60 +2603,6 @@ func (s *SQLiteStore) RefinementResumes() (pending, exhausted []string, err erro
 		return nil, nil, fmt.Errorf("list refinement retries a stop owes: %w", err)
 	}
 	return pending, exhausted, nil
-}
-
-// ClaimRefinementResumeLegacy records that the start's automatic retry of session
-// id's refinement begins, before it does, and reports whether it may: only
-// once, and only while the refinement is still the one a stop cut off, failed,
-// or no_audio once GC took its synced recording, which the Retry action
-// restores. A deletion from the session since the start found it ends the
-// retry, as the same deletion made while the refinement ran fails it. A
-// session that cannot take its owed retry (a deletion since, a person's Retry
-// ran it, or it was merged) owes it no more.
-//
-// A refusal because the refinement is pending or running is not such a
-// session: the refinement is under way, or it is owed and nothing is running
-// it. The record stays there, the one sign that a retry is owed. Dropping it
-// would leave a pending refinement not running and not marked, which no
-// start runs and the page offers no Retry for; a running one the next
-// start's recovery owes a retry again anyway (RecoverStaleRefinements).
-func (s *SQLiteStore) ClaimRefinementResumeLegacy(id string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE sessions SET refinement_resume = ?
-		WHERE id = ? AND refinement_resume = ? AND refinement_status IN (?, ?) AND deletion_generation = refinement_resume_generation AND status != ?`,
-		refinementResumeAttempted, id, refinementResumePending, RefinementFailed, RefinementNoAudio, SessionMerged)
-	if err != nil {
-		return false, fmt.Errorf("claim the automatic refinement retry of session %s: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("claim the automatic refinement retry of session %s: %w", id, err)
-	}
-	if n == 1 {
-		return true, nil
-	}
-	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ? AND refinement_status NOT IN (?, ?)`,
-		id, refinementResumePending, RefinementPending, RefinementRunning); err != nil {
-		return false, fmt.Errorf("drop the automatic refinement retry of session %s: %w", id, err)
-	}
-	return false, nil
-}
-
-// FinishRefinementResumeLegacy records that session id's automatic refinement retry
-// ended, whatever its result: the session owes nothing more. It means that
-// the attempt is over, not that the refinement is done, so it keeps the
-// record while the refinement is pending or running, as a refused claim
-// does (ClaimRefinementResumeLegacy): a person's Retry can have made the
-// refinement pending again under the retry (RestoreAudioForRefinementLegacy), and
-// clearing the record then would leave it pending, not running and not
-// marked, which no start runs and the page offers no Retry for. Kept, the
-// next start makes that refinement failed, which the page offers a Retry
-// for, and owes no further automatic retry (RecoverStaleRefinements).
-func (s *SQLiteStore) FinishRefinementResumeLegacy(id string) error {
-	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ? AND refinement_status NOT IN (?, ?)`,
-		id, refinementResumeAttempted, RefinementPending, RefinementRunning); err != nil {
-		return fmt.Errorf("finish the automatic refinement retry of session %s: %w", id, err)
-	}
-	return nil
 }
 
 // RecoverStaleSessions ends every session still marked active, which the app
@@ -3344,26 +2846,6 @@ func (s *SQLiteStore) RecoverInterruptedSummaries() ([]string, error) {
 		return nil, fmt.Errorf("close recovered summaries: %w", err)
 	}
 	return ids, nil
-}
-
-// StartBackfillSummaryLegacy starts session id's summary as StartSummaryLegacy does, for
-// a backfill, only while a backfill makes it (backfillable); otherwise it
-// starts nothing and returns sql.ErrNoRows: the summary is being made now,
-// or was made since the backlog listed the session. A backlog starts each
-// session through it, so two backlogs that list one session (the start's and
-// POST /api/sessions/batch-backfill) make its summary once.
-func (s *SQLiteStore) StartBackfillSummaryLegacy(id string) (attempt int, err error) {
-	return s.StartBatchSummaryLegacy(id)
-}
-
-// StartBatchSummaryLegacy is StartBackfillSummaryLegacy for a summary batch job, and
-// returns the summary attempt it started: the job's claim of the session's
-// summary, which it keeps with the job (RecordSummaryBatch). The job's
-// result or failure applies only while that is still the session's attempt
-// (UpdateSummaryAtClaim, FailSummaryAtClaim): a summary started since, as by
-// the start's backlog after a restart, is the session's.
-func (s *SQLiteStore) StartBatchSummaryLegacy(id string) (int, error) {
-	return s.startSummary(id, ` AND `+backfillable)
 }
 
 // GetSessionsNeedingSync returns the sessions the sync sweep syncs now: the

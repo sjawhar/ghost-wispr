@@ -30,7 +30,7 @@ func TestMergeMarksOnlyNeverRecordedSegmentsUntimedAndKeepsRemovedProvenance(t *
 		t.Fatal(err)
 	}
 	removedWords := []RefinedWord{{RecordingPath: "/audio/removed.mp3", RecordingSHA256: "removed", Ordinal: 0, Text: "recording was removed", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("removed", RefinedTranscript(removedWords), "test", removedWords, BuildRefinedSegments(removedWords), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "removed", RefinedTranscript(removedWords), "test", removedWords, BuildRefinedSegments(removedWords)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '', audio_removed_at = '2026-11-13T12:00:00Z' WHERE id = 'removed'`); err != nil {

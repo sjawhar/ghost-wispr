@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// RecordKeptRecordingLegacy gives a session that ended with no recording the one
+// RecordKeptRecording gives a session that ended with no recording the one
 // saved from its kept raw recording: its refinement can run, and a synced
 // session goes back to sync in its folder so Drive gets the recording. A
 // sync state other than synced is left as it is.
@@ -31,12 +31,12 @@ func TestRecordKeptRecording(t *testing.T) {
 		remoteDeleted: {SyncStateRemoteDeleted, SyncFailed, "folder-2"},
 	} {
 		placed := false
-		recorded, err := store.RecordKeptRecordingLegacy(id, "/audio/"+id+".mp3", func() error { placed = true; return nil })
+		_, recorded, err := store.RecordKeptRecording(id, "/audio/"+id+".mp3", func() error { placed = true; return nil })
 		if !placed {
-			t.Errorf("RecordKeptRecordingLegacy(%s) recorded the recording without putting it in place", id)
+			t.Errorf("RecordKeptRecording(%s) recorded the recording without putting it in place", id)
 		}
 		if err != nil || !recorded {
-			t.Fatalf("RecordKeptRecordingLegacy(%s) = %v, %v; want recorded", id, recorded, err)
+			t.Fatalf("RecordKeptRecording(%s) = %v, %v; want recorded", id, recorded, err)
 		}
 		sess, err := store.GetSession(id)
 		if err != nil {
@@ -51,7 +51,7 @@ func TestRecordKeptRecording(t *testing.T) {
 	}
 }
 
-// RecordKeptRecordingLegacy records nothing for a session that is not ended
+// RecordKeptRecording records nothing for a session that is not ended
 // without a recording: one under way, one that has a recording, one merged,
 // one whose audio GC removed to free space, or one that is gone.
 func TestRecordKeptRecordingRefusesOtherSessions(t *testing.T) {
@@ -76,12 +76,12 @@ func TestRecordKeptRecordingRefusesOtherSessions(t *testing.T) {
 	for _, id := range []string{active, saved, removed, merged, "20261106990000"} {
 		before, beforeErr := store.GetSession(id)
 		placed := false
-		if recorded, err := store.RecordKeptRecordingLegacy(id, "/audio/kept.mp3", func() error { placed = true; return nil }); err != nil || recorded || placed {
-			t.Errorf("RecordKeptRecordingLegacy(%s) = %v, %v, placed %v; want nothing recorded and nothing put in place", id, recorded, err, placed)
+		if _, recorded, err := store.RecordKeptRecording(id, "/audio/kept.mp3", func() error { placed = true; return nil }); err != nil || recorded || placed {
+			t.Errorf("RecordKeptRecording(%s) = %v, %v, placed %v; want nothing recorded and nothing put in place", id, recorded, err, placed)
 		}
 		after, afterErr := store.GetSession(id)
 		if (beforeErr == nil) != (afterErr == nil) || before.AudioPath != after.AudioPath || before.SyncState != after.SyncState || before.RefinementStatus != after.RefinementStatus {
-			t.Errorf("RecordKeptRecordingLegacy(%s) changed the session: %+v -> %+v", id, before, after)
+			t.Errorf("RecordKeptRecording(%s) changed the session: %+v -> %+v", id, before, after)
 		}
 	}
 }
@@ -99,8 +99,8 @@ func TestRecordKeptRecordingRecordsNothingWhenThePlaceFails(t *testing.T) {
 	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if recorded, err := store.RecordKeptRecordingLegacy(id, "/audio/"+id+".mp3", func() error { return errors.New("no space left on device") }); err == nil || recorded {
-		t.Errorf("RecordKeptRecordingLegacy with a failed place = %v, %v; want an error and nothing recorded", recorded, err)
+	if _, recorded, err := store.RecordKeptRecording(id, "/audio/"+id+".mp3", func() error { return errors.New("no space left on device") }); err == nil || recorded {
+		t.Errorf("RecordKeptRecording with a failed place = %v, %v; want an error and nothing recorded", recorded, err)
 	}
 	if sess, err := store.GetSession(id); err != nil || sess.AudioPath != "" || sess.RefinementStatus != RefinementNoAudio {
 		t.Errorf("after a failed place the session names %q with refinement %q (%v), want nothing and %q", sess.AudioPath, sess.RefinementStatus, err, RefinementNoAudio)

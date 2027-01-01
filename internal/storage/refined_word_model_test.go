@@ -23,7 +23,7 @@ func TestRefinedWordsKeepTheirModel(t *testing.T) {
 		{RecordingPath: "/rec/a.mp3", RecordingSHA256: "a", Ordinal: 0, Speaker: 0, Text: "Older.", Start: 0, End: 0.5, Model: "nova-2"},
 		{RecordingPath: "/rec/b.mp3", RecordingSHA256: "b", RecordingOrdinal: 1, Ordinal: 0, Speaker: 1, Text: "Newer.", Start: 0, End: 0.5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestRefinedWordsFromBeforeModelsTakeTheirSessionsModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/rec/a.mp3", RecordingSHA256: "a", Ordinal: 0, Text: "Hello.", Start: 0, End: 0.5}}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-2", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-2", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -251,7 +251,7 @@ func (s *storeMock) UpdateSummary(claim storage.SummaryClaim, read storage.Summa
 	if !held {
 		return sql.ErrNoRows
 	}
-	return s.UpdateSummaryAtGeneration(id, f.Title, f.Summary, storage.SummaryCompleted, f.Preset, f.SpeakerNames, f.Model, read.Generation)
+	return s.storeSummaryAt(id, f, read.Generation)
 }
 
 // FailSummary fails the summary under claim at the generation its start
@@ -264,7 +264,7 @@ func (s *storeMock) FailSummary(claim storage.SummaryClaim, errMsg string) (stor
 	if !held {
 		return storage.Session{}, sql.ErrNoRows
 	}
-	return s.FailSummaryAtGeneration(id, errMsg, generation)
+	return s.failSummaryAt(id, errMsg, generation)
 }
 
 // ReleaseSummary puts the summary back to pending while claim is its newest

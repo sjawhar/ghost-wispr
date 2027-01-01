@@ -35,7 +35,7 @@ func endedMeeting(t *testing.T, store *SQLiteStore, id, title, summary string, a
 	if err := store.EndSession(id, at.Add(time.Hour), "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, title, summary, SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: title, Summary: summary, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -73,7 +73,7 @@ func TestPastMeetingsSearchesEndedSessions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := store.UpdateSummaryAtGeneration(meeting.id, meeting.title, meeting.summary, SummaryCompleted, "default", "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, meeting.id, SummaryFields{Title: meeting.title, Summary: meeting.summary, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatal(err)
 		}
 		if meeting.transcript != "" {

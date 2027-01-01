@@ -9,6 +9,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/erase"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 func TestGCDeletesMergedSourcesAndTheirRawRecordings(t *testing.T) {
@@ -25,7 +26,7 @@ func TestGCDeletesMergedSourcesAndTheirRawRecordings(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	held := map[string]*os.File{}
@@ -113,7 +114,7 @@ func TestGCRefusesMergedSessionWithAnUnsafeSource(t *testing.T) {
 			if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+			if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 				t.Fatal(err)
 			}
 			if err := tc.set(store); err != nil {
@@ -153,7 +154,7 @@ func TestGCKeepsMergedSessionWhenASourceRawIsItsOnlyCopy(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -173,7 +174,7 @@ func TestGCZeroesReservedRawWhenDeletingASession(t *testing.T) {
 	store := newStore(t)
 	started := time.Now().UTC().Add(-40 * 24 * time.Hour)
 	endWithRecording(t, store, dir, "session", started, 1024)
-	if err := store.UpdateSummaryAtGeneration("session", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "session", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	raw := filepath.Join(dir, "session.pcm")
@@ -227,7 +228,7 @@ func TestGCKeepsMergedSessionWhenASourceSavedRecordingVanishes(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(dir, "source-b.mp3")); err != nil {
@@ -275,7 +276,7 @@ func TestGCChecksEachMergedSourceDriveFolder(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	drive := &driveFolders{}
@@ -303,7 +304,7 @@ func TestGCAllowsFolderlessUnsyncedMergedSource(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 

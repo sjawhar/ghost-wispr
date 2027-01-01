@@ -211,8 +211,9 @@ func refinedOnceAtTheNextStart(t *testing.T, store *storage.SQLiteStore, dir str
 // (StopBackground) refuses the end's refinement, which never starts. Before,
 // an end whose lines the hook reported sealed at once left no mark of that
 // refinement, so it stayed pending and no start ran it. It breaks if the end
-// does not mark the refinement the stop refused for the next start
-// (MarkRefinementSealWait), with the lines sealed or not, or if only the
+// does not mark the refinement the stop refused for the next start (the
+// end's own write, storage.OwesRefinement, or its attempt's start,
+// storage's StartRefinement), with the lines sealed or not, or if only the
 // refused work itself writes that mark.
 func TestAnEndAfterTheStopIsRefinedAtTheNextStart(t *testing.T) {
 	runParallel(t)

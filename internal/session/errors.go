@@ -18,15 +18,18 @@ var ErrCapturePaused = errors.New("capture is paused")
 var ErrCaptureNotPaused = errors.New("capture is not paused")
 
 // ErrRefinementSuperseded is in the error RefineSession returns when its
-// attempt at a session's refinement lost the refinement to a newer attempt
-// at it before it wrote its outcome: in the wait for the sealed lines, at
-// its owed mark or its claim, or at the write of its failure, its
-// transcript or its summary, once the newer one had begun. The newer
-// attempt owns the refinement, its outcome stands, and it makes the
-// summary. The manager records, announces and summarizes nothing for the
-// older attempt, and a caller must record no failure for it, and set or
-// clear no warning, either: what the older one did is not the session's
-// outcome.
+// attempt at a session's refinement no longer owned the outcome. The
+// session's row holds the number of the attempt that owns it
+// (refinement_attempt, which each start takes): a newer attempt's start had
+// taken it, which the attempt saw in its wait for the sealed lines or when
+// the row refused its claim or the write of its failure or its transcript
+// (storage.ErrSuperseded), or a segment deletion had changed the text since
+// its start or claim, and the row refused that write too. A refused write
+// changes nothing. The attempt whose number the row holds owns the outcome,
+// and its commit makes the summary. The manager records, announces and
+// summarizes nothing for the older attempt, and a caller must record no
+// failure for it, and set or clear no warning, either: what the older one
+// did is not the session's outcome.
 var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refinement began, and its outcome stands")
 
 // ErrRefinementWaitEnded is in the error RefineSession returns when the

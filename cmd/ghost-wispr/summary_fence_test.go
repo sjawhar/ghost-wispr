@@ -54,7 +54,7 @@ func (r *racingSummarizer) SummarizeWithPresetReported(_ context.Context, _, tra
 
 // deleteAndStartNewerSummary deletes segment segmentID from session id, as
 // the API does, and starts the summary the deletion then makes of the new
-// text (StartSummaryLegacy): the newer run that an older one must leave alone.
+// text (StartSummary): the newer run that an older one must leave alone.
 func deleteAndStartNewerSummary(t *testing.T, store *storage.SQLiteStore, id string, segmentID int64) storage.SummaryClaim {
 	t.Helper()
 	if err := deleteRefinedAudioForTest(t, store, id, segmentID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "before", SHA256After: "after"}); err != nil {
