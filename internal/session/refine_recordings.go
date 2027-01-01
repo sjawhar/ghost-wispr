@@ -47,7 +47,7 @@ func (m *Manager) transcribeRecordings(ctx context.Context, t transcribe.BatchTr
 	}
 	var plan []planned
 	for _, recording := range recordingname.Entries(audioPath) {
-		spans, err := m.store.TextDeletionSpans(recording)
+		spans, err := m.db().TextDeletionSpans(recording)
 		if err != nil {
 			return batchRefinementResult{}, err
 		}

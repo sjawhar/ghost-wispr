@@ -1,6 +1,11 @@
 package session
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
+)
 
 // ErrNoActiveSession is returned by ForceEndSession when no session is active.
 var ErrNoActiveSession = errors.New("no active session")
@@ -16,3 +21,8 @@ var ErrCapturePaused = errors.New("capture is paused")
 // capture is not paused: the sessions of a capture span already under way,
 // a meeting's, stay what they are.
 var ErrCaptureNotPaused = errors.New("capture is not paused")
+
+// errStoreCut is returned by a store call the manager would start once
+// StopBackground's limit has cut the ends (cutStore): the store closes once
+// the stop returns.
+var errStoreCut = fmt.Errorf("the shutdown's limit has passed, and the store takes no more calls: %w", stopping.ErrStopped)

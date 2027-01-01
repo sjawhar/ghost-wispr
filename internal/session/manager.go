@@ -89,12 +89,19 @@ type Manager struct {
 	backgroundRunning int
 	backgroundStopped bool
 
-	// endsCut ends when StopBackground stops waiting, at the latest the
+	// endsOver ends when StopBackground stops waiting, at the latest the
 	// stored-words grace past its deadline, and with it every session end's
-	// context (EndContext). endsLive, under mu, counts the end contexts not
-	// yet cancelled; endsDone is signalled when it falls.
+	// context (EndContext). endsCut ends when the stop's limit passes, and
+	// ends endsOver with it: from then the manager starts no store call
+	// (cutStore), as the store closes once the stop returns. A stop that
+	// returns before its limit cuts nothing: an end that goes on or begins
+	// after it, as its caller's own end of a pause, still writes. endsLive,
+	// under mu, counts the end contexts not yet cancelled; endsDone is
+	// signalled when it falls.
 	endsCut  context.Context
 	cutEnds  context.CancelFunc
+	endsOver context.Context
+	overEnds context.CancelFunc
 	endsLive int
 }
 
@@ -133,6 +140,7 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 		l = logging.WithModule(logger[0], "session")
 	}
 
+	endsCut, cutEnds := context.WithCancel(context.Background())
 	m := &Manager{
 		store:              store,
 		recorder:           recorder,
@@ -149,7 +157,8 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 	m.startsDone = sync.NewCond(&m.mu)
 	m.endsDone = sync.NewCond(&m.mu)
 	m.background, m.stopBackground = context.WithCancelCause(context.Background())
-	m.endsCut, m.cutEnds = context.WithCancel(context.Background())
+	m.endsCut, m.cutEnds = endsCut, cutEnds
+	m.endsOver, m.overEnds = context.WithCancel(endsCut)
 	detector.OnSessionEnd(func(silent string) {
 		if silent == "" {
 			return
@@ -652,7 +661,7 @@ func (m *Manager) storeWords(taken *takenWords) (func(), error) {
 	}
 	for i := range taken.segments {
 		taken.segments[i].Timestamp = time.Now().UTC()
-		if err := m.store.AppendSegment(taken.sessionID, taken.segments[i]); err != nil {
+		if err := m.db().AppendSegment(taken.sessionID, taken.segments[i]); err != nil {
 			return nil, fmt.Errorf("append segment: %w", err)
 		}
 
@@ -776,9 +785,9 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 // (nextSessionID), up to maxSessionIDAttempts in a row. Any other failure
 // starts no session.
 func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool) (string, error) {
-	create := m.store.CreateSession
+	create := m.db().CreateSession
 	if test {
-		create = m.store.CreateTestSession
+		create = m.db().CreateTestSession
 	}
 	for attempt := 1; ; attempt++ {
 		err := create(sessionID, startedAt)
@@ -793,13 +802,13 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			if err = start(sessionID); err != nil && !errors.Is(err, os.ErrExist) {
 				// It never started: no session_started went out, so no
 				// session_ended is queued.
-				_ = m.store.EndSession(sessionID, time.Now().UTC(), "", "")
+				_ = m.db().EndSession(sessionID, time.Now().UTC(), "", "")
 				return "", fmt.Errorf("start audio recorder session: %w", err)
 			}
 			if err != nil {
 				// The row just made names a recording no session has:
 				// retire it, so that recording stays nobody's.
-				if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+				if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 					m.logger.Warn("could not retire a session whose id a recording on disk has", "operation", "start_session", "session_id", sessionID, "error", discardErr)
 				}
 			}
@@ -902,7 +911,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// recording goes on, so the retry takes the time it closes it, not this
 	// one (failedEnd keeps nothing of this attempt).
 	if !end.closeStored {
-		if err := m.store.RecordSessionClose(sessionID, endedAt); err != nil {
+		if err := m.db().RecordSessionClose(sessionID, endedAt); err != nil {
 			end = sessionEnd{}
 			return fmt.Errorf("record when the session closed: %w", err)
 		}
@@ -959,7 +968,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		queue = sessionEndedEvent
 	}
 	m.mu.Unlock()
-	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue); err != nil {
+	if err := m.db().EndSession(sessionID, endedAt, end.audioPath, queue); err != nil {
 		return fmt.Errorf("end session: %w", err)
 	}
 
@@ -971,8 +980,9 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// in that hold of m.mu, does it end the session and raise the floor,
 	// which drops the words captured before the close from the buffer: none
 	// finalized before then is lost, and all are stored before the segment
-	// count and the summary. A store that fails ends the stores: the words it
-	// held and those still taken are lost, and logged.
+	// count and the summary. A store that fails, as every store does once
+	// the stop's limit has cut the ends (cutStore), ends the stores: the
+	// words it held and those still taken are lost, and logged.
 	lost := 0
 	var lostErr error
 	for {
@@ -1013,13 +1023,13 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 
 	// Check if session meets minimum segment threshold.
 	if minSegs > 0 {
-		count, err := m.store.CountSegments(sessionID)
+		count, err := m.db().CountSegments(sessionID)
 		if err == nil && count < minSegs {
 			if m.hub != nil {
 				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 			}
 			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+			if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
 			} else {
 				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
@@ -1136,7 +1146,7 @@ func (m *Manager) EndContext(ctx context.Context) (context.Context, context.Canc
 func (m *Manager) endContextLocked(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.endsLive++
 	end, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stop := context.AfterFunc(m.endsCut, cancel)
+	stop := context.AfterFunc(m.endsOver, cancel)
 	release := sync.OnceFunc(m.releaseEndContext)
 	return end, func() {
 		stop()
@@ -1169,6 +1179,9 @@ func (m *Manager) releaseEndContext() {
 // error, though other work still runs; and once the limit passes,
 // context.DeadlineExceeded, also when the cut at the limit ended the work.
 // The limit, or the return before it, ends every session end's context.
+// Past the limit the manager starts no store call on any path, for an end
+// the stop let begin before it included (cutStore): the call returns an
+// error of stopping.ErrStopped, and a call under way goes on.
 // Words still waiting at the limit are lost, and logged. With nothing to
 // wait for it returns nil at once, even once ctx is done. No such work
 // starts after it.
@@ -1184,7 +1197,15 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	}
 	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
-	context.AfterFunc(limit, m.cutEnds)
+	context.AfterFunc(limit, func() {
+		// Past the limit no end writes; a return before it ends only the
+		// end contexts.
+		if errors.Is(context.Cause(limit), context.DeadlineExceeded) {
+			m.cutEnds()
+			return
+		}
+		m.overEnds()
+	})
 	m.mu.Lock()
 	m.finishEndWordsWaitedLocked(limit)
 	if len(m.flushQueue) == 0 && m.backgroundRunning == 0 {
@@ -1278,7 +1299,7 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 	// removes nothing while the refinement runs. The result is stored only at
 	// the transcript generation claimed here, so a refinement of the
 	// recording from before a segment deletion cannot be stored.
-	generation, claimed, err := m.store.ClaimRefinement(sessionID, audioPath)
+	generation, claimed, err := m.db().ClaimRefinement(sessionID, audioPath)
 	if err != nil {
 		m.batchLogger.Error("failed to mark refinement running", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
 		return
@@ -1300,7 +1321,7 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		return
 	}
 	if err != nil {
-		if updateErr := m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation); updateErr != nil {
+		if updateErr := m.db().UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation); updateErr != nil {
 			m.batchLogger.Error("failed to mark refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", updateErr)
 		}
 		m.batchLogger.Error("batch refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
@@ -1316,7 +1337,7 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		warn(sessionID, "")
 	}
 
-	if _, err := m.store.PublishRefinementAtGeneration(sessionID, result.Transcript, result.Model, result.Words, result.Segments, generation); err != nil {
+	if _, err := m.db().PublishRefinementAtGeneration(sessionID, result.Transcript, result.Model, result.Words, result.Segments, generation); err != nil {
 		m.batchLogger.Error("failed to publish refined words and segments", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
 		return
 	}
@@ -1338,7 +1359,7 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
 	}
-	if test, err := m.store.TestSession(sessionID); err == nil && test {
+	if test, err := m.db().TestSession(sessionID); err == nil && test {
 		return fmt.Errorf("refine session %s: %w", sessionID, storage.ErrTestSession)
 	}
 
@@ -1372,7 +1393,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	// A test session is never summarized, and so never indexed, synced to
 	// Drive or announced (ArmTestSessions). When the store cannot say whether
 	// it is one, nothing of it is sent anywhere either.
-	switch test, err := m.store.TestSession(sessionID); {
+	switch test, err := m.db().TestSession(sessionID); {
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		m.logger.Error("failed to read whether the session is a test session; it is not summarized", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return
@@ -1392,7 +1413,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	// deletion has changed the text, and its own run has started, this run
 	// records nothing over that one. It is read before the run starts, so a
 	// deletion between the two also makes such a failure refused.
-	startGeneration, err := m.store.DeletionGeneration(sessionID)
+	startGeneration, err := m.db().DeletionGeneration(sessionID)
 	if err != nil {
 		m.logger.Error("failed to read the transcript generation", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return
@@ -1409,7 +1430,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		// generation fence after a segment deletion, and leaves the summary
 		// version and Envoy delivery state alone, so a summary Envoy already
 		// has is not sent again.
-		if attempt, err := m.store.StartEmptySummary(sessionID); err != nil {
+		if attempt, err := m.db().StartEmptySummary(sessionID); err != nil {
 			m.logger.Error("failed to start empty summary", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		} else {
 			defer func() {
@@ -1418,7 +1439,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 				}
 			}()
 		}
-		transcript, generation, err := m.store.Canonicalize(sessionID)
+		transcript, generation, err := m.db().Canonicalize(sessionID)
 		if err != nil {
 			// Terminal, so a Drive replacement waiting for this session's
 			// summary stops waiting; the sync still runs, with the canonical
@@ -1428,7 +1449,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 			m.triggerDriveSync(syncer, sessionID)
 			return
 		}
-		if err := m.store.CompleteWithoutSummarizerAtGeneration(sessionID, generation); err != nil {
+		if err := m.db().CompleteWithoutSummarizerAtGeneration(sessionID, generation); err != nil {
 			m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		} else {
 			stored = true
@@ -1438,7 +1459,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		return
 	}
 
-	if attempt, err := m.store.StartSummary(sessionID); err == nil {
+	if attempt, err := m.db().StartSummary(sessionID); err == nil {
 		defer func() {
 			if !stored {
 				m.endSummaryAttempt(ctx, sessionID, attempt)
@@ -1457,7 +1478,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	// Canonicalize the transcript (picks refined if available, else assembles
 	// streaming). The summarizer reads it with each segment's speaker label;
 	// the title fallback and search read it without.
-	transcript, labeled, read, err := m.store.CanonicalizeForSummaryAt(sessionID)
+	transcript, labeled, read, err := m.db().CanonicalizeForSummaryAt(sessionID)
 	if err != nil {
 		m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
 		m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
@@ -1466,7 +1487,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	generation := read.Generation
 
 	// For title fallback, still need segments.
-	segments, err := m.store.GetSegments(sessionID)
+	segments, err := m.db().GetSegments(sessionID)
 	if err != nil {
 		m.logger.Warn("failed to get segments for title fallback", "operation", "generate_summary", "session_id", sessionID, "error", err)
 	}
@@ -1498,7 +1519,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		return
 	}
 
-	storeErr := m.store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, read)
+	storeErr := m.db().UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, read)
 	if errors.Is(storeErr, sql.ErrNoRows) {
 		// The text changed since it was read (a segment deletion): this run
 		// records no failure. A newer attempt owns the summary, or, with
@@ -1542,7 +1563,7 @@ func (m *Manager) endSummaryAttempt(ctx context.Context, sessionID string, attem
 	if stopping.CutOff(ctx) {
 		return
 	}
-	released, err := m.store.ReleaseSummary(sessionID, attempt)
+	released, err := m.db().ReleaseSummary(sessionID, attempt)
 	switch {
 	case err != nil:
 		m.logger.Error("a summary ended with nothing stored, and could not be put back to pending; the next start takes it", "operation", "generate_summary", "session_id", sessionID, "error", err)
@@ -1579,7 +1600,7 @@ func (m *Manager) broadcastSummaryStatus(sessionID, title, summary, status, pres
 // them, with the reason. Once the text has changed since (a segment
 // deletion), it records nothing: the newer run's status stays.
 func (m *Manager) failSummary(sessionID, reason string, generation int) {
-	kept, err := m.store.FailSummaryAtGeneration(sessionID, reason, generation)
+	kept, err := m.db().FailSummaryAtGeneration(sessionID, reason, generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		m.logger.Warn("discarded a stale failed summary: the session's transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID, "reason", reason)
 		return
@@ -1738,7 +1759,7 @@ func (m *Manager) waitForRefinedTranscript(ctx context.Context, sessionID string
 
 	deadline := time.Now().Add(waitTimeout)
 	for {
-		transcript, status, err := m.store.GetRefinement(sessionID)
+		transcript, status, err := m.db().GetRefinement(sessionID)
 		if err != nil {
 			m.batchLogger.Warn("failed to read refinement state", "operation", "wait_refinement", "session_id", sessionID, "error", err)
 			return ""
@@ -1850,7 +1871,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 
 	// Set title hint if provided.
 	if titleHint != "" {
-		if err := m.store.UpdateTitle(sessionID, titleHint); err != nil {
+		if err := m.db().UpdateTitle(sessionID, titleHint); err != nil {
 			m.logger.Warn("failed to set title hint on manual session", "operation", "manual_start", "session_id", sessionID, "error", err)
 		}
 	}
