@@ -388,14 +388,6 @@ func (w *wordsWorld) settle() {
 	})
 }
 
-// fire fires the due timer of the write of role, once.
-func (w *wordsWorld) fire(role string) {
-	if i := w.timerOf(role); i >= 0 && !w.fired[i] {
-		w.fired[i] = true
-		w.timers.fire(i)
-	}
-}
-
 // timerOf is the index of the due timer of the write of role, or -1.
 func (w *wordsWorld) timerOf(role string) int {
 	id := w.acts[role]
