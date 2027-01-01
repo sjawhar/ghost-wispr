@@ -83,15 +83,7 @@ func (m *heldUpMic) Stream(w io.Writer) error {
 		m.mu.Lock()
 		m.captured, m.came = append(m.captured, at), append(m.came, time.Now())
 		m.mu.Unlock()
-		var err error
-		if stamped, ok := w.(interface {
-			WriteCaptured(p []byte, captured time.Time) (int, error)
-		}); ok {
-			_, err = stamped.WriteCaptured(heldUpPCM(i), at)
-		} else {
-			_, err = w.Write(heldUpPCM(i))
-		}
-		if err != nil {
+		if _, err := audio.WriteCaptured(w, heldUpPCM(i), at); err != nil {
 			return err
 		}
 	}

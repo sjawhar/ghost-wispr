@@ -104,7 +104,9 @@ func (t *Tap) SetRate(rate int) {
 // takes was captured, or, from a microphone that does not say, when the
 // microphone read it. The light's read and the recording's write can hold
 // that Write back (transcribe.AsyncSender.MarkCaptured marks the same for
-// the live transcription).
+// the live transcription). The unit marks the tap only while the live
+// transcription runs (startMicPipeline): without it the tap times each
+// buffer by its Write, after the light's read, and nothing wakes the voice.
 func (t *Tap) MarkCaptured(at time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -160,8 +162,8 @@ func (t *Tap) Write(p []byte) (int, error) {
 		if !t.from.IsZero() {
 			// Nothing went yet (OpenFrom), so pending is this buffer alone:
 			// drop its samples from before from.
-			early := t.from.Sub(at.Add(-samplesDuration(len(t.pending))))
-			t.pending = t.pending[min(max(samplesIn(early), 0)+t.cutGuardLocked(), len(t.pending)):]
+			begin := at.Add(-samplesDuration(len(t.pending)))
+			t.pending = t.pending[min(t.cutLocked(t.from, begin, len(t.pending)), len(t.pending)):]
 			if len(t.pending) > 0 {
 				t.from = time.Time{}
 			}
@@ -293,7 +295,16 @@ func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
 // as long as the ring's newest. When the two overlap in time, as buffers
 // marked by their reads do when the one before was read late (a microphone
 // that does not give capture times), from can be in both; the newer is the
-// one to start in, as in sinceLocked.
+// one to start in, as in sinceLocked, and the ring's audio from from to its
+// newest buffer's end is left out. With capture times, the floors in the
+// microphone (audio.CaptureClock) and the capture gate keep each mark at
+// least the buffer's length less 1 ms after the one before; only a mark held
+// to its read, on a capture clock faster than the system's, can step back
+// more. The tap takes each mark for the next Write alone, and that buffer to
+// be as long as the ring's newest: the microphone loop marks and writes each
+// buffer once, all of one length, and opens the microphone again rather than
+// writing a buffer twice. A tap written otherwise (a buffer written twice, or
+// buffers of other lengths) can replay audio twice or leave some out.
 func (t *Tap) onItsWayLocked(from time.Time) bool {
 	if t.capturedAt.IsZero() || len(t.spans) == 0 {
 		return false
@@ -313,23 +324,27 @@ func (t *Tap) onItsWayLocked(from time.Time) bool {
 // together do (a microphone that does not give capture times, after a hold),
 // can make it stop later, and leave out audio from after from.
 func (t *Tap) sinceLocked(from time.Time) int {
-	start, cut := t.written, false
+	start := t.written
 	for i := len(t.spans) - 1; i >= 0; i-- {
 		s := t.spans[i]
-		if cut = !from.Before(s.at); cut {
-			break // s ends at from or before it
-		}
-		start = s.begin
-		if begin := s.at.Add(-samplesDuration(int(s.end - s.begin))); !from.Before(begin) {
-			start += int64(min(samplesIn(from.Sub(begin)), int(s.end-s.begin)))
-			cut = true
+		length := int(s.end - s.begin)
+		if begin := s.at.Add(-samplesDuration(length)); !from.Before(begin) {
+			// s begins at from or before it: the stream starts in s, or
+			// right after it when s ends at from or before it.
+			start = min(s.begin+int64(t.cutLocked(from, begin, length)), t.written)
 			break
 		}
-	}
-	if cut {
-		start = min(start+int64(t.cutGuardLocked()), t.written)
+		start = s.begin
 	}
 	return int(t.written - max(start, t.written-int64(t.n)))
+}
+
+// cutLocked is how many of the first samples of a buffer of length samples
+// captured from begin on a stream from from leaves out: those captured before
+// from (none when from is before begin, all of them when it is at the
+// buffer's end or after), and the guard (cutGuardLocked).
+func (t *Tap) cutLocked(from, begin time.Time, length int) int {
+	return min(max(samplesIn(from.Sub(begin)), 0), length) + t.cutGuardLocked()
 }
 
 // cutGuardLocked is how many more samples a cut at a time drops when the

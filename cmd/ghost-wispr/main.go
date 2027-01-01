@@ -684,8 +684,12 @@ func startMicMonitoring(ctx context.Context, loops *sync.WaitGroup, capture *cap
 	if tap != nil {
 		writer = tappedWriter{dst: writer, tap: tap}
 	}
+	// The tap gets capture marks only while the live transcription runs
+	// (sender): without it, it times each buffer by its write, and nothing
+	// wakes the voice.
 	if sender != nil {
-		writer = captureTimedWriter{dst: writer, sender: sender, tap: tap}
+		marked, _ := tap.(captureMarked)
+		writer = captureTimedWriter{dst: writer, sender: sender, tap: marked}
 	}
 	loops.Go(func() { streamMicWithRetry(ctx, capture, streamer, writer, wait, logf, hub) })
 	return sender
@@ -708,13 +712,20 @@ type captureMarker interface {
 type captureTimedWriter struct {
 	dst    io.Writer
 	sender *transcribe.AsyncSender
-	tap    io.Writer // nil for none
+	tap    captureMarked // the voice's tap; nil for none, or one that takes no mark
+}
+
+// captureMarked takes when the buffer its next Write gets was captured: the
+// live transcription's send queue (transcribe.AsyncSender.MarkCaptured) and
+// the voice's tap (voice.Tap.MarkCaptured).
+type captureMarked interface {
+	MarkCaptured(at time.Time)
 }
 
 func (w captureTimedWriter) markCaptured(at time.Time) {
 	w.sender.MarkCaptured(at)
-	if tap, ok := w.tap.(interface{ MarkCaptured(at time.Time) }); ok {
-		tap.MarkCaptured(at)
+	if w.tap != nil {
+		w.tap.MarkCaptured(at)
 	}
 }
 
