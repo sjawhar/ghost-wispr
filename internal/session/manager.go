@@ -452,26 +452,15 @@ func (m *Manager) flush(ctx context.Context, seal string) error {
 	m.mu.Lock()
 	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
 		// The session's end is writing it: words stored now would land in an
-		// ended session. They stay in the buffer, and the end sorts them as
-		// it sorts the words that come after it (raiseFloorToCloseLocked,
-		// openWaitingSession).
+		// ended session. They stay in the buffer, and the end takes those
+		// that are the session's once it has written it (endSession).
 		m.mu.Unlock()
 		return nil
 	}
-	words := m.buffer.Flush()
-	if m.endingSession && !m.capturePaused {
-		// The current session is ending, and its recording may be closed
-		// already: the words spoken after it closed wait for the next
-		// session, which its end opens (endCurrentSession), and whose
-		// recording holds them (holdPreroll).
-		var later []transcribe.Word
-		words, later = m.splitAtCloseLocked(words)
-		m.buffer.PutBack(later)
-	}
+	segments := m.takeWordsLocked()
 	if seal != "" {
 		m.sealedSession = seal
 	}
-	segments := transcribe.GroupWordsBySpeaker(words)
 	if len(segments) == 0 {
 		m.mu.Unlock()
 		return nil
@@ -484,6 +473,28 @@ func (m *Manager) flush(ctx context.Context, seal string) error {
 	sessionID, err := m.claimTakenLocked(ctx, taken)
 	m.mu.Lock()
 	taken.sessionID, taken.claimErr = sessionID, err
+	return m.storeTakenLocked(ctx, taken)
+}
+
+// takeWordsLocked takes from the buffer the words of the current session:
+// all of them, unless the session is ending and capture is not paused; then
+// only those captured before its recording closed, and the words spoken
+// after it wait for the next session, which its end opens
+// (endCurrentSession), and whose recording holds them (holdPreroll). It must
+// be called with m.mu held.
+func (m *Manager) takeWordsLocked() []transcribe.Segment {
+	words := m.buffer.Flush()
+	if m.endingSession && !m.capturePaused {
+		var later []transcribe.Word
+		words, later = m.splitAtCloseLocked(words)
+		m.buffer.PutBack(later)
+	}
+	return transcribe.GroupWordsBySpeaker(words)
+}
+
+// storeTakenLocked stores taken, which waits in flushQueue with its session
+// picked. It must be called with m.mu held and returns with it released.
+func (m *Manager) storeTakenLocked(ctx context.Context, taken *takenWords) error {
 	defer m.wakeEndsAtDeadline(ctx)()
 	// The words at the head of the queue are stored next and leave it only
 	// once stored, so one flush stores at a time, in the order taken. A flush
@@ -506,6 +517,18 @@ func (m *Manager) flush(ctx context.Context, seal string) error {
 	note, err := m.storeHeadLocked()
 	notes = append(notes, note)
 	return err
+}
+
+// storeTakenRecovered is storeTakenLocked with a panic in the store returned
+// as its error, so a session end that stores its words goes on to end the
+// session. It must be called with m.mu held and returns with it released.
+func (m *Manager) storeTakenRecovered(ctx context.Context, taken *takenWords) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("the store panicked: %v", p)
+		}
+	}()
+	return m.storeTakenLocked(ctx, taken)
 }
 
 // claimTakenLocked picks the session of the words taken, which wait in
@@ -909,10 +932,11 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// session, where the floor the end raises would drop them
 	// (raiseFloorToCloseLocked), and the rest wait for the next. The flushes
 	// that took words before, and the seal's, store them before the session
-	// ends, up to ctx's deadline, so its summary has them and none lands in
-	// it after; an end whose deadline passes meanwhile fails, and a shutdown
-	// finishes it once they are stored (StopBackground). With a publisher,
-	// the session_ended event is queued in the same write as the end: a stop
+	// ends, up to ctx's deadline, so the end is written with them; an end
+	// whose deadline passes meanwhile fails, and a shutdown finishes it once
+	// they are stored (StopBackground). Words finalized while the end is
+	// written are taken once it is, below. With a publisher, the
+	// session_ended event is queued in the same write as the end: a stop
 	// that refuses its send (publishLifecycle) leaves it for the next start's
 	// sweep.
 	if err := m.flush(ctx, sessionID); err != nil {
@@ -940,6 +964,34 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 
 	m.mu.Lock()
+	// The words of this session that Deepgram finalizes while the end is
+	// written, or while the end stores such words, stay in the buffer
+	// (flush): the end takes them, by the seal's rule, stores them as a flush
+	// stores its words, and takes again, until a take finds none. Only then,
+	// in that hold of m.mu, does it end the session and raise the floor,
+	// which drops the words captured before the close from the buffer: none
+	// finalized before then is lost, and all are stored before the segment
+	// count and the summary. A store that fails ends the stores: the words it
+	// held and those still taken are lost, and logged.
+	lost := 0
+	var lostErr error
+	for {
+		segments := m.takeWordsLocked()
+		if len(segments) == 0 {
+			break
+		}
+		if lostErr != nil {
+			lost += len(segments)
+			continue
+		}
+		late := &takenWords{segments: segments, sessionID: sessionID}
+		m.flushQueue = append(m.flushQueue, late)
+		lostErr = m.storeTakenRecovered(ctx, late)
+		m.mu.Lock()
+		if lostErr != nil {
+			lost += len(segments)
+		}
+	}
 	m.moveSessionLocked("")
 	m.currentStartedAt = time.Time{}
 	m.failedEnd = sessionEnd{}
@@ -955,6 +1007,9 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession(ctx)
+	if lost > 0 {
+		m.logger.Warn("could not store the words finalized while the session's end was written; they are lost", "operation", "end_session", "session_id", sessionID, "segments", lost, "error", lostErr)
+	}
 
 	// Check if session meets minimum segment threshold.
 	if minSegs > 0 {

@@ -162,11 +162,11 @@ func TestAnEndUnderWayWaitsForTheWordsAFlushTookDuringIt(t *testing.T) {
 
 // TestWordsAFlushFindsAfterTheEndSealedGoToNoEndedSession fails if a flush
 // that starts once an end has begun writing the session's end (sealed it)
-// stores its words in that session: after the write they would land in an
-// ended session, which a pause or a stop has closed. The flush leaves them in
-// the buffer, for the end to sort: words captured before the recording
-// closed are dropped, as words that come after the end are, and later words
-// open the next session.
+// stores words captured after the recording closed in that session: after
+// the write they would land in an ended session, which a pause or a stop has
+// closed. The flush leaves them in the buffer, and they open the next
+// session. Words captured before the close go to the ending session
+// (TestAWordFinalizedWhileAnEndIsWrittenIsStored).
 func TestWordsAFlushFindsAfterTheEndSealedGoToNoEndedSession(t *testing.T) {
 	store := newOrderedStore()
 	holdEnd := make(chan struct{})
@@ -174,7 +174,9 @@ func TestWordsAFlushFindsAfterTheEndSealedGoToNoEndedSession(t *testing.T) {
 	var once sync.Once
 	store.appendHook = func() { store.note("append") }
 	endStore := &endHeldStore{orderedStore: store, writing: writingEnd, release: holdEnd, once: &once}
-	manager := NewManager(endStore, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+	manager := NewManager(endStore, &closingRecorder{recorderMock: &recorderMock{}}, nil, nil, NewDetector(time.Hour), 0)
+	defer manager.detector.OnSpeech()
+	manager.SetLiveStream(tenSecondStream{})
 	ended, err := manager.ManualStartSession(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +184,8 @@ func TestWordsAFlushFindsAfterTheEndSealedGoToNoEndedSession(t *testing.T) {
 	first := make(chan error, 1)
 	go func() { first <- manager.ForceEndSession(context.Background()) }()
 	waitClosed(t, writingEnd, "the end to write the session's end")
-	if _, err := manager.MessageKept(liveResult(t, true, true, "After", "the", "seal.")); err != nil {
+	// Captured after the recording closed: past the stream's 10 s.
+	if _, err := manager.MessageKept(timedResult(t, true, true, 11*time.Second, "After", "the", "seal.")); err != nil {
 		t.Fatal(err)
 	}
 	close(holdEnd)
@@ -190,7 +193,10 @@ func TestWordsAFlushFindsAfterTheEndSealedGoToNoEndedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	if text := segmentText(t, store.storeMock, ended); text != "" {
-		t.Fatalf("the ended session %s got %q, which a flush took after its end began writing", ended, text)
+		t.Fatalf("the ended session %s got %q, which a flush took after its end began writing, and which was captured after its recording closed", ended, text)
+	}
+	if next, _ := manager.ActiveSession(); next == "" || next == ended || segmentText(t, store.storeMock, next) != "After the seal." {
+		t.Errorf("the open session is %q, want a next session holding %q", next, "After the seal.")
 	}
 }
 
