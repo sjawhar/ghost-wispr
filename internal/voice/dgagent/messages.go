@@ -82,6 +82,14 @@ type updatePrompt struct {
 	Prompt string `json:"prompt"`
 }
 
+// injectUserMessage has the agent answer its text as a turn of the user's
+// (/docs/voice-agent-inject-user-message). Deepgram gives the text back as
+// a ConversationText of the user's.
+type injectUserMessage struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
+}
+
 // history is one message of the conversation a session starts from, in the
 // Settings' agent.context.messages (/docs/voice-agent-history).
 type history struct {

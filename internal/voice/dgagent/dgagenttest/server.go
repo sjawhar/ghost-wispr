@@ -25,6 +25,7 @@ const (
 	Settings             = "Settings"
 	KeepAlive            = "KeepAlive"
 	UpdatePrompt         = "UpdatePrompt"
+	InjectUserMessage    = "InjectUserMessage"
 	FunctionCallResponse = "FunctionCallResponse"
 
 	endpoint = "/v1/agent/converse"

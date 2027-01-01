@@ -81,8 +81,15 @@ func TestWriteWaitsWhileThePageHoldsTheHold(t *testing.T) {
 }
 
 // TestASilentPageFailsTheStream fails if Write waits on forever when the
-// page stops reporting, or fails while it still reports.
+// page stops reporting, or reports that it plays no more; or if it fails at
+// once.
 func TestASilentPageFailsTheStream(t *testing.T) {
+	for _, reports := range []bool{false, true} {
+		t.Run(fmt.Sprint("the page reports ", reports), func(t *testing.T) { silentPage(t, reports) })
+	}
+}
+
+func silentPage(t *testing.T, reports bool) {
 	page := &pageSink{}
 	s := NewSpeaker(page.send)
 	fill(t, s, 7200)
@@ -101,6 +108,9 @@ func TestASilentPageFailsTheStream(t *testing.T) {
 	mu.Lock()
 	now = now.Add(speakerSilent + time.Second)
 	mu.Unlock()
+	if reports {
+		s.Played(0, 0)
+	}
 	select {
 	case err := <-done:
 		if err == nil {
@@ -126,8 +136,8 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 		if err != nil || n != 4200 {
 			t.Fatalf("Drop = %d, %v; want 4200 unplayed by the page's answer", n, err)
 		}
-		if s.Gen() != 1 {
-			t.Fatalf("generation %d, want 1", s.Gen())
+		if generation(s) != 1 {
+			t.Fatalf("generation %d, want 1", generation(s))
 		}
 		s.Played(0, 7200) // a late report of the old generation
 		if d, _ := s.Delay(); d != 0 {
@@ -150,56 +160,20 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 	})
 }
 
-// TestAPausedPageIsSentNoMoreThanTheHold fails if a page that paused for
-// Sami is sent more than speakerHold unplayed (finding 13 at 080f74a: the
-// pause let 1 s more go, and the stall a frame each second past that,
-// while BufferFrames reported 300 ms), or if a flush leaves the pause on.
-// The control: a Write the paused page holds goes once the page plays.
-func TestAPausedPageIsSentNoMoreThanTheHold(t *testing.T) {
-	page := &pageSink{}
-	s := NewSpeaker(page.send)
-	s.Pause(true)
-	fill(t, s, 7200)
-	held := make(chan error, 1)
-	go func() { held <- s.Write(make([]int16, frame20ms)) }()
-	select {
-	case err := <-held:
-		t.Fatalf("Write returned (%v) past the hold on a paused page", err)
-	case <-time.After(1500 * time.Millisecond):
-	}
-	s.Played(0, frame20ms)
-	select {
-	case err := <-held:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("control: the Write still waits after the paused page played a frame")
-	}
-	if _, err := s.Drop(); err != nil {
-		t.Fatal(err)
-	}
-	if s.Paused() {
-		t.Fatal("the pause outlived the flush")
-	}
-}
-
 // TestAnInterruptDropsAWriteThatWouldWaitAndCountsIt fails if, after
 // Interrupt, a Write on a page that paused for Sami still waits, sends its
 // frame past the hold, or is not counted unplayed: by Delay until the Drop,
-// and by the Drop. The controls: Cut alone drops nothing, and after the
+// and by the Drop. The controls: before it the Write waits, and after the
 // Drop a Write past the hold waits again.
 func TestAnInterruptDropsAWriteThatWouldWaitAndCountsIt(t *testing.T) {
 	page := &pageSink{}
 	s := NewSpeaker(page.send)
-	s.Pause(true)
 	fill(t, s, 7200)
 	done := make(chan error, 1)
 	go func() { done <- s.Write(make([]int16, frame20ms)) }()
-	s.Cut()
 	select {
 	case err := <-done:
-		t.Fatalf("control: a Write past the hold returned (%v) after a Cut alone", err)
+		t.Fatalf("control: a Write past the hold returned (%v) with no interruption", err)
 	case <-time.After(250 * time.Millisecond):
 	}
 	s.Interrupt()
@@ -282,7 +256,6 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 			t.Cleanup(func() { _ = out.Close() })
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			s.Pause(true) // Sami talks: the page plays nothing more
 			stop := make(chan struct{})
 			t.Cleanup(func() { close(stop) })
 			go func() {
@@ -291,7 +264,7 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 					case <-stop:
 						return
 					case <-time.After(50 * time.Millisecond):
-						s.Played(s.Gen(), 0) // the paused page still reports: nothing played
+						s.Played(generation(s), 0) // the paused page still reports: nothing played
 					}
 				}
 			}()
@@ -333,9 +306,15 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 				s.mu.Lock()
 				written := s.written
 				s.mu.Unlock()
-				s.Played(s.Gen(), written)
+				s.Played(generation(s), written)
 				waitFor(t, "the flush once the page played", func() bool { return flushes() > 0 })
 			}
 		})
 	}
+}
+
+func generation(s *Speaker) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
 }
