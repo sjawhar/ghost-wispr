@@ -1146,7 +1146,7 @@ func (r *orderRun) open(label string) *orderUnit {
 	u.hooks = &server.ControlHooks{}
 	orderWireStoreWork(u.hooks, u.manager, db, u.runner, sum, u.hub, func(id string) { r.deliver(u, id) }, u.cfgStore)
 	wireSegmentDeletion(u.hooks, u.warnings, refused, u.runner)
-	orderTrackHooks(u.hooks, u.around, u.bind)
+	orderTrackHooks(u.hooks, u.bind)
 	if u.handler, err = piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, u.hooks, "", nil, u.cfgStore); err != nil {
 		r.t.Fatal(err)
 	}
@@ -1154,29 +1154,11 @@ func (r *orderRun) open(label string) *orderUnit {
 	return u
 }
 
-// around is put around each hook whose work a request starts in the
-// background (orderTrackHooks): the work runs as the request's attempt, on
-// its context, and is counted until it ends.
-func (u *orderUnit) around(_ context.Context, run func(context.Context) error) error {
-	r := u.r
-	label := *r.reqLabel.Load()
-	wg := r.wg(label)
-	wg.Add(1)
-	defer wg.Done()
-	r.mu.Lock()
-	r.entered[label]++
-	ctx := r.ctxs[label]
-	r.mu.Unlock()
-	if ctx == nil {
-		ctx = withOrderLabel(context.Background(), label)
-	}
-	return run(ctx)
-}
-
-// bind is around for work a request starts now and runs later: it takes
-// the request's attempt and counts the work at once, and the function it
-// returns runs the work as that attempt and ends the count. A request whose
-// start fails calls it with nothing to run.
+// bind is put around each hook whose work a request starts now and runs
+// later (orderTrackHooks): it takes the request's attempt and counts the
+// work at once, and the function it returns runs the work as that attempt,
+// on its context, and ends the count. A request whose start fails calls it
+// with nothing to run.
 func (u *orderUnit) bind() func(run func(context.Context) error) error {
 	r := u.r
 	label := *r.reqLabel.Load()
@@ -1223,7 +1205,7 @@ type orderKeptFinish struct{ u *orderUnit }
 func (f orderKeptFinish) RefinesRecordings() bool { return f.u.manager.RefinesRecordings() }
 
 func (f orderKeptFinish) RefineSession(ctx context.Context, id, audioPath string, startedAt time.Time) error {
-	return f.u.around(ctx, func(labeled context.Context) error {
+	return f.u.bind()(func(labeled context.Context) error {
 		// The kept recording's context may carry its start's claim: the
 		// label goes on top of it, and the run's stop reaches it.
 		label, _ := labeled.Value(orderLabelKey{}).(string)
@@ -1395,7 +1377,7 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 	case orderRecovery:
 		orderRefineUnfinishedDeletion(ctx, u.runner, orderDrive{u: u}, r.dir, r.id, u.warnings)
 	case orderSweep:
-		orderResumeStopped(ctx, u.db, u.warnings, u.runner.retryRefinement)
+		orderResumeStopped(ctx, u.db, u.warnings, u.runner)
 	case orderBackfill, orderEmpty:
 		summarizeBackfillSession(ctx, u.db, orderSummarizer{u: u}, u.hub, func(id string) { r.deliver(u, id) }, r.id)
 	case orderResummary:
@@ -1554,7 +1536,7 @@ func (r *orderRun) restart() *orderUnit {
 	r.setPhase(labelRestartBackfill)
 	summaryBackfill{store: u.db, online: newOnlineSummaries(u.db, fixedSummarizerOf(orderSummarizer{u: u}), u.hub, func(id string) { r.deliver(u, id) }), pollEvery: time.Second}.run(r.ctxs[labelRestartBackfill])
 	r.setPhase(labelRestartSweep)
-	orderRetryAtStart(r.ctxs[labelRestartSweep], u.recovery, u.warnings, u.runner.retryRefinement)
+	orderRetryAtStart(r.ctxs[labelRestartSweep], u.recovery, u.warnings, u.runner)
 	u.recovery.retries.Wait()
 	r.setPhase(labelRestartRecovery)
 	orderRecoverDeletionsAtStart(r.ctxs[labelRestartRecovery], u.runner, orderDrive{u: u}, u.warnings)
@@ -2877,28 +2859,34 @@ func orderDeleteRunner(db *storage.SQLiteStore, cfgStore *config.Store, manager 
 
 // orderWireStoreWork gives hooks the API requests' work on the store, as main
 // wires it (wireStoreWork), with summarizer as the unit's summarizer and
-// publish as its summary_ready delivery. Step 4 deletes the merge's failure
-// recorder (newMergedRefinementFailureRecorder).
+// publish as its summary_ready delivery.
 func orderWireStoreWork(hooks *server.ControlHooks, manager *session.Manager, db *storage.SQLiteStore, runner *segmentDeleteRunner, summarizer unitSummarizer, hub summaryBroadcaster, publish func(string), cfgStore *config.Store) {
 	wireStoreWork(hooks, &storeWork{
 		manager: manager, store: db, drive: &driveSync{}, deletion: runner,
-		summarizer:                    fixedSummarizerOf(summarizer),
-		hub:                           hub,
-		publishSummaryReady:           publish,
-		recordMergedRefinementFailure: newMergedRefinementFailureRecorder(db),
-		cfgStore:                      cfgStore,
+		summarizer:          fixedSummarizerOf(summarizer),
+		hub:                 hub,
+		publishSummaryReady: publish,
+		cfgStore:            cfgStore,
 	})
 }
 
-// orderTrackHooks puts around each hook whose work an API request starts in
-// the background, so the test knows the attempt the work is (its label) and
-// when it ends. The summaries' hook is two-phase since step 3 (D5): its start
-// runs in the request, and bind wraps only the work it returns. Step 4 makes
-// the Retry two-phase too.
-func orderTrackHooks(hooks *server.ControlHooks, around func(ctx context.Context, run func(context.Context) error) error, bind func() func(run func(context.Context) error) error) {
-	if retry := hooks.RetryRefinement; retry != nil {
-		hooks.RetryRefinement = func(ctx context.Context, sessionID string) error {
-			return around(ctx, func(ctx context.Context) error { return retry(ctx, sessionID) })
+// orderTrackHooks puts bind around each hook whose work an API request starts
+// in the background, so the test knows the attempt the work is (its label)
+// and when it ends. The Retry's hook (D2) and the summaries' (D5) are
+// two-phase: the start runs in the request, and bind wraps only the work it
+// returns.
+func orderTrackHooks(hooks *server.ControlHooks, bind func() func(run func(context.Context) error) error) {
+	if start := hooks.StartRetryRefinement; start != nil {
+		hooks.StartRetryRefinement = func(ctx context.Context, sessionID string) (func(context.Context), error) {
+			bound := bind()
+			retry, err := start(ctx, sessionID)
+			if err != nil || retry == nil {
+				_ = bound(nil)
+				return retry, err
+			}
+			return func(context.Context) {
+				_ = bound(func(ctx context.Context) error { retry(ctx); return nil })
+			}, nil
 		}
 	}
 	if resummarize := hooks.Resummarize; resummarize != nil {
@@ -2937,16 +2925,19 @@ func orderRecoverAtStart(db *storage.SQLiteStore, warnings *warningsRegistry) *s
 	return recovery
 }
 
-// orderRetryAtStart starts the start's automatic retries (stopRecovery.retry);
-// recovery.retries waits for them. Step 5 drops the warnings registry.
-func orderRetryAtStart(ctx context.Context, recovery *stopRecovery, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {
-	recovery.retry(ctx, warnings, retryRefinement)
+// orderRetryAtStart starts the start's automatic retries (stopRecovery.retry),
+// with the runner's entry check, as main wires them; recovery.retries waits
+// for them. Step 5 drops the warnings registry.
+func orderRetryAtStart(ctx context.Context, recovery *stopRecovery, warnings *warningsRegistry, runner *segmentDeleteRunner) {
+	recovery.retryRefused = runner.automaticRetryRefused
+	recovery.retry(ctx, warnings, runner.retryRefinement)
 }
 
-// orderResumeStopped is the start's automatic retry of the refinements a stop cut off
-// (resumeStoppedRefinements), run to its end. Step 5 drops the registry.
-func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {
-	resumeStoppedRefinements(ctx, db, warnings, retryRefinement)
+// orderResumeStopped is the start's automatic retry of the refinements a stop
+// cut off (resumeStoppedRefinementsChecked, with the runner's entry check as
+// main wires it), run to its end. Step 5 drops the registry.
+func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, warnings *warningsRegistry, runner *segmentDeleteRunner) {
+	resumeStoppedRefinementsChecked(ctx, db, warnings, runner.retryRefinement, runner.automaticRetryRefused)
 }
 
 // orderRefineUnfinishedDeletion is the start's recovery of session id's refinement after a
@@ -2966,8 +2957,8 @@ func orderRecoverDeletionsAtStart(ctx context.Context, runner *segmentDeleteRunn
 }
 
 // orderAdoptKept gives session sess the recording saved from its kept raw
-// recording, and starts its refinement (keptRecordings.adopt). Step 4 passes
-// RecordKeptRecording's claim to RefineSession in ctx.
+// recording, and starts its refinement (keptRecordings.adopt) under the claim
+// RecordKeptRecording started.
 func orderAdoptKept(kept *keptRecordings, sess *storage.Session, saved string) {
 	kept.adopt(sess, saved)
 }
