@@ -336,6 +336,56 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 	}
 }
 
+// Two conversations wait for one start, and the room heard the second say the
+// first one's answer again. A start within the second's limit takes what the room
+// heard too, and that ends the first one's answer. After that limit only the first
+// takes the start, and its answer still waits, also when the limit's timer has not
+// run yet.
+func TestWhatTheRoomHeardEndsNoAnswerPastItsLimit(t *testing.T) {
+	runParallel(t)
+	const second = "Friday suits everybody."
+	for _, tc := range []struct {
+		name string
+		at   time.Duration // when the start settles, from the second's limit
+		late bool          // the limit's timer runs after the next wake
+		told []string
+		lost int
+	}{
+		{name: "at it, before the timer", late: true, told: []string{second}},
+		{name: "1 ms after it", at: time.Millisecond, told: []string{unboundAnswer}, lost: 1},
+		{name: "1 ms after it, before the timer", at: time.Millisecond, late: true, told: []string{unboundAnswer}, lost: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec, c := lateAnswerRig(t, false, noSession)
+			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3501, unboundAnswer)...)
+			next := goAhead(t, r, c, false).by
+			decide(t, r, next, OutcomeConfirmed, sayUndecided(t, next, 3502, unboundAnswer)...)
+			next.setPending(1)
+			r.quietPastWork()
+			decide(t, r, next, OutcomeHeld, sayUndecided(t, next, 3503, second)...)
+			timers := func() {}
+			if tc.late {
+				timers = heldTimers(r, loopIdleClose)
+			}
+			next.endEvents()
+			eventually(t, "the second conversation gone", func() bool { return r.countTalks() == 1 })
+			r.clock.Advance(loopIdleClose / 2)
+			c.endEvents()
+			eventually(t, "the first conversation gone", r.noTalks)
+			r.clock.Advance(loopIdleClose/2 + tc.at)
+			r.startSession("sess-1")
+			openAnother(t, r, false).is(t, tc.told, false)
+			r.clock.Advance(loopIdleClose)
+			timers()
+			drainRecord(t, r)
+			if held := heldTexts(rec); !slices.Equal(held, tc.told) {
+				t.Errorf("the record holds %q, want %q", held, tc.told)
+			}
+			wantLost(t, r, tc.lost)
+		})
+	}
+}
+
 // A closing gate or the mute button ends an answer that waits for a start, as it
 // ends the held results of a session: what was said before a pause reaches no
 // later session. It does so whether the answer's conversation is gone, goes with
