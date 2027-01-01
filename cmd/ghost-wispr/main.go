@@ -38,6 +38,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
@@ -850,7 +851,9 @@ type mergedSessionHookStore interface {
 // attempt that gave way (refinementGaveWay: a newer attempt began, or
 // another attempt's refinement runs) makes no summary, since that attempt's
 // commit makes it, and a failure the attempt recorded
-// (session.ErrRefinementFailed) made the summary already. A merge that
+// (session.ErrRefinementFailed) made the summary already. One the stop cut
+// off (stopping.ErrStopped) makes none: the refinement stays owed, and the
+// next start's retry of it makes the summary with its commit. A merge that
 // started no attempt (ctx carries no claim: this unit refines no recording,
 // or the merged session has none, or its start failed) makes its summary at
 // once, and so does one whose refinement ended in an error before any
@@ -875,6 +878,9 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 			return
 		case errors.Is(err, session.ErrRefinementFailed):
 			slog.Info("merged refinement failed; its failure and the summary are recorded", "session_id", sessionID, "error", err)
+			return
+		case errors.Is(err, stopping.ErrStopped):
+			slog.Info("merged refinement cut off by the stop; the next start retries it, and its commit makes the summary", "session_id", sessionID, "error", err)
 			return
 		}
 		slog.Warn("refine merged session", "session_id", sessionID, "error", err)
