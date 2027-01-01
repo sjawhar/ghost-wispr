@@ -87,6 +87,7 @@ type Functions struct {
 	titles  map[string]string      // agents' titles, by session
 	written []*written             // every write asked for, in the order asked
 	orders  int                    // how many were
+	talk    []string               // the calls (tools.Call.SessionID) of this conversation
 	routes  []route                // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
@@ -157,6 +158,7 @@ func (f *Functions) register() {
 			schema(`"project":{"type":"string","description":"The project key, such as INFRA"},"title":{"type":"string"},"body":{"type":"string","description":"The issue's text, in markdown"},"parent":{"type":"string","description":"The key of its parent issue"}`, `"project","title","body"`), true, f.createIssue)
 		add("undo", "Take back the last write, or the one act names, if it is a comment or a message. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
 			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the last write"}`, ``), true, f.undo)
+		add("sent", "Read every write of this call, and of the call it resumed, in order, and how each ended. Use it when Sami asks what was sent, answered or changed: you may no longer remember the start of a long call.", schema(``, ``), false, f.sent)
 		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does, such as changing an issue's status, priority or assignee, or reading an agent's conversation.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
 		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first.",
@@ -167,6 +169,30 @@ func (f *Functions) register() {
 		add("github_file", "Read a file of a GitHub repository at ref (a branch, tag or commit; empty for the default branch).", schema(`"repo":{"type":"string"},"path":{"type":"string"},"ref":{"type":"string"}`, `"repo","path"`), false, f.githubFile)
 		add("github_job_log", "Read the end of a CI job's log. job is failing[].job of github_pull.", schema(`"repo":{"type":"string"},"job":{"type":"integer","minimum":1}`, `"repo","job"`), false, f.githubJobLog)
 	}
+}
+
+// Only leaves the voice the functions named, and returns the names there is
+// no function for. With no name, it has them all. It comes before the first
+// call.
+func (f *Functions) Only(names []string) (missing []string) {
+	if len(names) == 0 {
+		return nil
+	}
+	for name := range f.handlers {
+		if !slices.Contains(names, name) {
+			delete(f.handlers, name)
+		}
+	}
+	for _, name := range names {
+		if _, mine := f.handlers[name]; !mine {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 || f.cfg.Set == nil {
+		f.cfg.Set = nil
+		return missing
+	}
+	return f.cfg.Set.Only(missing)
 }
 
 // Functions declares the set's functions and the phone's, ordered by name.
