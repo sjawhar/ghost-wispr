@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -386,6 +387,9 @@ type loopCall struct {
 	cancelled bool
 	result    tools.Result
 	read      *recordRead // the record that result lists, if it read one
+	// answer, set as the voice's Answer of result begins, gets what that
+	// Answer returned: a deletion's close then refuses the call only on an error.
+	answer chan error
 }
 
 // loopRow is a record row's id, which the effects queue sets once it added
@@ -2724,10 +2728,14 @@ type closeHow struct {
 	// session goes on and it holds no deleted words.
 	keep bool
 	// pending is the row status of calls stopped without a deletion refusal;
-	// a normal drain preserves accepted answers and their result statuses.
+	// a normal drain preserves accepted answers and their result statuses. A
+	// row of an answer in flight that the voice got then reads its result,
+	// except at shutdown (answerLocked).
 	pending string
 	// refusal replaces every undelivered function result, including queued
-	// answers, with this deletion refusal before closing.
+	// answers, with this deletion refusal before closing. An answer in flight
+	// is waited for within the refusal's time, and the call is refused only if
+	// that answer failed.
 	refusal string
 	// now drops the operation queue and cancels answers in flight. Otherwise
 	// accepted answers drain before Close, unless refusal replaces them.
@@ -2756,7 +2764,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	if ex := l.ex; ex != nil && ex.talk == tk {
 		l.endExchangeLocked(ex, how.reason)
 	}
-	var refusals []string
+	var refusals []*loopCall
 	for id, c := range tk.calls {
 		if c.queued && !how.now && how.refusal == "" {
 			continue
@@ -2767,7 +2775,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 			c.cancel()
 		}
 		if how.refusal != "" {
-			refusals = append(refusals, id)
+			refusals = append(refusals, c)
 		}
 		if c.row != nil {
 			status := how.pending
@@ -2839,12 +2847,20 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	}
 	drain := func() {
 		defer refuseCancel()
-		for _, id := range refusals {
-			if refuseCtx.Err() != nil {
-				break
-			}
+		for _, c := range refusals {
 			ctx, cancel := context.WithTimeout(refuseCtx, loopRefuseWait)
-			_ = conv.Answer(ctx, id, Refusal(how.refusal))
+			refuse := true
+			if c.answer != nil { // its result's Answer began
+				select {
+				case err := <-c.answer:
+					refuse = err != nil // nil: the voice has the result
+				case <-time.After(loopRefuseWait):
+					refuse = false // still under way: the voice would turn a refusal down
+				}
+			}
+			if refuse && refuseCtx.Err() == nil {
+				_ = conv.Answer(ctx, c.call.ID, Refusal(how.refusal))
+			}
 			cancel()
 		}
 		finish()
@@ -2943,14 +2959,14 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	c.ex = ex
-	if ex.deleted {
-		c.settled = true
-		l.answerRefusedLocked(c, refusedDeleted)
-		return
-	}
 	if first := tk.calls[c.call.ID]; first != nil && !first.settled {
 		l.logf("voice: dropped a call with the ID of one still running")
 		l.refusedRowLocked(tk, ex, &e.Call, refusedDuplicate)
+		return
+	}
+	if ex.deleted {
+		c.settled = true
+		l.answerRefusedLocked(c, refusedDeleted)
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
@@ -3107,15 +3123,24 @@ func (l *Loop) answerLocked(c *loopCall) {
 		}
 		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
 		c.cancel = cancel
+		answer := make(chan error, 1)
+		c.answer = answer
 		l.exTimingLocked(c.ex, "function_result", monoclock.Now(), "name", c.call.Name, "status", string(c.result.Status))
 		l.unlock()
 		err := tk.conv.Answer(ctx, c.call.ID, c.result)
 		cancel()
+		answer <- err
 		l.mu.Lock()
 		defer l.unlock()
 		if !c.settled {
 			c.settled = true
 			delete(tk.calls, c.call.ID)
+		} else if err == nil && !c.cancelled {
+			// A close settled it meanwhile, but the voice has the result: the
+			// row reads it, not refused or dropped. A call the voice withdrew
+			// stays cancelled, and after the loop's Close, which takes no more
+			// writes, the row stays as the close left it.
+			l.setRowLocked(c, string(cmp.Or(c.result.Status, tools.StatusOK)))
 		}
 		if err != nil {
 			l.logf("voice: answer a function call: %v", err)
