@@ -84,8 +84,22 @@ func GoroutineID() string {
 
 // PollInterval is how often WaitInBusyHandler looks at the goroutine's stack.
 // The goroutine can be in the busy handler for this long, and for the time
-// the test waits for a processor, before WaitInBusyHandler sees it there.
+// the test waits for a processor, before WaitInBusyHandler sees it there. A
+// floor of four fifths of busy_timeout (5 s), measured from that sighting,
+// leaves about 1 s for a sighting that comes late.
 const PollInterval = 10 * time.Millisecond
+
+// MaxRatio is the most a store that makes one wait in the busy handler may
+// take, as a multiple of the Reference's one wait beside it. One more wait
+// of 1 s after a 5 s wait, whether a busy wait or a sleep, is a ratio of
+// about 1.2. A store that made one wait took 0.93 to 1.04 times the
+// reference in 80 runs with no load and with 8 and 12 goroutines spinning in
+// the test's process, where one wait took up to 7.5 s. 1.15 is 0.11 above
+// the largest of those and about 0.05 under 1.2. The limit is relative, so
+// load, which stretches both waits alike, does not make it fail; under load
+// the extra time it rejects grows with the wait, to about 1.1 s for a 7.5 s
+// wait.
+const MaxRatio = 1.15
 
 // WaitInBusyHandler returns once goroutine id is in SQLite's busy handler,
 // with the time just after it read the stack that showed the goroutine

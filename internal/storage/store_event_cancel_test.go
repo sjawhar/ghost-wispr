@@ -35,10 +35,10 @@ import (
 // (requireOneBusyWait): from when the test saw it in the busy handler to its
 // end, at least four fifths of busy_timeout, as the driver reports a store
 // that ended after its cancel as cancelled, whatever ended it; and in all,
-// less than one and a half times the wait of a raw INSERT on a connection of
-// its own (sqlitetest.Reference) that waits on the same lock at the same
-// time. It reads busy_timeout from both connections. storeWaitLimit ends a
-// wait that never would.
+// less than sqlitetest.MaxRatio (1.15) times the wait of a raw INSERT on a
+// connection of its own (sqlitetest.Reference) that waits on the same lock
+// at the same time, so one more wait of 1 s fails. It reads busy_timeout from
+// both connections. storeWaitLimit ends a wait that never would.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
@@ -156,14 +156,15 @@ const referenceInsert = `INSERT INTO mcp_events(event_type, payload) VALUES('ref
 
 // requireOneBusyWait fails t unless run waited in SQLite's busy handler for
 // at least four fifths of busyTimeout, from seen (when WaitInBusyHandler saw
-// it there) to its end, and took less than one and a half times one, the
+// it there) to its end, and took less than sqlitetest.MaxRatio times one, the
 // time of the reference's single wait beside it: one wait in the busy
 // handler, whose sleeps add up to busy_timeout, and nothing else. A cancel
 // that ended the wait, or a shorter busy_timeout, ends it sooner. The store
 // can have been in the busy handler for sqlitetest.PollInterval before seen,
-// so that much counts toward the four fifths. A second wait after the first
-// (a retry) takes about twice the reference's one wait, as both stretch alike
-// under the same load.
+// so that much counts toward the four fifths. Anything more after the wait,
+// such as a retry, a second statement that waits, or a sleep, of 1 s or more,
+// takes the store past the limit, as both waits stretch alike under the same
+// load.
 func requireOneBusyWait(t *testing.T, what string, run *storeRun, seen time.Time, one, busyTimeout time.Duration) {
 	t.Helper()
 	waited := run.end.Sub(seen)
@@ -171,8 +172,8 @@ func requireOneBusyWait(t *testing.T, what string, run *storeRun, seen time.Time
 		t.Fatalf("%s ended %v after the test saw it in SQLite's busy handler (%v after it started), with %v: it waited there less than four fifths of busy_timeout (%v), so something other than the busy handler ended its wait", what, waited, run.took, run.err, busyTimeout)
 	}
 	ratio := run.took.Seconds() / one.Seconds()
-	if run.took >= one*3/2 {
-		t.Fatalf("%s ended %v after it started, with %v: longer than one wait of busy_timeout (%v), as it took 1.5 times or more (ratio %.3f) the %v of the reference's one wait beside it", what, run.took, run.err, busyTimeout, ratio, one)
+	if ratio >= sqlitetest.MaxRatio {
+		t.Fatalf("%s ended %v after it started, with %v: longer than one wait of busy_timeout (%v), as it took %.2f times or more (ratio %.3f) the %v of the reference's one wait beside it", what, run.took, run.err, busyTimeout, sqlitetest.MaxRatio, ratio, one)
 	}
 	t.Logf("%s ended %v after it started and %v after the test saw it in SQLite's busy handler, with %v; the reference's one wait beside it took %v (ratio %.3f)", what, run.took, waited, run.err, one, ratio)
 }
