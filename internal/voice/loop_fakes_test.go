@@ -242,6 +242,8 @@ type fakeTalk struct {
 	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
 	closeGate    chan struct{} // while set, Close waits for it to close
 	contextGate  chan struct{} // while set, each Context waits for it to close, its text taken
+	pendingGate  chan struct{} // the next Pending takes it, and waits for it to close
+	askedPending chan struct{} // closed once that Pending waits
 }
 
 // fakeCall is the answer of one call the voice made. As both voices do
@@ -410,6 +412,14 @@ func (c *fakeTalk) HoldAudio(hold bool) {
 func (c *fakeTalk) Events() <-chan TalkEvent { return c.events }
 
 func (c *fakeTalk) Pending() int {
+	c.mu.Lock()
+	gate, asked := c.pendingGate, c.askedPending
+	c.pendingGate, c.askedPending = nil, nil
+	c.mu.Unlock()
+	if gate != nil {
+		close(asked)
+		<-gate
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pending
