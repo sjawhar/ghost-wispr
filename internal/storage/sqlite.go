@@ -1138,16 +1138,22 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// a row for each join. The row stays after the join ends, so a past
 	// recorder session's page lists who listened to it. No foreign key names
 	// the recorder session: a join is not tied to one (it can wait for the
-	// next), and a deleted recorder session does not end a join. left_at is
-	// NULL while the join is open, which the partial unique index keys on, so
-	// an agent has at most one open join. The owed columns hold the last
-	// pointer the unit still owes the agent after its join ended, and the
-	// flight columns the pointer whose send is out, which is the unit's only
-	// record of one (joined_agents.go, PointerFlight). checked is
-	// set once an answer from Envoy has checked the join's binding: a row
-	// bound to a meeting and not checked is one whose agent the rounds read
-	// until a check is done (voice, checkBindingsLocked). A row binds at most
-	// once, so no write that binds it needs to clear the mark.
+	// next), and a delete of the recorder session leaves the row. The roster
+	// ends a join still open on a deleted recorder session and owes the agent
+	// a last pointer (voice, sweepEndedMeetingsLocked). left_at is NULL while
+	// the join is open, which the partial unique index below keys on: an
+	// agent has at most one open join for each meeting, and at most one
+	// waiting join. The owed columns hold the last pointer the unit still
+	// owes the agent after its join ended, and the flight columns the pointer
+	// whose send is out, which is the unit's only record of one
+	// (joined_agents.go, PointerFlight). checked is set once an answer from
+	// Envoy has checked the join's binding: a row bound to a meeting and not
+	// checked is one whose agent the rounds read until a check is done
+	// (voice, checkBindingsLocked). A row binds at most once, so no write
+	// that binds it needs to clear the mark. Each database that has the
+	// table got it from this CREATE TABLE, so no addColumns call follows it;
+	// a column added later needs one, which
+	// TestAnOldDatabaseGetsTheColumnsANewOneHas checks.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS joined_agents (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1171,18 +1177,6 @@ func (s *SQLiteStore) init(dbPath string) error {
 		);
 	`); err != nil {
 		return fmt.Errorf("create joined agents table: %w", err)
-	}
-	// A join written before a flight was kept on its row has none out, and
-	// one written before the check mark (87a4b09f's table) has had no
-	// binding checked, which the rounds then check as for a new row.
-	if err := addColumns(s.db, "joined_agents",
-		`checked INTEGER NOT NULL DEFAULT 0`,
-		`flight INTEGER NOT NULL DEFAULT 0`,
-		`flight_since_ms INTEGER NOT NULL DEFAULT 0`,
-		`flight_to_ms INTEGER NOT NULL DEFAULT 0`,
-		`flight_lines INTEGER NOT NULL DEFAULT 0`,
-		`flight_ended INTEGER NOT NULL DEFAULT 0`); err != nil {
-		return err
 	}
 	// At most one open join of an agent for each meeting, a waiting join
 	// ('') counted as one meeting: an agent whose join is bound to a meeting

@@ -526,11 +526,14 @@ func (m *Manager) flushBuffer() error {
 		return err
 	}
 
-	// Each flush that stored a line, also one whose later line the store
-	// refused, tells the lines-stored hook once, after its last store.
-	stored := 0
+	// Each flush that stamped a line tells the lines-stored hook once, after
+	// its last store, whether the store took each line or refused one: a
+	// stamp is pending until its store ends, and a reader of the lines names
+	// none past the oldest pending one (EarliestPendingAppend), so the end of
+	// a refused line's store is what lets a line stored behind it be named.
+	stamped := false
 	defer func() {
-		if stored > 0 && linesStored != nil {
+		if stamped && linesStored != nil {
 			linesStored(sessionID)
 		}
 	}()
@@ -540,12 +543,12 @@ func (m *Manager) flushBuffer() error {
 		// stamp cannot leave this line behind, however long the insert takes
 		// (EarliestPendingAppend).
 		segments[i].Timestamp = m.beginAppend()
+		stamped = true
 		err := m.store.AppendSegment(sessionID, segments[i])
 		m.endAppend(segments[i].Timestamp)
 		if err != nil {
 			return fmt.Errorf("append segment: %w", err)
 		}
-		stored++
 
 		if m.hub != nil {
 			m.hub.BroadcastLiveTranscript(sessionID, segments[i])
@@ -1908,10 +1911,12 @@ func (m *Manager) SetSessionEndedHook(hook func(sessionID string)) {
 	m.sessionEnded = hook
 }
 
-// SetLinesStoredHook sets what runs each time a flush has stored lines of a
+// SetLinesStoredHook sets what runs each time a flush has stamped lines of a
 // session, with that session's id, once for the flush and after its last
-// store: the roster of joined agents sends each agent of that meeting its
-// pointer (voice.JoinedAgents.LinesStored). It runs on the flush's own
+// store, also when the store refused a line: that store's end is what lets
+// a line stored behind its stamp be named (flushBuffer). The roster of
+// joined agents sends each agent of that meeting its pointer
+// (voice.JoinedAgents.LinesStored). It runs on the flush's own
 // goroutine, as work a session's end waits for, so it must return at once
 // and take no lock of the manager's.
 func (m *Manager) SetLinesStoredHook(hook func(sessionID string)) {

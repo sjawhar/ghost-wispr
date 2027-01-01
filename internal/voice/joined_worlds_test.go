@@ -52,8 +52,9 @@ import (
 // agent went away while it listened (R5); no pointer of a join follows its
 // last pointer; no pointer names a session whose recording never started;
 // no pointer carries the room's words; every line stored while everything
-// answered is named to each join that listens within one interval and the
-// round's 30 s deadline, R3's 90 s (checkNamed); no round reads an agent's
+// answered, or while the store failed one single call (armSingle), is
+// named to each join that listens within one interval and the round's 30 s
+// deadline, R3's 90 s (checkNamed); no round reads an agent's
 // Envoy session or sends to it while time passes and the store owes that
 // agent no pointer (checkIdle); and no join of a meeting is open once its
 // refinement has started. After the last step every fault stops, everything
@@ -137,6 +138,10 @@ type worldFaults struct {
 	// release until no round of the roster that made it runs any more. ""
 	// refuses every call.
 	landing map[string]bool
+	// once is the one store call refused next, a call of that method; the
+	// refusal clears it. It is a single fault of a store that is otherwise
+	// well, so the lines it may hold up stay due (checkNamed).
+	once string
 }
 
 // drawLocked reports whether call fails at chance.
@@ -158,14 +163,19 @@ func (f *worldFaults) drawLocked(chance float64, call string) bool {
 	return float64(x>>11)/(1<<53) < chance
 }
 
-// storeRefuses reports whether the store refuses call, a call of method name.
-func (f *worldFaults) storeRefuses(name, call string) bool {
+// storeRefuses reports whether the store refuses call, a call of method name,
+// and whether that refusal is the single fault armed (once).
+func (f *worldFaults) storeRefuses(name, call string) (refused, single bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.landing[""] || f.landing[name] {
-		return true
+		return true, false
 	}
-	return f.drawLocked(f.store, call)
+	if f.once != "" && f.once == name {
+		f.once = ""
+		return true, true
+	}
+	return f.drawLocked(f.store, call), false
 }
 
 func (f *worldFaults) lookupFails(agent string) bool {
@@ -218,6 +228,8 @@ type worldRecord struct {
 	order    int
 	refused  []worldRefusal
 	restarts []int
+	// singles are the times a single store fault fired (worldFaults.once).
+	singles []time.Time
 }
 
 // worldRefusal is one store call the world refused, at its place in the
@@ -246,6 +258,22 @@ func (r *worldRecord) next() int {
 	defer r.mu.Unlock()
 	r.order++
 	return r.order
+}
+
+// refusedSingle records the single store fault, a call of name, at its time.
+func (r *worldRecord) refusedSingle(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	r.singles = append(r.singles, now)
+	r.log = append(r.log, now.Format("15:04:05.000 ")+"the single store fault: a call of "+name+" refused")
+}
+
+// singleWithin reports whether a single store fault fired in [from, to].
+func (r *worldRecord) singleWithin(from, to time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.singles, func(at time.Time) bool { return !at.Before(from) && !at.After(to) })
 }
 
 func (r *worldRecord) refusedCall(name string) {
@@ -301,7 +329,10 @@ func (s *worldStore) refuse(name string, args ...any) error {
 	if s.gone.Load() {
 		return errUnitGone
 	}
-	if s.f.storeRefuses(name, fmt.Sprint(append([]any{name}, args...)...)) {
+	if refused, single := s.f.storeRefuses(name, fmt.Sprint(append([]any{name}, args...)...)); refused {
+		if single {
+			s.rec.refusedSingle(name)
+		}
 		s.rec.refusedCall(name)
 		return errStoreRefused
 	}
@@ -984,7 +1015,13 @@ type world struct {
 	leaves    []worldLeave // each LEAVE that applied
 	due       []dueLine
 	unhealthy time.Time
-	sealsOwed []*worldMeeting
+	// acrossSingle counts the lines checked whose wait held a single store
+	// fault (checkNamed): what shows the check saw one.
+	acrossSingle int
+	// singleArmed is when the single store fault now armed was armed
+	// (armSingle).
+	singleArmed time.Time
+	sealsOwed   []*worldMeeting
 	// holding is the send Envoy holds, from the event or timer that started
 	// its round until it is let go: while its round waits for it, the world
 	// waits for every other round alone (quiet).
@@ -1144,6 +1181,9 @@ func (w *world) advance(d time.Duration) {
 		if due, ok := w.nextCheck(); ok && due.Before(now.Add(step)) {
 			step = max(due.Sub(now), min(time.Millisecond, target.Sub(now)))
 		}
+		if due, ok := w.nextCheck(); ok && !due.After(now.Add(step)) {
+			w.armSingleAtCheck(due)
+		}
 		if owed == nil {
 			owed = w.owedAgents()
 		}
@@ -1256,12 +1296,14 @@ func (w *world) forgetGoneJoins() {
 	}
 }
 
-// checkNamed checks each line stored while everything answered: once
-// worldDueBound has passed since its store, a pointer Envoy stored within
-// that bound names it to each join that listens. A line is due only while
-// everything has answered since one interval before its store (unhealthy):
-// a fault before that leaves no retry wait to end after the line, and one
-// after it may hold the line up.
+// checkNamed checks each line stored while everything answered, but for
+// single store faults (armSingle): once worldDueBound has passed since its
+// store, a pointer Envoy stored within that bound names it to each join that
+// listens. A line is due only while everything has answered since one
+// interval before its store (unhealthy), single store faults aside: a fault
+// before that leaves no retry wait to end after the line, and one after it
+// may hold the line up. A single store fault must not: the roster checks
+// again storeRetryWait after it.
 func (w *world) checkNamed() {
 	now := w.clockNow()
 	keep := w.due[:0]
@@ -1275,6 +1317,10 @@ func (w *world) checkNamed() {
 			keep = append(keep, *l)
 			continue
 		}
+		single := w.rec.singleWithin(l.at.Add(-(worldInterval + time.Second)), l.at.Add(worldDueBound))
+		if single {
+			w.acrossSingle++
+		}
 		named := false
 		for i := range stored {
 			p := &stored[i]
@@ -1285,8 +1331,8 @@ func (w *world) checkNamed() {
 		if named {
 			continue
 		}
-		w.problem("R3 90s%s: the line %d of %s, stored at %s, was not named to %s within one interval and the round's deadline (%s) while everything answered",
-			w.joinCause(&l.join, w.byID[l.meeting], l.at.Add(worldDueBound)), l.ms, l.meeting, l.at.Format("15:04:05.000"), l.join.agent, worldDueBound)
+		w.problem("R3 90s%s: the line %d of %s, stored at %s, was not named to %s within one interval and the round's deadline (%s) while everything answered but single store faults (one in its wait: %v)",
+			w.joinCause(&l.join, w.byID[l.meeting], l.at.Add(worldDueBound)), l.ms, l.meeting, l.at.Format("15:04:05.000"), l.join.agent, worldDueBound, single)
 	}
 	w.due = keep
 }
@@ -1317,9 +1363,11 @@ func (w *world) deliver(m worldMail) {
 	if err != nil {
 		w.mail = append(w.mail, m)
 		// Every refused LEAVE is held, and the hold keeps the newest one
-		// (Leave, holdLocked).
+		// (Leave, holdLocked). A hold sends the agent nothing until a word
+		// at or after it comes, so no line is due to it meanwhile (line).
 		if m.command == leaveText && (!holds || m.seq >= held) {
 			w.held[m.agent] = m.seq
+			w.dropDue(m.agent)
 		}
 		return
 	}
@@ -1426,8 +1474,10 @@ func (w *world) start(test bool) {
 
 // line stores a line of the meeting that records, and gives the roster the
 // event of it (LinesStored), as the manager's flush does once it has stored
-// lines; the rounds it starts are over before the world goes on.
+// lines; the rounds it starts are over before the world goes on. It may arm
+// a single store fault first (armSingleAtLine).
 func (w *world) line() {
+	w.armSingleAtLine()
 	at := w.clockNow()
 	ms := w.rig.say(w.now.id, worldWords)
 	w.roster().LinesStored(w.now.id)
@@ -1444,7 +1494,8 @@ func (w *world) line() {
 			// The meeting holds a line now, so the agent's round may have
 			// bound the join that waited for it.
 			j.waited = false
-			if w.e.live[a] && !w.goneFor(a, w.now.start) {
+			// A held LEAVE holds every pointer to the agent (deliver).
+			if _, held := w.held[a]; w.e.live[a] && !w.goneFor(a, w.now.start) && !held {
 				w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at})
 			}
 		}
@@ -1781,6 +1832,68 @@ func (w *world) toggleFaults() {
 	w.say("faults store %.2f lookup %.2f send %.2f lost %.2f", w.f.store, w.f.lookup, w.f.send, w.f.lost)
 	w.f.mu.Unlock()
 	w.unhealthy = w.clockNow()
+}
+
+// singleSpacing is the least time between two single store faults: no line's
+// wait, from one interval before its store to worldDueBound after it, holds
+// two of them.
+const singleSpacing = worldInterval + worldDueBound + time.Second
+
+// roundStoreCalls are the store calls an agent's check makes for a line.
+var roundStoreCalls = []string{
+	"OpenJoinedAgents", "JoinedAgentsOwedAPointer", "SegmentsInRange", "StoreJoinedAgentFlight", "GetSession",
+	"LandJoinedAgentPointer", "UncheckedJoinedAgents",
+}
+
+// armSingle arms a single fault of the store, one of calls, while no other
+// fault is on and no single fault fired within singleSpacing
+// (worldFaults.once): the next call of that method the roster makes is
+// refused, and nothing else fails. It replaces one armed that has not fired
+// when replace is set, or when that one was armed singleSpacing ago. A
+// single fault leaves the world healthy, so R3's 90 s holds across it
+// (checkNamed): the roster checks again a short wait after a store fault
+// (storeRetryWait).
+func (w *world) armSingle(calls []string, replace bool) {
+	now := w.clockNow()
+	if w.f.any() || w.rec.singleWithin(now.Add(-singleSpacing), now) {
+		return
+	}
+	once := calls[w.rng.IntN(len(calls))]
+	w.f.mu.Lock()
+	armed := replace || w.f.once == "" || now.Sub(w.singleArmed) > singleSpacing
+	if armed {
+		w.f.once, w.singleArmed = once, now
+	}
+	w.f.mu.Unlock()
+	if armed {
+		w.say("fault once: the next call of %s is refused", once)
+	}
+}
+
+// armSingleAtLine arms, at one line in four, a single fault of any call the
+// roster makes (armSingle): the line's own event, a JOIN, a LEAVE or a
+// sweep may meet it.
+func (w *world) armSingleAtLine() {
+	if w.rng.IntN(4) == 0 {
+		w.armSingle(append(slices.Clone(joinedStoreCalls), "AddJoinedAgentBeside"), false)
+	}
+}
+
+// armSingleAtCheck arms a single fault of a call an agent's check makes
+// (roundStoreCalls) for the check that falls due at due
+// while a line the world checks waits for that agent: the end of the line's
+// interval, where the line has waited longest. A roster that checked again
+// only one interval after the fault would name that line past R3's 90 s.
+func (w *world) armSingleAtCheck(due time.Time) {
+	for _, l := range w.due {
+		if !w.unhealthy.Before(l.at.Add(-(worldInterval + time.Second))) {
+			continue
+		}
+		if at, ok := w.checkOf(l.join.agent); ok && at.Equal(due) {
+			w.armSingle(roundStoreCalls, true)
+			return
+		}
+	}
 }
 
 // toggleEnvoy closes the unit's Envoy session, or opens it; an open gives
@@ -2498,9 +2611,10 @@ func newWorldEnvoy(f *worldFaults, rec *worldRecord, now func() time.Time) *worl
 }
 
 // runWorld runs the world of seed and gives back its problems, its record,
-// its timeline, and how many meetings it held, how many it refined and how
-// many pointers Envoy stored.
-func runWorld(t *testing.T, seed int) (problems, record []string, timeline string, meetings, refined, pointers int) {
+// its timeline, and how many meetings it held, how many it refined, how
+// many pointers Envoy stored, and how many lines it checked for R3's 90 s
+// across a single store fault.
+func runWorld(t *testing.T, seed int) (problems, record []string, timeline string, meetings, refined, pointers, acrossSingle int) {
 	rng := rand.New(rand.NewPCG(uint64(seed), 1))
 	rig := newJoinRig(t, "")
 	rig.clock.Advance(3 * time.Hour)
@@ -2534,7 +2648,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 			refined++
 		}
 	}
-	return w.problems, rec.lines(), w.timeline(), meetings, refined, len(e.pointers())
+	return w.problems, rec.lines(), w.timeline(), meetings, refined, len(e.pointers()), w.acrossSingle
 }
 
 // TestRandomWorldsKeepTheRostersRules fails if any random world breaks a rule
@@ -2546,11 +2660,11 @@ func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
 	runParallel(t)
 	count, from := worldsToRun(t)
 	kinds := map[string][]int{}
-	var meetings, refined, pointers int
+	var meetings, refined, pointers, acrossSingle int
 	for seed := from; seed < from+count; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
-			problems, record, timeline, m, r, p := runWorld(t, seed)
-			meetings, refined, pointers = meetings+m, refined+r, pointers+p
+			problems, record, timeline, m, r, p, s := runWorld(t, seed)
+			meetings, refined, pointers, acrossSingle = meetings+m, refined+r, pointers+p, acrossSingle+s
 			if len(problems) == 0 {
 				return
 			}
@@ -2566,7 +2680,10 @@ func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("%d worlds from seed %d: %d meetings (%d refined), %d pointers stored", count, from, meetings, refined, pointers)
+	t.Logf("%d worlds from seed %d: %d meetings (%d refined), %d pointers stored, %d lines checked for R3's 90 s across a single store fault", count, from, meetings, refined, pointers, acrossSingle)
+	if count >= 50 && acrossSingle == 0 {
+		t.Errorf("no line of %d worlds was checked for R3's 90 s across a single store fault, so that check proves nothing", count)
+	}
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
 		t.Logf("KIND %s: %d worlds, seeds %v", kind, len(kinds[kind]), kinds[kind])
 	}

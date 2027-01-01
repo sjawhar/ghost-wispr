@@ -76,6 +76,36 @@ const agentRoundWait = 30 * time.Second
 // under its own key by the agent's next round.
 const registryReadWait = 15 * time.Second
 
+// storeRetryWait is how long after its start a check of an agent (roundOf)
+// that a failed read or write of the unit's own store cut short runs again,
+// and how long a sweep and check of every agent (wakeJoined) whose read or
+// write failed waits to run again. A store fault is the unit's own, not
+// Envoy's, so its retry waits for no interval: one interval after a fault at
+// the end of an agent's interval, a line that already waited for that end
+// would be named up to two intervals after its store, past R3's 90 s. After
+// this wait the check of a line the fault held comes at most storeRetryWait
+// after the end of the line's own interval, well inside the round's deadline
+// (agentRoundWait), or at the end of the round that failed when that round
+// took longer. It is the store's own wait for a write lock (storage,
+// busyTimeoutMillis), so a lock that made the fault has had as long again to
+// clear.
+//
+// The load while the store keeps failing: each agent owed a pointer is
+// checked once in each storeRetryWait, 12 checks a minute, and no event
+// checks it sooner (roundOf); a sweep whose own read or write failed is made
+// again once in each storeRetryWait too (retryWakeJoined). For a unit with
+// one agent with one join, a check, with the sweep's retry where the sweep
+// failed too, makes at most 28 store calls, all local, so at most 336 a
+// minute, whichever of OpenJoinedAgents, JoinedAgentsOwedAPointer,
+// SegmentsInRange, GetSession and StoreJoinedAgentFlight fails
+// (TestAStoreThatKeepsFailingIsCheckedOnceEachRetryWait). A check that a
+// failed read cuts short reads no registry (dueOf). Where the fault comes
+// after the plan, at the write of a pointer's flight, each check is a round:
+// it adds one registry read (Lookup) and sends nothing, so 12 registry reads
+// of that agent a minute and no send, where a send that fails costs one of
+// each in each interval.
+const storeRetryWait = 5 * time.Second
+
 // goneAfterLastSeen is how long after an Envoy session last registered Envoy
 // reports it gone, so it is when an agent that went away stopped listening,
 // and how long an agent that stopped keeps its join (goneAt). A page would
@@ -561,7 +591,12 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	id, phase, endsAt := r.recorderLocked()
-	target, live := r.meetingOfLocked(id, phase)
+	target, live, err := r.meetingOfLocked(id, phase)
+	if err != nil {
+		// Read as no meeting, the JOIN would wait for the next meeting while
+		// this one records; refused, it comes again from Envoy.
+		return fmt.Errorf("voice: the %s of %s: %w", joinText, agent, err)
+	}
 	if err := r.settleGoneLocked(agent); err != nil {
 		return err
 	}
@@ -754,7 +789,12 @@ func (r *JoinedAgents) Leave(agent string, order storage.MessageOrder) error {
 // with a pointer still owed, the next round would send that pointer to an
 // agent that left.
 func (r *JoinedAgents) leaveLocked(agent string, order storage.MessageOrder) error {
-	_, live := r.meetingNowLocked()
+	_, live, err := r.meetingNowLocked()
+	if err != nil {
+		// Read as no meeting, the agent's waiting join would end unbound
+		// where the meeting that records should list it.
+		return fmt.Errorf("voice: the %s of %s: %w", leaveText, agent, err)
+	}
 	if err := r.bindWaitingOfLocked(agent, live, leaveText); err != nil {
 		return err
 	}
@@ -949,12 +989,14 @@ func (r *JoinedAgents) SessionsDeleted(sessionIDs []string) {
 }
 
 // LinesStored is the event of new lines: the recorder's manager calls it
-// once a flush has stored lines of the meeting sessionID
-// (session.Manager.SetLinesStoredHook). Each agent of that meeting then gets
-// a round when its interval has passed since the start of its last round for
-// new lines, and otherwise a round at the end of that interval, whose pointer
-// names every line stored meanwhile (Interval). It returns at once: the
-// flush that calls it is work a meeting's end waits for.
+// once a flush has stored lines of the meeting sessionID, and also once a
+// flush's line the store refused is no longer pending, since a line stored
+// behind it waits for that (rangeCap; session.Manager.SetLinesStoredHook).
+// Each agent of that meeting then gets a round when its interval has passed
+// since the start of its last round for new lines, and otherwise a round at
+// the end of that interval, whose pointer names every line stored meanwhile
+// (Interval). It returns at once: the flush that calls it is work a
+// meeting's end waits for.
 func (r *JoinedAgents) LinesStored(sessionID string) {
 	if r == nil || sessionID == "" {
 		return
@@ -1041,7 +1083,7 @@ func (r *JoinedAgents) shutdown() {
 //
 // A read or a write that fails here would lose the check, and a last pointer
 // would wait for an event that may never come, so the whole of it is tried
-// again one interval later (retryWakeJoined).
+// again storeRetryWait later (retryWakeJoined).
 func (r *JoinedAgents) wakeJoined() {
 	agents, err := r.sweptAgents()
 	r.wmu.Lock()
@@ -1050,7 +1092,7 @@ func (r *JoinedAgents) wakeJoined() {
 	}
 	r.wmu.Unlock()
 	if err != nil {
-		r.cfg.Logf("voice: the joins could not all be read or ended, so they are read again in %s: %v", r.cfg.Interval, err)
+		r.cfg.Logf("voice: the joins could not all be read or ended, so they are read again in %s: %v", storeRetryWait, err)
 		r.retryWakeJoined()
 	}
 }
@@ -1072,7 +1114,7 @@ func (r *JoinedAgents) sweptAgents() ([]string, error) {
 	return agentsOf(rows), err
 }
 
-// retryWakeJoined runs wakeJoined again one interval from now, unless a
+// retryWakeJoined runs wakeJoined again storeRetryWait from now, unless a
 // retry is already armed.
 func (r *JoinedAgents) retryWakeJoined() {
 	r.wmu.Lock()
@@ -1080,7 +1122,7 @@ func (r *JoinedAgents) retryWakeJoined() {
 	if r.closed || r.sweepRetry != nil {
 		return
 	}
-	r.sweepRetry = r.cfg.Clock.AfterFunc(r.cfg.Interval, func() {
+	r.sweepRetry = r.cfg.Clock.AfterFunc(storeRetryWait, func() {
 		r.wmu.Lock()
 		defer r.wmu.Unlock()
 		r.sweepRetry = nil
@@ -1222,19 +1264,21 @@ type agentWake struct {
 	running bool
 	again   bool
 	// timer is the one check armed for the agent, due at due: the end of
-	// its interval while it is owed a pointer. gen names the newest, so a
-	// timer that a newer one replaced does nothing when it fires.
+	// its interval while it is owed a pointer, or of its retry wait. gen
+	// names the newest, so a timer that a newer one replaced does nothing
+	// when it fires.
 	timer interface{ Stop() bool }
 	due   time.Time
 	gen   uint64
 	// lastLive is the start of the agent's last round that sent a pointer
 	// to new lines; its next one starts no sooner than one interval after.
 	lastLive time.Time
-	// retryAt is when the agent's next round runs after a send whose answer
-	// did not show that Envoy stored the pointer: one interval after the
-	// start of the round that sent it. Until then the agent gets no round,
-	// as that resend goes before any newer pointer (spec v17,
-	// #pointer-resend).
+	// retryAt is when the agent's next round runs after one that failed:
+	// one interval after the start of a round that sent a pointer whose
+	// answer did not show that Envoy stored it, and storeRetryWait after the
+	// start of a check that a read or a write of the store cut short. Until
+	// then the agent gets no round, as a resend goes before any newer
+	// pointer (spec v17, #pointer-resend).
 	retryAt time.Time
 	// rechecked: the agent's last round left a pointer owed with nothing
 	// failed, and the agent was checked again at once (arm). A second such
@@ -1340,8 +1384,8 @@ type dueWork struct {
 	// now: a round now would send a pointer: a flight to send again, a
 	// last pointer, or a pointer to new lines whose interval has passed.
 	now bool
-	// retry: a read or a write failed, so what it would have found is
-	// checked again one interval later.
+	// retry: a read or a write of the store failed, so what it would have
+	// found is checked again storeRetryWait after this check began (arm).
 	retry bool
 	// interval: new lines wait for the end of the interval since the start
 	// of the agent's last round for new lines. nextMs: new lines are in a
@@ -1351,6 +1395,19 @@ type dueWork struct {
 	nextMs   bool
 }
 
+// roundFailure is what failed in an agent's round or check (arm): nothing, a
+// read or a write of the unit's own store, or a send whose answer did not
+// show that Envoy stored the pointer. Each goes again after a wait of its
+// own, and a failed send's wait, one interval, is the longer: it outranks a
+// store fault in the same round.
+type roundFailure int
+
+const (
+	failedNothing roundFailure = iota
+	failedStore
+	failedSend
+)
+
 // roundOf checks agent, and runs its round when it is owed a pointer. Every
 // event and timer of the agent comes to this. First, from the store alone,
 // it reads what the agent is owed (dueOf): an agent owed nothing gets no
@@ -1359,7 +1416,8 @@ type dueWork struct {
 // read, its bind and gone check by that answer, and its sends, oldest
 // obligation first (planAgent, sendAgent). Last, from the store again, it
 // arms the agent's next check: one interval after the round's start for a
-// send whose answer did not show that Envoy stored it, or at the end of the
+// send whose answer did not show that Envoy stored it, storeRetryWait after
+// it for a read or a write of the store that failed, or at the end of the
 // agent's interval for new lines that wait for it (arm).
 //
 // The round's three steps keep the order R5 fixes. An agent Envoy reports
@@ -1372,7 +1430,9 @@ type dueWork struct {
 // send waits for its retry, the agent's next round is that retry: the resend
 // goes before any newer pointer, the first send of a last pointer included,
 // so an agent hears its pointers in order, and an Envoy that fails gets one
-// round for each agent in each interval, not one for each event.
+// round for each agent in each interval, not one for each event. A store
+// fault's retry holds the agent the same way, for storeRetryWait, so a store
+// that keeps failing costs one check of each agent in each storeRetryWait.
 //
 // Its pointer_round line is written where the round ends, a gone agent's
 // included, and names the round's meeting (roundMeeting).
@@ -1392,7 +1452,7 @@ func (r *JoinedAgents) roundOf(agent string) {
 	upTo, byClock := r.rangeCap()
 	due := r.dueOf(agent, upTo, byClock, liveDue)
 	if !due.now {
-		r.arm(agent, due, upTo, lastLive, began, false)
+		r.arm(agent, due, upTo, lastLive, began, failedNothing)
 		return
 	}
 	r.disarm(agent)
@@ -1400,10 +1460,15 @@ func (r *JoinedAgents) roundOf(agent string) {
 	defer cancel()
 	timing := r.startPointerRound()
 	answered := r.readAgent(round, agent, timing)
-	items, live, gone := r.planAgent(agent, upTo, liveDue, answered)
-	liveSent, failed := false, false
+	items, live, gone, planFault := r.planAgent(agent, upTo, liveDue, answered)
+	liveSent, failed := false, failedNothing
+	if planFault {
+		failed = failedStore
+	}
 	if !gone {
-		liveSent, failed = r.sendAgent(round, agent, items, timing)
+		var sent roundFailure
+		liveSent, sent = r.sendAgent(round, agent, items, timing)
+		failed = max(failed, sent)
 	}
 	r.writePointerRound(timing, roundMeeting(items, live), agent)
 	if liveSent {
@@ -1417,7 +1482,10 @@ func (r *JoinedAgents) roundOf(agent string) {
 	lastLive, _ = r.roundTimes(agent)
 	upTo, byClock = r.rangeCap()
 	after := r.dueOf(agent, upTo, byClock, r.liveDue(lastLive, now))
-	r.arm(agent, after, upTo, lastLive, began, failed || (gone && after.now))
+	if gone && after.now {
+		failed = max(failed, failedStore)
+	}
+	r.arm(agent, after, upTo, lastLive, began, failed)
 }
 
 // roundTimes are the start of agent's last round that sent a pointer to new
@@ -1460,21 +1528,23 @@ func (r *JoinedAgents) disarm(agent string) {
 
 // arm arms agent's next check by what it is owed (due) after its round, or
 // after a check that ran no round; began is when that round or check
-// started. failed is a round with a pointer that failed (sendAgent): it, and
-// a read or write that failed, go again in the agent's next round, one
-// interval after began, and every newer pointer waits behind them. A round
-// that failed in nothing and left a pointer owed was planned from a row
-// that changed under it, or an event gave the agent a new pointer while it
-// ran, as a meeting's end does: the agent is checked again at once, and
-// after a second such round in a row it waits as a failed one does. New
-// lines alone check the agent when they can go: at the end of the interval
-// since lastLive, and no sooner than the millisecond after upTo when the
-// newest of them is in a millisecond the range could not take yet
+// started. A pointer whose send failed (failedSend, sendAgent) goes again in
+// the agent's next round, one interval after began. What a failed read or
+// write of the store cut short (failedStore, due.retry) is checked again
+// storeRetryWait after began. Every newer pointer waits behind either. A
+// round that failed in nothing and left a pointer owed was planned from a
+// row that changed under it, or an event gave the agent a new pointer while
+// it ran, as a meeting's end does: the agent is checked again at once, and
+// after a second such round in a row it waits one interval, as a failed send
+// does. New lines alone check the agent when they can go: at the end of the
+// interval since lastLive, and no sooner than the millisecond after upTo
+// when the newest of them is in a millisecond the range could not take yet
 // (rangeCap). A cap set by a line the manager has stamped and not yet stored
-// arms nothing: that line's own store is an event (LinesStored).
+// arms nothing: the end of that line's store, whether the store took it or
+// refused it, is an event (LinesStored).
 //
 // A check due by now is no timer: the agent is checked once more (again).
-func (r *JoinedAgents) arm(agent string, due dueWork, upTo int64, lastLive, began time.Time, failed bool) {
+func (r *JoinedAgents) arm(agent string, due dueWork, upTo int64, lastLive, began time.Time, failed roundFailure) {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
 	if r.closed {
@@ -1485,7 +1555,13 @@ func (r *JoinedAgents) arm(agent string, due dueWork, upTo int64, lastLive, bega
 	rechecked := w.rechecked
 	w.rechecked = false
 	switch {
-	case failed || due.retry || (due.now && rechecked):
+	case failed == failedSend:
+		w.retryAt = began.Add(r.cfg.Interval)
+		r.armAtLocked(agent, w, w.retryAt, now)
+	case failed == failedStore || due.retry:
+		w.retryAt = began.Add(storeRetryWait)
+		r.armAtLocked(agent, w, w.retryAt, now)
+	case due.now && rechecked:
 		w.retryAt = began.Add(r.cfg.Interval)
 		r.armAtLocked(agent, w, w.retryAt, now)
 	case due.now:
@@ -1507,9 +1583,9 @@ func (r *JoinedAgents) arm(agent string, due dueWork, upTo int64, lastLive, bega
 	}
 }
 
-// armRetry makes sure a check of agent is armed for at, when its failed
-// pointer goes again: a check that finds the agent waiting for its retry
-// runs no round (roundOf), so the retry must have its timer.
+// armRetry makes sure a check of agent is armed for at, when what failed
+// goes again: a check that finds the agent waiting for its retry runs no
+// round (roundOf), so the retry must have its timer.
 func (r *JoinedAgents) armRetry(agent string, at time.Time) {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
@@ -1568,7 +1644,12 @@ func (r *JoinedAgents) dueOf(agent string, upTo int64, byClock, liveDue bool) du
 	if err != nil || slices.ContainsFunc(unsettled, func(u unsettledJoin) bool { return u.agent == agent }) {
 		due.retry = true
 	}
-	_, live := r.meetingNowLocked()
+	// A meeting that could not be read is no meeting that stores no lines:
+	// the check is made again, and no live pointer is planned meanwhile.
+	_, live, err := r.meetingNowLocked()
+	if err != nil {
+		due.retry = true
+	}
 	work, err := r.agentWorkLocked(agent, live, upTo, byClock, liveDue)
 	if err != nil {
 		due.retry = true
@@ -1608,6 +1689,7 @@ func (r *JoinedAgents) dueOf(agent string, upTo int64, byClock, liveDue bool) du
 				due.interval = true
 			case byClock:
 				later, err := r.cfg.Store.SegmentsInRange(meeting.ID, upTo, math.MaxInt64)
+				due.retry = due.retry || err != nil
 				due.nextMs = due.nextMs || (err == nil && len(later) > 0)
 			}
 		}
@@ -1704,25 +1786,29 @@ func (r *JoinedAgents) writePointerRound(t *pointerRound, sessionID, agent strin
 // a meeting that had stopped recording. The read takes the recorder's
 // manager's own lock for a moment and waits on nothing else, as a JOIN's
 // does (Join, and the lock rule at mu). It returns that meeting, live, ""
-// while none records.
+// while none records, or while it could not be read.
 //
 // It reports the agent gone, which sends it nothing, also when the write
 // that ends its join failed: the agent stopped listening an hour ago either
 // way. An agent marked gone (gone) is gone whatever this round's answer
 // says, and its binds were decided by the answer that marked it, so this
 // one binds none of its waiting joins.
-func (r *JoinedAgents) planAgent(agent string, upTo int64, liveDue bool, answered map[string]envoy.SessionInfo) (items []pointer, live string, gone bool) {
+//
+// fault reports a read of the store that failed: the meeting, or the rows
+// the plan is made from. The pointers it could plan go all the same, and
+// the agent is checked again storeRetryWait after the round began (arm).
+func (r *JoinedAgents) planAgent(agent string, upTo int64, liveDue bool, answered map[string]envoy.SessionInfo) (items []pointer, live string, gone, fault bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, live = r.meetingNowLocked()
+	_, live, meetingErr := r.meetingNowLocked()
 	if _, marked := r.gone[agent]; !marked {
 		r.bindWaitingOfRoundLocked(agent, live, answered)
 	}
 	if r.applyAnswerLocked(agent, answered) {
-		return nil, live, true
+		return nil, live, true, false
 	}
-	work, _ := r.agentWorkLocked(agent, live, upTo, false, liveDue)
-	return work.items, live, false
+	work, err := r.agentWorkLocked(agent, live, upTo, false, liveDue)
+	return work.items, live, false, meetingErr != nil || err != nil
 }
 
 // agentWork is what agentWorkLocked plans for one agent: the pointers it
@@ -1795,6 +1881,7 @@ func (r *JoinedAgents) agentWorkLocked(agent, live string, upTo int64, byClock, 
 		if len(lines) == 0 {
 			if byClock {
 				later, err := r.cfg.Store.SegmentsInRange(live, max(since, upTo), math.MaxInt64)
+				first = cmp.Or(first, err)
 				work.nextMs = work.nextMs || (err == nil && len(later) > 0)
 			}
 			continue
@@ -1813,6 +1900,7 @@ func (r *JoinedAgents) agentWorkLocked(agent, live string, upTo int64, byClock, 
 		})
 		if byClock {
 			later, err := r.cfg.Store.SegmentsInRange(live, upTo, math.MaxInt64)
+			first = cmp.Or(first, err)
 			work.nextMs = work.nextMs || (err == nil && len(later) > 0)
 		}
 	}
@@ -1824,19 +1912,20 @@ func (r *JoinedAgents) agentWorkLocked(agent, live string, upTo int64, byClock, 
 // agent's next round, where they come after it again, so an agent hears the
 // end of one meeting before the first pointer of the next. It reports
 // whether a live pointer went out, which makes its round one for new lines,
-// whose start the agent's interval runs from, and whether a pointer failed:
-// a send whose answer did not show that Envoy stored it, or a read or a
-// write of the store that kept a pointer from going. A failed pointer goes
-// again in the agent's next round, one interval after this one started.
+// whose start the agent's interval runs from, and what failed: a send whose
+// answer did not show that Envoy stored it (failedSend), which goes again in
+// the agent's next round one interval after this one started, or a read or a
+// write of the store that kept a pointer from going (failedStore), which
+// goes again storeRetryWait after it started.
 //
 // The lock rule: it takes the agent's send lock around its sends and around
 // nothing else — no registry read, no bind, no gone check — and r.mu is
 // taken inside the two writes below, each for a moment, never the other way
 // round. One sender for one agent at a time is what makes the row's flight
 // the one record of the pointer whose send is out.
-func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []pointer, timing *pointerRound) (liveSent, failed bool) {
+func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []pointer, timing *pointerRound) (liveSent bool, failed roundFailure) {
 	if len(items) == 0 {
-		return false, false
+		return false, failedNothing
 	}
 	lock := r.senderOf(agent)
 	defer r.releaseSender(agent, lock)
@@ -1848,14 +1937,16 @@ func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []poin
 		switch out {
 		case flightLanded:
 			continue
-		case flightLost, flightFault:
-			return liveSent, true
+		case flightLost:
+			return liveSent, failedSend
+		case flightFault:
+			return liveSent, failedStore
 		case flightHeld, flightStale:
-			return liveSent, false
+			return liveSent, failedNothing
 		}
 		panic(fmt.Sprintf("voice: no rule for the flight outcome %d", out))
 	}
-	return liveSent, false
+	return liveSent, failedNothing
 }
 
 // flightOutcome is what became of one pointer a round planned (flyPointer).
@@ -1869,7 +1960,9 @@ const (
 	// flightLost: sent, and the answer does not show that Envoy stored it.
 	// Its flight stays on the row, and it goes again under the same key.
 	flightLost
-	// flightFault: not sent, as a read or a write of the store failed.
+	// flightFault: not sent, as a read or a write of the store failed. It
+	// goes again in the agent's next round, storeRetryWait after this one
+	// began (arm).
 	flightFault
 	// flightHeld: not sent, as the agent's LEAVE is held (leaving).
 	flightHeld
@@ -2028,8 +2121,10 @@ func (r *JoinedAgents) beginFlight(p pointer) flightOutcome {
 // A read of the rows that fails is flightFault: a row the read did not
 // return is no row that owes nothing, and taken for one it let the next
 // meeting's pointer go before the resend of a last pointer (spec v17: the
-// resend goes before any newer pointer to that agent). The agent's next
-// round reads the rows again and sends them in order.
+// resend goes before any newer pointer to that agent). So is a read of the
+// meeting that fails: read as no meeting, it would drop a live pointer as one
+// whose meeting stores no lines. The agent's next round reads them again and
+// sends the pointers in order.
 func (r *JoinedAgents) owesPointerLocked(p pointer) flightOutcome {
 	rows, err := r.joinedRowsLocked()
 	if err != nil {
@@ -2052,7 +2147,12 @@ func (r *JoinedAgents) owesPointerLocked(p pointer) flightOutcome {
 			return flightStale
 		}
 		if a.LeftAt.IsZero() && sinceOf(a) == p.since {
-			if _, live := r.meetingNowLocked(); live != p.sessionID {
+			_, live, err := r.meetingNowLocked()
+			if err != nil {
+				r.cfg.Logf("voice: the meeting %q could not be read before the pointer of %s, so it and the pointers behind it wait for the agent's next round", p.sessionID, p.agent)
+				return flightFault
+			}
+			if live != p.sessionID {
 				r.cfg.Logf("voice: the meeting %q no longer stores its lines now, so the new lines of %s go in its last pointer", p.sessionID, p.agent)
 				return flightStale
 			}
@@ -2119,8 +2219,10 @@ func sinceOf(a *storage.JoinedAgent) int64 {
 // byClock reports that the clock set the cap, not a line the manager has
 // stamped and not yet written: a line stored past the cap then waits only for
 // its millisecond to pass, and the agent is checked for it then (arm). A cap the
-// manager set needs no wake: the store of that line is itself an event
-// (LinesStored).
+// manager set needs no wake: the end of that line's store is itself an event
+// (LinesStored), whether the store took the line or refused it
+// (session.Manager.flushBuffer), so a line held behind a refused one is
+// checked as soon as the refused one is no longer pending.
 //
 // A flush stamps each line with the clock and writes it after
 // (session.Manager.flushBuffer), so the store can gain a line older than one
@@ -2834,12 +2936,17 @@ func lineCount(n int) string {
 // where the store no longer holds that session as one to listen to: a test
 // session, whose words never leave the unit, and a session the store has
 // ended, as it holds one for the moment between an end's write and the
-// manager clearing it.
+// manager clearing it, or no longer holds at all, as after a delete.
+//
+// err is a read of that session that failed. Its caller must not read it as
+// no meeting: a round would then plan no live pointer and arm nothing, and
+// the lines stored meanwhile would wait for the next event, which may be the
+// meeting's end (dueOf sets retry; Join and leaveLocked refuse the word).
 //
 // It is called with r.mu held and reads the recorder's manager, which takes
 // that manager's own lock for a moment and waits on nothing else (the lock
 // rule at mu).
-func (r *JoinedAgents) meetingNowLocked() (target, live string) {
+func (r *JoinedAgents) meetingNowLocked() (target, live string, err error) {
 	id, phase, _ := r.recorderLocked()
 	return r.meetingOfLocked(id, phase)
 }
@@ -2857,20 +2964,23 @@ func (r *JoinedAgents) recorderLocked() (string, MeetingPhase, time.Time) {
 // meetingOfLocked is meetingNowLocked's answer for one read of the
 // recorder, which a JOIN takes itself, since it asks a third question of
 // that same read (pastItsEnd).
-func (r *JoinedAgents) meetingOfLocked(id string, phase MeetingPhase) (target, live string) {
+func (r *JoinedAgents) meetingOfLocked(id string, phase MeetingPhase) (target, live string, err error) {
 	target, live = joinTarget(id, phase), liveMeeting(id, phase)
 	if target == "" && live == "" {
-		return "", ""
+		return "", "", nil
 	}
 	session, err := r.cfg.Store.GetSession(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
 	if err != nil {
 		r.cfg.Logf("voice: read the meeting %q the recorder holds, %s: %v", id, phase, err)
-		return "", ""
+		return "", "", fmt.Errorf("read the meeting %q the recorder holds: %w", id, err)
 	}
 	if session.TestSession || session.Status != storage.SessionActive {
-		return "", ""
+		return "", "", nil
 	}
-	return target, live
+	return target, live, nil
 }
 
 // open are the joins that have not ended.
