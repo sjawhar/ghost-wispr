@@ -46,8 +46,8 @@ type Manager struct {
 	prevTimeout                    time.Duration
 	capturePaused                  bool              // no session may start while true
 	sessionStarts                  int               // session starts under way
-	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
-	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
+	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMarkAndStarts)
+	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionMarkAndStarts)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
 	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
@@ -1276,19 +1276,6 @@ func (m *Manager) moveSessionLocked(id string) {
 	}
 }
 
-// SettledSession is the current session once its start is done, or "" while
-// none is current or a start is under way: a start may find the id it claimed
-// taken and move to the next (startSession), and ActiveSession names the
-// candidate meanwhile.
-func (m *Manager) SettledSession() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessionStarts > 0 {
-		return ""
-	}
-	return m.currentSessionID
-}
-
 // SetSummarizer replaces the summarizer used for new sessions.
 // Safe to call concurrently.
 func (m *Manager) SetSummarizer(s Summarizer) {
@@ -1355,20 +1342,15 @@ func (m *Manager) SetSessionStartedHook(hook func(sessionID string, seq uint64))
 	m.sessionStarted = hook
 }
 
-// startIDsKept is how many settled starts' ids SessionOfStart can still name:
-// far more than can start during one exchange, which lasts minutes at most.
+// startIDsKept is how many settled starts' ids SessionMarkAndStarts can still
+// name: far more than can start during one exchange, which lasts minutes at
+// most.
 const startIDsKept = 64
 
-// SessionMark is the settled session now (SettledSession) and the count of
-// settled session starts, read together: an exchange that opens with no
-// settled session reads them at its open, and its session is the start after
-// that count (SessionOfStart), the one under way or the next to begin.
-func (m *Manager) SessionMark() (sessionID string, starts uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.sessionMarkLocked()
-}
-
+// sessionMarkLocked is the manager's mark: the current session once its start
+// is done, "" while none is current or a start is under way, and the count of
+// settled session starts. A start may find the id it claimed taken and move
+// to the next (startSession); ActiveSession names the candidate meanwhile.
 func (m *Manager) sessionMarkLocked() (sessionID string, starts uint64) {
 	if m.sessionStarts > 0 {
 		return "", m.sessionSeq
@@ -1376,18 +1358,17 @@ func (m *Manager) sessionMarkLocked() (sessionID string, starts uint64) {
 	return m.currentSessionID, m.sessionSeq
 }
 
-// SessionOfStart is the id of the settled session start with sequence number
-// seq, counted from 1 with no gaps, whether or not that session has ended
-// since; "" while that start has not settled, or is older than startIDsKept.
-func (m *Manager) SessionOfStart(seq uint64) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.startIDs[seq]
-}
-
-// SessionMarkAndStarts is SessionMark and SessionOfStart of each of seqs, in
-// that order, read in one hold of the manager's lock, so that they tell of
-// one moment: between two reads, a start could settle and its session end.
+// SessionMarkAndStarts is the manager's one read for the meeting voice, of one
+// moment, in one hold of its lock: between two reads, a start could settle and
+// its session end. It gives the mark (sessionMarkLocked), and for each of
+// seqs the id of the settled session start with that sequence number, counted
+// from 1 with no gaps, whether or not that session has ended since: "" while
+// that start has not settled, or once it is older than startIDsKept. An
+// exchange that opens with no settled session reads the mark at its open, and
+// its session is the start after that count, the one under way or the next to
+// begin. The manager offers no read of the mark or a start apart: a mark read
+// apart from a start reads a start that settled in between as a meeting that
+// stopped.
 func (m *Manager) SessionMarkAndStarts(seqs ...uint64) (sessionID string, starts uint64, ofStarts []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1404,10 +1385,10 @@ func (m *Manager) SessionMarkAndStarts(seqs ...uint64) (sessionID string, starts
 // session; the next, up to Split, in session Session, or in none when its end
 // seals it before a flush takes them (raiseFloorToCloseLocked drops what its
 // recording holds); and the rest in the session the start after Starts
-// settles on (SessionOfStart(Starts+1)), as with SessionMark. With Session
-// "", that start takes every word past Gone. When the end that placed words
-// in that start fails, the start settles on the session that goes on as it
-// stores them (flushBuffer), or, when the end is retried first, on the next.
+// settles on (SessionMarkAndStarts of Starts+1). With Session "", that start
+// takes every word past Gone. When the end that placed words in that start
+// fails, the start settles on the session that goes on as it stores them
+// (flushBuffer), or, when the end is retried first, on the next.
 type Placement struct {
 	Gone, Split int
 	Session     string

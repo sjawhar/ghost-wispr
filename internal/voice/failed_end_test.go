@@ -38,7 +38,7 @@ func TestWordsAFailedEndLeftInItsMeetingReachNoSeedOfTheNext(t *testing.T) {
 						if err := w.endReturns(done, a); err == nil {
 							t.Fatal("control: the end that was to fail succeeded")
 						}
-						if now := w.manager.SettledSession(); now != a {
+						if now, _, _ := w.manager.SessionMarkAndStarts(); now != a {
 							t.Fatalf("control: after the failed end the meeting is %q, want %s", now, a)
 						}
 					} else {

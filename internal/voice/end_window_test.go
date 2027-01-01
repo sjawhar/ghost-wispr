@@ -272,7 +272,7 @@ func (w *windowRig) startMeeting() string {
 	w.t.Helper()
 	w.say(2)
 	w.hear(heardWord{"Opening", 0.5, 0.9}, heardWord{"words.", 1.0, 1.4})
-	id := w.manager.SettledSession()
+	id, _, _ := w.manager.SessionMarkAndStarts()
 	if id == "" {
 		w.t.Fatal("the first words started no meeting")
 	}
@@ -331,7 +331,7 @@ func (w *windowRig) endReturns(done <-chan error, ended string) error {
 // meanwhile is passed over.
 func (w *windowRig) nextStarted(ended string) string {
 	w.t.Helper()
-	next := w.manager.SettledSession()
+	next, _, _ := w.manager.SessionMarkAndStarts()
 	if next == "" || next == ended {
 		w.t.Fatalf("no meeting opened after %s ended (current %q)", ended, next)
 	}

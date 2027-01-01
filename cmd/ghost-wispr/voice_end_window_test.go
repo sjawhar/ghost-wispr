@@ -133,7 +133,7 @@ func TestTheVoiceKeepsWordsHeardAfterAClosedRecordingWithTheNextMeeting(t *testi
 
 	say(2)
 	hear(spokenResult(0.5, "Opening", "words."))
-	first := manager.SettledSession()
+	first, _, _ := manager.SessionMarkAndStarts()
 	if first == "" {
 		t.Fatal("the first words started no meeting")
 	}
@@ -165,7 +165,7 @@ func TestTheVoiceKeepsWordsHeardAfterAClosedRecordingWithTheNextMeeting(t *testi
 	case <-time.After(time.Minute):
 		t.Fatalf("the voice was not told %s ended", first)
 	}
-	next := manager.SettledSession()
+	next, _, _ := manager.SessionMarkAndStarts()
 	if next == "" || next == first {
 		t.Fatalf("no meeting opened after %s ended (current %q)", first, next)
 	}

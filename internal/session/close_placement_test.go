@@ -85,7 +85,8 @@ func placedIn(m *Manager, p Placement, i int) string {
 	case i < p.Split && p.Session != "":
 		return p.Session
 	default:
-		return m.SessionOfStart(p.Starts + 1)
+		_, _, of := m.SessionMarkAndStarts(p.Starts + 1)
+		return of[0]
 	}
 }
 
