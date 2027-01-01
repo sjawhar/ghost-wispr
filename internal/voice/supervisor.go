@@ -40,6 +40,10 @@ type LoopConfig struct {
 	// settled session: the session a start's sequence settles on.
 	SessionMark    func() (string, uint64)
 	SessionOfStart func(uint64) string
+	// StartSettledAt is when that start settled, on Clock: an answer whose
+	// conversation is gone waits for a start only so long. With nil, or a zero
+	// time, the start is in time.
+	StartSettledAt func(uint64) time.Time
 	Waiting        WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.

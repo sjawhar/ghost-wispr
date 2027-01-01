@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -77,7 +78,9 @@ func reachable(r *loopRig, alive func() int) int {
 
 // A gone conversation that the loop keeps for an answer that waits for a start is
 // let go with that answer, and not only when its limit's timer runs. One that a
-// pause closes is not kept at all.
+// pause or the shutdown closes is not kept at all. Nor is it kept by the loop's
+// notes for the next wake (cutNotes), when the answer was not decided yet: those
+// of an answer that is recorded go at that wake.
 func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -85,39 +88,92 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 		open bool // the conversation is still open then
 		do   func(*loopRig)
 	}{
-		{"it is recorded", false, func(r *loopRig) { r.startSession("sess-1") }},
+		{"it is recorded", false, func(r *loopRig) {
+			r.startSession("sess-1")
+			r.clock.Advance(loopSaidSettle) // the timer that writes its late words
+			r.startSession("sess-2")
+			r.wake("is anyone there?")
+		}},
+		{"its limit passes", false, func(r *loopRig) { r.clock.Advance(loopIdleClose) }},
 		{"a pause drops it", false, (*loopRig).closeGate},
 		{"a pause drops it as it closes the conversation", true, (*loopRig).closeGate},
+		{"the mute button drops it", false, func(r *loopRig) { r.l.Stop("Jabra button") }},
 		{"its session is deleted", false, func(r *loopRig) {
 			r.setSession("sess-1")
 			r.setSession("")
 			r.l.SessionsDeleted([]string{"sess-1"})
 		}},
+		{"the shutdown drops it", false, func(r *loopRig) { r.l.Close() }},
+		{"the shutdown drops it as it closes the conversation", true, func(r *loopRig) { r.l.Close() }},
+	} {
+		for _, decided := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/decided %v", tc.name, decided), func(t *testing.T) {
+				r, _, c := waitingRig(t, true, decided)
+				w, gone := weakTalk(r.talkOf(t, c))
+				if !tc.open {
+					c.endEvents()
+					eventually(t, "the conversation gone", r.noTalks)
+					r.l.mu.Lock()
+					kept := len(r.l.unstarted)
+					r.l.mu.Unlock()
+					if kept != 1 {
+						t.Fatalf("control: the loop keeps %d gone conversations, want 1", kept)
+					}
+				}
+				tc.do(r)
+				<-gone
+				if reachable(r, func() int {
+					if w.Value() != nil {
+						return 1
+					}
+					return 0
+				}) != 0 {
+					t.Errorf("the conversation is still reachable %v after its answer went", testWait)
+				}
+			})
+		}
+	}
+}
+
+// weakTalk is tk, not kept, and its channel that closes as it is gone.
+func weakTalk(tk *talk) (w weak.Pointer[talk], gone <-chan struct{}) { return weak.Make(tk), tk.gone }
+
+// The loop's notes for the next wake hold no word of a deleted session, whether
+// the conversation that left the word undecided is gone at the deletion or still
+// closes. The control: nothing is deleted.
+func TestADeletedSessionLeavesNoNoteOfItsWords(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name            string
+		closes, deleted bool
+		notes           int
+	}{
+		{"its conversation is gone", false, true, 0},
+		{"its conversation still closes", true, true, 0},
+		{"control: no deletion", false, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, c := lateAnswerRig(t, true, noSession)
-			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
-			w := weak.Make(r.talkOf(t, c))
-			if !tc.open {
+			r, _, c := lateAnswerRig(t, true)
+			sayUndecided(t, c, 3301, "A late answer.")
+			closed := c.gate(func(g chan struct{}) { c.closeGate = g })
+			if !tc.closes {
+				closed()
 				c.endEvents()
 				eventually(t, "the conversation gone", r.noTalks)
-				r.l.mu.Lock()
-				kept := len(r.l.unstarted)
-				r.l.mu.Unlock()
-				if kept != 1 {
-					t.Fatalf("control: the loop keeps %d gone conversations, want 1", kept)
-				}
 			}
-			tc.do(r)
+			if tc.deleted {
+				r.l.SessionsDeleted([]string{"sess-1"})
+			}
+			closed()
 			eventually(t, "the conversation gone", r.noTalks)
-			drainRecord(t, r)
-			if reachable(r, func() int {
-				if w.Value() != nil {
-					return 1
-				}
-				return 0
-			}) != 0 {
-				t.Errorf("the conversation is still reachable %v after its answer went", testWait)
+			r.l.mu.Lock()
+			notes := 0
+			for _, cut := range r.l.cutNotes {
+				notes += len(cut)
+			}
+			r.l.mu.Unlock()
+			if notes != tc.notes {
+				t.Errorf("the loop has %d notes, want %d", notes, tc.notes)
 			}
 		})
 	}

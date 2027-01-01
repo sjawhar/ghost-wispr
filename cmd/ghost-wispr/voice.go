@@ -247,6 +247,7 @@ type voiceDeps struct {
 	session     func() string           // the recording session now, once its start is done ("" before)
 	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
 	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
+	settledAt   func(uint64) time.Time  // when that start settled (StartSettledAt)
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
@@ -278,6 +279,7 @@ func startVoice(deps *voiceDeps) error {
 		Session:        deps.session,
 		SessionMark:    deps.mark,
 		SessionOfStart: deps.ofStart,
+		StartSettledAt: deps.settledAt,
 		Waiting:        deps.waiting,
 		Red:            deps.red,
 		Timing:         deps.timing,

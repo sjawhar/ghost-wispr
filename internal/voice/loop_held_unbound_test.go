@@ -32,11 +32,7 @@ func noSession(r *loopRig) { r.session, r.seq, r.starts = "", 0, map[uint64]stri
 
 // startSettles is the manager settling the start that r's exchanges wait for,
 // before the loop is told of it (SessionStarted).
-func startSettles(r *loopRig) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.session, r.seq, r.starts[1] = "sess-1", 1, "sess-1"
-}
+func startSettles(r *loopRig) { r.setSession("sess-1") }
 
 // movedPiece says where the fragment key of c is now: whether it belongs to the
 // open exchange, whether that one has its session, and the fragment's row.

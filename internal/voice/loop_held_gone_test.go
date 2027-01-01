@@ -12,27 +12,40 @@ import (
 // recorder session. The answer waits for that start as long as an idle voice's
 // session stays open.
 
+// eventsEnd has the voice's session end by itself.
+func eventsEnd(_ *loopRig, c *fakeTalk) { c.endEvents() }
+
+// workDone has the conversation close because its work is done.
+func workDone(r *loopRig, c *fakeTalk) {
+	c.setPending(0)
+	r.clock.Advance(loopIdleClose)
+}
+
 // goes are the ways that a conversation goes by itself.
 var goes = []struct {
 	name string
 	do   func(r *loopRig, c *fakeTalk)
 }{
-	{"the voice's session ends", func(_ *loopRig, c *fakeTalk) { c.endEvents() }},
-	{"its work is done", func(r *loopRig, c *fakeTalk) {
-		c.setPending(0)
-		r.clock.Advance(loopIdleClose)
-	}},
+	{"the voice's session ends", eventsEnd},
+	{"its work is done", workDone},
 }
 
-// goneRig is lateAnswerRig with no recorder session, whose conversation says
-// unboundAnswer after its exchange, decided to wait or not decided, and is gone.
-func goneRig(t *testing.T, keeps, decided bool, how func(*loopRig, *fakeTalk)) (*loopRig, *heldRecorder, *fakeTalk) {
+// waitingRig is lateAnswerRig with no recorder session, whose conversation says
+// unboundAnswer after its exchange, decided to wait or not decided.
+func waitingRig(t *testing.T, keeps, decided bool) (*loopRig, *heldRecorder, *fakeTalk) {
 	t.Helper()
 	r, rec, c := lateAnswerRig(t, keeps, noSession)
 	keys := sayUndecided(t, c, 3301, unboundAnswer)
 	if decided {
 		decide(t, r, c, OutcomeHeld, keys...)
 	}
+	return r, rec, c
+}
+
+// goneRig is waitingRig whose conversation is gone, by how.
+func goneRig(t *testing.T, keeps, decided bool, how func(*loopRig, *fakeTalk)) (*loopRig, *heldRecorder, *fakeTalk) {
+	t.Helper()
+	r, rec, c := waitingRig(t, keeps, decided)
 	how(r, c)
 	eventually(t, "the conversation gone", r.noTalks)
 	if rows := rec.all(); len(rows) != 0 && r.l.sessionNow() == "" {
@@ -44,6 +57,15 @@ func goneRig(t *testing.T, keeps, decided bool, how func(*loopRig, *fakeTalk)) (
 // lostAnswers are the loop's log lines that say an answer was dropped.
 func lostAnswers(r *loopRig) []string {
 	return slices.DeleteFunc(r.logsNow(), func(line string) bool { return !strings.Contains(line, "answer that waited for a recording session") })
+}
+
+// wantLost fails t unless the loop logged n times that an answer was dropped,
+// and never its words.
+func wantLost(t *testing.T, r *loopRig, n int) {
+	t.Helper()
+	if lost := lostAnswers(r); len(lost) != n || strings.Contains(strings.Join(lost, " "), unboundAnswer) {
+		t.Errorf("the loop logged %q; want %d line(s) that an answer was dropped, without its words", lost, n)
+	}
 }
 
 // A late answer whose conversation is gone before its recorder session starts is
@@ -85,9 +107,7 @@ func TestALateAnswerOutlivesAConversationGoneBeforeTheStart(t *testing.T) {
 						if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer}) {
 							t.Errorf("the record holds %q, want the answer once", held)
 						}
-						if lost := lostAnswers(r); len(lost) != 0 {
-							t.Errorf("the loop logged %q", lost)
-						}
+						wantLost(t, r, 0)
 					})
 				}
 			}
@@ -105,7 +125,7 @@ func TestALateAnswerOutlivesACloseThatTheEventsOutlast(t *testing.T) {
 				c.mu.Lock()
 				c.lingers = true
 				c.mu.Unlock()
-				goes[1].do(r, c)
+				workDone(r, c)
 			})
 			select {
 			case <-c.stop:
@@ -119,9 +139,7 @@ func TestALateAnswerOutlivesACloseThatTheEventsOutlast(t *testing.T) {
 			if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer}) {
 				t.Errorf("the record holds %q, want the answer once", held)
 			}
-			if lost := lostAnswers(r); len(lost) != 0 {
-				t.Errorf("the loop logged %q", lost)
-			}
+			wantLost(t, r, 0)
 		})
 	}
 }
@@ -146,44 +164,172 @@ func TestAnswersThatWaitForAStartAreToldInTheirOrder(t *testing.T) {
 	}
 }
 
+// twoWaiting has c, the kept voice of a waitingRig, say one more answer that
+// waits, in one more exchange.
+func twoWaiting(t *testing.T, r *loopRig, c *fakeTalk, second string) {
+	t.Helper()
+	goAhead(t, r, c, true).is(t, nil, false)
+	c.setPending(1)
+	r.quietPastWork()
+	decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3302, second)...)
+}
+
+// The answers of two exchanges wait for one start. It settles while the loop asks
+// for it: no answer is lost, and the next wake tells both in their order. The
+// control: it settled before.
+func TestAStartThatSettlesAsTheLoopLooksLosesNoAnswer(t *testing.T) {
+	runParallel(t)
+	const second = "Friday suits everybody."
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("while the loop asks %v", during), func(t *testing.T) {
+			// Under the loop's lock: its looks since the conversation is gone.
+			gone, looks := false, 0
+			r, rec, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, r *loopRig, _ *heldRecorder) {
+				noSession(r)
+				look := cfg.SessionOfStart
+				cfg.SessionOfStart = func(seq uint64) string {
+					id := look(seq)
+					if gone {
+						if looks++; looks == 1 && during {
+							startSettles(r)
+						}
+					}
+					return id
+				}
+			})
+			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			twoWaiting(t, r, c, second)
+			c.endEvents()
+			eventually(t, "the conversation gone", r.noTalks)
+			r.l.mu.Lock()
+			gone = true
+			r.l.mu.Unlock()
+			if !during {
+				startSettles(r)
+			}
+			r.l.SegmentsDeleted("sess-0") // a line of an earlier meeting: the loop asks
+			r.l.mu.Lock()
+			asked := looks
+			r.l.mu.Unlock()
+			if asked == 0 {
+				t.Fatal("control: the loop did not ask for the start")
+			}
+			r.l.SessionStarted("sess-1", 1)
+			openAnother(t, r, true).is(t, []string{unboundAnswer, second}, false)
+			drainRecord(t, r)
+			if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer, second}) {
+				t.Errorf("the record holds %q, want both answers once", held)
+			}
+			wantLost(t, r, 0)
+		})
+	}
+}
+
+// The answers of one conversation's two exchanges wait for different starts. The
+// later start takes its own answer only, and the other waits on until its limit:
+// the log then says that it was dropped. No wake makes such a conversation today,
+// so the test sets what the second exchange waits for.
+func TestALaterStartLeavesTheAnswerOfAnotherWaiting(t *testing.T) {
+	runParallel(t)
+	const second = "Friday suits everybody."
+	r, rec, c := waitingRig(t, true, true)
+	twoWaiting(t, r, c, second)
+	tk := r.talkOf(t, c)
+	r.l.mu.Lock()
+	tk.exchanges[1].openSeq = 1
+	r.l.mu.Unlock()
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	r.mu.Lock()
+	r.seq = 1 // the first start, whose session the loop cannot name
+	r.mu.Unlock()
+	r.startSession("sess-2")
+	drainRecord(t, r)
+	if held := heldTexts(rec); !slices.Equal(held, []string{second}) {
+		t.Errorf("the record holds %q, want the answer of the second start", held)
+	}
+	wantLost(t, r, 0)
+	r.clock.Advance(loopIdleClose)
+	wantLost(t, r, 1)
+}
+
+// heldTimers keeps back the timers of d that r's loop sets from now on, once they
+// are due, until run: a timer can run late.
+func heldTimers(r *loopRig, d time.Duration) (run func()) {
+	due := make(chan func(), 8)
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	after := r.l.after
+	r.l.after = func(wait time.Duration, f func()) loopTimer {
+		if wait == d {
+			return after(wait, func() { due <- f })
+		}
+		return after(wait, f)
+	}
+	return func() {
+		for {
+			select {
+			case f := <-due:
+				f()
+			default:
+				return
+			}
+		}
+	}
+}
+
 // An answer whose conversation is gone waits for a start as long as an idle
 // voice's session stays open. A start that settled by then takes it, also when
 // the loop is told of it later. After that the answer is dropped, and the log
-// says so without its words.
+// says so without its words. When the limit's timer runs changes none of this.
 func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		at   time.Duration // when the start settles, from the limit
 		hook time.Duration // how much later the loop is told of it
+		late bool          // the limit's timer runs after the next wake
+		del  bool          // the session that started is deleted, before that timer runs
 		told bool
 	}{
-		{"1 ms before the limit", -time.Millisecond, 0, true},
-		{"1 ms before it, and the hook 1 ms after", -time.Millisecond, 2 * time.Millisecond, true},
-		{"1 ms after it", time.Millisecond, 0, false},
+		{name: "1 ms before the limit", at: -time.Millisecond, told: true},
+		{name: "1 ms before it, and the hook 1 ms after", at: -time.Millisecond, hook: 2 * time.Millisecond, told: true},
+		{name: "1 ms before it, and the hook 1 ms after, before the timer", at: -time.Millisecond, hook: 2 * time.Millisecond, late: true, told: true},
+		{name: "at it, before the timer", late: true, told: true},
+		{name: "1 ms after it", at: time.Millisecond},
+		{name: "1 ms after it, before the timer", at: time.Millisecond, late: true},
+		{name: "1 ms after it, and deleted before the timer", at: time.Millisecond, late: true, del: true},
 	} {
 		for _, lc := range lifecycles {
 			for _, decided := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/decided %v", tc.name, lc.name, decided), func(t *testing.T) {
-					r, rec, _ := goneRig(t, lc.keeps, decided, goes[0].do)
+					timers := func() {}
+					r, rec, _ := goneRig(t, lc.keeps, decided, func(r *loopRig, c *fakeTalk) {
+						if tc.late {
+							timers = heldTimers(r, loopIdleClose)
+						}
+						eventsEnd(r, c)
+					})
 					r.clock.Advance(loopIdleClose + tc.at)
 					r.setSession("sess-1")
 					r.clock.Advance(tc.hook)
 					r.l.SessionStarted("sess-1", 1)
+					if tc.del {
+						r.l.SessionsDeleted([]string{"sess-1"})
+					}
 					var want []string
+					lost := 1
 					if tc.told {
-						want = []string{unboundAnswer}
+						want, lost = []string{unboundAnswer}, 0
 					}
 					openAnother(t, r, lc.keeps).is(t, want, tc.told && !decided)
+					timers()
 					r.clock.Advance(loopIdleClose) // past the limit
 					drainRecord(t, r)
 					if held := heldTexts(rec); !slices.Equal(held, want) {
 						t.Errorf("the record holds %q, want %q", held, want)
 					}
-					lost := lostAnswers(r)
-					if dropped := len(lost) == 1; dropped == tc.told || len(lost) > 1 || strings.Contains(strings.Join(lost, " "), "answer before the start") {
-						t.Errorf("the loop logged %q; want one line with none of the words when the answer is dropped, else none", lost)
-					}
+					wantLost(t, r, lost)
 				})
 			}
 		}
@@ -207,23 +353,32 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 		{"the mute button", func(r *loopRig) { r.l.Stop("Jabra button") }, false},
 		{"control: the voice off and on", func(r *loopRig) { r.setEnabled(false); r.setEnabled(true) }, true},
 	} {
-		for _, conversation := range []string{"is gone", "goes", "still closes at the start", "still closes at a deletion after it"} {
+		for _, cv := range []struct {
+			name    string
+			gone    bool // before the pause
+			closes  bool // still, at the start
+			deletes bool // and a line of the session is deleted then
+		}{
+			{name: "is gone", gone: true},
+			{name: "goes"},
+			{name: "still closes at the start", closes: true},
+			{name: "still closes at a deletion after it", closes: true, deletes: true},
+		} {
 			for _, lc := range lifecycles {
-				t.Run(fmt.Sprintf("%s/the conversation %s/%s", tc.name, conversation, lc.name), func(t *testing.T) {
-					r, rec, c := lateAnswerRig(t, lc.keeps, noSession)
-					decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
-					if conversation == "is gone" {
+				t.Run(fmt.Sprintf("%s/the conversation %s/%s", tc.name, cv.name, lc.name), func(t *testing.T) {
+					r, rec, c := waitingRig(t, lc.keeps, true)
+					if cv.gone {
 						c.endEvents()
 						eventually(t, "the conversation gone", r.noTalks)
 					}
-					if strings.HasPrefix(conversation, "still closes") {
+					if cv.closes {
 						closes := make(chan struct{})
 						c.mu.Lock()
 						c.closeGate = closes
 						c.mu.Unlock()
 						tc.do(r)
 						r.startSession("sess-1")
-						if conversation == "still closes at a deletion after it" {
+						if cv.deletes {
 							r.l.SegmentsDeleted("sess-1")
 						}
 						close(closes)
@@ -235,17 +390,15 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 					}
 					drainRecord(t, r)
 					var want []string
+					lost := 1
 					if tc.told {
-						want = []string{unboundAnswer}
+						want, lost = []string{unboundAnswer}, 0
 					}
 					if held := heldTexts(rec); !slices.Equal(held, want) {
 						t.Errorf("the record holds %q, want %q", held, want)
 					}
 					openAnother(t, r, lc.keeps).is(t, want, false)
-					lost := lostAnswers(r)
-					if dropped := len(lost) == 1; dropped == tc.told {
-						t.Errorf("the loop logged %q; want one line when the answer is dropped, else none", lost)
-					}
+					wantLost(t, r, lost)
 				})
 			}
 		}
@@ -258,8 +411,7 @@ func TestAPauseJustAfterTheStartLeavesTheAnswerInItsRecord(t *testing.T) {
 	runParallel(t)
 	for _, gone := range []bool{false, true} {
 		t.Run(fmt.Sprintf("its conversation is gone %v", gone), func(t *testing.T) {
-			r, rec, c := lateAnswerRig(t, true, noSession)
-			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			r, rec, c := waitingRig(t, true, true)
 			if gone {
 				c.endEvents()
 				eventually(t, "the conversation gone", r.noTalks)
@@ -273,10 +425,55 @@ func TestAPauseJustAfterTheStartLeavesTheAnswerInItsRecord(t *testing.T) {
 			if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Text != unboundAnswer || rows[0].Held {
 				t.Errorf("the record holds %+v, want the answer in sess-1, waiting no more", rows)
 			}
-			if lost := lostAnswers(r); len(lost) != 0 {
-				t.Errorf("the loop logged %q", lost)
-			}
+			wantLost(t, r, 0)
 		})
+	}
+}
+
+// No answer sound follows a closing gate or the mute button, and the waiting
+// light stays off: not that of an answer whose start the loop finds only then, or
+// whose record it has still to write, whether the answer's conversation is open
+// or gone. The control: nothing stops the voice.
+func TestNoAnswerSoundFollowsAStop(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		do     func(*loopRig)
+		sounds int
+	}{
+		{"a closing gate", (*loopRig).closeGate, 0},
+		{"the mute button", func(r *loopRig) { r.l.Stop("Jabra button") }, 0},
+		{"control: no stop", func(r *loopRig) { r.l.SessionStarted("sess-1", 1) }, 1},
+	} {
+		for _, gone := range []bool{false, true} {
+			for _, told := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/its conversation is gone %v/the loop knows of the start %v", tc.name, gone, told), func(t *testing.T) {
+					r, rec, c := waitingRig(t, true, true)
+					if gone {
+						c.endEvents()
+						eventually(t, "the conversation gone", r.noTalks)
+					}
+					release := holdQueue(r)
+					r.setSession("sess-1")
+					if told {
+						r.l.SessionStarted("sess-1", 1)
+					}
+					tc.do(r)
+					release()
+					drainRecord(t, r)
+					waitSounds(t, r.l)
+					if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" {
+						t.Errorf("control: the record holds %+v, want the answer in sess-1", rows)
+					}
+					if ready, chimes := r.count("answer_ready"), r.count("answer_chime"); ready != tc.sounds || chimes != tc.sounds {
+						t.Errorf("%d answer_ready and %d answer_chime lines, want %d of each", ready, chimes, tc.sounds)
+					}
+					if lit := r.l.cfg.Waiting.(*fakeWaitingLight).lit(); lit != (tc.sounds > 0) {
+						t.Errorf("the waiting light is on: %v", lit)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -287,8 +484,7 @@ func TestAnAnswerOfADeletedStartIsDropped(t *testing.T) {
 	runParallel(t)
 	for _, closes := range []bool{false, true} {
 		t.Run(fmt.Sprintf("its conversation still closes %v", closes), func(t *testing.T) {
-			r, rec, c := lateAnswerRig(t, true, noSession)
-			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			r, rec, c := waitingRig(t, true, true)
 			gate := make(chan struct{})
 			if closes {
 				c.mu.Lock()
@@ -314,28 +510,62 @@ func TestAnAnswerOfADeletedStartIsDropped(t *testing.T) {
 			}
 			r.startSession("sess-2")
 			openAnother(t, r, true).is(t, nil, false)
-			if lost := lostAnswers(r); len(lost) != 0 {
-				t.Errorf("the loop logged %q", lost)
-			}
+			wantLost(t, r, 0)
 		})
 	}
 }
 
 // At a shutdown the log names an answer that waits for a start: no record holds
-// it.
+// it. The line is there once Close returns, also when the voice's session takes
+// longer to close than Close waits.
 func TestAShutdownLogsAnAnswerThatWaitsForAStart(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		conversation string
+		decided      bool
+	}{{"is gone", true}, {"goes", true}, {"still closes", false}} {
+		t.Run("its conversation "+tc.conversation, func(t *testing.T) {
+			r, _, c := waitingRig(t, true, tc.decided)
+			closed := func() {}
+			switch tc.conversation {
+			case "is gone":
+				c.endEvents()
+				eventually(t, "the conversation gone", r.noTalks)
+			case "still closes":
+				closed = c.gate(func(g chan struct{}) { c.closeGate = g })
+			}
+			r.l.Close()
+			if tc.conversation == "still closes" && r.noTalks() {
+				t.Fatal("control: the voice's session closed before Close returned")
+			}
+			wantLost(t, r, 1)
+			closed()
+			eventually(t, "the conversation gone", r.noTalks)
+			wantLost(t, r, 1)
+		})
+	}
+}
+
+// The log names what stopped the voice as the reason that an answer was dropped,
+// whether the answer's conversation was gone by then or goes after it, also when
+// something else stops the voice as it goes.
+func TestTheLogSaysWhatStoppedAnAnswerThatWaits(t *testing.T) {
 	runParallel(t)
 	for _, gone := range []bool{false, true} {
 		t.Run(fmt.Sprintf("its conversation is gone %v", gone), func(t *testing.T) {
-			r, _, c := lateAnswerRig(t, true, noSession)
-			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			r, _, c := waitingRig(t, true, true)
+			closed := c.gate(func(g chan struct{}) { c.closeGate = g })
 			if gone {
+				closed()
 				c.endEvents()
 				eventually(t, "the conversation gone", r.noTalks)
 			}
-			r.l.Close()
-			if lost := lostAnswers(r); len(lost) != 1 {
-				t.Errorf("the loop logged %q, want one line", lost)
+			r.l.Stop("Jabra button")
+			r.closeGate()
+			closed()
+			eventually(t, "the conversation gone", r.noTalks)
+			if lost := lostAnswers(r); len(lost) != 1 || !strings.Contains(lost[0], "Jabra button") {
+				t.Errorf("the loop logged %q, want one line that names the button", lost)
 			}
 		})
 	}
