@@ -481,6 +481,27 @@ func TestContextGoesInWithUpdatePrompt(t *testing.T) {
 	}
 }
 
+// TestAPromptIsATurnThatIsNotHeard fails if Prompt does not send its text as
+// Deepgram's InjectUserMessage, marked as the program's, or if the text
+// Deepgram gives back is Heard, as if the person had said it. The control:
+// the person's own words after it are.
+func TestAPromptIsATurnThatIsNotHeard(t *testing.T) {
+	o := open(t, s1Set...)
+	l := newTalkLog(t, o)
+	if err := o.conv.(voice.Prompter).Prompt(t.Context(), "An agent replied."); err != nil {
+		t.Fatal(err)
+	}
+	var m struct{ Content string }
+	if err := json.Unmarshal(o.conn.Expect(t, dgagenttest.InjectUserMessage).Raw, &m); err != nil || m.Content != voice.ProgramNote+"An agent replied." {
+		t.Fatalf("InjectUserMessage content = %q, want the marked text", m.Content)
+	}
+	o.conn.ConversationText("user", m.Content)
+	l.through("What did it say?")
+	if n := l.count(voice.Heard); n != 1 {
+		t.Errorf("%d Heard events, want the person's words alone", n)
+	}
+}
+
 // TestHeldAudioIsDroppedAndItsWordsReported fails if the agent's speech
 // plays while its audio is held, or is not reported said, with a speech id,
 // and decided held, so the loop can hold its words as a result; or if the

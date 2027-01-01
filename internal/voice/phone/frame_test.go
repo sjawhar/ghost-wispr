@@ -136,7 +136,7 @@ func TestTheFirstFrameHasTheStructureTheGatewayExpects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := gptlivetest.NewServer(t)
 			v, err := gptlive.New(&gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-6-luna", OpenBound: gptlivetest.NoOpenBound,
-				Token: func(context.Context) (string, error) { return "access-token", nil }, Instructions: LiveInstructions, BackendInstructions: BackendInstructions})
+				Token: func(context.Context) (string, error) { return "access-token", nil }, Instructions: Instructions, BackendInstructions: Instructions})
 			if err != nil {
 				t.Fatal(err)
 			}

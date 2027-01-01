@@ -98,11 +98,11 @@ type Config struct {
 	SpeakModel string // DefaultSpeakModel when empty
 	Keyterms   []string
 	Logger     *slog.Logger
-	// Instructions, unless blank, replace the meeting voice's own
-	// instructions (meetingInstructions) at the head of the prompt, for a
-	// voice that is not in a meeting, such as a phone call. The engine's
-	// instructions (engineInstructions) and the routes to the functions
-	// follow either. The unit sets none.
+	// Instructions, unless blank, are the whole prompt of a voice that is
+	// not in a meeting, such as a phone call: the meeting voice's
+	// instructions (meetingInstructions, engineInstructions) and the routes
+	// to the functions, which hold for a room of people, are left out. The
+	// unit sets none.
 	Instructions string
 	// OpenBound gives Open its handshake's context, which ends
 	// handshakeTimeout after Open began; nil is context.WithTimeout, on the
@@ -141,10 +141,7 @@ type Agent struct {
 	think []thinkModel // in order: Deepgram falls back to the next
 }
 
-var (
-	_ voice.Voice      = (*Agent)(nil)
-	_ voice.WholeTurns = (*Agent)(nil)
-)
+var _ voice.Voice = (*Agent)(nil)
 
 // Engine names the voice as voice.engine does.
 func (*Agent) Engine() string { return config.VoiceEngineDGAgent }
@@ -152,12 +149,6 @@ func (*Agent) Engine() string { return config.VoiceEngineDGAgent }
 // KeepsSession is false: the Deepgram voice opens a session for each
 // exchange (K1).
 func (*Agent) KeepsSession() bool { return false }
-
-// WholeTurns is true: Deepgram ends each turn of the room's speech with one
-// ConversationText (role user), which the session gives as one Heard, and
-// says when the room began to speak (UserStartedSpeaking), which it gives
-// as UserSpeechStarted.
-func (*Agent) WholeTurns() bool { return true }
 
 // New returns the Deepgram voice with cfg's defaults filled in. It keeps its
 // own copy of cfg's lists, so a change the caller makes to cfg afterwards
