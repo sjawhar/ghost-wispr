@@ -22,7 +22,9 @@ import (
 // Sami speak over a clip or answer it, runs the clip's heard check and
 // mark through the round's adapter (round12_timing_adapter_test.go), and
 // holds the drain of his answers at the hook timing.drain until a step
-// releases it. It records the ground truth as it goes: when each frame
+// releases it. Each line meets at most one event that may break it (its
+// plan, r12Plan), at the point of its play where that event tests a
+// finding, so that most lines play far enough to be checked. It records the ground truth as it goes: when each frame
 // was rendered, with the true output latency then, the stream's flushes
 // and closes, the route's changes and readings, and what Sami said when.
 // The invariants check the program's audit and notes against that truth,
@@ -88,6 +90,54 @@ const r12Lead = 5
 // r12Frame is one frame of a line: 10 ms.
 const r12Frame = 10 * time.Millisecond
 
+// r12Plan is what may break a line as it plays, chosen when it begins:
+// each line meets at most one such event, at the point of its play where
+// it tests a finding.
+type r12Plan int
+
+const (
+	r12Clean         r12Plan = iota
+	r12Over                  // Sami speaks as the clip's first loud frame waits to render
+	r12Pause                 // the page pauses while the line plays
+	r12FlushMid              // the stream flushes after its first loud frame rendered
+	r12FlushLate             // the stream flushes after its check, or after all of it rendered
+	r12CloseLate             // the stream closes idle then
+	r12DeadlineEarly         // its deadline passes while it plays
+	r12DeadlineLate          // its deadline passes after its check, or after all of it rendered
+	r12LateMark              // the prompt's mark waits for an answer heard and one still said
+	r12Reading               // the route's latencies are read again while it plays
+	r12Sink                  // the sink changes while it plays
+	r12SinkLate              // the sink changes after all of it rendered
+)
+
+// r12Plans are the plans of prompt clips and of notes' lines, and their
+// weights.
+var r12Plans = map[string][]struct {
+	plan   r12Plan
+	weight int
+}{
+	"prompt": {{r12Clean, 25}, {r12Over, 15}, {r12Pause, 10}, {r12FlushMid, 10}, {r12FlushLate, 5}, {r12CloseLate, 5},
+		{r12DeadlineEarly, 3}, {r12DeadlineLate, 10}, {r12LateMark, 15}, {r12Sink, 2}},
+	"note": {{r12Clean, 25}, {r12Pause, 5}, {r12FlushMid, 10}, {r12FlushLate, 5}, {r12CloseLate, 5}, {r12DeadlineLate, 10},
+		{r12Reading, 20}, {r12Sink, 10}, {r12SinkLate, 10}},
+}
+
+// r12PlanOf chooses the plan of a line of kind.
+func r12PlanOf(kind string, rng *rand.Rand) r12Plan {
+	total := 0
+	for _, p := range r12Plans[kind] {
+		total += p.weight
+	}
+	k := rng.IntN(total)
+	for _, p := range r12Plans[kind] {
+		if k < p.weight {
+			return p.plan
+		}
+		k -= p.weight
+	}
+	return r12Clean
+}
+
 // r12Worlds is the world the hook points go to (r12Hook): the one a seed
 // runs now.
 var r12Worlds struct {
@@ -137,6 +187,32 @@ type r12Line struct {
 	eRepOK           bool
 	checked, cut     bool
 	place            r12Place
+	// plan is what may break it, and broken is set once that happened.
+	plan   r12Plan
+	broken bool
+}
+
+// allRendered reports whether each frame of line l was rendered.
+func (l *r12Line) allRendered() bool { return !slices.Contains(l.rendered, false) }
+
+// playing reports whether line l's first loud frame was rendered and not
+// all of it.
+func (l *r12Line) playing() bool { return l.rendered[r12Lead] && !l.allRendered() }
+
+// late reports whether line l is past its play: a prompt clip that
+// passed its check, or a note's line that rendered whole and was
+// reported.
+func (l *r12Line) late() bool {
+	if l.kind == "prompt" {
+		return l.checked
+	}
+	return l.eRepOK && l.allRendered()
+}
+
+// planned reports whether line l, with plan p, may meet its event now.
+func (w *r12World) planned(p r12Plan, now bool) bool {
+	l := w.line
+	return w.on() && l != nil && l.plan == p && !l.broken && !l.cut && now
 }
 
 // r12FrameRef is a frame of a line.
@@ -235,25 +311,28 @@ func r12Family() modelFamily[*r12World] {
 		done:   (*r12World).done,
 		events: []modelEvent[*r12World]{
 			{"propose", 6, (*r12World).canPropose, (*r12World).propose},
-			{"note", 2, (*r12World).canNote, (*r12World).note},
-			{"write", 30, (*r12World).canWrite, (*r12World).write},
-			{"render", 30, (*r12World).on, (*r12World).render},
-			{"pause", 1, func(w *r12World) bool { return w.on() && !w.paused }, (*r12World).pause},
+			{"note", 3, (*r12World).canNote, (*r12World).note},
+			{"write", 60, (*r12World).canWrite, (*r12World).write},
+			{"render", 60, (*r12World).on, (*r12World).render},
+			{"pause", 10, (*r12World).canPause, (*r12World).pause},
 			{"resume", 6, func(w *r12World) bool { return w.on() && w.paused }, (*r12World).pause},
-			{"flush", 2, func(w *r12World) bool { return w.on() && w.line != nil }, (*r12World).flush},
-			{"close", 1, (*r12World).canClose, (*r12World).closeStream},
-			{"deadline", 2, func(w *r12World) bool { return w.on() && w.line != nil && !w.line.cut }, (*r12World).deadline},
+			{"flush", 20, (*r12World).canFlush, (*r12World).flush},
+			{"close", 1, func(w *r12World) bool { return w.on() && w.line == nil }, (*r12World).closeStream},
+			{"closeLate", 20, (*r12World).canCloseLate, (*r12World).closeStream},
+			{"deadline", 20, (*r12World).canDeadline, (*r12World).deadline},
 			{"check", 8, (*r12World).canCheck, (*r12World).check},
-			{"mark", 8, func(w *r12World) bool { return w.on() && w.line != nil && w.line.kind == "prompt" && w.line.checked }, (*r12World).mark},
+			{"mark", 8, (*r12World).canMark, (*r12World).mark},
 			{"noteMark", 8, (*r12World).canNoteMark, (*r12World).noteMark},
 			{"say", 6, (*r12World).canSay, (*r12World).say},
-			{"sayOver", 6, (*r12World).canSayOver, (*r12World).sayOver},
+			{"sayOver", 30, (*r12World).canSayOver, (*r12World).sayOver},
 			{"deliver", 10, (*r12World).canDeliver, (*r12World).deliver},
 			{"release", 8, func(w *r12World) bool { return w.waitingNow() > 0 }, (*r12World).release},
-			{"reading", 3, func(w *r12World) bool { return w.on() && !w.changing }, (*r12World).reading},
-			{"sink", 1, func(w *r12World) bool { return w.on() && !w.changing }, (*r12World).sink},
-			{"routeReport", 4, func(w *r12World) bool { return w.on() && w.changing }, (*r12World).routeReport},
-			{"hangup", 1, func(w *r12World) bool { return w.on() && w.steps > 150 }, (*r12World).hangup},
+			{"reading", 3, (*r12World).canRead, (*r12World).reading},
+			{"noteReading", 20, (*r12World).canNoteRead, (*r12World).reading},
+			{"sink", 1, func(w *r12World) bool { return w.on() && !w.changing && w.line == nil }, (*r12World).sink},
+			{"lineSink", 20, (*r12World).canLineSink, (*r12World).sink},
+			{"routeReport", 10, func(w *r12World) bool { return w.on() && w.changing }, (*r12World).routeReport},
+			{"hangup", 1, func(w *r12World) bool { return w.on() && w.steps > 300 }, (*r12World).hangup},
 		},
 		invs: []modelInvariant[*r12World]{
 			{"M0 the call settles", func(w *r12World) string { return w.stuck }},
@@ -478,8 +557,8 @@ func (w *r12World) propose(rng *rand.Rand) string {
 	w.readings[a] = []pageRoute{r}
 	w.mu.Unlock()
 	n := 20 + rng.IntN(41)
-	w.begin("prompt", a, r12Lead+n)
-	return fmt.Sprintf("%s in %s mode, a clip of %d loud frames", a, w.mode, n)
+	w.begin("prompt", a, r12Lead+n, rng)
+	return fmt.Sprintf("%s in %s mode, a clip of %d loud frames, plan %d", a, w.mode, n, w.line.plan)
 }
 
 func (w *r12World) canNote() bool {
@@ -503,14 +582,14 @@ func (w *r12World) note(rng *rand.Rand) string {
 	w.f.Ack(n.ID)
 	w.notes[n.ID] = true
 	n2 := 10 + rng.IntN(31)
-	w.begin("note", n.ID, r12Lead+n2)
-	return fmt.Sprintf("note %s, a line of %d loud frames", n.ID, n2)
+	w.begin("note", n.ID, r12Lead+n2, rng)
+	return fmt.Sprintf("note %s, a line of %d loud frames, plan %d", n.ID, n2, w.line.plan)
 }
 
-// begin begins a line.
-func (w *r12World) begin(kind, id string, frames int) {
+// begin begins a line, and chooses its plan.
+func (w *r12World) begin(kind, id string, frames int, rng *rand.Rand) {
 	ctx, cancel := context.WithCancel(w.c.ctx)
-	w.line = &r12Line{kind: kind, id: id, ctx: ctx, cancel: cancel, frames: frames, begin: r12LineBegin(w.c), gens: w.gens,
+	w.line = &r12Line{kind: kind, id: id, ctx: ctx, cancel: cancel, frames: frames, plan: r12PlanOf(kind, rng), begin: r12LineBegin(w.c), gens: w.gens,
 		moves: w.movesNow(), rendered: make([]bool, frames), renderAt: make([]float64, frames), renderGen: make([]int64, frames),
 		lat: make([]float64, frames), out: make([]float64, frames)}
 }
@@ -579,8 +658,48 @@ func (w *r12World) render(rng *rand.Rand) string {
 	return fmt.Sprintf("%d units, the page's clock at %.3f s", n, w.pg.clock())
 }
 
+func (w *r12World) canPause() bool {
+	return !w.paused && w.planned(r12Pause, w.line != nil && w.line.written > r12Lead && !w.line.allRendered())
+}
+
+func (w *r12World) canFlush() bool {
+	l := w.line
+	return l != nil && (w.planned(r12FlushMid, l.playing()) || w.planned(r12FlushLate, l.late()))
+}
+
+func (w *r12World) canCloseLate() bool {
+	l := w.line
+	return l != nil && w.planned(r12CloseLate, l.late() && l.written == l.frames)
+}
+
+func (w *r12World) canDeadline() bool {
+	l := w.line
+	return l != nil && (w.planned(r12DeadlineEarly, l.written > r12Lead && !l.checked) || w.planned(r12DeadlineLate, l.late()))
+}
+
+func (w *r12World) canRead() bool {
+	return w.on() && !w.changing && (w.line == nil || w.line.kind == "prompt")
+}
+
+func (w *r12World) canNoteRead() bool {
+	return !w.changing && w.line != nil && w.planned(r12Reading, w.line.playing())
+}
+
+func (w *r12World) canLineSink() bool {
+	l := w.line
+	return !w.changing && l != nil && (w.planned(r12Sink, l.playing()) || w.planned(r12SinkLate, l.kind == "note" && l.late()))
+}
+
+// breaks marks the line's planned event as met when it is one of plans.
+func (w *r12World) breaks(plans ...r12Plan) {
+	if l := w.line; l != nil && slices.Contains(plans, l.plan) {
+		l.broken = true
+	}
+}
+
 // pause has the page pause its playback, or resume it.
 func (w *r12World) pause(*rand.Rand) string {
+	w.breaks(r12Pause)
 	w.paused = !w.paused
 	w.pg.mu.Lock()
 	w.pg.paused = w.paused
@@ -592,6 +711,7 @@ func (w *r12World) pause(*rand.Rand) string {
 // flush flushes the stream; the line's frames the page did not render
 // are written again.
 func (w *r12World) flush(*rand.Rand) string {
+	w.breaks(r12FlushMid, r12FlushLate)
 	if _, err := w.s.Drop(); err != nil {
 		w.t.Fatalf("the flush: %v", err)
 	}
@@ -609,13 +729,10 @@ func (w *r12World) flush(*rand.Rand) string {
 	return fmt.Sprintf("the stream flushed; %s goes on from frame %d", l.id, l.written)
 }
 
-func (w *r12World) canClose() bool {
-	return w.on() && (w.line == nil || w.line.written == w.line.frames)
-}
-
 // closeStream closes the stream, as the Output does when idle, and opens
 // the next.
 func (w *r12World) closeStream(*rand.Rand) string {
+	w.breaks(r12CloseLate)
 	if err := w.s.Close(); err != nil {
 		w.t.Fatalf("the stream's close: %v", err)
 	}
@@ -629,10 +746,11 @@ func (w *r12World) closeStream(*rand.Rand) string {
 // not checked yet is lost, and a line that cannot be placed ends; one
 // that was checked or placed waits for its mark.
 func (w *r12World) deadline(*rand.Rand) string {
+	w.breaks(r12DeadlineEarly, r12DeadlineLate)
 	l := w.line
 	l.cut = true
 	l.cancel()
-	if l.kind == "prompt" && l.checked || l.kind == "note" && l.eRepOK && !slices.Contains(l.rendered, false) {
+	if l.late() {
 		return l.id + "'s deadline passed; it waits for its mark"
 	}
 	if l.kind == "prompt" {
@@ -644,7 +762,7 @@ func (w *r12World) deadline(*rand.Rand) string {
 
 func (w *r12World) canCheck() bool {
 	l := w.line
-	return w.on() && l != nil && l.kind == "prompt" && !l.checked && !l.cut && l.eRepOK && !slices.Contains(l.rendered, false) &&
+	return w.on() && l != nil && l.kind == "prompt" && !l.checked && !l.cut && l.eRepOK && l.allRendered() &&
 		w.now() >= r12PageTime(l.eRep)+time.Second
 }
 
@@ -728,6 +846,21 @@ func (w *r12World) promptTruth(l *r12Line) string {
 	return ""
 }
 
+func (w *r12World) canMark() bool {
+	l := w.line
+	if !w.on() || l == nil || l.kind != "prompt" || !l.checked {
+		return false
+	}
+	if l.plan != r12LateMark {
+		return true
+	}
+	// The mark waits until an answer of Sami's after E was delivered and
+	// another is said, or until 4 s past E.
+	e := r12PageTime(l.eRep)
+	answered := slices.ContainsFunc(w.says, func(s *r12Say) bool { return s.delivered && s.start >= e })
+	return answered && w.nextSay() != nil || w.now() >= e+4*time.Second
+}
+
 // mark runs the prompt clip's heard mark.
 func (w *r12World) mark(*rand.Rand) string {
 	l := w.line
@@ -744,7 +877,7 @@ func (w *r12World) mark(*rand.Rand) string {
 
 func (w *r12World) canNoteMark() bool {
 	l := w.line
-	return w.on() && l != nil && l.kind == "note" && l.eRepOK && !slices.Contains(l.rendered, false) &&
+	return w.on() && l != nil && l.kind == "note" && l.eRepOK && l.allRendered() &&
 		w.now() >= r12PageTime(l.eRep)+400*time.Millisecond
 }
 
@@ -847,13 +980,14 @@ func (w *r12World) say(rng *rand.Rand) string {
 
 func (w *r12World) canSayOver() bool {
 	l := w.line
-	return w.on() && l != nil && l.kind == "prompt" && l.written > r12Lead && !l.rendered[r12Lead] && w.saysDelivered() &&
+	return l != nil && w.planned(r12Over, l.written > r12Lead && !l.rendered[r12Lead]) && w.saysDelivered() &&
 		r12Ceil(w.now()) >= w.lastSay+1300*time.Millisecond
 }
 
 // sayOver has Sami speak for 60 to 200 ms from the next microphone frame
 // on, while the clip's first loud frame waits to be rendered.
 func (w *r12World) sayOver(rng *rand.Rand) string {
+	w.breaks(r12Over)
 	start := max(r12Ceil(w.now()), w.micFed)
 	d := time.Duration(3+rng.IntN(8)) * micFrameTime
 	words := judgeWords("Wait.", start, false)
@@ -910,6 +1044,7 @@ func (w *r12World) release(rng *rand.Rand) string {
 // reading has the page read the same route's latencies again: the input
 // 4 to 10 ms more or less, or the output more.
 func (w *r12World) reading(rng *rand.Rand) string {
+	w.breaks(r12Reading)
 	var what string
 	if w.outputOK && rng.IntN(5) == 0 {
 		w.routeOut += float64(5+rng.IntN(16)) / 1000
@@ -940,6 +1075,7 @@ func (w *r12World) reading(rng *rand.Rand) string {
 // sink has the page's output move to a sink 240 ms late: the page says
 // its route is changing.
 func (w *r12World) sink(*rand.Rand) string {
+	w.breaks(r12Sink, r12SinkLate)
 	w.trueLat = 0.24
 	w.c.RouteChanging()
 	w.changing = true
