@@ -403,3 +403,46 @@ func TestAnEventNamingOnlyAMergeLeavesNoKeptWordInASeed(t *testing.T) {
 		})
 	}
 }
+
+// TestATurnSavedAroundAnEventNamingOnlyAMergeIsNotKeptAtAnOlderEnd fails if
+// a new conversation of B, after A's late end, gets a turn of B's saved
+// conversation that was saved before an event naming only a merge, or that a
+// talk open at that event saved after it with words it heard before it. The
+// merge's event may have deleted what those turns hold, and its sources'
+// notices may still be on their way, so the turns lose their proof and A's
+// end keeps none of them. A delete of B itself closes B's talks unsaved, so
+// only a notice that names no meeting the loop can place leaves such a talk
+// open.
+func TestATurnSavedAroundAnEventNamingOnlyAMergeIsNotKeptAtAnOlderEnd(t *testing.T) {
+	runParallel(t)
+	merged := meetingA + "-merged"
+	t.Run("saved before the event", func(t *testing.T) {
+		r := newLoopRig(t, true, nil)
+		r.startSession(meetingA)
+		r.clock.Advance(time.Millisecond)
+		r.startSession(meetingB)
+		r.clock.Advance(time.Millisecond)
+		r.hear("ROOM-B the launch is on Friday.", true)
+		saveTurns(t, r, r.wake("when is the launch?"), 2, turn("user", "SAVED-B-USER an earlier question."), turn("assistant", "SAVED-B-REPLY an earlier answer."))
+		r.l.SegmentsDeleted(merged)
+		r.l.SessionEnded(meetingA)
+		if got := seedTurnsOf(seedOfNext(t, r, "what comes next?"), meetingB); got != "user=false reply=false" {
+			t.Errorf("after a line delete of a merge and A's end a new conversation of B holds B's saved turns %s", got)
+		}
+	})
+	t.Run("saved after the event by a talk open at it", func(t *testing.T) {
+		r := newLoopRig(t, true, nil)
+		r.startSession(meetingA)
+		r.clock.Advance(time.Millisecond)
+		r.startSession(meetingB)
+		r.clock.Advance(time.Millisecond)
+		c := r.wake("when is the launch?")
+		r.hear("X-WORD the budget moved to March.", true)
+		r.l.SegmentsDeleted(merged)
+		saveTurns(t, r, c, 1, turn("user", "SAVED-B-USER X-WORD the budget moved to March."))
+		r.l.SessionEnded(meetingA)
+		if seed := seedOfNext(t, r, "what comes next?"); seedHas(seed, "X-WORD") {
+			t.Errorf("after a line delete of a merge and A's end a new conversation of B holds a turn with a word its talk heard before the delete: %+v", seed.Turns)
+		}
+	})
+}
