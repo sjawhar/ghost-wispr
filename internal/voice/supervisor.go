@@ -255,6 +255,7 @@ type Loop struct {
 	ended          time.Time                // when the voice last stopped speaking
 	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
+	consent        *consentEvent            // the next one: each conversation takes it as it opens
 	// cutNotes are each session's late words that a wake or a close found
 	// undecided, which its next wake has to know and the record cannot tell.
 	// That wake forgets the other sessions' (wakeCutsLocked).
@@ -274,6 +275,9 @@ type talk struct {
 	keeps     bool
 	openSeq   uint64 // SessionMark's count at its open
 	sessionID string // its recorder session, "" until one binds
+	// startBy is when a start must have settled to take the words that wait in
+	// tk, once tk is gone (awaitStartLocked); zero while it is not.
+	startBy   time.Time
 	ops       *loopQueue
 	exchanges []*loopExchange
 	tellings  *tellings // what its voice was told of the record
@@ -311,7 +315,7 @@ type talk struct {
 	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
 	settled      bool          // its delivery_settled line is queued
 	ended        bool          // its recorder session ended: it joins no saved conversation
-	paused       bool          // a consent event closed it: a later call reads refused (paused)
+	consent      *consentEvent // once it has a reason, it stopped tk's voice: a later call reads refused (paused)
 	refusal      string        // a later call is refused with this, with no row
 	gone         chan struct{} // closed once it closed and its turns are saved
 	eventsDone   chan struct{} // closed once delivery events have been handled
@@ -593,6 +597,7 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
+		consent: &consentEvent{},
 	}
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
@@ -744,9 +749,15 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 			}
 		}
 	}
-	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool { return slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) })
+	for _, tk := range l.unstarted {
+		if slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) {
+			l.forgetAnswerLocked(tk)
+		}
+	}
+	l.letGoStartedLocked()
 	maps.DeleteFunc(l.tellings, func(key exchangeKey, _ *tellings) bool { return slices.Contains(sessionIDs, key.sessionID) })
 	for _, id := range sessionIDs {
+		delete(l.cutNotes, loopSession{id: id})
 		l.cancelHeldSessionLocked(id)
 		l.clearPendingAnnouncementsLocked(id)
 		l.deleteTalksLocked(id, refusedDeleted)
@@ -791,7 +802,7 @@ func (l *Loop) GateClosed(closings int) {
 	l.consentLocked("capture gate closed", false)
 }
 
-// Stop closes the voice, as the Jabra button does.
+// Stop closes the voice, as the Jabra button does; reason, never "", says why.
 func (l *Loop) Stop(reason string) {
 	l.cfg.Tap.Reset()
 	l.mu.Lock()
@@ -812,6 +823,7 @@ func (l *Loop) Close() {
 	l.consentLocked("shutdown", false)
 	for _, tk := range l.talks {
 		l.finishDeliveryLocked(tk)
+		l.awaitStartLocked(tk) // its drop's line is logged now: tk can go after Close returned
 	}
 	l.clearHeldLightLocked()
 	l.closed = true
@@ -831,6 +843,11 @@ func (l *Loop) Close() {
 	l.journal.close(time.Until(deadline))
 }
 
+// consentEvent is what stops the voice for a pause, a light hold, the mute button
+// or the shutdown (consentLocked). Its reason is set as it comes, and each
+// conversation opened before it, also one that is gone by then, has it.
+type consentEvent struct{ reason string }
+
 // consentLocked closes every conversation at once (R3), cancels the speaker
 // and the room audio, and leaves every later call refused. keep says a
 // conversation's turns may still be saved: its recorder session goes on. An
@@ -840,14 +857,18 @@ func (l *Loop) Close() {
 // (takeStartsLocked, awaitStartLocked).
 func (l *Loop) consentLocked(reason string, keep bool) {
 	l.takeStartsLocked()
-	l.dropUnstartedLocked(reason, func(*talk) bool { return true })
+	l.consent.reason = reason
+	l.consent = &consentEvent{}
+	for _, tk := range l.unstarted {
+		l.dropAnswerLocked(tk, reason)
+	}
+	l.unstarted = nil
 	sessionID := l.sessionNow()
 	if ex := l.ex; ex != nil && ex.bound && ex.sessionID != "" {
 		sessionID = ex.sessionID
 	}
 	l.timingLocked("stop", sessionID, monoclock.Now(), "reason", reason)
 	for _, tk := range slices.Clone(l.talks) {
-		tk.paused = true
 		if tk.closing {
 			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
 			continue
@@ -1226,7 +1247,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{}, startedAt: map[uint64]time.Time{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		eventsDone: make(chan struct{}), tellings: &tellings{},
-		openCtx: openCtx, openCancel: openCancel,
+		openCtx: openCtx, openCancel: openCancel, consent: l.consent,
 	}
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
@@ -1908,7 +1929,8 @@ func (l *Loop) writeDecidedLocked(ex *loopExchange) {
 	ex.said = all
 }
 
-// abandonSaidLocked drops ex's runs. A run whose pending row is written, or
+// abandonSaidLocked drops ex's runs, and what the loop noted of their words for
+// the next wake (cutNotes). A run whose pending row is written, or
 // queued to be, is decided unknown at that row's own exchange and span: no
 // later decision can reach it, and a row left pending reads "not confirmed
 // heard yet" forever. The row keeps the text it was written with: words that
@@ -1918,9 +1940,11 @@ func (l *Loop) writeDecidedLocked(ex *loopExchange) {
 // row that an erasure removed.
 func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 	rec := l.cfg.Recorder
+	cut := l.cutNotes[ex.talk.session()]
 	for _, said := range ex.said {
 		for _, f := range said.fragments {
 			f.row = nil
+			delete(cut, f)
 		}
 		if rec == nil || ex.deleted || said.row == nil || said.publishedStatus != storage.VoiceDeliveryPending {
 			continue
@@ -1948,6 +1972,10 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 		})
 	}
 	ex.said = nil
+	if ex.saidTimer != nil { // it holds ex, with nothing left to write (settleSaidLocked)
+		ex.saidTimer.Stop()
+		ex.saidTimer = nil
+	}
 }
 
 func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
@@ -1960,7 +1988,7 @@ func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
 	tk.announced[speech] = true
 	l.mu.Lock()
 	defer l.unlock()
-	if !tk.paused { // a consent event cut the voice's sounds: none comes after it
+	if tk.consent.reason == "" { // a consent event cut the voice's sounds: none comes after it
 		l.announceHeldLocked(sessionID)
 	}
 }
@@ -2161,6 +2189,9 @@ func (l *Loop) wakeCutsLocked(session loopSession) {
 // decides its words.
 func (l *Loop) cutLocked(tk *talk, f *loopFragment, atClose bool) {
 	f.released = true
+	if f.row == nil { // its words were dropped (abandonSaidLocked)
+		return
+	}
 	cut := l.cutNotes[tk.session()]
 	if n := cut[f]; atClose && n != nil && n.by != nil && n.by != tk && !n.by.closing {
 		return
@@ -2919,35 +2950,54 @@ func (l *Loop) talkGoneLocked(tk *talk) {
 // what stopped tk's voice (consentLocked). After that they are dropped. No
 // record holds them, so the log says so.
 func (l *Loop) awaitStartLocked(tk *talk) {
-	if !slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return ex.sessionID == "" && ex.waits() }) {
+	if !tk.awaitsStart() {
 		return
 	}
-	if tk.paused {
-		l.logf(answerDropped, "the voice was stopped")
+	if why := tk.consent.reason; why != "" {
+		l.dropAnswerLocked(tk, why)
 		return
 	}
+	tk.startBy = l.now().Add(loopIdleClose)
 	l.unstarted = append(l.unstarted, tk)
 	l.after(loopIdleClose, weakly(tk, func(tk *talk) {
 		l.mu.Lock()
 		defer l.unlock()
-		l.takeStartsLocked() // the loop may not know of a start that settled by now
-		l.dropUnstartedLocked("none started within "+loopIdleClose.String()+" of the end of the voice's session", func(t *talk) bool { return t == tk })
+		l.takeStartsLocked() // the loop may not know of a start that settled by startBy
+		if slices.Contains(l.unstarted, tk) {
+			l.dropAnswerLocked(tk, "none started within "+loopIdleClose.String()+" of the end of the voice's session")
+			l.letGoStartedLocked()
+		}
 	}))
+}
+
+// awaitsStart says whether words said in tk wait for their recorder session
+// to start (takeStartsLocked).
+func (tk *talk) awaitsStart() bool {
+	return slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return ex.sessionID == "" && ex.waits() })
 }
 
 // answerDropped logs why an answer that waited for a start was dropped, without
 // its words.
 const answerDropped = "voice: dropped an answer that waited for a recording session: %s"
 
-// dropUnstartedLocked drops the answers in those of l.unstarted that drop names.
-func (l *Loop) dropUnstartedLocked(why string, drop func(*talk) bool) {
-	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool {
-		dropped := drop(tk)
-		if dropped {
-			l.logf(answerDropped, why)
-		}
-		return dropped
-	})
+// dropAnswerLocked drops the words of tk that wait for a start, and logs why.
+func (l *Loop) dropAnswerLocked(tk *talk, why string) {
+	l.logf(answerDropped, why)
+	l.forgetAnswerLocked(tk)
+}
+
+// forgetAnswerLocked lets go of what was said in tk, which then waits for no
+// start.
+func (l *Loop) forgetAnswerLocked(tk *talk) {
+	for _, ex := range tk.exchanges {
+		l.abandonSaidLocked(ex)
+	}
+}
+
+// letGoStartedLocked lets go of the gone conversations in which nothing waits for
+// a start any more.
+func (l *Loop) letGoStartedLocked() {
+	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool { return !tk.awaitsStart() })
 }
 
 // cutNote is for one cut word: the last conversation that set out to tell its
@@ -3025,7 +3075,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 // consent event its row reads refused (paused); after any other close
 // nothing answers or records it.
 func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
-	if !tk.paused || tk.refusal != "" {
+	if tk.consent.reason == "" || tk.refusal != "" {
 		l.logf("voice: a call of a closed conversation was refused")
 		return
 	}
@@ -3267,11 +3317,12 @@ func (l *Loop) bindLocked(ex *loopExchange) {
 // gone (awaitStartLocked), but not when a pause closed it first (consentLocked).
 // Those are then recorded, and wait, as the words of any other exchange do. The
 // calls that wait for the open exchange's session wait on until the next
-// bindLocked.
+// bindLocked. It looks each start up once, as one can settle meanwhile: a later
+// exchange must not take a start that an earlier one did not find.
 func (l *Loop) takeStartsLocked() {
 	var waiting []*loopExchange
 	for _, tk := range slices.Concat(l.unstarted, l.talks) {
-		if tk.paused {
+		if tk.consent.reason != "" {
 			continue
 		}
 		for _, ex := range tk.exchanges {
@@ -3281,9 +3332,14 @@ func (l *Loop) takeStartsLocked() {
 		}
 	}
 	slices.SortStableFunc(waiting, func(a, b *loopExchange) int { return a.openedAt.Compare(b.openedAt) })
+	starts := make(map[uint64]string)
 	var took []*talk
 	for _, ex := range waiting {
-		if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
+		seq := ex.openSeq + 1
+		if _, looked := starts[seq]; !looked {
+			starts[seq] = l.sessionOfStart(seq)
+		}
+		if id := starts[seq]; id != "" && !l.tooLateFor(ex.talk, seq) {
 			l.takeSessionLocked(ex, id)
 			if !slices.Contains(took, ex.talk) {
 				took = append(took, ex.talk)
@@ -3295,7 +3351,13 @@ func (l *Loop) takeStartsLocked() {
 			l.deliverySettledLocked(tk)
 		}
 	}
-	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool { return slices.Contains(took, tk) })
+	l.letGoStartedLocked()
+}
+
+// tooLateFor reports whether start seq, which settled, did so after tk, which is
+// gone, stopped waiting for one.
+func (l *Loop) tooLateFor(tk *talk, seq uint64) bool {
+	return !tk.startBy.IsZero() && l.cfg.StartSettledAt != nil && l.cfg.StartSettledAt(seq).After(tk.startBy)
 }
 
 // waits says whether words said in ex wait (loopFragment.waits).
@@ -3373,10 +3435,18 @@ func (l *Loop) startWaitingLocked(ex *loopExchange) {
 // sessionOfTalkLocked is tk's recorder session, or the one its open waits
 // for. One that a pause closed waits for none (consentLocked).
 func (l *Loop) sessionOfTalkLocked(tk *talk) string {
-	if tk.sessionID != "" || tk.paused {
+	if tk.sessionID != "" || tk.consent.reason != "" {
 		return tk.sessionID
 	}
-	return l.sessionOfStart(tk.openSeq + 1)
+	return l.startForLocked(tk, tk.openSeq+1)
+}
+
+// startForLocked is the session of start seq, if tk can take it.
+func (l *Loop) startForLocked(tk *talk, seq uint64) string {
+	if id := l.sessionOfStart(seq); id != "" && !l.tooLateFor(tk, seq) {
+		return id
+	}
+	return ""
 }
 
 // sessionOfExchangeLocked is ex's recorder session, or the one its start has
@@ -3385,7 +3455,7 @@ func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 	if ex.sessionID != "" {
 		return ex.sessionID
 	}
-	return l.sessionOfStart(ex.openSeq + 1)
+	return l.startForLocked(ex.talk, ex.openSeq+1)
 }
 
 func (l *Loop) sessionMark() (string, uint64) {
