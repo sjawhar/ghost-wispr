@@ -43,7 +43,8 @@ func (p *rowPublisher) sendable(text string) (bool, []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var seen []string
-	for _, row := range p.rows {
+	for i := range p.rows {
+		row := &p.rows[i]
 		seen = append(seen, row.SummaryStatus+"/"+row.EnvoyPublishStatus+"/"+row.Summary)
 		if row.SummaryStatus == storage.SummaryFailed && row.Summary == text &&
 			row.EnvoyPublishStatus != storage.EnvoyPublishPublished && row.EnvoyPublishStatus != storage.EnvoyPublishSkipped {
