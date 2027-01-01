@@ -338,6 +338,9 @@ func (c *Call) clipHeard(id, kind string, e pageEnd) {
 	}
 	c.armAnswer(id, prompt)
 	if len(held) > 0 {
+		if h := modelHook; h != nil {
+			h("timing.drain.spawn")
+		}
 		go c.judgeHeld(id, prompt, held)
 	}
 }
@@ -427,9 +430,18 @@ func (c *Call) judgeHeld(id string, prompt int, held []utterance) {
 	for _, u := range held {
 		p, ok := c.cfg.Functions.proposalOf(c.fc.key)
 		if !ok || p.id != id || p.prompt != prompt || p.asking {
+			if h := modelHook; h != nil {
+				h("timing.drain.idle")
+			}
 			return
 		}
+		if h := modelHook; h != nil {
+			h("timing.drain")
+		}
 		c.judge(&p, u)
+	}
+	if h := modelHook; h != nil {
+		h("timing.drain.idle")
 	}
 }
 
@@ -856,6 +868,9 @@ func (c *Call) echoRefOf(pb *audio.Playback, pcm []byte, lead int) (echoRef, str
 // before then was a new turn, whose watch the write's own line ends, or
 // the write on its way holds (watchFired).
 func (c *Call) decide(p *heldProposal, v *yesVerdict) {
+	if h := modelHook; h != nil {
+		h("timing.commit")
+	}
 	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, v)
 	committed, made := turnAct{}, false
 	if out.committed != "" {
