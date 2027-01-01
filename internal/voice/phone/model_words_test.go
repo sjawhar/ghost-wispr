@@ -846,7 +846,7 @@ func TestModelWords(t *testing.T) {
 // TestModelWordsLong runs the Words family over MODEL_SEEDS seeds (2000 if
 // unset), when MODEL_LONG is 1.
 func TestModelWordsLong(t *testing.T) {
-	if modelEnv("MODEL_LONG", 1) != 1 {
+	if modelEnv("MODEL_LONG", 0) != 1 {
 		t.Skip("MODEL_LONG is not 1")
 	}
 	runModel(t, wordsFamily(), 2000)
