@@ -68,49 +68,71 @@ func lifecycleEvent(t *testing.T, s *session, kind voice.TalkEventKind) voice.Ta
 	}
 }
 
+// TestFailedContinuationAfterAnAcceptedAnswerEndsPending fails if an answer
+// whose context ends before its response continues leaves the session open or
+// pending, or if Answer's error does not follow what the client can vouch for:
+// an error when the context ended while the output was written, as the client
+// then closes the connection (the test server gets the output all the same),
+// and none once that write ended in time and only the response.create after it
+// failed.
 func TestFailedContinuationAfterAnAcceptedAnswerEndsPending(t *testing.T) {
-	output := discardOutput(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var armed atomic.Bool
-	s, conn := openLifecycleSession(t, output, func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		return &cancelAfterWrite{Conn: conn, armed: &armed, cancel: cancel}, nil
-	})
-	conn.DelegationCreated("delegation", "response")
-	conn.FunctionCall("delegation", "call", "read", []byte(`{}`))
-	lifecycleEvent(t, s, voice.Call)
-	conn.ResponseCompleted("delegation")
-	conn.InputTranscript("terminal barrier")
-	lifecycleEvent(t, s, voice.Heard)
-	armed.Store(true)
-	if err := s.Answer(ctx, "call", tools.Result{Output: "accepted result"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Answer = %v, want context cancellation after the output write", err)
-	}
-	conn.Expect(t, gptlivetest.ResponseItemCreate)
-	lifecycleEvent(t, s, voice.Closed)
-	if got := s.Pending(); got != 0 {
-		t.Fatalf("Pending after failed continuation = %d, want 0", got)
-	}
-	select {
-	case <-conn.Done():
-	case <-time.After(time.Second):
-		t.Fatal("failed continuation left its socket open")
+	for _, tc := range []struct {
+		name  string
+		write int32 // the write of the answer in which the context ends
+		want  error
+	}{
+		{"in the output's write", 1, context.Canceled},
+		{"in the continuation's write", 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := discardOutput(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var left atomic.Int32
+			s, conn := openLifecycleSession(t, output, func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return &cancelAfterWrite{Conn: conn, left: &left, cancel: cancel}, nil
+			})
+			conn.DelegationCreated("delegation", "response")
+			conn.FunctionCall("delegation", "call", "read", []byte(`{}`))
+			lifecycleEvent(t, s, voice.Call)
+			conn.ResponseCompleted("delegation")
+			conn.InputTranscript("terminal barrier")
+			lifecycleEvent(t, s, voice.Heard)
+			left.Store(tc.write)
+			if err := s.Answer(ctx, "call", tools.Result{Output: "accepted result"}); !errors.Is(err, tc.want) {
+				t.Fatalf("Answer = %v, want %v", err, tc.want)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("control: the answer's context did not end in its writes")
+			}
+			conn.Expect(t, gptlivetest.ResponseItemCreate)
+			lifecycleEvent(t, s, voice.Closed)
+			if got := s.Pending(); got != 0 {
+				t.Fatalf("Pending after failed continuation = %d, want 0", got)
+			}
+			select {
+			case <-conn.Done():
+			case <-time.After(time.Second):
+				t.Fatal("failed continuation left its socket open")
+			}
+		})
 	}
 }
 
+// cancelAfterWrite calls cancel as the write that left counts down to ends.
 type cancelAfterWrite struct {
 	net.Conn
-	armed  *atomic.Bool
+	left   *atomic.Int32
 	cancel context.CancelFunc
 }
 
 func (c *cancelAfterWrite) Write(data []byte) (int, error) {
 	n, err := c.Conn.Write(data)
-	if c.armed.CompareAndSwap(true, false) {
+	if c.left.Add(-1) == 0 {
 		c.cancel()
 	}
 	return n, err
