@@ -214,7 +214,7 @@ func propYes(t *testing.T, f *Functions, r tools.Result) {
 	if f.Mode() == PostAtOnce {
 		return
 	}
-	if out := f.answered("", id, prompt, &yesVerdict{kind: answerYes, text: "Yes."}); out.committed == "" {
+	if out := f.answered("", id, prompt, &yesVerdict{kind: answerYes, text: "Yes.", late: true, start: pageTime(3 * time.Second)}); out.committed == "" {
 		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
 	}
 }
