@@ -269,22 +269,24 @@ func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
 
 // The loop's notes for the next wake hold no word of a deleted session, whether
 // the conversation that left the word undecided is gone at the deletion or still
-// closes, and whether the loop knows by then that the session started. The
-// controls: nothing is deleted.
+// closes, whether its words were written by then, and whether the loop knows by
+// then that the session started. The controls: nothing is deleted.
 func TestADeletedSessionLeavesNoNoteOfItsWords(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name            string
 		closes, deleted bool
 		early           bool // the deletion comes before the loop is told of the session's start
+		written         bool // the loop wrote the late words before the deletion (saidSettled)
 		notes           int
 	}{
-		{"its conversation is gone", false, true, false, 0},
-		{"its conversation still closes", true, true, false, 0},
-		{"control: no deletion", false, false, false, 1},
-		{"its conversation is gone, its start not known yet", false, true, true, 0},
-		{"its conversation still closes, its start not known yet", true, true, true, 0},
-		{"control: no deletion, its start not known yet", true, false, true, 1},
+		{"its conversation is gone", false, true, false, false, 0},
+		{"its conversation is gone, its words written", false, true, false, true, 0},
+		{"its conversation still closes", true, true, false, false, 0},
+		{"control: no deletion", false, false, false, true, 1},
+		{"its conversation is gone, its start not known yet", false, true, true, false, 0},
+		{"its conversation still closes, its start not known yet", true, true, true, false, 0},
+		{"control: no deletion, its start not known yet", true, false, true, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var changes []func(*loopRig)
@@ -306,6 +308,15 @@ func TestADeletedSessionLeavesNoNoteOfItsWords(t *testing.T) {
 			}
 			if tc.early {
 				startSettles(r)
+			}
+			if tc.written {
+				r.clock.Advance(loopSaidSettle)
+				r.l.mu.Lock()
+				settling := len(r.l.settling)
+				r.l.mu.Unlock()
+				if settling != 0 {
+					t.Fatalf("control: %d exchanges still settle, want none", settling)
+				}
 			}
 			if tc.deleted {
 				r.l.SessionsDeleted([]string{"sess-1"})
