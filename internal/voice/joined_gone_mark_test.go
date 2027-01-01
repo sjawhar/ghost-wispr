@@ -107,13 +107,15 @@ func (r *joinRig) markedGone() (stopped time.Time, step *failingStep) {
 // Envoy reported the agent gone, and those still open.
 func (r *joinRig) goneJoinsOf(agent string) (ended, open []storage.JoinedAgent) {
 	r.t.Helper()
-	for _, a := range r.listed("sess-1") {
+	rows := r.listed("sess-1")
+	for i := range rows {
+		a := &rows[i]
 		switch {
 		case a.Agent != agent:
 		case a.LeftAt.IsZero():
-			open = append(open, a)
+			open = append(open, *a)
 		case a.LeaveReason == storage.LeaveSessionGone:
-			ended = append(ended, a)
+			ended = append(ended, *a)
 		}
 	}
 	return ended, open
