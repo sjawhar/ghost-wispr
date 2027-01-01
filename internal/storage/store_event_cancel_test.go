@@ -2,20 +2,26 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"github.com/sjawhar/ghost-wispr/internal/sqlitetest"
 )
 
-// TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout fails if a cancelled
-// StoreEvent waits on another connection's write lock past busy_timeout.
-// SQLite's busy handler sleeps without heeding the driver's interrupt, so a
-// cancel does not end that wait: it ends, stored or failed, when the lock is
-// released or busy_timeout runs out. The Deepgram client's Close relies on
-// that bound for a status store still running when it returns. It also fails
-// if a store whose context lives does not wait for the lock to be released.
+// TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout fails if a StoreEvent
+// waits on another connection's write lock for more or less than one
+// busy_timeout. SQLite's busy handler sleeps without heeding the driver's
+// interrupt, so a cancel does not end that wait: it ends, stored or failed,
+// when the lock is released or busy_timeout runs out. The Deepgram client's
+// Close relies on that bound for a status store still running when it
+// returns. It also fails if a store whose context lives does not fail with
+// SQLite's busy error once busy_timeout runs out, or does not wait for the
+// lock to be released.
 //
 // busy_timeout is a sum of sleeps, not a time on the clock. SQLite's busy
 // handler (sqliteDefaultBusyCallback) adds up the sleeps it asks for, reads
@@ -24,11 +30,11 @@ import (
 // for a processor before it tries the lock again, so on a busy machine the
 // wait outlasts busy_timeout on the clock by what the sleeps lost. So the
 // test cancels the store once it is in the busy handler, and checks that,
-// with the lock held throughout, the store ends by itself, fails, and took at
-// least four fifths of busy_timeout, which only the busy handler giving up
-// does: the driver reports a store that ended after its cancel as cancelled,
-// whatever ended it. It reads busy_timeout from the store's connection.
-// storeWaitLimit ends a wait that never would.
+// with the lock held throughout, the store ends by itself, fails, and made
+// one wait of busy_timeout (requireOneBusyWait): the driver reports a store
+// that ended after its cancel as cancelled, whatever ended it. It reads
+// busy_timeout from the store's connection. storeWaitLimit ends a wait that
+// never would.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
@@ -74,10 +80,7 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	if cancelled.err == nil {
 		t.Fatal("the store stored while the other connection held the write lock")
 	}
-	if cancelled.took < busyTimeout*4/5 {
-		t.Fatalf("the cancelled store ended %v after it started, with %v: something other than the busy handler ended its wait", cancelled.took, cancelled.err)
-	}
-	t.Logf("the cancelled store ended %v after it started, with %v", cancelled.took, cancelled.err)
+	requireOneBusyWait(t, "the cancelled store", cancelled, busyTimeout)
 	var timeout int
 	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
 		t.Fatal(err)
@@ -85,6 +88,23 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	if got := time.Duration(timeout) * time.Millisecond; got != busyTimeout {
 		t.Fatalf("the store's connection waits busy_timeout %v, want %v", got, busyTimeout)
 	}
+
+	// Not cancelled, with the lock held throughout: the busy handler gives up
+	// after the busy_timeout of sleep it asks for, and the store fails with
+	// SQLite's busy error.
+	release = hold()
+	held := startStore(t.Context(), writer, "reconnecting")
+	select {
+	case <-held.returned:
+	case <-time.After(storeWaitLimit):
+		t.Fatalf("a store still waited on the write lock %v after it started: it waits for the lock, not for busy_timeout (%v)", storeWaitLimit, busyTimeout)
+	}
+	release()
+	var busy *sqlite.Error
+	if !errors.As(held.err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY {
+		t.Fatalf("a store that waited out busy_timeout under the lock returned %v, want SQLite's busy error", held.err)
+	}
+	requireOneBusyWait(t, "the store that waited out busy_timeout", held, busyTimeout)
 
 	// Not cancelled: it waits for the lock and then stores.
 	release = hold()
@@ -99,6 +119,23 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a store that waited for the lock did not finish within 3 s of its release")
 	}
+}
+
+// requireOneBusyWait fails t unless run took at least four fifths of
+// busyTimeout and less than twice it: one wait in SQLite's busy handler, whose
+// sleeps add up to busy_timeout, and nothing else. A cancel that ended the
+// wait ends it sooner. A second wait after the first (a retry) takes at least
+// twice busy_timeout, as a sleep never ends early; one wait takes that long
+// only on a machine that doubles every sleep.
+func requireOneBusyWait(t *testing.T, what string, run *storeRun, busyTimeout time.Duration) {
+	t.Helper()
+	if run.took < busyTimeout*4/5 {
+		t.Fatalf("%s ended %v after it started, with %v: something other than the busy handler ended its wait", what, run.took, run.err)
+	}
+	if run.took >= 2*busyTimeout {
+		t.Fatalf("%s ended %v after it started, with %v: longer than one wait of busy_timeout (%v)", what, run.took, run.err, busyTimeout)
+	}
+	t.Logf("%s ended %v after it started, with %v", what, run.took, run.err)
 }
 
 // storeRun is a StoreEvent of a component status on a goroutine of its own.

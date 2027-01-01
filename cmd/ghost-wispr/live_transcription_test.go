@@ -481,10 +481,12 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // each sleep ends late (TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout in
 // internal/storage). So the test calls Close once the store is in the busy
 // handler, and checks that the store ends by itself, fails, and took at least
-// four fifths of busy_timeout, which only the busy handler giving up does:
-// the driver reports a store that ended after its cancel as cancelled,
-// whatever ended it. It reads busy_timeout from the store's connection.
-// storeWaitLimit ends a wait that never would.
+// four fifths of busy_timeout, which only the busy handler giving up does
+// (the driver reports a store that ended after its cancel as cancelled,
+// whatever ended it), and less than twice busy_timeout, which a second wait
+// after the first would take, as a sleep never ends early. It reads
+// busy_timeout from the store's connection. storeWaitLimit ends a wait that
+// never would.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
 	runParallel(t)
 	const busyTimeout = 5 * time.Second
@@ -539,6 +541,9 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	}
 	if first.took < busyTimeout*4/5 {
 		t.Fatalf("the store ended %v after it started, with %v: something other than the busy handler ended its wait", first.took, first.err)
+	}
+	if first.took >= 2*busyTimeout {
+		t.Fatalf("the store ended %v after it started, with %v: longer than one wait of busy_timeout (%v)", first.took, first.err, busyTimeout)
 	}
 	t.Logf("the store ended %v after it started, with %v", first.took, first.err)
 	var timeout int
