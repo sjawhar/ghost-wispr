@@ -734,15 +734,23 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 			l.writeDecidedLocked(ex)
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
+			// A call that waits for its session took the words at its call; it
+			// starts with none of them.
+			for _, c := range ex.waiting {
+				c.call.Heard, c.call.HeardFrom, c.call.HeardTo = "", time.Time{}, time.Time{}
+			}
 		}
 	}
 	l.deleteTalksLocked(sessionID, refusedErased)
 }
 
 // SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
-// each, and the exchanges bound to them, whose later calls are refused with
-// no row. An answer that waits for a start that is one of them goes with it,
-// and the log of the deletion is its trace.
+// each, and the exchanges of them, whose later calls are refused with no row.
+// An exchange whose start settled on one of them before the loop heard of it
+// is one of them too, and a call that waits for that start is refused, also in
+// a kept conversation that the delete leaves open until its exchange ends. An
+// answer that waits for a start that is one of them goes with it, and the log
+// of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldChangedLocked(sessionIDs...)
@@ -752,11 +760,41 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
+	// The session of each conversation, read once as main reads it for the
+	// answers below, before the exchanges are forgotten: an exchange with no
+	// session yet is of a conversation with none (sameSession), and waits for
+	// its start, which may have settled on a deleted session before the loop
+	// heard of it.
+	ofTalk := make(map[*talk]string, len(l.talks)+len(l.unstarted))
+	for _, tk := range slices.Concat(l.talks, l.unstarted) {
+		ofTalk[tk] = l.sessionOfTalkLocked(tk)
+	}
 	forget := func(ex *loopExchange) {
-		if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
-			ex.deleted = true
-			l.abandonSaidLocked(ex)
-			ex.dropHeard()
+		deleted := ex.bound && slices.Contains(sessionIDs, ex.sessionID)
+		if id, known := ofTalk[ex.talk]; !ex.bound && known {
+			deleted = slices.Contains(sessionIDs, id)
+		}
+		if !deleted {
+			return
+		}
+		ex.deleted = true
+		l.abandonSaidLocked(ex)
+		ex.dropHeard()
+		// A call that waits for the deleted start runs in no case. A
+		// conversation that deleteTalksLocked closes refuses its calls, but
+		// ends the exchange first, which would bind it and start them; one it
+		// leaves open until its exchange ends refuses them here.
+		waiting := ex.waiting
+		ex.waiting = nil
+		if tk := ex.talk; tk != nil && tk.keeps && tk.inExchange && tk.conv != nil && !tk.closing {
+			for _, c := range waiting {
+				c.settled = true
+				if c.cancelled {
+					delete(tk.calls, c.call.ID)
+					continue
+				}
+				l.answerRefusedLocked(c, refusedDeleted)
+			}
 		}
 	}
 	for _, tk := range l.talks {
@@ -768,7 +806,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		forget(ex)
 	}
 	for _, tk := range slices.Concat(l.talks, l.unstarted) {
-		if slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) {
+		if slices.Contains(sessionIDs, ofTalk[tk]) {
 			l.forgetAnswerLocked(tk)
 		}
 	}
