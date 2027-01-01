@@ -1869,18 +1869,19 @@ func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 
 // restart is the next start on the run's file: its recoveries (open), the
 // start's passes to their end with labels of their own, in main's order (the
-// backlog, the automatic retries, the deletions' recovery), and, after a
-// batch job of the exited process, that job's late poll.
+// automatic retries, the deletions' recovery, then the backlog, which lists
+// its sessions once that recovery has returned: summaryBackfill.after), and,
+// after a batch job of the exited process, that job's late poll.
 func (r *orderRun) restart() *orderUnit {
 	r.setPhase(labelRestart)
 	u := r.open(labelRestart)
-	r.setPhase(labelRestartBackfill)
-	summaryBackfill{store: u.db, online: newOnlineSummaries(u.db, fixedSummarizerOf(orderSummarizer{u: u}), u.hub, func(id string) { r.deliver(u, id) }), pollEvery: time.Second}.run(r.ctxs[labelRestartBackfill])
 	r.setPhase(labelRestartSweep)
 	orderRetryAtStart(r.ctxs[labelRestartSweep], u.recovery, u.warnings, u.runner)
 	u.recovery.retries.Wait()
 	r.setPhase(labelRestartRecovery)
 	orderRecoverDeletionsAtStart(r.ctxs[labelRestartRecovery], u.runner, orderDrive{u: u}, u.warnings)
+	r.setPhase(labelRestartBackfill)
+	summaryBackfill{store: u.db, online: newOnlineSummaries(u.db, fixedSummarizerOf(orderSummarizer{u: u}), u.hub, func(id string) { r.deliver(u, id) }), pollEvery: time.Second}.run(r.ctxs[labelRestartBackfill])
 	if r.oldBatch != "" {
 		r.setPhase(labelRestartPoll)
 		r.applyBatch(r.ctxs[labelRestartPoll], u, r.oldBatch)
