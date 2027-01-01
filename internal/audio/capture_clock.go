@@ -60,6 +60,17 @@ const captureReportAfter = 10 * time.Second
 // next rise to agree.
 const captureCatchUpAfter = time.Second
 
+// captureJumpWait is how long a report on a jump of the time that the next
+// rise agreed with waits for a buffer's time to step back
+// (CaptureClock.CaughtUp). Periods counted late in a row move the time later at
+// the second of them, and the first counted on time after them steps it back,
+// one period after the jump for each late count after the first: with six
+// counted late, 0.5 s after the jump on 100 ms periods, 1.25 s on 250 ms
+// periods and 1.875 s on 375 ms periods, past captureCatchUpAfter. A step back
+// more than captureJumpWait after the jump gets no report: 22 counted late on
+// 250 ms periods step back 5.25 s after it.
+const captureJumpWait = 5 * time.Second
+
 // CaptureClock times each buffer read from a capture stream by when its last
 // frame was captured: Mic.Stream's buffers, and the voice replay's loopback's.
 // It learns that from the stream's start (Start) and looks at the stream
@@ -201,10 +212,13 @@ type CaptureClock struct {
 	// between closer looks since; catching says one came since, and the run
 	// goes on until the frames read reach catchUpTo; run is its report so
 	// far. caught is the report on the runs closed since CaughtUp last gave
-	// one, and caughtReady says it holds one.
+	// one, and caughtReady says it holds one. jumpUntil, once a jump of the
+	// time moved it, is the frames read until which the open report or run,
+	// or a run that ended the report, waits for a buffer's time to step back
+	// (captureJumpWait), and zero once one did or none waits.
 	run                            CatchUpReport
 	running, catching, caughtReady bool
-	catchUpTo                      int
+	catchUpTo, jumpUntil           int
 	caught                         CatchUpReport
 	// stamped is the time of the last buffer, and stampedAt its frames read
 	// since the start; zero before the first.
@@ -241,7 +255,7 @@ func (c *CaptureClock) Start(at time.Time) {
 	c.stamped, c.stampedAt = time.Time{}, 0
 	c.lateRun = 0 // the times start again from the start
 	c.closeRun()  // a catch-up's report ends at the start
-	c.running = false
+	c.running, c.jumpUntil = false, 0
 	c.base = at
 	c.startRate()
 	c.lows.add(0, 0) // no frame was captured before the start
@@ -349,11 +363,16 @@ func (c *CaptureClock) Look(began time.Time, available int, ended time.Time) {
 // once. The rate does not learn from a jump: it is a step in the capture, or a
 // count that came late and does not hold. After a step, the bounds that follow
 // start the range again. A jump that moves the time because the next rise
-// agreed opens a report for CaughtUp, as a catch-up does, unless a run of late
-// reads or its report is open: it covers that rise and the captureCatchUpAfter
-// after it, so the report gives the move and any step back after it (two
-// periods in a row counted late move the time later, and the next rise, on
-// time, steps it back).
+// agreed, while no run of late reads is open, opens a report for CaughtUp, as
+// a catch-up does, or takes an open one further: the report covers that rise
+// and the captureCatchUpAfter after it, and waits up to captureJumpWait for a
+// buffer's time to step back, and the captureCatchUpAfter after that; a run of
+// late reads that starts first ends the report and waits in its place. In an
+// open run, as when the look that sees the rise comes late, the jump leaves
+// the run's report as it is and makes it wait for the step back the same way.
+// So the reports give the move and the step back after it: periods counted
+// late in a row move the time later, and the first counted on time steps it
+// back.
 func (c *CaptureClock) rise(next int, sure bool, after time.Time, counted int, by time.Time) {
 	c.upper, c.upperAt, c.hasUpper = counted, by, true
 	c.risen++
@@ -369,9 +388,14 @@ func (c *CaptureClock) rise(next int, sure bool, after time.Time, counted int, b
 		c.waiting = true
 		return
 	}
-	if jumped && c.waiting && !c.running && !c.catching {
-		c.run, c.catching = CatchUpReport{Learned: c.learned}, true
-		c.catchUpTo = counted + int(math.Round(captureCatchUpAfter.Seconds()/c.nominal))
+	if jumped && c.waiting {
+		if !c.running {
+			if !c.catching {
+				c.run, c.catching = CatchUpReport{Learned: c.learned}, true
+			}
+			c.catchUpTo = max(c.catchUpTo, counted+int(math.Round(captureCatchUpAfter.Seconds()/c.nominal)))
+		}
+		c.jumpUntil = counted + int(math.Round(captureJumpWait.Seconds()/c.nominal))
 	}
 	c.waiting = false
 	c.pinned = c.pinned || ok && after.Sub(predicted) >= -captureLook
@@ -398,12 +422,15 @@ func (c *CaptureClock) lateRise(near bool, ended time.Time) {
 // as when the reads keep up, and ended is when its look ended. A rise between
 // looks further apart starts a run, or goes on with one; the first near rise
 // after it is the catch-up, and the run goes on for captureCatchUpAfter more.
+// A run that starts while a report waits for a jump's step back (jumpUntil)
+// ends that report, and waits for the step back in its place.
 func (c *CaptureClock) catchUp(near bool, counted int, ended time.Time) {
 	switch {
 	case !near:
 		if !c.running {
+			until := c.jumpUntil
 			c.closeRun()
-			c.run, c.running = CatchUpReport{Learned: c.learned}, true
+			c.run, c.running, c.jumpUntil = CatchUpReport{Learned: c.learned}, true, until
 		}
 		c.run.Late += ended.Sub(c.ended)
 	case c.running:
@@ -422,7 +449,7 @@ func (c *CaptureClock) closeRun() {
 	if !c.catching {
 		return
 	}
-	c.catching = false
+	c.catching, c.jumpUntil = false, 0
 	r := c.run
 	if r.Late < captureCatchUpAfter && max(r.Later, r.Back) <= CaptureStepTolerance {
 		return
@@ -437,14 +464,20 @@ func (c *CaptureClock) closeRun() {
 }
 
 // stampRun adds a buffer to the run of late reads: f is its last frame, at
-// its time, and end the end of the buffer before (zero for none).
+// its time, and end the end of the buffer before (zero for none). A report
+// that waits for a step back after a jump (jumpUntil) covers the
+// captureCatchUpAfter after the one that comes, or ends at jumpUntil.
 func (c *CaptureClock) stampRun(f int, at, end time.Time) {
 	c.run.ReadLate = max(c.run.ReadLate, c.ended.Sub(at))
 	if !end.IsZero() {
 		c.run.Later = max(c.run.Later, at.Sub(end))
 		c.run.Back = max(c.run.Back, end.Sub(at))
+		if c.jumpUntil > 0 && end.Sub(at) > CaptureStepTolerance {
+			c.jumpUntil = 0
+			c.catchUpTo = max(c.catchUpTo, f+int(math.Round(captureCatchUpAfter.Seconds()/c.nominal)))
+		}
 	}
-	if c.catching && f >= c.catchUpTo {
+	if c.catching && f >= c.catchUpTo && f >= c.jumpUntil {
 		c.closeRun()
 	}
 }
@@ -453,8 +486,11 @@ func (c *CaptureClock) stampRun(f int, at, end time.Time) {
 // first captureCatchUpAfter of capture after the reads caught up
 // (CaptureClock.CaughtUp), or over each run that ended before the report was
 // taken. A jump of the time that the next rise agreed with, while the reads
-// keep up, gives one too: from that rise through the captureCatchUpAfter
-// after it, with Late zero.
+// keep up, gives one too, with Late zero, or takes the open one on: it covers
+// that rise and the captureCatchUpAfter after it, and, up to captureJumpWait
+// after the jump, the first buffer whose time steps back and the
+// captureCatchUpAfter after that. A jump in a run of late reads makes the
+// run's report wait the same way.
 type CatchUpReport struct {
 	// Late is how long the reads came late: the time the rises of the count
 	// between looks further apart than two looks cover.
@@ -478,8 +514,10 @@ type CatchUpReport struct {
 // CaughtUp is the report on the runs of late reads that ended since the last
 // report, once the reads caught up and the first captureCatchUpAfter after it
 // was timed (Stamp), or a Start or the next run ended it; false before, and
-// once given. A run shorter than captureCatchUpAfter that moved no time by
-// more than CaptureStepTolerance gives none.
+// once given. After a jump, the report also waits for a buffer's time to step
+// back, up to captureJumpWait after the jump (CatchUpReport). A run shorter
+// than captureCatchUpAfter that moved no time by more than
+// CaptureStepTolerance gives none.
 func (c *CaptureClock) CaughtUp() (CatchUpReport, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

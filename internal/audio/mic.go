@@ -462,10 +462,17 @@ func logCaptureLearned(r LearnedReport) {
 // than a second that moved no time by more than 1 ms writes no line, and runs
 // that end between two buffers share one. A jump of the time that the next
 // rise of the count agreed with, while the reads keep up, writes one too, with
-// late_s 0: a step in the capture, as a silent gap makes, or two periods in a
-// row counted late, whose move later and step back it gives.
+// late_s 0, or takes an open run's line on: a step in the capture, as a silent
+// gap makes, or periods in a row counted late. It waits up to 5 s after the
+// jump for a buffer's time to step back, and covers the first second after
+// that, so it gives the move later and the step back. A look 30 ms late
+// between the two ends the line, and the next run's line waits for the step
+// back in its place, with late_s under 1 s; a jump in a run, as when that
+// look sees the rise, makes the run's line wait the same way. So
+// moved_back_ms over 11 ms on a line with late_s under 1 s says that periods
+// were counted late in a row: on the unit, a bug to fix at once.
 func logCaptureCatchUp(r CatchUpReport) {
-	slog.Info("microphone reads caught up: they came late for late_s, up to read_late_ms after a buffer's time; from the run through the first second after it, a buffer's time moved later than the end of the one before by up to moved_later_ms (the times were early by that much), and stepped back onto it by up to moved_back_ms (the times were late, and a wake word there loses that much); rate_learned says the clock had learned its rate before the reads came late; late_s 0 says the count jumped while the reads kept up (a step in the capture, or periods in a row counted late)",
+	slog.Info("microphone reads caught up: they came late for late_s, up to read_late_ms after a buffer's time; from the run through the first second after it, a buffer's time moved later than the end of the one before by up to moved_later_ms (the times were early by that much), and stepped back onto it by up to moved_back_ms (the times were late, and a wake word there loses that much); rate_learned says the clock had learned its rate before the reads came late; late_s 0 says the count jumped while the reads kept up (a step in the capture, or periods in a row counted late), and then the line covers the first second after a buffer's time steps back, up to 5 s after the jump",
 		"late_s", r.Late.Seconds(),
 		"read_late_ms", float64(r.ReadLate.Microseconds())/1000,
 		"moved_later_ms", float64(r.Later.Microseconds())/1000,
