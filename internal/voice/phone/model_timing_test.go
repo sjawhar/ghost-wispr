@@ -278,6 +278,9 @@ type r12World struct {
 	eRep    map[string]float64
 	says    []*r12Say
 	lastSay time.Duration
+	// raise is set for a proposal whose route's input latency reads higher
+	// once, after a yes to it was said and before it was judged.
+	raise, raised bool
 
 	notes       map[string]bool
 	marking     *r12MarkStep
@@ -329,6 +332,7 @@ func r12Family() modelFamily[*r12World] {
 			{"release", 8, func(w *r12World) bool { return w.waitingNow() > 0 }, (*r12World).release},
 			{"reading", 3, (*r12World).canRead, (*r12World).reading},
 			{"noteReading", 20, (*r12World).canNoteRead, (*r12World).reading},
+			{"yesReading", 20, (*r12World).canYesRead, (*r12World).yesReading},
 			{"sink", 1, func(w *r12World) bool { return w.on() && !w.changing && w.line == nil }, (*r12World).sink},
 			{"lineSink", 20, (*r12World).canLineSink, (*r12World).sink},
 			{"routeReport", 10, func(w *r12World) bool { return w.on() && w.changing }, (*r12World).routeReport},
@@ -549,6 +553,7 @@ func (w *r12World) propose(rng *rand.Rand) string {
 		return "nothing was proposed"
 	}
 	w.act = a
+	w.raise, w.raised = rng.IntN(4) == 0, false
 	if line := w.f.routeStart(w.c.fc.key, a); line != "" {
 		return a + ": its clip came up to play on no route"
 	}
@@ -953,8 +958,8 @@ func (w *r12World) say(rng *rand.Rand) string {
 	}
 	target := w.micFed + time.Duration(rng.IntN(25))*micFrameTime
 	if known {
-		deltas := []time.Duration{-30 * time.Millisecond, -10 * time.Millisecond, 0, 0, 5 * time.Millisecond, 10 * time.Millisecond,
-			20 * time.Millisecond, 60 * time.Millisecond}
+		deltas := []time.Duration{-30 * time.Millisecond, -10 * time.Millisecond, 0, 0, 0, 5 * time.Millisecond, 5 * time.Millisecond,
+			10 * time.Millisecond, 20 * time.Millisecond, 60 * time.Millisecond}
 		target = r12PageTime(e) + w.maxT(w.act) + deltas[rng.IntN(len(deltas))]
 		if !voiced {
 			target += wordAlign
@@ -1070,6 +1075,39 @@ func (w *r12World) reading(rng *rand.Rand) string {
 	}
 	w.mu.Unlock()
 	return what
+}
+
+func (w *r12World) canYesRead() bool {
+	return w.on() && !w.changing && w.raise && !w.raised && (w.line == nil || w.line.kind == "prompt") && w.pending() &&
+		slices.ContainsFunc(w.says, func(s *r12Say) bool { return !s.delivered && s.text == "Yes." })
+}
+
+// yesReading has the route's input latency read 4 to 10 ms over the
+// highest reading of the pending proposal's route, after a yes to it was
+// said and before it was judged.
+func (w *r12World) yesReading(rng *rand.Rand) string {
+	w.raised = true
+	w.mu.Lock()
+	var most time.Duration
+	for _, r := range w.readings[w.act] {
+		most = max(most, r.input)
+	}
+	in := most.Seconds() + float64(4+rng.IntN(7))/1000
+	if in > 0.25 {
+		w.mu.Unlock()
+		return "no reading: the input latency is at its highest"
+	}
+	w.input = in
+	w.mu.Unlock()
+	w.c.Latency(new(in), nil, nil)
+	r, ok := w.c.routeNow()
+	w.mu.Lock()
+	w.moves++
+	if ok {
+		w.readings[w.act] = append(w.readings[w.act], r)
+	}
+	w.mu.Unlock()
+	return fmt.Sprintf("the input latency reads %.0f ms", in*1000)
 }
 
 // sink has the page's output move to a sink 240 ms late: the page says
