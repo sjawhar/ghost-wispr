@@ -2203,8 +2203,9 @@ def pointer_round(agent):
 # changed (round_inputs), and waits on its input in between, which wakes it at once. A round runs
 # only when that changed or when the time the last round named has come, never on a timer of its
 # own: each look costs a few stat calls, where a round on every turn parsed the stored lines and
-# rewrote the joined table under its lock, twenty times a second in each of a case's two agents. A
-# look every 50 ms is 200 ms of the case's clock at 0.25, against the unit's 20 s interval.
+# rewrote the joined table under its lock, twenty times a second in each of a case's two agents. The
+# agent-join cases run at the Pi's pace (pi_pace), so a look every 50 ms is 50 ms of the case's clock,
+# against the unit's 20 s interval.
 PROBE_LOOK_S = 0.05
 
 
@@ -4578,17 +4579,17 @@ driver_env() {
 # - playback-cancel: the capture's 61 ms bound on how long a sample waits unwritten (15 real). At
 #   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
 #   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
+# - agent-join: its one bound on its own pace, half the unit's 60 s interval from A's pointer to A's
+#   LEAVE (accept-voice.sh, step_agent_join), holds the step's own work between them: its poll of A's
+#   log, two drain_messages and send_agent, each a few jq processes, 30000 ms (7500 real). Runs at a
+#   load1 of 59 and 88 used up to 36 s of it (9 s real) and read UNKNOWN in join-round-at-press,
+#   join-leave-stops-all, join-sorted-address and join-drive-late (2027-01-01). At 1 those 30 s are
+#   real, as are its 60 s event timeouts and its 90 s windows for each pointer.
 # The steps left at 0.25 check states, CPU shares, transcripts, reads and refusals, with no gap of the
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
-# fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
-# agent-join waits 90 s for each pointer, which its fake sends within 20 s of a line the person
-# reads every 30 s (45 s, 11 real), at the moment what its round reads changes or its interval ends,
-# not on a poll of its own (join_probe); its other waits are its 60 s event timeout (15 s real); its
-# one bound on its own pace, half the unit's interval from a pointer to A's leave, counts A's clock
-# and the unit's record of the leave and none of the step's reads (accept-voice.sh, step_agent_join);
-# and its fake refines a meeting once the next one opens, not on a timer. measure-echo and reach
-# time nothing against the fake's clock. In measure-echo, a session that ends
+# fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window.
+# measure-echo and reach time nothing against the fake's clock. In measure-echo, a session that ends
 # 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
 # ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too, as
 # does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
@@ -4599,7 +4600,7 @@ pi_pace() {
   shift 2
   case " $* " in
     *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step reach "* | \
-      *" --step write-acts "* | *" --step agent-join "*) ;;
+      *" --step write-acts "*) ;;
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
@@ -8699,12 +8700,12 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # wall clock steps 1 s just after the meeting's first line: the step cannot show that the wall
 # time it measures by is the store's own, so each is UNKNOWN, never a pass.
 # The step's waits for the fake, each its event timeout (the agent's registration, its sends, the
-# page's row and leave, the pause, /ws), are 60 s, the driver's own default: at 0.25 that is 15 s
-# real, against 2.5 s at the 10 s these cases once used, which a loaded machine outlasted in /ws's
-# connection and in an agent's registration (2026-12-31). No case needs one of these waits to run
-# out, so a longer one costs a passing case nothing. The slow LEAVE (join-leave-slow) needs it
-# longer than SLOW_LEAVE_MS, or the step would fail waiting for the page to show the leave before
-# it could say what the delay means.
+# page's row and leave, the pause, /ws), are 60 s, the driver's own default, and real, as these cases
+# run at the Pi's pace (pi_pace). At the 10 s these cases once used, at a time scale of 0.25, a wait
+# was 2.5 s real, which a loaded machine outlasted in /ws's connection and in an agent's registration
+# (2026-12-31). No case needs one of these waits to run out, so a longer one costs a passing case
+# nothing. The slow LEAVE (join-leave-slow) needs it longer than SLOW_LEAVE_MS, or the step would fail
+# waiting for the page to show the leave before it could say what the delay means.
 readonly join_args='--step agent-join --event-timeout 60 --answer-timeout 60'
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
@@ -9127,9 +9128,10 @@ check_agent_join_cases() {
 # section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
 # (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21). It holds the agent-join section too, whose cases wait through the
-# step's 90 s windows and compute almost nothing, and whose part had the most room: this part took
-# 146 s against the 40 minutes the job allows.
+# of about 42 (2026-12-21). It holds the agent-join section too, at the Pi's pace (pi_pace), whose
+# cases wait through the step's 90 s windows and compute almost nothing. With agent-join at 0.25 this
+# part's step took 6 min 45 s on CI (2027-01-01) against the 40 minutes the job allows. At 1 no case
+# takes more than 4 times as long as at 0.25, so the part should take about 27 minutes at most.
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery agent-join' 'steps ask-agent early-ack send-state')
