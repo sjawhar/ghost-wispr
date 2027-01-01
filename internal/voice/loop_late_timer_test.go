@@ -20,11 +20,6 @@ import (
 // that had it before the end. The quiet of an exchange and the check of an idle
 // conversation ask the voice between two looks at the loop: the fake voice holds
 // them there (pendingGate).
-//
-// The cap of a closing conversation has no test here. One that runs late acts only
-// on a conversation that is not gone. After a pause, a deletion or the shutdown,
-// closeNowLocked already settled its calls and dropped its queue: the cap only does
-// that again, and the close runs once (onceAwaited).
 
 // timersSet counts the timers that r's loop sets from now on.
 func timersSet(r *loopRig) *atomic.Int32 {
@@ -296,5 +291,42 @@ func TestAWaitingLightTimerThatRunsLateLeavesTheNextLight(t *testing.T) {
 	run()
 	if !light.lit() {
 		t.Error("the late timer of the first answer turned the second one's light off")
+	}
+}
+
+// The cap of a closing conversation makes its close happen at once, and does nothing
+// for one that is gone. The control: one whose close is still under way.
+func TestACloseCapThatRunsLateLeavesAConversationThatIsGone(t *testing.T) {
+	runParallel(t)
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("it is gone %v", gone), func(t *testing.T) {
+			r, _, c := lateAnswerRig(t, false)
+			tk := r.talkOf(t, c)
+			endClose := c.gate(func(g chan struct{}) { c.closeGate = g })
+			t.Cleanup(endClose)
+			r.l.mu.Lock()
+			wait := tk.current().endedAt.Add(loopExchangeCap).Sub(r.l.now())
+			r.l.mu.Unlock()
+			run := heldTimers(t, r, wait)
+			c.endEvents()
+			<-tk.stopped // it closes, and its cap is set once mu is free
+			r.l.mu.Lock()
+			atOnce, cancel := 0, tk.refuseCancel
+			tk.refuseCancel = func() { atOnce++; cancel() } // only closeNowLocked calls this one
+			r.l.mu.Unlock()
+			r.clock.Advance(wait)
+			want := 1
+			if gone {
+				want = 0
+				endClose()
+				<-tk.gone
+			}
+			run()
+			r.l.mu.Lock()
+			defer r.l.mu.Unlock()
+			if atOnce != want {
+				t.Errorf("the late cap made the close happen at once %d times, want %d", atOnce, want)
+			}
+		})
 	}
 }
