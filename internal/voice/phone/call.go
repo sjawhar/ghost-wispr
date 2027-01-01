@@ -555,7 +555,6 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 	withdrawn := r.withdrawn
 	c.mu.Unlock()
 	if !withdrawn {
-		at := time.Now()
 		actx, cancel := context.WithTimeout(c.ctx, answerWait)
 		err := c.conv.Answer(actx, call.ID, result)
 		if err == nil {
@@ -567,7 +566,9 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 			c.logf("phone: answer %s: %v", call.Name, err)
 			withdrawn = true
 		}
-		c.cfg.Functions.Given(call, err == nil, at)
+		// The time is the one after the send: a call the voice made while it
+		// was under way does not know the result.
+		c.cfg.Functions.Given(call, err == nil, time.Now())
 	}
 	c.mu.Lock()
 	withdrawn = withdrawn || r.withdrawn // as it was answered

@@ -32,6 +32,8 @@ type fakeConv struct {
 	// atEnd, when set, runs as the ended call closes the conversation: an
 	// event it sends comes after the call took its last.
 	atEnd func()
+	// sending, when set, runs as an answer is sent, before it arrives.
+	sending func(id string)
 }
 
 func (c *fakeConv) Mute(bool) error { return nil }
@@ -50,6 +52,9 @@ func (c *fakeConv) Prompt(_ context.Context, text string) error {
 }
 
 func (c *fakeConv) Answer(_ context.Context, id string, r tools.Result) error { //nolint:gocritic // voice.Conversation fixes Result as a value argument.
+	if c.sending != nil {
+		c.sending(id)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.answers[id] = r
@@ -229,6 +234,47 @@ func TestAReadNotGivenDoesNotCount(t *testing.T) {
 	conv.call("c4", "answer_ask", approve)
 	if r := conv.answer(t, "c4"); r.Status != tools.StatusOK {
 		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
+	}
+}
+
+// TestAReadBeingSentDoesNotCount fails if an answer that the voice asked for
+// while a read's result was on its way takes the revision of that read, once
+// it arrived.
+func TestAReadBeingSentDoesNotCount(t *testing.T) {
+	s := newStandIn()
+	sending, send := make(chan struct{}), make(chan struct{})
+	asking, ask := make(chan struct{}), make(chan struct{})
+	conv := &fakeConv{events: make(chan voice.TalkEvent, 16), answers: map[string]tools.Result{}, sending: func(id string) {
+		if id == "c2" {
+			close(sending)
+			<-send
+		}
+	}}
+	f := testFunctions(t, s)
+	c, err := StartCall(t.Context(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: f.cfg.Audit,
+		Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	conv.call("c1", "inbox", `{}`)
+	conv.answer(t, "c1")
+	later := "2026-12-31T10:00:00Z"
+	s.mu.Lock()
+	s.asks[1].EditedAt = &later
+	s.mu.Unlock()
+	conv.call("c2", "read_ask", `{"ask":"a2"}`)
+	<-sending
+	s.mu.Lock()
+	s.beforeRead = func(string) { close(asking); <-ask }
+	s.mu.Unlock()
+	conv.call("c3", "answer_ask", `{"ask":"a2","option":"approve"}`)
+	<-asking
+	close(send)
+	waitFor(t, "the read to be given", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.reads) == 0 })
+	close(ask)
+	if r := conv.answer(t, "c3"); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
+		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
 	}
 }
 
