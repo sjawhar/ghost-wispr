@@ -786,7 +786,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		l.saved, l.savedFor = nil, ""
 	}
 	l.dropKeptSavedLocked(sessionIDs...)
-	// The session of each conversation, read once as main reads it for the
+	// The session of each conversation, read once for the exchanges and the
 	// answers below, before the exchanges are forgotten: an exchange with no
 	// session yet is of a conversation with none (sameSession), and waits for
 	// its start, which may have settled on a deleted session before the loop
