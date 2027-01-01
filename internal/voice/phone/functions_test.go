@@ -476,7 +476,7 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 func TestTheFunctionsFitEveryThinkModel(t *testing.T) {
 	keywords := dgagent.GeminiKeywords()
 	f := testFunctions(t, newStandIn())
-	f.cfg.GitHub = NewGitHub("", "token", nil, nil)
+	f.cfg.GitHub = NewGitHub("", func() (string, error) { return "token", nil }, nil, nil)
 	f.register()
 	functions := f.Functions()
 	if len(functions) < 15 {

@@ -20,21 +20,21 @@ import (
 // hard-coded: INFRA-4592, "What Sami decided").
 type GitHub struct {
 	base   string
-	token  string
+	token  func() (string, error)
 	owners []string
 	client *http.Client
 }
 
 // NewGitHub returns a reader of the API at base ("" is api.github.com) with
-// token, for owners (none: any).
-func NewGitHub(base, token string, owners []string, client *http.Client) *GitHub {
+// what token gives for each request, for owners (none: any).
+func NewGitHub(base string, token func() (string, error), owners []string, client *http.Client) *GitHub {
 	if base == "" {
 		base = "https://api.github.com"
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	}
-	return &GitHub{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token), owners: owners, client: client}
+	return &GitHub{base: strings.TrimRight(base, "/"), token: token, owners: owners, client: client}
 }
 
 func (g *GitHub) checkRepo(repo string) error {
@@ -71,19 +71,24 @@ func (g *GitHub) get(ctx context.Context, route, path, accept string) ([]byte, e
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if g.token != "" {
-		req.Header.Set("Authorization", "Bearer "+g.token)
+	token, err := g.token()
+	if err != nil {
+		return nil, fmt.Errorf("no GitHub token: %w", err)
 	}
+	if token = strings.TrimSpace(token); token == "" {
+		return nil, errors.New("no GitHub token: it is empty")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, redactErr(fmt.Errorf("GitHub %s: %w", route, err), g.token)
+		return nil, redactErr(fmt.Errorf("GitHub %s: %w", route, err), token)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return nil, redactErr(fmt.Errorf("GitHub %s: read: %w", route, err), g.token)
+		return nil, redactErr(fmt.Errorf("GitHub %s: read: %w", route, err), token)
 	}
-	data = redact(data, g.token)
+	data = redact(data, token)
 	if resp.StatusCode >= 300 {
 		return nil, answerError(http.MethodGet, "GitHub "+route, resp.StatusCode, data)
 	}
