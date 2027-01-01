@@ -287,31 +287,19 @@ function latency(sock, audio, track) {
   sock.send(text);
 }
 
-// route tells the server the page's audio route: the microphone's device,
-// group and label, the output's device and label, the microphone's
-// processing, whether its track is live (and the context running), the
-// sample rates, and the latencies. The server times a yes by it, and a
-// change of it drops a proposal that waits for Sami's answer (Sol's ninth
-// review, finding 4), so the page sends it at the start and again on each
-// change it can see, and only then.
-async function route(sock, audio, track) {
+// routeNow is the part of the page's audio route it can read at once: the
+// microphone's device, group and label, the output's device, the
+// microphone's processing, whether its track is live (and the context
+// running), the sample rates, and the latencies.
+function routeNow(audio, track) {
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
   const flag = (v) => (typeof v === "boolean" ? v : null);
   const settings = track && track.getSettings ? track.getSettings() : {};
-  const sink = typeof audio.sinkId === "string" ? audio.sinkId : "";
-  let outputLabel = "";
-  try {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const out = devices.find((d) => d.kind === "audiooutput" && d.deviceId === (sink || "default"));
-    if (out) outputLabel = out.label;
-  } catch {}
-  if (ctx !== audio || ws !== sock || sock.readyState !== 1) return;
-  const r = {
+  return {
     input_id: settings.deviceId || "",
     input_group: settings.groupId || "",
     input_label: track ? track.label : "",
-    output_id: sink,
-    output_label: outputLabel,
+    output_id: typeof audio.sinkId === "string" ? audio.sinkId : "",
     echo_cancellation: flag(settings.echoCancellation),
     noise_suppression: flag(settings.noiseSuppression),
     auto_gain_control: flag(settings.autoGainControl),
@@ -322,9 +310,43 @@ async function route(sock, audio, track) {
     base: num(audio.baseLatency),
     output: num(audio.outputLatency),
   };
-  const text = JSON.stringify(r);
-  if (text === sock.route) return;
-  sock.route = text;
+}
+
+// route tells the server the page's audio route: what routeNow reads, and
+// the output's label, which needs a lookup. The server times a yes by it,
+// and a change of it drops a proposal that waits for Sami's answer (Sol's
+// ninth review, finding 4), so the page sends it at the start and again on
+// each change it can see, and only then. While the lookup waits, the page
+// goes on sending its play reports and its microphone audio, which the
+// server would take under the old route: so on each event that can change
+// the route (changing), and on each change of the devices, processing,
+// liveness or rates that routeNow reads, the page first says at once that
+// the route is changing, before the lookup, and the server drops the
+// pending proposal and takes no new route until the full route comes
+// (Sol's tenth review, finding 14). A change of the latencies alone is
+// sent at once by latency, and the server judges it. Only the newest
+// lookup sends its route, and after a route_changing the next route is
+// always sent.
+async function route(sock, audio, track, changing) {
+  const seq = (sock.routeSeq = (sock.routeSeq || 0) + 1);
+  const now = routeNow(audio, track);
+  const key = JSON.stringify({ ...now, input: null, base: null, output: null });
+  if (sock.readyState === 1 && (changing || (sock.routeKey !== undefined && key !== sock.routeKey))) {
+    sock.send(JSON.stringify({ type: "route_changing" }));
+    sock.route = null;
+  }
+  sock.routeKey = key;
+  let outputLabel = "";
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const out = devices.find((d) => d.kind === "audiooutput" && d.deviceId === (now.output_id || "default"));
+    if (out) outputLabel = out.label;
+  } catch {}
+  if (seq !== sock.routeSeq || ctx !== audio || ws !== sock || sock.readyState !== 1) return;
+  const r = { ...now, output_label: outputLabel };
+  const full = JSON.stringify(r);
+  if (full === sock.route) return;
+  sock.route = full;
   sock.send(JSON.stringify({ type: "route", route: r }));
 }
 
@@ -339,7 +361,7 @@ function connect(node, audio, track) {
   // track's settings and the latencies are read again each second, as no
   // event tells of their change.
   const changed = () => {
-    if (ws === sock) route(sock, audio, track);
+    if (ws === sock) route(sock, audio, track, true);
   };
   sock.onopen = () => {
     if (ws !== sock) return;

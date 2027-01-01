@@ -183,21 +183,16 @@ type Call struct {
 	lastTick time.Time
 	// micRuns is the frames of the page's microphone audio and their speech
 	// runs, on the page's clock (micSpeech): they place Sami's answer
-	// (judgeYes). route is the audio route the page reported last (Route,
-	// with the latencies of Latency), once routed; routeGen counts its
-	// changes. Its latencies and each prompt clip's echo (echoes, by act:
-	// measureEcho) set the threshold a yes must begin after (thresholdOf).
-	// held is set while the engine's audio is held (holdEngine); utters is
-	// the utterances that wait for their prompt to be heard (onUtterance).
-	// holdHook, a test's, runs in onUtterance between its check of the
-	// prompt and its append.
+	// (judgeYes). The page's audio route is its conversation's, in
+	// Functions (setRoute), under the lock of its proposals. Its latencies
+	// and each prompt clip's echo (echoes, by act: measureEcho) set the
+	// threshold a yes must begin after (thresholdOf). held is set while the
+	// engine's audio is held (holdEngine). holdHook, a test's, runs in
+	// onUtterance before it holds the utterance or takes it to judge
+	// (Functions.holdAnswer).
 	micRuns  *micSpeech
-	route    pageRoute
-	routed   bool
-	routeGen int64
 	echoes   map[string]*clipEcho
 	held     bool
-	utters   []heldUtterance
 	holdHook func()
 	// fragDone is when each fragment's delivery was decided, by the
 	// engine's time (Delivered.At), as fragOutcome holds it: the echo check
@@ -477,23 +472,23 @@ func (c *Call) Mute(on bool) {
 // Latency takes the latencies the page reported, in seconds (nil for one
 // the browser did not give), into the call's audio route (setRoute): they
 // set the threshold a yes must begin after the prompt's end (thresholdOf),
-// and a change of one past routeLatencySlack is a change of the route. A
-// negative, NaN or infinite value is ignored. A latency message alone
-// makes no route: only the page's route report does (Route).
+// and a change of one past routeLatencySlack, or one that changes that
+// threshold, is a change of the route. A negative, NaN or infinite value
+// is ignored. A latency message alone makes no route: only the page's
+// route report does (Route).
 func (c *Call) Latency(input, output, base *float64) {
-	c.mu.Lock()
-	next := c.route
-	c.mu.Unlock()
-	if d, ok := latencyOf(input); ok {
-		next.input, next.inputOK = d, true
-	}
-	if d, ok := latencyOf(output); ok {
-		next.output, next.outputOK = d, true
-	}
-	if d, ok := latencyOf(base); ok {
-		next.base, next.baseOK = d, true
-	}
-	gen, changed := c.setRoute(&next, false)
+	gen, changed, _ := c.setRoute(false, func(next pageRoute) pageRoute {
+		if d, ok := latencyOf(input); ok {
+			next.input, next.inputOK = d, true
+		}
+		if d, ok := latencyOf(output); ok {
+			next.output, next.outputOK = d, true
+		}
+		if d, ok := latencyOf(base); ok {
+			next.base, next.baseOK = d, true
+		}
+		return next
+	})
 	ms := func(v *float64) any {
 		if d, ok := latencyOf(v); ok {
 			return d.Milliseconds()
@@ -507,44 +502,51 @@ func (c *Call) Latency(input, output, base *float64) {
 // Route takes the page's report of its audio route (Sol's ninth review,
 // finding 4): its devices, their processing, whether its microphone's
 // track is live, its sample rates and its latencies. The page reports it
-// at the call's start and on each change it can see (setRoute).
+// at the call's start and on each change it can see (setRoute), after it
+// said the route is changing (RouteChanging).
 func (c *Call) Route(r *routeReport) {
 	next := routeOf(r)
-	gen, changed := c.setRoute(&next, true)
+	gen, changed, _ := c.setRoute(true, func(pageRoute) pageRoute { return next })
 	fields := map[string]any{"gen": gen, "changed": changed, "live": r.Live, "input_label": r.InputLabel, "output_label": r.OutputLabel}
 	putRoute(fields, &next)
 	c.cfg.Audit.Write("", "page_route", fields)
 }
 
-// setRoute makes next the call's audio route, from a route report (report)
-// or a latency message, and returns its generation and whether it changed.
-// The first report, and each change after it, starts a new generation; a
-// route whose microphone's track is not live is no route. A proposal whose
-// clip came up to play on another generation drops (Functions.routeMoved):
-// the threshold its yes is timed by was set for that route. Before the
-// first report, a latency message only sets the latencies. The page's
-// messages come one at a time, on its socket's reader.
-func (c *Call) setRoute(next *pageRoute, report bool) (int64, bool) {
-	c.mu.Lock()
-	if !report && !c.routed {
-		c.route = *next
-		c.mu.Unlock()
-		return 0, false
+// RouteChanging takes the page's word that its audio route may be
+// changing: it sends it at once on each event that can change the route,
+// before it looks the new route up (page/app.js). The pending proposal
+// drops, "Not sent." plays, and no clip comes up to play until the page
+// reports the new route (Functions.routeChanging; Sol's tenth review,
+// finding 14).
+func (c *Call) RouteChanging() {
+	gen, line := c.cfg.Functions.routeChanging(c.fc.key)
+	c.cfg.Audit.Write("", "page_route_changing", map[string]any{"gen": gen})
+	if line != "" {
+		c.sendQueue()
+		go c.tell(line)
 	}
-	changed := !c.routed || !c.route.same(next)
-	if changed {
-		c.routeGen++
+}
+
+// setRoute makes next(the route it had) the call's audio route, from a
+// route report (report) or a latency message, and returns its generation,
+// whether it changed, and the route (Functions.setRoute: the route, its
+// generation, the snapshot each proposal takes of them and the drop of a
+// proposal whose clip came up to play on another generation are under
+// one lock). The page's messages come one at a time, on its socket's
+// reader.
+func (c *Call) setRoute(report bool, next func(pageRoute) pageRoute) (int64, bool, pageRoute) {
+	gen, changed, route, line := c.cfg.Functions.setRoute(c.fc.key, report, next)
+	if line != "" {
+		c.sendQueue()
+		go c.tell(line)
 	}
-	c.route, c.routed = *next, true
-	gen := c.routeGen
-	c.mu.Unlock()
-	if changed {
-		if line := c.cfg.Functions.routeMoved(c.fc.key, gen, next.live); line != "" {
-			c.sendQueue()
-			go c.tell(line)
-		}
-	}
-	return gen, changed
+	return gen, changed, route
+}
+
+// routeNow is the call's audio route now, and whether the page reported
+// one that is not changing (Functions.routeNow).
+func (c *Call) routeNow() (pageRoute, bool) {
+	return c.cfg.Functions.routeNow(c.fc.key)
 }
 
 // latencyOf is a latency the page reported, in seconds, up to

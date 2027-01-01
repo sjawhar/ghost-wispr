@@ -115,14 +115,22 @@ func routeOf(r *routeReport) pageRoute {
 	return p
 }
 
-// same reports whether r and o are one route: the same key, and each
-// latency reported in both or in neither, within routeLatencySlack.
+// same reports whether r and o are one route: the same key, each latency
+// reported in both or in neither, within routeLatencySlack, and T with no
+// echo (thresholdOf) within routeLatencySlack too. A reading that moves a
+// latency less than the slack but moves T more (W's 300 ms crossed, the
+// Bluetooth label) is a change of the route: a yes to a proposal is timed
+// by the T of the route its clip came up on, and T is never lowered for it
+// (Sol's tenth review, finding 14: 305 ms then 296 ms of output gave T =
+// 905 ms, then 600 ms). A reading within the slack that raises T a little
+// raises the pending proposal's T with it (Functions.setRoute).
 func (r *pageRoute) same(o *pageRoute) bool {
 	near := func(a, b time.Duration, aok, bok bool) bool {
 		return aok == bok && (!aok || (a-b).Abs() <= routeLatencySlack)
 	}
 	return r.key == o.key && r.bluetooth == o.bluetooth && near(r.input, o.input, r.inputOK, o.inputOK) &&
-		near(r.base, o.base, r.baseOK, o.baseOK) && near(r.output, o.output, r.outputOK, o.outputOK)
+		near(r.base, o.base, r.baseOK, o.baseOK) && near(r.output, o.output, r.outputOK, o.outputOK) &&
+		(thresholdOf(*r, echoFound{}).t-thresholdOf(*o, echoFound{}).t).Abs() <= routeLatencySlack
 }
 
 // wordAlign is what T takes more for a yes whose first word no speech run
@@ -134,12 +142,14 @@ func (r *pageRoute) same(o *pageRoute) bool {
 const wordAlign = 60 * time.Millisecond
 
 // yesThreshold is T, how long after the prompt's audible end E the first
-// word of a plain yes must begin, with its parts: A, the allowance for the
-// delay the page's stamps do not show; W, the widening for a slow or
-// Bluetooth output; the echo's unseen delay, when echo is set; and align,
-// wordAlign for a yes whose start no speech run places (judgeYes).
+// word of a plain yes must begin, with its parts: A, the capture
+// allowance for the delay the page's stamps do not show; M, the part of A
+// for an output latency the page did not report; W, the widening for a
+// slow or Bluetooth output; the echo's unseen delay, when echo is set; and
+// align, wordAlign for a yes whose start no speech run places (judgeYes).
 type yesThreshold struct {
 	t, a, w time.Duration
+	m       time.Duration
 	unseen  time.Duration
 	align   time.Duration
 	echo    bool
@@ -147,21 +157,35 @@ type yesThreshold struct {
 
 // thresholdOf is T for route r, as the page reported it, and e, the echo
 // of the prompt clip the yes answers (the one function of the rule the
-// coordinator decided for Sol's ninth review, finding 4):
+// coordinator decided for Sol's ninth review, finding 4, with M for Sol's
+// tenth review, finding 3):
 //
 //	T = audioWindow + A + W
-//	A = max(allowanceFloor, the reported input latency, unseen + echoSlack)
+//	A = max(allowanceFloor, the reported input latency + M, unseen + echoSlack)
+//	M = receiptMore when the page reported no output latency, else 0
 //	W = the reported output latency, for a Bluetooth output or one over
 //	    outputWide; else 0
 //
 // where unseen, the echo's loop delay less the reported base and output
-// latencies, counts only for an echo found unambiguously (findEcho). Each
-// part only widens T: a latency the page did not report adds nothing. A
-// yes whose first word no speech run holds has wordAlign more (judgeYes).
+// latencies, counts only for an echo found unambiguously (findEcho). A is
+// the capture allowance every check of a prompt clip takes (promptCheck:
+// the span Sami's speech may not start in, the span the microphone must
+// cover), as the judge of his yes does: one function for all of them. M
+// covers the output delay no stamp holds when the page reports none: the
+// receipt waits that much more (Speaker.heardThrough), but E stays the
+// page's stamp, so a yes stamped late by the reported input latency must
+// also clear it (Sol's tenth review, finding 3: 240 ms of unreported
+// output and 200 ms of input made a physical 198 ms gap observed as 610
+// ms). Each part only widens T: a latency the page did not report adds
+// nothing but M. A yes whose first word no speech run holds has wordAlign
+// more (judgeYes).
 func thresholdOf(r pageRoute, e echoFound) yesThreshold {
 	th := yesThreshold{a: allowanceFloor}
+	if !r.outputOK {
+		th.m = receiptMore
+	}
 	if r.inputOK {
-		th.a = max(th.a, r.input)
+		th.a = max(th.a, r.input+th.m)
 	}
 	if e.ok {
 		th.unseen, th.echo = e.lag-r.base-r.output, true
@@ -177,7 +201,7 @@ func thresholdOf(r pageRoute, e echoFound) yesThreshold {
 // put writes th's parts into an audit record's fields.
 func (th *yesThreshold) put(fields map[string]any) {
 	fields["t_ms"], fields["a_ms"], fields["w_ms"] = th.t.Milliseconds(), th.a.Milliseconds(), th.w.Milliseconds()
-	fields["align_ms"] = th.align.Milliseconds()
+	fields["m_ms"], fields["align_ms"] = th.m.Milliseconds(), th.align.Milliseconds()
 	fields["unseen_ms"] = "none"
 	if th.echo {
 		fields["unseen_ms"] = th.unseen.Milliseconds()
