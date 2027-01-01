@@ -114,6 +114,20 @@ type PlaybackDelayStream interface {
 	Delay() (time.Duration, error)
 }
 
+// InterruptiblePlaybackStream is a stream that hears when a Cancel or
+// CancelPlaybacks asks the mixer to take back what the device holds
+// (PlaybackStream.Drop). After Interrupt, a Write that waits on a full
+// device returns nil at once without taking its frame, and so does each
+// such Write until the Drop, which gives those frames back with the rest;
+// meanwhile Delay counts them unplayed. A device that stops playing (a
+// page paused for its listener) then holds the mixer from no take-back.
+// Interrupt runs under the Output's lock: it must not call the Output, and
+// must not wait.
+type InterruptiblePlaybackStream interface {
+	PlaybackStream
+	Interrupt()
+}
+
 type playPositionStream interface {
 	playPosition() (playPosition, bool)
 }
@@ -273,6 +287,9 @@ type Output struct {
 	// again without the inputs Cancel silenced, or the playbacks
 	// CancelPlaybacks ended.
 	dropNow bool
+	// interrupt tells the open stream that dropNow was set, when it is an
+	// InterruptiblePlaybackStream (mix); nil otherwise.
+	interrupt func()
 	// waiting holds the wake channel of each Write and Drain that waits for
 	// the stream to take audio or a playback to end. It keeps its room
 	// (changed, waitRoom), so a Write that waits allocates nothing.
@@ -1218,6 +1235,7 @@ func (o *Output) Cancel(input string) {
 		}
 		in.cancelled, in.cut = true, in.cut || cut
 		o.dropNow = true
+		o.interruptStream()
 	}
 	o.changed()
 }
@@ -1279,6 +1297,9 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) (ended []*Playback) {
 			now, o.nowMono = stamp.Wall, stamp.Mono
 		}
 		o.endSpeech(in, now, in.cut)
+	}
+	if o.dropNow {
+		o.interruptStream()
 	}
 	o.changed()
 	return ended
@@ -2124,6 +2145,12 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		delay, _ = stream.(PlaybackDelayStream)
 	}
 	o.startStream(hist, n)
+	// A stream that waits on its device in Write hears of each take-back
+	// as it is asked for, so that wait holds the mixer from none.
+	if s, ok := stream.(InterruptiblePlaybackStream); ok {
+		o.setInterrupt(s.Interrupt)
+		defer o.setInterrupt(nil)
+	}
 	var idleSince time.Time
 	var p pacer
 	// quiet is how many frames of silence the stream has been given since
@@ -2473,6 +2500,23 @@ func (o *Output) takeDrop() bool {
 	drop := o.dropNow
 	o.dropNow = false
 	return drop
+}
+
+// setInterrupt sets what tells the open stream of a take-back, or clears
+// it (nil).
+func (o *Output) setInterrupt(fn func()) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.interrupt = fn
+}
+
+// interruptStream tells the open stream, when it listens, that the mixer is
+// asked to take back what the device holds (InterruptiblePlaybackStream).
+// The caller holds mu.
+func (o *Output) interruptStream() {
+	if o.interrupt != nil {
+		o.interrupt()
+	}
 }
 
 // wrote records that the stream has taken frame seq, at at (atMono on
