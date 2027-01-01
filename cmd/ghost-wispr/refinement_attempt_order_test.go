@@ -48,6 +48,7 @@ import (
 	"google.golang.org/api/drive/v3"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
@@ -701,6 +702,10 @@ type orderRun struct {
 	transcribed map[string]int
 	summarized  map[string]int
 	delivered   map[string]int
+	// envoyRead is the summary Envoy's publisher read at each version, and
+	// envoySent the versions it sent (orderEnvoyStore).
+	envoyRead   map[int]string
+	envoySent   map[int]bool
 	sealedCalls map[string]int
 	entered     map[string]int
 	work        map[string]*sync.WaitGroup
@@ -793,6 +798,7 @@ func newOrderRun(t *testing.T, root string, c *orderCase) *orderRun {
 	r := &orderRun{
 		t: t, c: c, dir: dir, dbPath: filepath.Join(dir, "order.db"), id: orderID,
 		transcribed: map[string]int{}, summarized: map[string]int{}, delivered: map[string]int{},
+		envoyRead: map[int]string{}, envoySent: map[int]bool{},
 		sealedCalls: map[string]int{}, entered: map[string]int{}, work: map[string]*sync.WaitGroup{},
 		refAttempt: map[string]int{}, refGen: map[string]int{}, sumAttempt: map[string]int{},
 		ctxs: map[string]context.Context{}, stop: map[string]context.CancelCauseFunc{},
@@ -1112,24 +1118,18 @@ func summaryLabel(text string) string {
 	return "(other)"
 }
 
-// deliver is a summary_ready delivery (Envoy's PublishSummaryReady, and the
-// summary paths' publish): it is counted for the attempt whose summary the
-// session holds as it is sent, which is what Envoy reads and sends.
+// deliver is a summary_ready publish (the manager's PublishSummaryReady, and
+// the summary paths' publish), made by Envoy's own publisher: a send is
+// counted for the attempt whose summary the publisher read, which is what
+// Envoy gets.
 func (r *orderRun) deliver(u *orderUnit, id string) {
 	if u.closed.Load() {
 		return
 	}
-	label, sent := "?", true
-	var text, summaryStatus, status string
-	var ended bool
-	if err := u.db.DB().QueryRow(`SELECT COALESCE(summary, ''), summary_status, status, ended_at IS NOT NULL FROM sessions WHERE id = ?`, id).Scan(&text, &summaryStatus, &status, &ended); err == nil {
-		label = summaryLabel(text)
-		// Envoy's publisher sends only what summarySendable allows.
-		sent = ended && orderSummarySendable(status, summaryStatus, text)
-	}
-	if sent {
-		r.count(r.delivered, label)
-	}
+	// Envoy's own publisher decides what it sends: a sendable summary of a
+	// version Envoy does not have (PublishSummaryReady). orderEnvoyStore
+	// counts each send.
+	_ = u.publisher.PublishSummaryReady(context.Background(), id)
 	if r.alone == nil && r.c.older.repairs() && r.c.at == orderAtRelease && r.phaseLabel() == labelOlder {
 		if ending, held := r.gate.hold(holdRelease, labelOlder); held {
 			r.note("the older repair's publish went on (%s)", ending)
@@ -1214,6 +1214,52 @@ func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orde
 func orderSummarySendable(status, summaryStatus, summary string) bool {
 	return status == storage.SessionEnded && strings.TrimSpace(summary) != "" &&
 		(summaryStatus == storage.SummaryCompleted || summaryStatus == storage.SummaryFailed)
+}
+
+// orderEnvoyStore is the store Envoy's publisher reads and marks in the
+// harness (envoy.Store). The publisher marks a version published only after
+// the hub took its send, and every send of a version carries one idempotency
+// key (the session and version, envoy's eventDelivery), which the hub stores
+// once (envoyHub). So the first such mark of a version is a summary_ready
+// delivery, of the summary the publisher read at that version.
+type orderEnvoyStore struct {
+	*storage.SQLiteStore
+	r *orderRun
+}
+
+func (s orderEnvoyStore) GetSession(id string) (storage.Session, error) {
+	sess, err := s.SQLiteStore.GetSession(id)
+	if err == nil {
+		s.r.mu.Lock()
+		s.r.envoyRead[sess.SummaryVersion] = summaryLabel(sess.Summary)
+		s.r.mu.Unlock()
+	}
+	return sess, err
+}
+
+func (s orderEnvoyStore) UpdateEnvoyPublishStatusAtVersion(id string, version int, status string) (bool, error) {
+	if status == storage.EnvoyPublishPublished {
+		s.r.mu.Lock()
+		label, first := s.r.envoyRead[version], !s.r.envoySent[version]
+		s.r.envoySent[version] = true
+		s.r.mu.Unlock()
+		if first {
+			s.r.count(s.r.delivered, label)
+		}
+	}
+	return s.SQLiteStore.UpdateEnvoyPublishStatusAtVersion(id, version, status)
+}
+
+// envoyQueue is a row's Envoy delivery state, with a summary this run's
+// publisher sent (published at a version it sent) read as the queued one it
+// was: Envoy's publisher takes a queued summary off the queue as it sends it.
+func (r *orderRun) envoyQueue(status string, version int) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if status == storage.EnvoyPublishPublished && r.envoySent[version] {
+		return storage.EnvoyPublishPending
+	}
+	return status
 }
 
 type orderPublisher struct{ u *orderUnit }
@@ -1321,7 +1367,10 @@ type orderUnit struct {
 	kept     *keptRecordings
 	hub      orderHub
 	cfgStore *config.Store
-	closed   atomic.Bool
+	// publisher is Envoy's own publisher, on orderEnvoyStore and a hub that
+	// takes every send.
+	publisher *envoy.Publisher
+	closed    atomic.Bool
 }
 
 // open starts a process on the run's file. A restart's runs the start's
@@ -1356,6 +1405,10 @@ func (r *orderRun) open(label string) *orderUnit {
 	u.manager.SetSummarizer(sum)
 	u.manager.SetSessionSealedHook(u.sealed)
 	u.manager.SetEventPublisher(orderPublisher{u: u})
+	if u.publisher, err = envoy.NewPublisher("http://envoy-hub.order.invalid", orderEnvoyStore{SQLiteStore: db, r: r},
+		envoy.WithLogger(discardLogger), envoy.WithHTTPClient(&http.Client{Transport: &countingHub{}})); err != nil {
+		r.t.Fatal(err)
+	}
 	u.manager.SetRefinementWaitTimeout(time.Minute)
 	refused := newRefusedCuts(db)
 	if u.runner, err = orderDeleteRunner(db, u.cfgStore, u.manager, refused, u.warnings); err != nil {
@@ -2609,10 +2662,11 @@ func (r *orderRun) checkAtRest() {
 	//	if current.SummaryStatus != SummaryCompleted && current.Summary == "" && current.EnvoyPublishStatus == EnvoyPublishPending {
 	unsent := b.Summary == "" && b.SummaryStatus != storage.SummaryCompleted && b.EnvoyPublishStatus == "pending"
 	higher := row.SummaryVersion > b.SummaryVersion || unsent && row.SummaryVersion == b.SummaryVersion
+	queue := r.envoyQueue(row.EnvoyPublishStatus, row.SummaryVersion)
 	switch {
-	case !changed && (row.SummaryVersion != b.SummaryVersion || row.EnvoyPublishStatus != b.EnvoyPublishStatus):
+	case !changed && (row.SummaryVersion != b.SummaryVersion || queue != b.EnvoyPublishStatus):
 		t.Errorf("I8: no write changed the summary text, and the delivery moved: version %d->%d, Envoy %s->%s", b.SummaryVersion, row.SummaryVersion, b.EnvoyPublishStatus, row.EnvoyPublishStatus)
-	case changed && (!higher || row.EnvoyPublishStatus != "pending"):
+	case changed && (!higher || queue != storage.EnvoyPublishPending):
 		t.Errorf("I8: a write changed the summary text, and it is not queued for Envoy at a higher version: version %d->%d, Envoy %s->%s", b.SummaryVersion, row.SummaryVersion, b.EnvoyPublishStatus, row.EnvoyPublishStatus)
 	}
 }
@@ -2900,6 +2954,86 @@ func TestTheOrderBatchFenceSeesAStaleBatchWrite(t *testing.T) {
 	if final := r.mustRow(u); summaryLabel(final.Summary) == labelOlder {
 		t.Errorf("I2: the batch job's result landed over the newer start's claim (summary_attempt %d, its claim %d)", final.SummaryAttempt, row.SummaryAttempt)
 	}
+}
+
+// TestTheOrderI4CountsWhatEnvoyStores is I4's control for what Envoy gets.
+// Every send of a summary carries the idempotency key of its session and
+// version, and the hub stores a key once (envoyHub): two sends of one
+// version are one delivery, even two out at once, which Envoy's publisher
+// allows (it checks for a published version before it sends, and marks it
+// after). The hub here holds the first send until the second has come. The
+// same summary queued again at a higher version, its text unchanged, is a
+// second delivery, and I4 fails the count.
+func TestTheOrderI4CountsWhatEnvoyStores(t *testing.T) {
+	runParallel(t)
+	r := newOrderRun(t, t.TempDir(), &orderCase{group: "summary-summary", older: orderResummary, newer: orderResummary})
+	u := r.open(labelOlder)
+	r.fixture(u)
+	// The fixture's summary (completed, delivered), queued for Envoy again
+	// at its version: one send is owed.
+	if _, err := u.db.DB().Exec(`UPDATE sessions SET envoy_publish_status = 'pending' WHERE id = ?`, r.id); err != nil {
+		t.Fatal(err)
+	}
+	label := summaryLabel(r.mustRow(u).Summary)
+	faults := func() []string {
+		row := r.mustRow(u)
+		return r.deliveryFaults(map[string]int{label: 1}, r.counted(r.delivered), nil, &row)
+	}
+
+	hub := &orderHoldingHub{second: make(chan struct{})}
+	publisher, err := envoy.NewPublisher("http://envoy-hub.order.invalid", orderEnvoyStore{SQLiteStore: u.db, r: r},
+		envoy.WithLogger(discardLogger), envoy.WithHTTPClient(&http.Client{Transport: hub}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var both sync.WaitGroup
+	for range 2 {
+		both.Go(func() { _ = publisher.PublishSummaryReady(context.Background(), r.id) })
+	}
+	both.Wait()
+	if !hub.overlapped.Load() {
+		t.Fatalf("UNKNOWN: the second publish did not send while the first send was held (%d sends): the control tells nothing", hub.sends.Load())
+	}
+	if delivered := r.counted(r.delivered)[label]; delivered != 1 {
+		t.Errorf("control: two sends of one version count %d deliveries, want 1: the hub stores one event per idempotency key", delivered)
+	}
+	if f := faults(); len(f) != 0 {
+		t.Errorf("control: I4 fails two sends of one version, which Envoy stores once: %v", f)
+	}
+
+	if _, err := u.db.DB().Exec(`UPDATE sessions SET summary_version = summary_version + 1, envoy_publish_status = 'pending' WHERE id = ?`, r.id); err != nil {
+		t.Fatal(err)
+	}
+	r.deliver(u, r.id)
+	f := faults()
+	if !slices.ContainsFunc(f, func(fault string) bool { return strings.Contains(fault, "1 delivered more than stored") }) {
+		t.Errorf("control: the same summary sent at two versions (%d counted), and I4 does not fail the count: %v", r.counted(r.delivered)[label], f)
+	} else {
+		t.Logf("control: the same summary sent at two versions fails I4: %v", f)
+	}
+}
+
+// orderHoldingHub takes Envoy publishes as countingHub does, but holds the
+// first until a second has come (at most 5 s), so that two sends are out at
+// once.
+type orderHoldingHub struct {
+	sends      atomic.Int32
+	second     chan struct{}
+	secondOnce sync.Once
+	overlapped atomic.Bool
+}
+
+func (h *orderHoldingHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	if h.sends.Add(1) == 1 {
+		select {
+		case <-h.second:
+			h.overlapped.Store(true)
+		case <-time.After(5 * time.Second):
+		}
+	} else {
+		h.secondOnce.Do(func() { close(h.second) })
+	}
+	return (&countingHub{}).RoundTrip(req)
 }
 
 // TestTheOrderEntryChecks: the starts that must not take a session (tests
