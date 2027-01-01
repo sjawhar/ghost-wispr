@@ -211,6 +211,11 @@ const storeWaitLimit = 60 * time.Second
 // drainingLockHold is how long the test holds the write lock once the store
 // is in the busy handler, before it releases the lock for the store. A store
 // that gives up after a wait shorter than this, before busy_timeout, fails.
-// It is well under busy_timeout: the busy handler's sleeps cannot add up to
-// busy_timeout in less time on the clock, as a sleep never ends early.
+// It is well under busy_timeout. A sleep can end early: each is one
+// clock_nanosleep call, which a signal cuts short, and neither musl's
+// nanosleep nor SQLite's unixSleep sleeps the rest. But for the busy
+// handler's sleeps to add up to busy_timeout (5 s) within this 1 s on the
+// clock, signals would have to cut them short by more than four fifths. If
+// that ever happens, the store ends under the lock and the test fails: the
+// failure is seen, not hidden.
 const drainingLockHold = time.Second
