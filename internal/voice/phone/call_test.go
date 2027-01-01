@@ -169,6 +169,59 @@ func TestAMessageGoesOutWithNoYes(t *testing.T) {
 	}
 }
 
+// TestAWriteTakenBackAsItWasAnsweredIsTold fails if the voice is not told
+// that a write was made when it took the call back just as it was answered:
+// to the voice it was cancelled, and it says so to Sami. The control: a
+// write whose answer the voice kept is not told again.
+func TestAWriteTakenBackAsItWasAnsweredIsTold(t *testing.T) {
+	for _, crossed := range []bool{true, false} {
+		conv, c := testCall(t, testFunctions(t, newStandIn()))
+		conv.hear("Tell each watcher to stop.")
+		conv.call("c1", "tell_agent", tellWatch)
+		conv.answer(t, "c1")
+		waitFor(t, "the call to end", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.running == 0 })
+		want := 0
+		if crossed {
+			conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
+			want = 1
+		}
+		conv.hear("And thank you.")
+		conv.speak(1, "You're welcome.")
+		if crossed {
+			waitFor(t, "the voice to be asked to go on", func() bool { return conv.prompted("more parts that are not done, do them now") == 1 })
+		}
+		time.Sleep(2 * quietWait)
+		if told, asked := conv.told("do not say that it was cancelled"), conv.prompted("Sami was not told how this ended. tell_agent"); told != want || asked != want {
+			t.Errorf("taken back %v: the voice was told %d times and asked %d times, want %d", crossed, told, asked, want)
+		}
+	}
+}
+
+// TestUndoWaitsForTheLastWrite fails if "undo that", said while the last
+// write still looks up what it is on, takes back the write before it.
+func TestUndoWaitsForTheLastWrite(t *testing.T) {
+	s := newStandIn()
+	conv, _ := testCall(t, testFunctions(t, s))
+	conv.call("c0", "inbox", `{}`)
+	conv.answer(t, "c0")
+	conv.call("c1", "comment", `{"issue":"ISSUE-1","body":"Keep this."}`)
+	conv.answer(t, "c1")
+	release := make(chan struct{})
+	s.mu.Lock()
+	s.beforeRead = func(string) { <-release }
+	s.mu.Unlock()
+	conv.call("c2", "answer_ask", `{"ask":"a1","option":"1"}`)
+	conv.call("c3", "undo", `{}`)
+	if r := conv.answer(t, "c3"); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "still being made") {
+		t.Errorf("undo = %+v, want it to wait for the answer", r)
+	}
+	close(release)
+	conv.answer(t, "c2")
+	if took := s.took(); len(took) != 2 || took[1].Method == "DELETE" {
+		t.Errorf("Dispatch took %+v, want the comment and the answer", took)
+	}
+}
+
 // tellWatchAgain is tellWatch with its arguments in another order.
 const tellWatchAgain = `{"text": "Stop the watch.", "agent": "watcher"}`
 
@@ -184,7 +237,7 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
 	conv.hear("And thanks.")
 	close(s.hold)
-	waitFor(t, "the voice to be told that the write was made", func() bool { return conv.told("do not make it again") == 1 })
+	waitFor(t, "the voice to be told that the write was made", func() bool { return conv.told("do not say that it was cancelled") == 1 })
 	conv.speak(1, "You're welcome.")
 	waitFor(t, "the voice to be asked to say so", func() bool { return conv.prompted("Sami was not told how this ended. tell_agent") == 1 })
 	if _, ok := conv.answered("c1"); ok {
@@ -324,6 +377,51 @@ func TestOtherWordsDoNotTellAReply(t *testing.T) {
 		if (untold == 1) != again {
 			t.Errorf("after %q the reply waits for the next call: %v, want %v", said, untold == 1, again)
 		}
+	}
+}
+
+// TestAReplyIsAskedForUntilItIsSaid fails if an agent's reply is lost when
+// the voice, asked to say it, says something else to the end and the call
+// goes on, or if the voice is asked without end. The control: one that it
+// said is not asked for again.
+func TestAReplyIsAskedForUntilItIsSaid(t *testing.T) {
+	for said, want := range map[string]int{"Let me check.": saidTries, "Watch says that the build is stopped.": 1} {
+		f := testFunctions(t, newStandIn())
+		conv, _ := testCall(t, f)
+		f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: "The build is stopped."})
+		for i := range want {
+			waitFor(t, "the reply's prompt", func() bool { return conv.prompted("The build is stopped.") == i+1 })
+			conv.speak(uint64(i+1), said)
+		}
+		time.Sleep(3 * quietWait)
+		if n := conv.prompted("The build is stopped."); n != want {
+			t.Errorf("after %q the voice was asked %d times, want %d", said, n, want)
+		}
+	}
+}
+
+// TestEarlierWordsDoNotTellAReply fails if words the voice said before it
+// was asked to say an agent's reply count as the reply, because they hold
+// some of its words.
+func TestEarlierWordsDoNotTellAReply(t *testing.T) {
+	f := testFunctions(t, newStandIn())
+	conv, c := testCall(t, f)
+	const said, reply = "The build and the tests are running.", "The build and the tests failed."
+	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "f1", Text: said}
+	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "f2", Text: said}
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
+	waitFor(t, "the voice to speak", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.speaking })
+	f.note(&Note{Kind: "agent_reply", Title: "BUILD", Text: reply})
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragment: "f1", Outcome: voice.OutcomeConfirmed}
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+	waitFor(t, "the reply's prompt", func() bool { return conv.prompted(reply) == 1 })
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragment: "f2", Outcome: voice.OutcomeConfirmed}
+	waitFor(t, "the words' delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.fragments) == 0 })
+	c.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.untold) != 1 {
+		t.Errorf("%d replies wait for the next call, want the one Sami did not hear", len(f.untold))
 	}
 }
 

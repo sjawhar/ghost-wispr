@@ -26,10 +26,12 @@ type Note struct {
 	// Waits says, of a message sent, why its agent does not have it yet.
 	Waits string `json:"waits,omitempty"`
 	// Say, when set, is what the voice is asked to tell Sami, and tries how
-	// often it was asked. about is what it is on, and heard what Sami heard
-	// of the voice since: once that speaks of it, the note is told.
+	// often it was asked, the last time after speech after. about is what it
+	// is on, and heard what Sami heard of the voice since it was first
+	// asked: once that speaks of it, the note is told.
 	Say          string `json:"-"`
 	tries        int
+	after        uint64
 	about, heard string
 }
 
@@ -81,7 +83,8 @@ type Functions struct {
 	ids     map[string]string    // ask id to ref
 	snaps   map[string][]askSnap // by ask id, oldest first
 	titles  map[string]string    // agents' titles, by session
-	written []*written           // every write asked for, oldest first
+	written []*written           // every write asked for, in the order asked
+	orders  int                  // how many were
 	routes  []route              // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
@@ -184,8 +187,47 @@ func (f *Functions) Functions() []tools.Function {
 // Writes reports whether the function name writes or sends.
 func (f *Functions) Writes(name string) bool { return f.handlers[name].function.Writes }
 
+// order gives write call its place among the writes, before any of it runs:
+// undo goes by the order they were asked for in, and not by which began or
+// ended first. Run does it for a call that has none.
+func (f *Functions) order(call *tools.Call) *written {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, w := range f.written {
+		if w.call == call {
+			return w
+		}
+	}
+	f.orders++
+	w := &written{ID: "w" + strconv.Itoa(f.orders), Kind: call.Name, Text: cut(string(call.Args), 200), call: call}
+	f.written = append(f.written, w)
+	return w
+}
+
+// settle ends write call's record when the function returned with no write.
+func (f *Functions) settle(call *tools.Call) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, w := range f.written {
+		if w.call == call && w.state == "" {
+			w.state = writeFailed
+		}
+	}
+}
+
+// notAWrite takes call, which only reads, out of the writes.
+func (f *Functions) notAWrite(call *tools.Call) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.written = slices.DeleteFunc(f.written, func(w *written) bool { return w.call == call })
+}
+
 // Run runs one call and audits it with its result.
 func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
+	if f.Writes(call.Name) {
+		f.order(call)
+		defer f.settle(call)
+	}
 	f.cfg.Audit.Write(call.ID, "call", map[string]any{"function": call.Name, "args": string(call.Args), "heard": call.Heard})
 	var r tools.Result
 	switch h, ok := f.handlers[call.Name]; {
@@ -385,8 +427,15 @@ func (f *Functions) toldRevision(id string, at time.Time) (editedAt *string, ok 
 	return nil, false
 }
 
-// brief is ask a as the model reads it, its question cut to questionMax,
-// and keeps the revision an answer of Sami's is bound to (toldRevision).
+// saw keeps the revision of ask a that the voice now has (toldRevision). A
+// read calls it when its whole result is ready.
+func (f *Functions) saw(a *Ask) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snaps[a.ID] = append(f.snaps[a.ID], askSnap{a.EditedAt, time.Now()})
+}
+
+// brief is ask a as the model reads it, its question cut to questionMax.
 func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 	b := askBrief{Ref: f.ref(a.ID), Kind: a.Kind, IssueKey: a.IssueKey, Issue: Plain(a.Title()), AskedBy: Plain(askedBy(a)), Session: a.AuthorSession(),
 		Urgency: a.Urgency, Question: cut(Plain(a.Question), questionMax), Pulls: pullsIn(a.Question)}
@@ -396,12 +445,11 @@ func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 	if a.Thread != nil {
 		b.Replies = len(a.Thread.Replies)
 	}
-	f.mu.Lock()
-	f.snaps[a.ID] = append(f.snaps[a.ID], askSnap{a.EditedAt, time.Now()})
 	if b.Session != "" {
+		f.mu.Lock()
 		f.titles[b.Session] = b.AskedBy
+		f.mu.Unlock()
 	}
-	f.mu.Unlock()
 	return b
 }
 
@@ -416,6 +464,9 @@ func (f *Functions) inbox(ctx context.Context, _ *tools.Call) tools.Result {
 	}{Count: len(asks), Asks: []askBrief{}}
 	for i := range asks {
 		out.Asks = append(out.Asks, f.brief(&asks[i], 600))
+	}
+	for i := range asks {
+		f.saw(&asks[i])
 	}
 	return jsonOut(tools.StatusOK, out)
 }
@@ -536,6 +587,7 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 			full.Documents = append(full.Documents, f.docChanges(ctx, &doc, approved))
 		}
 	}
+	f.saw(&a)
 	return jsonOut(tools.StatusOK, full)
 }
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +27,7 @@ type written struct {
 	Kind  string // the function that made it
 	Title string // what it is on, or who it is to
 	Text  string
+	call  *tools.Call
 	// comment is the id of a comment made; session and message are a
 	// message's.
 	comment, session, message string
@@ -82,10 +82,10 @@ func gone(err error) bool {
 // Idempotency-Key, which Dispatch makes once. out holds what the voice
 // reads of a write made; w's id is added to it, as act.
 func (f *Functions) write(call *tools.Call, w *written, out map[string]any, send func(context.Context) error) tools.Result {
-	w.Kind = call.Name
+	place := f.order(call)
 	f.mu.Lock()
-	w.ID = "w" + strconv.Itoa(len(f.written)+1)
-	f.written = append(f.written, w)
+	w.ID, w.Kind, w.call = place.ID, place.Kind, call
+	f.written[slices.Index(f.written, place)] = w
 	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(WithIdempotencyKey(context.Background(), uuid.NewString()), writeWait)
 	defer cancel()
@@ -318,8 +318,13 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 	}
 	act := strings.ToLower(strings.TrimSpace(args.Act))
 	f.mu.Lock()
+	// The last write is the last one asked for before this undo.
+	before := f.written
+	if i := slices.IndexFunc(before, func(x *written) bool { return x.call == call }); i >= 0 {
+		before = before[:i]
+	}
 	var w *written
-	for _, x := range slices.Backward(f.written) {
+	for _, x := range slices.Backward(before) {
 		if act == "" && x.Kind != "undo" && !x.undone || act != "" && x.ID == act {
 			w = x
 			break
@@ -348,7 +353,7 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 			out["write"] = w.out()
 		}
 		earlier := []map[string]string{}
-		for _, x := range slices.Backward(f.written) {
+		for _, x := range slices.Backward(before) {
 			if x != w && !x.undone && x.state == writeDone && (x.comment != "" || x.message != "") && len(earlier) < 5 {
 				earlier = append(earlier, x.out())
 			}
@@ -402,6 +407,7 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	if method == http.MethodGet {
+		f.notAWrite(call)
 		answer, err := f.cfg.Dispatch.API(ctx, method, args.Path, nil)
 		if err != nil {
 			return failed(err)

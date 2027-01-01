@@ -47,8 +47,10 @@ const (
 	repeatWait = 20 * time.Second
 	// drainWait bounds the wait for an ended conversation's last events.
 	drainWait = 30 * time.Second
-	// maxTries is how often the voice is asked to say one note.
-	maxTries = 3
+	// maxTries is how often the voice is asked to say one note, and
+	// saidTries how often when it spoke to the end and Sami heard nothing
+	// of the note: it may have said it in other words.
+	maxTries, saidTries = 3, 2
 )
 
 // CallConfig is what one call uses.
@@ -83,6 +85,7 @@ type Call struct {
 	heards    int     // how often Sami was heard
 	speaking  bool
 	speech    uint64
+	newest    uint64 // the newest speech the voice has words of
 	cutSpeech uint64
 	fragments map[string]string // fragment to text, until delivered
 	recent    []saidAt
@@ -96,7 +99,7 @@ type Call struct {
 	dueAt     time.Time
 	asked     bool
 	notes     []*Note // what the voice is to say once it is quiet
-	telling   []*Note // the notes it was given, until Sami heard of them
+	telling   []*Note // the notes it was asked to say, until Sami heard of them
 	ended     bool    // the call takes no more notes
 	saved     []voice.SeedTurn
 }
@@ -115,6 +118,7 @@ type callRun struct {
 	heards    int  // Call.heards when it did, and when that was
 	at        time.Time
 	reused    bool // a repeat of it took its result
+	answered  bool // the voice was given its result
 	done      chan struct{}
 	result    tools.Result // once done is closed
 }
@@ -263,9 +267,10 @@ func (c *Call) dueLocked(text string) {
 }
 
 // againLocked has the notes the voice was given and Sami did not hear wait
-// for the next quiet. c.mu is held.
-func (c *Call) againLocked() {
-	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= maxTries })
+// for the next quiet, those it was asked to say fewer than most times. c.mu
+// is held.
+func (c *Call) againLocked(most int) {
+	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= most })
 	c.notes, c.telling = append(again, c.notes...), nil
 }
 
@@ -301,7 +306,7 @@ func (c *Call) nextPrompt() string {
 		text := c.due
 		if c.asked {
 			c.due = ""
-			c.againLocked()
+			c.againLocked(maxTries)
 			go c.page(&pageMessage{Type: "warning", Text: "The voice did not answer. Say it again."})
 			c.cfg.Audit.Write("", "no_answer", map[string]any{"to": text})
 			return ""
@@ -312,6 +317,7 @@ func (c *Call) nextPrompt() string {
 		var says []string
 		for _, n := range c.notes {
 			n.tries++
+			n.after = c.newest
 			says = append(says, n.Say)
 		}
 		text := strings.Join(says, "\n")
@@ -350,6 +356,7 @@ func (c *Call) events() {
 		case voice.SpeechStarted:
 			c.mu.Lock()
 			c.speaking, c.speech, c.due = true, e.Speech, ""
+			c.newest = max(c.newest, e.Speech)
 			c.mu.Unlock()
 			on := true
 			c.page(&pageMessage{Type: "state", Speaking: &on, Speech: e.Speech})
@@ -358,6 +365,7 @@ func (c *Call) events() {
 			c.mu.Lock()
 			c.speaking = false
 			c.busyLocked(quietWait)
+			c.againLocked(saidTries)
 			c.mu.Unlock()
 			off := false
 			c.page(&pageMessage{Type: "state", Speaking: &off, Speech: e.Speech})
@@ -411,7 +419,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.heards++
 		// A note given as Sami began to speak may go unsaid: it waits for
 		// the next quiet.
-		c.againLocked()
+		c.againLocked(maxTries)
 		c.dueLocked("Sami said: " + text)
 	}
 	c.mu.Unlock()
@@ -430,6 +438,7 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	now := time.Now()
 	c.mu.Lock()
 	c.due = ""
+	c.newest = max(c.newest, e.Speech)
 	c.busyLocked(quietWait)
 	if e.Fragment != "" {
 		c.fragments[e.Fragment] = e.Text
@@ -463,14 +472,18 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	}
 	text := strings.TrimSpace(strings.Join(texts, " "))
 	if e.Outcome == voice.OutcomeConfirmed {
-		// "Let me check." tells Sami nothing of a note that waits.
+		// Only words the voice said after it was asked can tell a note, and
+		// "Let me check." tells nothing of one.
 		told := func(n *Note) bool {
+			if n.tries == 0 || e.Speech <= n.after {
+				return false
+			}
 			n.heard += " " + text
 			return speaksOf(n.heard, n.about)
 		}
 		c.telling, c.notes = slices.DeleteFunc(c.telling, told), slices.DeleteFunc(c.notes, told)
 	} else {
-		c.againLocked()
+		c.againLocked(maxTries)
 	}
 	c.mu.Unlock()
 	if text != "" {
@@ -520,6 +533,9 @@ func (c *Call) onCall(call *tools.Call) {
 		call.At = time.Now()
 	}
 	c.mu.Unlock()
+	if r.writes && again == nil {
+		c.cfg.Functions.order(call)
+	}
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
 	c.cfg.Functions.Go(func() {
 		defer r.cancel()
@@ -555,6 +571,8 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 		}
 	}
 	c.mu.Lock()
+	withdrawn = withdrawn || r.withdrawn // as it was answered
+	r.answered = !withdrawn
 	reused := r.reused // the repeat's answer tells the voice
 	c.running--
 	c.busyLocked(quietWait)
@@ -562,25 +580,36 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 		c.dueLocked("Sami said: " + c.heard + " The result of " + call.Name + " came; go on with it.")
 	}
 	c.mu.Unlock()
-	if !withdrawn || !r.writes || reused {
-		return
+	if withdrawn && r.writes && !reused {
+		c.untold(r)
 	}
-	text := r.key + " finished with: " + cut(result.Output, 1000)
-	if result.Status == tools.StatusOK && c.ctx.Err() == nil {
-		c.tell("Sami spoke while it ran: " + text + " It is done: do not make it again.")
+}
+
+// untold tells the voice how write r ended, which it took back and does not
+// know of: to the voice the call was cancelled. It is told at once, so that
+// it does not say so to Sami, and asked at the next quiet to go on.
+func (c *Call) untold(r *callRun) {
+	text := r.key + " finished with: " + cut(r.result.Output, 1000)
+	if r.result.Status == tools.StatusOK {
+		if c.ctx.Err() == nil {
+			c.tell("Sami spoke as you made a call, so it shows as cancelled. It was made all the same: " + text + " Do not make it again, and do not say that it was cancelled.")
+		}
+		text += " It is done: do not make it again."
 	}
-	// A voice told of it says nothing by itself: the note has it speak,
-	// unless Sami hears of it first.
-	c.cfg.Functions.deliver(&Note{Say: "Sami was not told how this ended. " + text + " Do not make it again. Tell Sami in a few words.", about: text})
+	c.cfg.Functions.deliver(&Note{about: text, Say: "Sami was not told how this ended. " + text +
+		" If Sami's order had more parts that are not done, do them now, unless Sami took it back. Then tell Sami in a few words what was done."})
 }
 
 // withdraw takes the voice's word that it took call id back, which it does
 // when Sami speaks on. A read stops. A write goes on, and the voice is told
-// how it ended.
+// how it ended: also when it was answered as the voice took the call back,
+// as the voice then never read the answer.
 func (c *Call) withdraw(id string) {
 	c.mu.Lock()
 	r := c.runs[id]
+	crossed := false
 	if r != nil {
+		crossed = r.writes && r.answered && !r.withdrawn
 		r.withdrawn, r.heards, r.at = true, c.heards, time.Now()
 		if !r.writes {
 			r.cancel()
@@ -588,6 +617,9 @@ func (c *Call) withdraw(id string) {
 	}
 	c.mu.Unlock()
 	c.cfg.Audit.Write(id, "withdrawn", nil)
+	if crossed {
+		c.cfg.Functions.Go(func() { c.untold(r) })
+	}
 }
 
 // onNote shows the page a note, and has the voice say one that Sami is to
@@ -626,7 +658,7 @@ func (c *Call) end() {
 	_ = c.out.Close()
 	c.mu.Lock()
 	c.saved, c.ended = saved, true
-	c.againLocked()
+	c.againLocked(maxTries)
 	unsaid := c.notes
 	c.notes = nil
 	c.mu.Unlock()

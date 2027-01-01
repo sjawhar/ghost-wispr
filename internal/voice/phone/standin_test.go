@@ -36,8 +36,8 @@ type standIn struct {
 	delivery string
 	// noAgents has the list of agents fail.
 	noAgents bool
-	// beforeRead, when set, runs as an ask is read.
-	beforeRead func()
+	// beforeRead, when set, runs as something is read, before the answer.
+	beforeRead func(path string)
 	// hold, when set, is waited on by each write before it is taken.
 	hold chan struct{}
 }
@@ -57,8 +57,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	before := s.beforeRead
 	s.mu.Unlock()
-	if before != nil && r.Method == http.MethodGet && strings.HasPrefix(path, "/asks/") {
-		before()
+	if before != nil && r.Method == http.MethodGet {
+		before(path)
 	}
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	if r.Method == http.MethodGet {

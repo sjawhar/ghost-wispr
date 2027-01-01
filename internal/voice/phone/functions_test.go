@@ -293,7 +293,10 @@ func TestAnAnswerKeepsToTheAskAsItWasTold(t *testing.T) {
 	f := testFunctions(t, s)
 	call(t, f, "inbox", `{}`)
 	later, once := "2026-12-31T10:00:00Z", sync.Once{}
-	s.beforeRead = func() {
+	s.beforeRead = func(path string) {
+		if !strings.HasPrefix(path, "/asks/") {
+			return
+		}
 		once.Do(func() {
 			s.mu.Lock()
 			s.asks[0].EditedAt = &later
@@ -321,6 +324,39 @@ func TestAReadBesideAnAnswerDoesNotCount(t *testing.T) {
 		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
 	}
 	if r := call(t, f, "answer_ask", string(c.Args)); r.Status != tools.StatusOK {
+		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
+	}
+}
+
+// TestAReadUnderWayDoesNotCount fails if an approval takes the revision of
+// an ask from a read that has not ended, as the voice does not have it yet.
+// The control: once the read ended, it does.
+func TestAReadUnderWayDoesNotCount(t *testing.T) {
+	s := newStandIn()
+	s.asks[1].Approval = &Approval{ArtifactID: "doc-0001", Name: "spec", RequestedVersion: 2}
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	later := "2026-12-31T10:00:00Z"
+	s.asks[1].EditedAt = &later
+	reading, release := make(chan struct{}), make(chan struct{})
+	once := sync.Once{}
+	s.beforeRead = func(path string) {
+		if strings.HasPrefix(path, "/artifacts/") {
+			once.Do(func() { close(reading); <-release })
+		}
+	}
+	read := make(chan tools.Result)
+	go func() { read <- call(t, f, "read_ask", `{"ask":"a2"}`) }()
+	<-reading
+	const approve = `{"ask":"a2","option":"approve"}`
+	if r := call(t, f, "answer_ask", approve); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
+		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
+	}
+	close(release)
+	if r := <-read; r.Status != tools.StatusOK {
+		t.Fatalf("read_ask = %+v", r)
+	}
+	if r := call(t, f, "answer_ask", approve); r.Status != tools.StatusOK {
 		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
 	}
 }
