@@ -145,14 +145,19 @@ func (s *heldCreateStore) CreateSession(id string, startedAt time.Time) error {
 	return s.SQLiteStore.CreateSession(id, startedAt)
 }
 
-// failEndStore refuses the first session end it is asked for.
+// failEndStore refuses the first session end it is asked for, after running
+// during, when set.
 type failEndStore struct {
 	*storage.SQLiteStore
 	refused atomic.Bool
+	during  func()
 }
 
 func (s *failEndStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
 	if s.refused.CompareAndSwap(false, true) {
+		if s.during != nil {
+			s.during()
+		}
 		return errors.New("the store refused the end")
 	}
 	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent)
@@ -181,6 +186,47 @@ type afterForcedEnd struct {
 func (m afterForcedEnd) ForceEndSession(ctx context.Context) error {
 	defer m.then()
 	return m.Manager.ForceEndSession(ctx)
+}
+
+// settlementEnds is the session manager as a pause's settlement sees it.
+// returned closes once the settlement's first end has returned. asked closes
+// once an end's context (EndContext) is first asked whether it is done, as
+// an end that waits for another end asks, under the manager's lock, just
+// before it waits. made and released count the end contexts made and
+// cancelled; a cancel is counted before the manager's, so the count holds
+// whichever way the stop returns.
+type settlementEnds struct {
+	*session.Manager
+	asked, returned       chan struct{}
+	askedOnce, returnOnce sync.Once
+	made, released        atomic.Int32
+}
+
+func (s *settlementEnds) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	end, cancel := s.Manager.EndContext(ctx)
+	s.made.Add(1)
+	var once sync.Once
+	release := func() {
+		once.Do(func() { s.released.Add(1) })
+		cancel()
+	}
+	return askedContext{Context: end, ask: func() { s.askedOnce.Do(func() { close(s.asked) }) }}, release
+}
+
+func (s *settlementEnds) ForceEndSession(ctx context.Context) error {
+	defer s.returnOnce.Do(func() { close(s.returned) })
+	return s.Manager.ForceEndSession(ctx)
+}
+
+// askedContext is a context that calls ask each time Err is called.
+type askedContext struct {
+	context.Context
+	ask func()
+}
+
+func (c askedContext) Err() error {
+	c.ask()
+	return c.Context.Err()
 }
 
 // TestAPausesSettlementIsWorkTheStopWaitsFor fails if the stop, as main runs
@@ -333,6 +379,80 @@ func TestAPausesSettlementIsWorkTheStopWaitsFor(t *testing.T) {
 			t.Errorf("the session is %s, its recording named: %t, once the store closed; want it ended with its recording", sess.Status, sess.AudioPath != "")
 		}
 	})
+}
+
+// TestAPausesEndDuringTheStopsEndFinishesIt fails if a pause's session end
+// that begins while the stop's own end runs returns at once, as the app's
+// context has ended, so that the session stays active when the stop's end
+// fails, for the next start to end (storage's RecoverStaleSessions). In
+// main's shutdown order, the settlement's wait for Deepgram ends while the
+// store refuses the stop's end, and the refusal holds until the settlement's
+// end has returned, or has begun to wait for the stop's end. The settlement's
+// end must wait, then finish the end with the recording the stop's end
+// saved, and the stop must wait for it, so the session is ended when the
+// store closes. It also fails if the settlement leaves an end's context
+// (EndContext) live once the stop returned: the manager would count that end
+// as under way, and a later stop would wait on work that does not stop up to
+// the grace past its deadline.
+func TestAPausesEndDuringTheStopsEndFinishesIt(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "overlap.db")
+	db := openResumeStore(t, path)
+	recorder := audio.NewRecorder(t.TempDir())
+	deepgram := &heldFinalizer{entered: make(chan struct{}), release: make(chan struct{})}
+	ends := &settlementEnds{asked: make(chan struct{}), returned: make(chan struct{})}
+	var overlapped atomic.Bool
+	store := &failEndStore{SQLiteStore: db, during: func() {
+		close(deepgram.release)
+		_, _ = ends.MessageKept(&api.MessageResponse{IsFinal: true, FromFinalize: true})
+		select {
+		case <-ends.asked:
+		case <-ends.returned:
+		case <-time.After(testWait):
+			return
+		}
+		overlapped.Store(true)
+	}}
+	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
+	ends.Manager = manager
+	id, err := manager.ManualStartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recorder.Writer(nopWriter{}).Write(tone(2)); err != nil {
+		t.Fatal(err)
+	}
+	app, stopApp := context.WithCancel(context.Background())
+	defer stopApp()
+	capture := newSessionCaptureGate(app, ends, recorder, func() deepgramFinalizer { return deepgram }, time.Minute, testEndRetry, nopLogf)
+	capture.background = manager
+	capture.Pause()
+	awaitClosed(t, deepgram.entered, "the settlement's call to Deepgram")
+	capture.Stop()
+	stopApp()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	recoverAtStart(db).stop(ctx, manager, lifecyclePublishWait)
+	if !store.refused.Load() {
+		t.Fatal("control: the stop's own end was not refused")
+	}
+	if !overlapped.Load() {
+		t.Fatal("control: the settlement's end did not begin while the store refused the stop's end")
+	}
+	if made, released := ends.made.Load(), ends.released.Load(); made == 0 || released != made {
+		t.Errorf("the settlement released %d of the %d end contexts it made once the stop returned; want all, and at least one", released, made)
+	}
+	if !closeStore(ctx, db) {
+		t.Fatal("closeStore left the store open")
+	}
+	reopened := openResumeStore(t, path)
+	sess, err := reopened.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Status != storage.SessionEnded || sess.AudioPath == "" {
+		t.Errorf("the session is %s, its recording named: %t, once the store closed; want it ended with its recording", sess.Status, sess.AudioPath != "")
+	}
 }
 
 // TestAStopDuringASessionStartEndsThatSessionWithItsRecording fails if the

@@ -1380,6 +1380,7 @@ type captureSessions interface {
 	ResumeCapture()
 	ActiveSession() (string, time.Time)
 	AwaitFinalize() <-chan struct{}
+	EndContext(ctx context.Context) (context.Context, context.CancelFunc)
 	ForceEndSession(ctx context.Context) error
 }
 
@@ -1416,9 +1417,12 @@ type deepgramFinalizer interface{ Finalize() error }
 // file that never returns, keeps the microphone off until it recovers or the
 // process restarts; the capture reports resuming, then stalled, meanwhile.
 //
-// At shutdown (ctx ends) the pause stops retrying the session end, and the
-// gate's opening opens nothing (stopCtx): the mic loops drop every buffer
-// written after shutdown began anyway, and end.
+// At shutdown (ctx ends) the pause starts no retry of the session end, and
+// the gate's opening opens nothing (stopCtx): the mic loops drop every buffer
+// written after shutdown began anyway, and end. An attempt under way, or one
+// that begins after ctx ended, goes on up to the stop's limit
+// (session.Manager.EndContext): it waits for the stop's own end of the
+// session, then finishes it if it failed.
 func newSessionCaptureGate(ctx context.Context, sessions captureSessions, preroll interface{ DiscardPreroll() }, deepgram func() deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) *captureGate {
 	g := newCaptureGate(
 		sessions.PauseCapture,
@@ -1477,7 +1481,9 @@ func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgr
 	// session.
 	wait := endRetry
 	for {
-		err := sessions.ForceEndSession(ctx)
+		end, cancel := sessions.EndContext(ctx)
+		err := sessions.ForceEndSession(end)
+		cancel()
 		if err == nil || errors.Is(err, session.ErrNoActiveSession) || ctx.Err() != nil {
 			return
 		}

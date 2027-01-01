@@ -48,7 +48,7 @@ type Manager struct {
 	capturePaused                  bool              // no session may start while true
 	sessionStarts                  int               // session starts under way
 	startsBegun                    uint64            // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
-	storedWordsGrace               time.Duration     // how long past the shutdown's deadline StopBackground waits for the words flushes took
+	storedWordsGrace               time.Duration     // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
 	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
@@ -89,6 +89,15 @@ type Manager struct {
 	backgroundWork    sync.WaitGroup
 	backgroundRunning int
 	backgroundStopped bool
+
+	// endsCut ends when StopBackground stops waiting, at the latest the
+	// stored-words grace past its deadline, and with it every session end's
+	// context (EndContext). endsLive, under mu, counts the end contexts not
+	// yet cancelled; endsIdle closes when it falls to zero.
+	endsCut  context.Context
+	cutEnds  context.CancelFunc
+	endsLive int
+	endsIdle chan struct{}
 }
 
 // sessionEnd is how far an end of a session got. An end that fails leaves it
@@ -141,17 +150,20 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 	m.startsDone = sync.NewCond(&m.mu)
 	m.endsDone = sync.NewCond(&m.mu)
 	m.background, m.stopBackground = context.WithCancelCause(context.Background())
-	detector.OnSessionEnd(func() {
+	m.endsCut, m.cutEnds = context.WithCancel(context.Background())
+	m.endsIdle = make(chan struct{})
+	close(m.endsIdle)
+	detector.OnSessionEnd(func(silent string) {
+		if silent == "" {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// The silence is the current session's: a session that opens while
-		// this end waits for another (openWaitingSession) has its own timer.
-		m.mu.Lock()
-		silent := m.currentSessionID
-		m.mu.Unlock()
-		if silent != "" {
-			_ = m.endSession(ctx, silent)
-		}
+		// The silence is the session's the timer was armed for (armSilence):
+		// a session started since, a manual one with its longer timeout, or
+		// one that opens while this end waits for another
+		// (openWaitingSession), has its own timer.
+		_ = m.endSession(ctx, silent)
 	})
 
 	return m
@@ -401,7 +413,7 @@ func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
 	if err := m.flushBuffer(context.Background()); err != nil {
 		return err
 	}
-	m.detector.OnUtteranceEnd()
+	m.armSilence()
 	return nil
 }
 
@@ -981,26 +993,69 @@ func (m *Manager) endBackground() {
 }
 
 // defaultStoredWordsGrace is how long past the shutdown's deadline
-// StopBackground still waits for the words flushes took: a forced end's
-// words can wait behind a slow write past that deadline, and the shutdown's
-// 30 s and this grace stay under systemd's stop timeout (90 s).
+// StopBackground still waits for the words flushes took, and for a session
+// end under way on EndContext: a forced end's words can wait behind a slow
+// write past that deadline, as can a pause's end that waits for the stop's
+// own end, and the shutdown's 30 s and this grace stay under systemd's stop
+// timeout (90 s).
 const defaultStoredWordsGrace = 30 * time.Second
 
 // SetStoredWordsGrace sets how long past its context's deadline
-// StopBackground waits for the words flushes took (defaultStoredWordsGrace).
+// StopBackground waits for the words flushes took, and for a session end
+// under way on EndContext (defaultStoredWordsGrace).
 func (m *Manager) SetStoredWordsGrace(d time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.storedWordsGrace = d
 }
 
+// EndContext returns the context of a session end that a shutdown lets
+// finish up to the stop's limit: a pause's end that begins while the stop's
+// own end runs waits for it, then finishes it if it failed. The context
+// carries ctx's values but does not end with ctx. It ends once
+// StopBackground stops waiting, at the latest the stored-words grace past its
+// context's deadline, or, made after that, shortly after it is made. Until
+// cancel is called, StopBackground waits for its work past its deadline, up
+// to that limit, so the caller calls cancel as soon as the end has returned.
+func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	m.mu.Lock()
+	if m.endsLive == 0 {
+		m.endsIdle = make(chan struct{})
+	}
+	m.endsLive++
+	m.mu.Unlock()
+	end, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(m.endsCut, cancel)
+	var once sync.Once
+	return end, func() {
+		stop()
+		cancel()
+		once.Do(m.releaseEndContext)
+	}
+}
+
+// releaseEndContext counts an end context cancelled (EndContext).
+func (m *Manager) releaseEndContext() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.endsLive--
+	if m.endsLive == 0 {
+		close(m.endsIdle)
+	}
+}
+
 // StopBackground cancels the work admitted through Go and Run, with
 // stopping.ErrStopped, and waits until it has ended, or ctx is done, so that
-// the store can close under none of it. Before that it waits until the words
-// flushes took are stored, up to the stored-words grace past ctx's deadline,
-// or past the call with no deadline; a cancel of ctx does not end that wait.
-// A forced end that passed its deadline left its words to the flush ahead of
-// it. Words still waiting then are lost, and logged. With none running it
+// the store can close under none of it. Once ctx is done, it waits on only
+// while a session end on EndContext is under way, up to the stop's limit:
+// the stored-words grace past ctx's deadline, or past the call with no
+// deadline. It then returns ctx's error, or context.DeadlineExceeded once
+// the limit passes, also when that end finished within the limit, unless all
+// the work ended first. Before that it waits until the words flushes took are
+// stored, up to the same limit; a cancel of ctx does not end that wait. The
+// limit, or the return before it, ends every session end's context. A forced
+// end that passed its deadline left its words to the flush ahead of it. Words
+// still waiting at the limit are lost, and logged. With none running it
 // returns nil at once, even once ctx is done. No such work starts after it.
 func (m *Manager) StopBackground(ctx context.Context) error {
 	m.mu.Lock()
@@ -1013,9 +1068,10 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		end = deadline.Add(grace)
 	}
-	words, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
-	if err := m.waitForFlushes(words); err != nil {
+	context.AfterFunc(limit, m.cutEnds)
+	if err := m.waitForFlushes(limit); err != nil {
 		m.mu.Lock()
 		waiting := len(m.flushQueue)
 		m.mu.Unlock()
@@ -1034,7 +1090,17 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+	}
+	m.mu.Lock()
+	idle := m.endsIdle
+	m.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-idle:
 		return ctx.Err()
+	case <-limit.Done():
+		return limit.Err()
 	}
 }
 
@@ -1693,9 +1759,21 @@ func (m *Manager) openWaitingSession(ctx context.Context) {
 	if err := m.flushBuffer(ctx); err != nil {
 		m.logger.Warn("could not save the words spoken while the last session ended", "operation", "end_session", "error", err)
 	}
-	if id, _ := m.ActiveSession(); id != "" {
-		m.detector.OnUtteranceEnd()
+	m.armSilence()
+}
+
+// armSilence starts the silence timer for the current session, or for none,
+// once any session start under way has settled which session that is
+// (startSession may move it to the next id): the timer ends only that session.
+// It takes the detector's lock inside m.mu, so no session starts or ends
+// between the read and the arm.
+func (m *Manager) armSilence() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for m.sessionStarts > 0 {
+		m.startsDone.Wait()
 	}
+	m.detector.OnUtteranceEnd(m.currentSessionID)
 }
 
 // StopSession ends a specific session by ID. If the given sessionID does not
