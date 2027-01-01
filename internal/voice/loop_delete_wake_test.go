@@ -18,7 +18,8 @@ import (
 // in the next recording joins an exchange that only a call held by a delete keeps
 // open (HoldCalls): its question is then refused with that call. The loop is not told
 // yet that the recording of the held call ended. A voice can count the held call as
-// its pending work. Words of the next recording before the wake do not join either.
+// its pending work. Other words of the next recording join the old exchange, as those
+// of any open one do, and do not let the wake in.
 func TestAWakeInTheNextRecordingGetsItsOwnExchangeWhileADeleteHoldsACall(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -59,19 +60,124 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeWhileADeleteHoldsACall(t *test
 								t.Errorf("after the delete the functions %+v had run, want %d", runs, want)
 							}
 							drainRecord(t, r)
+							want1 := "Wispr, what is happening?"
+							if words {
+								want1 += " and so on"
+							}
 							var heard []string // what the exchange of the held call heard: it ended at the wake
 							for _, row := range r.rec.rows("heard") {
 								if row.SessionID == "sess-1" {
 									heard = append(heard, row.Text)
 								}
 							}
-							if !slices.Equal(heard, []string{"Wispr, what is happening?"}) {
-								t.Errorf("the record of the held call's exchange heard %q, want its own question", heard)
+							if !slices.Equal(heard, []string{want1}) {
+								t.Errorf("the record of the held call's exchange heard %q, want %q", heard, want1)
 							}
 						})
 					})
 				}
 			}
+		}
+	}
+}
+
+// TestAFollowUpJoinsTheExchangeOfAHeldCall fails if a follow-up with no wake word, in
+// the same recording, is lost because a delete held the call before it past the quiet
+// of their exchange: the function that runs for it then gets its words, and the record
+// has them. The follow-up comes after the held call was answered, or during the hold.
+func TestAFollowUpJoinsTheExchangeOfAHeldCall(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, during := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/during the hold %v", lc.name, during), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					passSeconds(r, 9)
+					release := r.l.HoldCalls([]string{"sess-1"})
+					c.call(t, "c1", time.Time{})
+					passSeconds(r, 2) // the quiet runs out
+					if !during {
+						release()
+						synctest.Wait()
+						speech := c.nextSpeech()
+						c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+						c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
+						c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+					}
+					passSeconds(r, 3)
+					r.hear("and tomorrow?", true)
+					c.call(t, "c2", time.Time{})
+					if during {
+						release()
+					}
+					synctest.Wait()
+					want := "Wispr, what is happening? and tomorrow?"
+					runs := r.tools.runsNow() // two held calls start at once, in any order
+					second := slices.IndexFunc(runs, func(c tools.Call) bool { return c.ID == "c2" })
+					if len(runs) != 2 || second < 0 || runs[second].Heard != want {
+						t.Errorf("the functions %+v ran, want both, c2 with the words %q", runs, want)
+					}
+					passSeconds(r, 30)
+					drainRecord(t, r)
+					if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].Text != want {
+						t.Errorf("the record heard %+v, want %q", rows, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAWakeBetweenRecordingsAfterAHold checks a wake after the recording of a held
+// call ended, which the loop is not told yet, and before the next one starts. While the
+// delete holds the call, or once the recording is deleted, the wake opens an exchange
+// for the next recording. After a failed delete the exchange goes on with the call's
+// answer, and the wake joins it.
+func TestAWakeBetweenRecordingsAfterAHold(t *testing.T) {
+	runParallel(t)
+	const (
+		held    = "during the hold"
+		deleted = "after the delete"
+		failed  = "after a delete that failed"
+	)
+	for _, lc := range lifecycles {
+		for _, when := range []string{held, deleted, failed} {
+			t.Run(lc.name+"/"+when, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					release := r.l.HoldCalls([]string{"sess-1"})
+					c.call(t, "c1", time.Time{})
+					passSeconds(r, 11)
+					r.setSession("")
+					if when == deleted {
+						r.l.SessionsDeleted([]string{"sess-1"})
+					}
+					if when != held {
+						release()
+						passSeconds(r, 2)
+					}
+					before := len(r.tools.runsNow())
+					next, want := c, "sess-1"
+					if when == failed {
+						r.hear("Wispr, what is next?", true)
+					} else {
+						next, want = r.wake("what is next?"), "sess-2"
+						r.setSession("sess-2")
+					}
+					next.call(t, "c2", time.Time{})
+					synctest.Wait()
+					if runs := r.tools.runsNow()[before:]; len(runs) != 1 || runs[0].SessionID != want {
+						t.Errorf("the functions %+v ran for the wake, want one of %s", runs, want)
+					}
+					if when == held {
+						release()
+					}
+				})
+			})
 		}
 	}
 }
