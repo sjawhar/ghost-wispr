@@ -488,11 +488,11 @@ func TestContextGoesInWithUpdatePrompt(t *testing.T) {
 func TestAPromptIsATurnThatIsNotHeard(t *testing.T) {
 	o := open(t, s1Set...)
 	l := newTalkLog(t, o)
-	if err := o.conv.(voice.Prompter).Prompt(t.Context(), "WRANGL replied."); err != nil {
+	if err := o.conv.(voice.Prompter).Prompt(t.Context(), "An agent replied."); err != nil {
 		t.Fatal(err)
 	}
 	var m struct{ Content string }
-	if err := json.Unmarshal(o.conn.Expect(t, dgagenttest.InjectUserMessage).Raw, &m); err != nil || m.Content != voice.ProgramNote+"WRANGL replied." {
+	if err := json.Unmarshal(o.conn.Expect(t, dgagenttest.InjectUserMessage).Raw, &m); err != nil || m.Content != voice.ProgramNote+"An agent replied." {
 		t.Fatalf("InjectUserMessage content = %q, want the marked text", m.Content)
 	}
 	o.conn.ConversationText("user", m.Content)

@@ -127,17 +127,16 @@ func testCall(t *testing.T, f *Functions) (*fakeConv, *Call) {
 	return conv, c
 }
 
-const tellWrangl = `{"agent":"wrangl","text":"Stop the watch."}`
+const tellWatch = `{"agent":"watcher","text":"Stop the watch."}`
 
 // TestAMessageGoesOutWithNoYes fails if a message the voice sends, with no
 // word of Sami's after it and the voice saying nothing first, does not
-// reach the agent and come back to the voice as done: Sami's "too many
-// guardrails" of 1 January 2027 (INFRA-10431).
+// reach the agent and come back to the voice as done (INFRA-10431).
 func TestAMessageGoesOutWithNoYes(t *testing.T) {
 	s := newStandIn()
 	conv, _ := testCall(t, testFunctions(t, s))
-	conv.hear("Tell Wrangle to stop the watch.")
-	conv.call("c1", "tell_agent", tellWrangl)
+	conv.hear("Tell the watcher to stop.")
+	conv.call("c1", "tell_agent", tellWatch)
 	if r := conv.answer(t, "c1"); r.Status != tools.StatusOK || !strings.Contains(r.Output, `"delivery":"delivered"`) {
 		t.Fatalf("tell_agent = %+v, want it delivered", r)
 	}
@@ -155,11 +154,11 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	s := newStandIn()
 	s.hold = make(chan struct{})
 	conv, _ := testCall(t, testFunctions(t, s))
-	conv.hear("Tell Wrangle to stop the watch.")
-	conv.call("c1", "tell_agent", tellWrangl)
+	conv.hear("Tell the watcher to stop.")
+	conv.call("c1", "tell_agent", tellWatch)
 	conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
 	conv.hear("And thanks.")
-	conv.call("c2", "tell_agent", tellWrangl)
+	conv.call("c2", "tell_agent", tellWatch)
 	time.Sleep(50 * time.Millisecond)
 	close(s.hold)
 	if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
@@ -172,7 +171,7 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	if took := s.took(); len(took) != 1 {
 		t.Fatalf("Dispatch took %+v, want the message once", took)
 	}
-	conv.call("c3", "tell_agent", tellWrangl)
+	conv.call("c3", "tell_agent", tellWatch)
 	conv.answer(t, "c3")
 	if took := s.took(); len(took) != 2 {
 		t.Errorf("control: Dispatch took %d messages after a new request, want 2", len(took))
@@ -186,7 +185,7 @@ func TestAWriteOutlivesItsCall(t *testing.T) {
 	s.hold = make(chan struct{})
 	f := testFunctions(t, s)
 	conv, c := testCall(t, f)
-	conv.call("c1", "tell_agent", tellWrangl)
+	conv.call("c1", "tell_agent", tellWatch)
 	waitFor(t, "the write to begin", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.running == 1 })
 	c.Close()
 	close(s.hold)
@@ -202,7 +201,7 @@ func TestAReplyIsSaidOnceTheCallIsQuiet(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	conv, c := testCall(t, f)
-	conv.call("c1", "tell_agent", tellWrangl)
+	conv.call("c1", "tell_agent", tellWatch)
 	conv.answer(t, "c1")
 	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
 	s.mu.Lock()

@@ -57,9 +57,9 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out(s.asks)
 		case path == "/agents":
 			out([]Agent{
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WRANGL: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000002", Title: "TRAIN: agent-infra", State: "live", LastActivity: "2027-01-01T11:00:00Z"},
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000003", Title: "TRAIN: legion", State: "live", LastActivity: "2027-01-01T09:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WATCH: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000002", Title: "BUILD: service", State: "live", LastActivity: "2027-01-01T11:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000003", Title: "BUILD: site", State: "live", LastActivity: "2027-01-01T09:00:00Z"},
 				{SessionID: "11111111-aaaa-bbbb-cccc-000000000004", Title: "Legion tester · ISSUE-9", State: "live", LastActivity: "2027-01-01T12:00:00Z"},
 			})
 		case strings.HasPrefix(path, "/asks/"):
@@ -128,7 +128,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/comments"):
 		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
 	case path == "/issues":
-		out(map[string]any{"key": "INFRA-7"})
+		out(map[string]any{"key": "WORK-7"})
 	default:
 		out(map[string]any{"ok": true})
 	}

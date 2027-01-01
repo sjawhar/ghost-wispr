@@ -48,10 +48,11 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// defaultThinkModel is the dgagent voice's think model: it works the
+// defaultThinkModel is the dgagent voice's think model. It works the
 // functions by itself over several steps, so it is larger than the one the
-// meeting voice's short answers run on.
-const defaultThinkModel = "anthropic/claude-sonnet-5-5"
+// meeting voice runs on. In the live calls of 1 January 2027 it did the same
+// tasks as anthropic/claude-sonnet-5-5 and began to speak sooner.
+const defaultThinkModel = "open_ai/gpt-6.1-terra"
 
 // revision is the commit the binary was built from (the build sets it).
 var revision = "dev"
@@ -107,19 +108,27 @@ func run() error {
 	defer func() { _ = audit.Close() }()
 	functions := phone.NewFunctions(&phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf})
 
-	v, err := newVoice()
+	v, err := newVoice(nil)
 	if err != nil {
 		return err
 	}
+	engine := v.Engine()
 
 	var mu sync.Mutex
 	var current *phone.Call
 	server, err := phone.NewServer(phone.ServerConfig{
 		PathToken: os.Getenv("VOICE_PATH_TOKEN"),
 		Logins:    list("ALLOWED_LOGINS"),
-		Engine:    v.Engine(),
+		Engine:    engine,
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
+			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			names := functions.AgentNames(nctx)
+			cancel()
+			v, err := newVoice(names)
+			if err != nil {
+				return nil, err
+			}
 			c, err := phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
 				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405Z"), Logf: logf})
 			if err == nil {
@@ -140,7 +149,7 @@ func run() error {
 	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	logf("inbox-voice: revision %s listening on %s with %s", revision, addr, v.Engine())
+	logf("inbox-voice: revision %s listening on %s with %s", revision, addr, engine)
 	select {
 	case err := <-errc:
 		return err
@@ -162,8 +171,9 @@ func run() error {
 	return nil
 }
 
-// newVoice is the voice VOICE_ENGINE names.
-func newVoice() (voice.Voice, error) {
+// newVoice is the voice VOICE_ENGINE names. names are words its
+// speech-to-text listens for; gptlive takes none.
+func newVoice(names []string) (voice.Voice, error) {
 	switch engine := cmp.Or(os.Getenv("VOICE_ENGINE"), "dgagent"); engine {
 	case "dgagent":
 		key := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
@@ -171,7 +181,7 @@ func newVoice() (voice.Voice, error) {
 			return nil, errors.New("set DEEPGRAM_API_KEY for the dgagent voice")
 		}
 		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: cmp.Or(os.Getenv("DGAGENT_THINK_MODEL"), defaultThinkModel),
-			Instructions: phone.Instructions, Keyterms: []string{"Wispr", "Dispatch", "Inbox"}})
+			Instructions: phone.Instructions, Keyterms: append([]string{"Wispr", "Dispatch", "Inbox"}, names...)})
 	case "gptlive":
 		url, cmd := os.Getenv("GPTLIVE_URL"), os.Getenv("GPTLIVE_TOKEN_CMD")
 		if url == "" || cmd == "" {

@@ -68,9 +68,38 @@ func findAgents(all []Agent, query string) (found []Agent, matched bool) {
 }
 
 // sameWord reports whether a word said, w, can be word t of a title: the
-// same, or one the start of the other, as "wrangler" is heard for "WRANGL".
+// same, or one the start of the other, as "watcher" is heard for "WATCH".
 func sameWord(w, t string) bool {
 	return w == t || len(w) >= 4 && len(t) >= 4 && (strings.HasPrefix(w, t) || strings.HasPrefix(t, w))
+}
+
+// maxNames is the most agent names a call's speech-to-text is given to
+// listen for: Deepgram takes 100 key terms, and reads each call's.
+const maxNames = 60
+
+// AgentNames are the names the live sessions' titles begin with, such as
+// Watch of "WATCH: oversee the fleet", the most recently active first, so
+// that the voice's speech-to-text knows them when Sami says one.
+func (f *Functions) AgentNames(ctx context.Context) []string {
+	all, err := f.cfg.Dispatch.Agents(ctx)
+	if err != nil {
+		f.logf("phone: no agent names to listen for: %v", err)
+		return nil
+	}
+	named, _ := findAgents(all, "")
+	var names []string
+	for i := range named {
+		before, _, ok := strings.Cut(named[i].Title, ":")
+		name := norm(before)
+		if !ok || len(name) < 3 || strings.ContainsAny(name, " 0123456789") {
+			continue
+		}
+		name = strings.ToUpper(name[:1]) + name[1:]
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names[:min(len(names), maxNames)]
 }
 
 func agentsOut(found []Agent, most int) []agentOut {

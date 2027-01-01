@@ -17,7 +17,7 @@ import (
 // than it was given, or returns no "done": the voice says what was done
 // from that result alone.
 func TestAWriteIsMadeInItsCall(t *testing.T) {
-	const wrangl = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
+	const watch = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
 	for _, tc := range []struct {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
@@ -27,12 +27,12 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/answer", map[string]string{"selected": `["Approve"]`}},
 		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/answer",
 			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(Sami, by voice)"`}},
-		{"a comment on an issue", "comment", `{"issue":"infra-12","body":"Ship it.\n\nThen tell me."}`, "/issues/INFRA-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(Sami, by voice)"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(Sami, by voice)"`}},
 		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`}},
-		{"a message to an agent by name", "tell_agent", `{"agent":"Wrangle","text":"Stop the watch."}`, wrangl, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(Sami, by voice)"`}},
-		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, wrangl, map[string]string{"delivery": `"btw"`}},
-		{"an issue", "create_issue", `{"project":"infra","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"INFRA"`, "title": `"Fix the page"`}},
-		{"any other route", "dispatch_api", `{"method":"post","path":"/api/v1/issues/INFRA-7/status-change","body":"{\"status\":\"done\"}"}`, "/issues/INFRA-7/status-change", map[string]string{"status": `"done"`}},
+		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(Sami, by voice)"`}},
+		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
+		{"an issue", "create_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"WORK"`, "title": `"Fix the page"`}},
+		{"any other route", "dispatch_api", `{"method":"post","path":"/api/v1/issues/WORK-7/status-change","body":"{\"status\":\"done\"}"}`, "/issues/WORK-7/status-change", map[string]string{"status": `"done"`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStandIn()
@@ -95,19 +95,28 @@ func TestAnAnswerCanBeChanged(t *testing.T) {
 func TestAnAgentIsFoundByName(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
-	r := call(t, f, "tell_agent", `{"agent":"train","text":"Merge it."}`)
-	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "TRAIN: agent-infra") || !strings.Contains(r.Output, "TRAIN: legion") {
+	r := call(t, f, "tell_agent", `{"agent":"build","text":"Merge it."}`)
+	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "BUILD: service") || !strings.Contains(r.Output, "BUILD: site") {
 		t.Errorf("two sessions fit: %+v, want both named", r)
 	}
-	r = call(t, f, "tell_agent", `{"agent":"rangel","text":"Merge it."}`)
-	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "WRANGL") || strings.Contains(r.Output, "ISSUE-9") {
+	r = call(t, f, "tell_agent", `{"agent":"botch","text":"Merge it."}`)
+	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "WATCH") || strings.Contains(r.Output, "ISSUE-9") {
 		t.Errorf("none fits: %+v, want the named agents", r)
 	}
 	if took := s.took(); len(took) != 0 {
 		t.Fatalf("Dispatch took %+v with no agent settled", took)
 	}
-	if r := call(t, f, "tell_agent", `{"agent":"legion train","text":"Merge it."}`); r.Status != tools.StatusOK {
+	if r := call(t, f, "tell_agent", `{"agent":"site build","text":"Merge it."}`); r.Status != tools.StatusOK {
 		t.Errorf("control: one session fits best: %+v, want it sent", r)
+	}
+}
+
+// TestTheAgentsNamesAreListenedFor fails if the name a live session's title
+// begins with is left out of the words the speech-to-text listens for, or
+// is there twice, or if a session with no such name adds one.
+func TestTheAgentsNamesAreListenedFor(t *testing.T) {
+	if got := testFunctions(t, newStandIn()).AgentNames(t.Context()); !slices.Equal(got, []string{"Build", "Watch"}) {
+		t.Fatalf("names = %q, want Build and Watch", got)
 	}
 }
 
@@ -118,7 +127,7 @@ func TestUndoTakesBackTheNewestWords(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	call(t, f, "inbox", `{}`)
-	call(t, f, "tell_agent", `{"agent":"wrangl","text":"Stop."}`)
+	call(t, f, "tell_agent", `{"agent":"watcher","text":"Stop."}`)
 	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
 	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
 	if r := call(t, f, "undo", `{"act":"w3"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {
