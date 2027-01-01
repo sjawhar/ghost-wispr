@@ -189,7 +189,8 @@ type r12Line struct {
 	place            r12Place
 	// plan is what may break it, and broken is set once that happened.
 	// With r12PlanOver, no frame is written after its first loud frame
-	// rendered until the page's clock passes holdUntil: an underrun.
+	// until the page's clock passes holdUntil, 150 ms after that frame
+	// rendered: the page underruns just after the clip's opening.
 	plan      r12Plan
 	broken    bool
 	holdUntil float64
@@ -573,7 +574,7 @@ func (w *r12World) propose(rng *rand.Rand) string {
 	w.act = a
 	w.mu.Lock()
 	w.raise = nil
-	if rng.IntN(2) == 0 {
+	if w.mode == PostConfirm && !w.outputOK && rng.IntN(2) == 0 {
 		w.raise = &r12Inject{act: a}
 	}
 	w.mu.Unlock()
@@ -624,7 +625,10 @@ func (w *r12World) begin(kind, id string, frames int, rng *rand.Rand) {
 
 func (w *r12World) canWrite() bool {
 	l := w.line
-	if !w.on() || l == nil || l.cut || l.written >= l.frames || w.pg.clock() < l.holdUntil {
+	if !w.on() || l == nil || l.cut || l.written >= l.frames {
+		return false
+	}
+	if l.plan == r12PlanOver && l.written > r12Lead && (!l.rendered[r12Lead] || w.pg.clock() < l.holdUntil) {
 		return false
 	}
 	d, _ := w.s.Delay()
@@ -952,7 +956,29 @@ func (w *r12World) saysDelivered() bool {
 }
 
 func (w *r12World) canSay() bool {
-	return w.on() && (w.line != nil && w.line.kind == "prompt" || w.pending()) && w.saysDelivered() && w.waitingNow() == 0
+	return w.on() && (w.line != nil && w.line.kind == "prompt" || w.pending()) && w.saysDelivered() && w.waitingNow() == 0 &&
+		!w.waitsForE()
+}
+
+// raising reports whether the pending proposal has a raise planned and
+// not yet armed.
+func (w *r12World) raising() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.raise != nil && w.raise.act == w.act && !w.raise.armed
+}
+
+// waitsForE reports whether Sami waits for the clip's E to answer: a
+// raise planned for the proposal needs a yes placed about E and T.
+func (w *r12World) waitsForE() bool {
+	if !w.raising() {
+		return false
+	}
+	if l := w.line; l != nil && l.kind == "prompt" && l.id == w.act && l.eRepOK {
+		return false
+	}
+	_, ok := w.eRep[w.act]
+	return !ok
 }
 
 // maxT is the highest T of the readings of act's route, with no echo.
@@ -986,6 +1012,9 @@ func (w *r12World) say(rng *rand.Rand) string {
 	if known {
 		deltas := []time.Duration{-30 * time.Millisecond, -10 * time.Millisecond, 0, 0, 0, 5 * time.Millisecond, 5 * time.Millisecond,
 			10 * time.Millisecond, 20 * time.Millisecond, 60 * time.Millisecond}
+		if w.raising() {
+			deltas = []time.Duration{0, 0, 5 * time.Millisecond}
+		}
 		target = r12PageTime(e) + w.maxT(w.act) + deltas[rng.IntN(len(deltas))]
 		if !voiced {
 			target += wordAlign
@@ -1016,24 +1045,31 @@ func (w *r12World) canSayOver() bool {
 }
 
 // sayOver has Sami speak while the clip's first loud frame waits to be
-// rendered: for 60 ms, to end 30 to 50 ms after that frame begins to
-// render, where the page's first report after it may place its start
-// late (finding 2); else for 60 to 100 ms from the next microphone frame.
+// rendered. Where it can, his speech ends on the last microphone frame
+// boundary before the start the page's first report after that frame
+// gives by counting frames (finding 2), and after the frame's true
+// start: the page underruns just after it, so that report counts idle
+// time. Else he speaks for 60 to 100 ms from the next microphone frame.
 func (w *r12World) sayOver(rng *rand.Rand) string {
 	w.breaks(r12PlanOver)
 	l := w.line
-	start := max(r12Ceil(w.now()), w.micFed)
+	start := max(r12Ceil(w.now()), w.micFed, w.lastSay+1300*time.Millisecond)
 	d := time.Duration(3+rng.IntN(3)) * micFrameTime
 	w.pg.mu.Lock()
-	gen, frames, now := w.pg.gen, w.pg.frames, w.pg.now
+	gen, frames, now, units, out := w.pg.gen, w.pg.frames, w.pg.now, w.pg.units, w.pg.out
 	w.pg.mu.Unlock()
 	if gen == l.firstKey[0] && l.firstKey[1] >= frames {
-		at := now + float64(l.firstKey[1]-frames)/float64(speakerFrame)*r12Frame.Seconds()
-		if s := r12Ceil(r12PageTime(at+0.03)) - 3*micFrameTime; s >= w.micFed {
+		ahead := int((l.firstKey[1] - frames) / speakerFrame)
+		at := now + float64(ahead)*r12Frame.Seconds()
+		// The unit that renders the frame is the page's units+ahead-th;
+		// the report after it is k units later, with the one frame since.
+		k := 4 - (units+ahead)%4
+		counted := r12PageTime(at + out + float64(k-1)*r12Frame.Seconds())
+		spoke := (counted - 1).Truncate(micFrameTime)
+		if s := spoke - 3*micFrameTime; spoke > r12PageTime(at+w.trueLat) && s >= start {
 			start, d = s, 3*micFrameTime
 		}
 	}
-	start = max(start, w.lastSay+1300*time.Millisecond)
 	words := judgeWords("Wait.", start, false)
 	s := &r12Say{text: "Wait.", start: start, end: max(start+d, time.Duration(words[0].end)), spoke: start + d, voiced: true}
 	w.spans = append(w.spans, [2]time.Duration{start, s.spoke})
