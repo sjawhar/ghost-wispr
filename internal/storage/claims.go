@@ -77,8 +77,9 @@ func (c SummaryClaim) Held() bool { return c.attempt > 0 }
 type RefinementClaim struct {
 	sessionID      string
 	attempt        int
-	generation     int // the transcript generation of the start, or of the claim once ClaimRefinement claimed the transcription
-	summaryAttempt int // the summary number the start took
+	generation     int  // the transcript generation of the start, or of the claim once ClaimRefinement claimed the transcription
+	summaryAttempt int  // the summary number the start took
+	claimed        bool // ClaimRefinement claimed the transcription: the commit is fenced by generation
 }
 
 // SessionID returns the session the claim is of.
@@ -471,7 +472,7 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 		RETURNING refinement_generation`,
 		claim.sessionID, claim.attempt, audioPath).Scan(&generation)
 	if err == nil {
-		claim.generation = generation
+		claim.generation, claim.claimed = generation, true
 		return claim, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -544,8 +545,12 @@ func (s *SQLiteStore) PublishRefinement(claim RefinementClaim, transcript, model
 
 // FailRefinement records that claim's refinement attempt failed, and why
 // (reason, in refinement_error, which the page's warning shows), while claim
-// holds the refinement and no deletion has changed the text since its start
-// or claim; otherwise it changes nothing and returns ErrSuperseded. A
+// holds the refinement and, once the attempt claimed the transcription, no
+// deletion has changed the text since its claim; otherwise it changes
+// nothing and returns ErrSuperseded. An attempt that never claimed read no
+// text, so a deletion since its start does not make its failure stale: it
+// is recorded, and the row warns, instead of keeping the start's mark with
+// nothing to run it until the next start. A
 // running or pending refinement becomes failed; any other keeps its status:
 // an attempt whose recording could not be restored leaves no_audio, and one
 // that failed before it claimed a completed refinement leaves it completed.
@@ -578,9 +583,9 @@ func (s *SQLiteStore) FailRefinement(claim RefinementClaim, reason string) (Summ
 		SET refinement_status = CASE WHEN refinement_status IN ('running', 'pending') THEN 'failed' ELSE refinement_status END,
 		    refinement_error = ?,
 		    refinement_resume = ''
-		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND deletion_generation = ? AND status != 'merged'
+		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND (deletion_generation = ? OR NOT ?) AND status != 'merged'
 		  AND (refinement_status = 'running' OR refinement_resume IN ('seal_wait', 'restoring', 'attempted'))`,
-		reason, claim.sessionID, claim.attempt, claim.generation)
+		reason, claim.sessionID, claim.attempt, claim.generation, claim.claimed)
 	if err != nil {
 		return SummaryClaim{}, false, fmt.Errorf("record the failed refinement of session %s: %w", claim.sessionID, err)
 	}
