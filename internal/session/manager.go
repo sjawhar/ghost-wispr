@@ -55,6 +55,7 @@ type Manager struct {
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
+	unsettledAfterFailedEnd        string            // a session whose end failed, and may have placed words in the start after sessionSeq: the first flush that stores words in it settles that start on it (flushBuffer)
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
 	lastIDTime                     time.Time         // the start second the latest session ID names
 	stream                         LiveStream        // the live transcription's audio stream (SetLiveStream); nil until set
@@ -430,6 +431,18 @@ func (m *Manager) flushBuffer() error {
 		m.mu.Unlock()
 		return nil
 	}
+	// Words the failed end placed in the start after sessionSeq, those spoken
+	// after its recording closed, are stored now in the session that goes on:
+	// that start settles on it, so the placement names the session that
+	// stores them. A retried end, under way or done before this flush, leaves
+	// those words to the next session, as the placement said.
+	if id := m.currentSessionID; id != "" && id == m.unsettledAfterFailedEnd && m.sessionStarts == 0 && !m.endingSession {
+		m.unsettledAfterFailedEnd = ""
+		seq, hook := m.settleStartLocked(id), m.sessionStarted
+		if hook != nil {
+			go hook(id, seq)
+		}
+	}
 	// The words are out of the buffer but not yet stored: an end of their
 	// session waits until they are before it writes the end (endSession), so
 	// the session never ends, nor its summary starts, without them.
@@ -714,6 +727,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		if !ended {
 			m.mu.Lock()
 			m.failedEnd = end
+			m.unsettledAfterFailedEnd = sessionID
 			m.endingSession = false
 			m.sealedSession = ""
 			m.endsDone.Broadcast()
@@ -788,6 +802,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.moveSessionLocked("")
 	m.currentStartedAt = time.Time{}
 	m.failedEnd = sessionEnd{}
+	m.unsettledAfterFailedEnd = ""
 	m.endManualLocked()
 	// No word captured before the recording closed reaches a later session.
 	m.raiseFloorToCloseLocked()
@@ -1331,7 +1346,9 @@ func (m *Manager) SetSessionEndedHook(hook func(sessionID string)) {
 // session starts, with the id its start settled on and the start's sequence
 // number, which counts settled starts from 1 with no gaps: the meeting voice
 // binds a session to the exchange that opened just before it (seq = the
-// exchange's open sequence plus one) and writes the lines it held for it.
+// exchange's open sequence plus one) and writes the lines it held for it. A
+// session whose end failed takes the start after it once it next stores words
+// (flushBuffer), and the hook runs for it again then.
 func (m *Manager) SetSessionStartedHook(hook func(sessionID string, seq uint64)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1349,6 +1366,10 @@ const startIDsKept = 64
 func (m *Manager) SessionMark() (sessionID string, starts uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.sessionMarkLocked()
+}
+
+func (m *Manager) sessionMarkLocked() (sessionID string, starts uint64) {
 	if m.sessionStarts > 0 {
 		return "", m.sessionSeq
 	}
@@ -1364,13 +1385,25 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 	return m.startIDs[seq]
 }
 
+// SessionMarkAndStart is SessionMark and SessionOfStart(seq), read in one
+// hold of the manager's lock, so that they tell of one moment: between two
+// reads, start seq could settle and its session end.
+func (m *Manager) SessionMarkAndStart(seq uint64) (sessionID string, starts uint64, ofStart string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sessionID, starts = m.sessionMarkLocked()
+	return sessionID, starts, m.startIDs[seq]
+}
+
 // Placement is where the session stores the words of a result
 // (MessagePlacedOn), in the order Deepgram heard them: the first Gone in no
 // session; the next, up to Split, in session Session, or in none when its end
 // seals it before a flush takes them (raiseFloorToCloseLocked drops what its
 // recording holds); and the rest in the session the start after Starts
 // settles on (SessionOfStart(Starts+1)), as with SessionMark. With Session
-// "", that start takes every word past Gone.
+// "", that start takes every word past Gone. When the end that placed words
+// in that start fails, the start settles on the session that goes on as it
+// stores them (flushBuffer), or, when the end is retried first, on the next.
 type Placement struct {
 	Gone, Split int
 	Session     string
@@ -1688,21 +1721,28 @@ func (m *Manager) finishSessionStart() {
 	id, hook := m.currentSessionID, m.sessionStarted
 	var seq uint64
 	if id != "" {
-		m.sessionSeq++
-		seq = m.sessionSeq
-		if m.startIDs == nil {
-			m.startIDs = map[uint64]string{}
-		}
-		m.startIDs[seq] = id
-		// The start startIDsKept back, in the counter's own wrapping
-		// arithmetic: before that many starts it names none, and across the
-		// counter's wrap it names the start the record must drop.
-		delete(m.startIDs, seq-startIDsKept)
+		seq = m.settleStartLocked(id)
 	}
 	m.mu.Unlock()
 	if hook != nil && id != "" {
 		go hook(id, seq)
 	}
+}
+
+// settleStartLocked settles the next session start on id and returns its
+// sequence number. It must be called with m.mu held.
+func (m *Manager) settleStartLocked(id string) uint64 {
+	m.sessionSeq++
+	seq := m.sessionSeq
+	if m.startIDs == nil {
+		m.startIDs = map[uint64]string{}
+	}
+	m.startIDs[seq] = id
+	// The start startIDsKept back, in the counter's own wrapping arithmetic:
+	// before that many starts it names none, and across the counter's wrap
+	// it names the start the record must drop.
+	delete(m.startIDs, seq-startIDsKept)
+	return seq
 }
 
 // AwaitFinalize returns a channel that is closed once Deepgram's reply to a
