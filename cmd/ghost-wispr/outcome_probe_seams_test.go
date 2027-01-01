@@ -16,7 +16,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -56,25 +55,9 @@ func probeRetryAtStart(ctx context.Context, recovery *stopRecovery, registry *wa
 
 // probeWireRefinementWarnings wires nothing: the manager's refinement
 // warnings are the rows' (a refinement refused for its model stores the
-// reason in refinement_error, plan 2.6), and the plan deletes the hook
-// (Manager.SetRefinementWarningHook) and its call in main.
+// reason in refinement_error, plan 2.6), and the app wires no warning of its
+// own.
 func probeWireRefinementWarnings(_ *session.Manager, _ *warningsRegistry) {}
-
-// probeRetryFailed reports whether warnings, the text of GET /api/status,
-// tell that a refinement of session id failed: the row's warning (decision
-// D3: "Session <id> is not refined: <reason>." or "Session <id> was not
-// refined, ..."), or the registry's warning of a failed Retry while the tree
-// still sets one.
-func probeRetryFailed(warnings []string, id string) bool {
-	for _, warning := range warnings {
-		if strings.HasPrefix(warning, "Session "+id+" is not refined: ") ||
-			strings.HasPrefix(warning, "Session "+id+" was not refined, ") ||
-			strings.Contains(warning, "Retry refinement failed for session "+id) {
-			return true
-		}
-	}
-	return false
-}
 
 // probeAppDeleteRunner is the app's delete runner (newAppDeleteRunner), which
 // also runs the person's Retry refinement.
