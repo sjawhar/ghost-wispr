@@ -3,6 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +24,7 @@ type countingWriter struct {
 	unconfirmed bool
 }
 
+//nolint:gocritic // Writer takes NewIssue by value.
 func (w *countingWriter) CreateIssue(ctx context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
 	if w.hold != nil {
 		<-w.hold
@@ -166,4 +171,78 @@ func TestACallThatStopsWhileAnotherFilesItsIssueFilesNothing(t *testing.T) {
 			t.Errorf("the first call: %+v, issues %+v; want one issue", first, writer.issues)
 		}
 	})
+}
+
+// A call that is reviewed again, since the room said more, holds no other one up.
+func TestACallFilesWhileAnotherIsReviewedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer, again, reviews := &countingWriter{}, make(chan struct{}), 0
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+			if reviews++; reviews == 2 {
+				<-again
+			}
+			return ProjectNamed, nil
+		}})
+		first := fileCall("call-1", "GARDEN", "The gate sticks", 1)
+		heard := first.Heard + " It sticks a lot."
+		first.HeardNow = func() string { return heard }
+		results := make(chan Result, 1)
+		go func() { results <- set.Run(context.Background(), first) }()
+		synctest.Wait() // it is in its second review
+		second := set.Run(context.Background(), fileCall("call-2", "GARDEN", "The gate sticks", 1))
+		close(again)
+		if told := <-results; len(writer.issues) != 1 || second.Status != StatusOK || told.Status != StatusRefused || !strings.Contains(told.Output, "GARDEN-1") {
+			t.Errorf("issues %+v, the second call %+v, the first %+v; want one issue, filed by the second, and its key told to the first", writer.issues, second, told)
+		}
+	})
+}
+
+// What the room says while a call waits for another one's write counts for it:
+// that write fails, and the room has said no to the project.
+func TestANoWhileACallWaitsForAnotherFilesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer, later := &countingWriter{hold: make(chan struct{}), first: dispatch.ErrNoActor}, ""
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+		results := make(chan Result, 2)
+		for _, id := range []string{"call-1", "call-2"} {
+			call := fileCall(id, "GARDEN", "The gate sticks", 1)
+			call.HeardLater = func() (string, bool) { return later, later != "" }
+			go func() { results <- set.Run(context.Background(), call) }()
+			synctest.Wait()
+		}
+		later = "Wispr, no, docs."
+		close(writer.hold)
+		first, second := <-results, <-results
+		if len(writer.issues) != 0 || first.Status != StatusError || second.Status != StatusRefused {
+			t.Errorf("issues %+v, results %+v and %+v; want none, an error and a refusal", writer.issues, first, second)
+		}
+	})
+}
+
+// Dispatch can have made an issue whose answer did not come, so it is not sent
+// again. One that never left is.
+func TestAnIssueThatCanBeInDispatchIsNotFiledAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first  error
+		filed  int
+		status Status
+		says   string
+	}{
+		"no answer":        {fmt.Errorf("%w: read write answer: timeout", dispatch.ErrUnreachable), 0, StatusRefused, "look for it in Dispatch"},
+		"a gateway's 504":  {&dispatch.Refusal{Status: http.StatusGatewayTimeout}, 0, StatusRefused, "look for it in Dispatch"},
+		"no clear answer":  {dispatch.ErrUnreadable, 0, StatusRefused, "look for it in Dispatch"},
+		"refused":          {&dispatch.Refusal{Status: http.StatusForbidden}, 1, StatusOK, "GARDEN-1"},
+		"not taken, a 503": {&dispatch.Refusal{Status: http.StatusServiceUnavailable}, 1, StatusOK, "GARDEN-1"},
+		"no connection":    {fmt.Errorf("%w: write: %w", dispatch.ErrUnreachable, &net.OpError{Op: "dial", Err: errors.New("connection refused")}), 1, StatusOK, "GARDEN-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			writer := &countingWriter{first: tc.first}
+			set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+			first := set.Run(context.Background(), fileCall("call-1", "GARDEN", "The gate sticks", 1))
+			second := set.Run(context.Background(), fileCall("call-2", "GARDEN", "The gate sticks", 1))
+			if first.Status == StatusOK || len(writer.issues) != tc.filed || second.Status != tc.status || !strings.Contains(second.Output, tc.says) {
+				t.Errorf("first %+v, second %+v, issues %+v; want %d issues and the second %s with %q", first, second, writer.issues, tc.filed, tc.status, tc.says)
+			}
+		})
+	}
 }

@@ -376,18 +376,48 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." || call.Heard != "Wispr, file an issue:" {
 			t.Errorf("HeardNow is %q and Heard %q, want the later words in the first alone", now, call.Heard)
 		}
-		r.quietPastWork()
-		if said, open := call.HeardLater(); said != "" || open || r.exchangeOpen() {
-			t.Errorf("after the exchange, HeardLater is %q, open %v; want no later one", said, open)
+		r.endExchange()
+		if said, followed := call.HeardLater(); said != "" || followed || r.exchangeOpen() {
+			t.Errorf("after the exchange, HeardLater is %q, %v; want no later one", said, followed)
 		}
 		r.hear("Wispr, no, docs.", true)
-		if said, open := call.HeardLater(); said != "Wispr, no, docs." || !open {
-			t.Errorf("HeardLater is %q, open %v; want the words of the exchange that is open now", said, open)
+		if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
+			t.Errorf("HeardLater is %q, %v; want the words of the exchange that is open now", said, followed)
+		}
+		r.endExchange()
+		if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
+			t.Errorf("HeardLater is %q, %v; want the words of the later exchange, which has ended", said, followed)
+		}
+		r.hear("Wispr, one more thing.", true)
+		if said, followed := call.HeardLater(); said != "Wispr, no, docs. Wispr, one more thing." || !followed {
+			t.Errorf("HeardLater is %q, %v; want the words of both later exchanges", said, followed)
 		}
 		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." {
 			t.Errorf("HeardNow is %q; want the words of the call's own exchange", now)
 		}
 	})
+	for _, lc := range lifecycles {
+		t.Run(lc.name+", a later exchange that has ended", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.wake("file an issue:").call(t, "c1", r.clock.Now())
+			call := r.tools.waitRun(t)
+			r.endExchange()
+			r.hear("Wispr, no, docs.", true)
+			if lc.keeps {
+				r.endExchange()
+			} else {
+				later := r.waitOpen()
+				r.endExchange()
+				eventually(t, "the later exchange's session to close", later.isClosed)
+			}
+			if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
+				t.Errorf("HeardLater is %q, %v; want the words of the later exchange, which has ended", said, followed)
+			}
+			if now := call.HeardNow(); now != "Wispr, file an issue:" {
+				t.Errorf("HeardNow is %q; want the words of the call's own exchange, which has ended", now)
+			}
+		})
+	}
 	t.Run("results with no word timings", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		from := r.clock.Now().Add(-2 * time.Second)

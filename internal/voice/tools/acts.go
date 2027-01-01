@@ -224,7 +224,7 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	if err == nil {
 		created, err = s.executeAct(ctx, a)
 	}
-	c.created = created
+	c.created, c.unanswered = created, a.sent && created.Link == "" && unanswered(ctx, err)
 	if err != nil && ctx.Err() != nil && created.Link == "" {
 		if a.sent {
 			s.setActRow(a, string(StatusUnknown), "", "stopped after its request was sent")

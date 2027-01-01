@@ -3,6 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
 	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
@@ -17,18 +20,35 @@ func issueOf(session, project, title string) issueKey {
 }
 
 // filing is the call that files an issue. done is closed when that call has
-// ended, and created is then the issue there is, if any.
+// ended, and created is then the issue there is, if any. With unanswered,
+// Dispatch can have made it.
 type filing struct {
-	issue   issueKey
-	done    chan struct{}
-	act     string
-	created dispatch.Created
+	issue      issueKey
+	done       chan struct{}
+	act        string
+	created    dispatch.Created
+	unanswered bool
+}
+
+// unanswered reports whether Dispatch can have done a write that was sent and
+// ended with err: no answer came, or none that says. Without a connection, or
+// with a 503, nothing took the write.
+func unanswered(ctx context.Context, err error) bool {
+	var network *net.OpError
+	if errors.As(err, &network) && network.Op == "dial" {
+		return false
+	}
+	var refusal *dispatch.Refusal
+	if errors.As(err, &refusal) {
+		return refusal.Status >= http.StatusInternalServerError && refusal.Status != http.StatusServiceUnavailable
+	}
+	return errors.Is(err, dispatch.ErrUnreachable) || errors.Is(err, dispatch.ErrUnreadable) || err != nil && ctx.Err() != nil
 }
 
 // filedAlready is what c is told when another call has filed issue: that issue.
 // It waits for a call that is filing it now. When there is none, or it filed
 // nothing, or the room had it undone, ok is false, and with claim c is the call
-// that files it, until endFiling.
+// that files it, until dropFiling or endFiling.
 func (s *Set) filedAlready(ctx context.Context, c *Call, issue issueKey, claim bool) (told Result, ok bool) {
 	for {
 		s.mu.Lock()
@@ -47,6 +67,9 @@ func (s *Set) filedAlready(ctx context.Context, c *Call, issue issueKey, claim b
 		case <-ctx.Done():
 			return Result{Status: StatusCancelled}, true
 		}
+		if f.unanswered {
+			return refusedResult("This call filed nothing: Dispatch gave no answer when this issue was sent to it before, so the issue can be there. Tell the room to look for it in Dispatch. If it is not there, another title files it."), true
+		}
 		s.mu.Lock()
 		_, undone := s.undone[issue.session][f.act]
 		if f.created.Key != "" && !undone {
@@ -60,6 +83,14 @@ func (s *Set) filedAlready(ctx context.Context, c *Call, issue issueKey, claim b
 	}
 }
 
+// dropFiling has c no longer be the call that files its issue.
+func (s *Set) dropFiling(c *Call) {
+	if c.filing != nil {
+		close(c.filing.done)
+		c.filing = nil
+	}
+}
+
 // endFiling records what c, which has ended with result, has filed. It returns
 // what the voice is told: result, and the issue with the same title that there is
 // in another project, since the room can have said no to that one just after it
@@ -70,7 +101,7 @@ func (s *Set) endFiling(c *Call, result Result) Result {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c.filing.act, c.filing.created = c.act, c.created
+	c.filing.act, c.filing.created, c.filing.unanswered = c.act, c.created, c.unanswered
 	close(c.filing.done)
 	if result.Status != StatusOK {
 		return result

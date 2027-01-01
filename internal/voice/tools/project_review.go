@@ -124,6 +124,9 @@ type projectAsk struct {
 	exchange int
 	heard    string // what the room had said in that exchange
 	spoken   bool   // heard has words that the room said after the question came
+	// heardNow is HeardNow of the call that it came to: heard, and what the
+	// room said after it in that exchange. nil: nothing.
+	heardNow func() string
 	room     string // what it had said of the issue
 	// taken is set once an answer has let a call file: the question is not open.
 	// The same question sent again shares it.
@@ -135,7 +138,7 @@ type projectAsk struct {
 	// another issue was last told to wait for this question.
 	waits map[[2]string]string
 	// byKey marks a wish for the project's key: no yes answers it. A late one
-	// came to the voice when a later exchange was open.
+	// came to the voice when a later exchange had opened.
 	byKey, late bool
 	// keys holds, by project, the last wish for the key of another issue's
 	// project that came while this question was open.
@@ -144,6 +147,20 @@ type projectAsk struct {
 }
 
 func (a *projectAsk) question() string { return "Do you mean the " + a.project + " project?" }
+
+// before is what the room said after a in a's own exchange, for a call of a
+// later one. It is "no" once that is forgotten, as after a pause, since a no can
+// have been in it.
+func (a *projectAsk) before(exchange int) string {
+	if exchange == a.exchange || a.heardNow == nil {
+		return ""
+	}
+	now := a.heardNow()
+	if now == "" {
+		return "no"
+	}
+	return wordsSince(a.heard, now)
+}
 
 // keyQuestion is what the room was last asked where only a project's key
 // counts. A review that gets the yes-or-no question there takes a yes to
@@ -246,6 +263,13 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 			}
 			return resultFromError("the project review", errors.New("nothing was filed: the model that checks whether the room named this project gave no answer"))
 		}
+		if verdict == ProjectNamed {
+			// This can wait for a call that files the issue now, so what the
+			// room has said is read after it.
+			if told, filed := s.filedAlready(ctx, c, issue, true); filed {
+				return told
+			}
+		}
 		heard, unread := room, ""
 		if c.HeardNow != nil {
 			if now := c.HeardNow(); wordsSince(room, now) != "" {
@@ -257,16 +281,17 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 			after, later = c.HeardLater()
 		}
 		if unread != "" && !again {
+			s.dropFiling(c) // another call can file the issue meanwhile
 			room = heard
 			continue
 		}
-		judged := q.Room
+		judged, before := q.Room, ""
 		if q.Asked != "" {
-			judged = q.Answer
+			judged, before = q.Answer, asked.before(c.Exchange)
 		}
 		var givenUp *projectAsk
-		if verdict == ProjectNamed && q.Asked != "" && q.Answer != "" && asked.project != key && asked.title == title {
-			givenUp = asked // the room wants this project instead
+		if verdict == ProjectNamed && q.Asked != "" && q.Answer != "" && asked.project != key {
+			givenUp = asked // the room wants this project instead, for the same issue
 		}
 		_, onlyLonger := keyIn(judged, key)
 		oneMeaning := true
@@ -279,22 +304,22 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 			// something else, or its answer may be to something else.
 			verdict = ProjectUnsure
 		}
-		if verdict == ProjectNamed && (turnedDown(after, key) || s.hasAsked(c.SessionID, c.Exchange) && turnedDown(judged+" "+after, key)) {
+		// No review has read what came in a later exchange, so a "no" there
+		// stops this call whatever it is about.
+		if _, no := afterNo(lowerWords(after)); verdict == ProjectNamed && (no || s.hasAsked(c.SessionID) && turnedDown(before+" "+judged, key)) {
 			verdict = ProjectNotNamed
 		}
 		switch verdict {
 		case ProjectNamed:
-			if told, filed := s.filedAlready(ctx, c, issue, true); filed {
-				return told
-			}
 			if q.Asked != "" && !s.takeAsked(c.SessionID, asked, title, c.Exchange, room) {
 				return refusedResult("This call filed nothing: another call has already taken the room's answer to that question.")
 			}
 			return passes
 		case ProjectNotNamed:
+			s.markAsked(c.SessionID, c.Exchange)
 			return refusedResult("The room did not name that project. Ask the room which project they mean.")
 		case ProjectUnsure:
-			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), waits: make(map[[2]string]string), keys: make(map[string]*projectAsk)}
+			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, heardNow: c.HeardNow, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), waits: make(map[[2]string]string), keys: make(map[string]*projectAsk)}
 			first, byKey := s.openAsk(c.SessionID, ask, givenUp, later)
 			if byKey {
 				why := "it is not clear that the room means the " + key + " project. Do not ask for a yes: it could be the answer to another question."
@@ -339,8 +364,8 @@ func (s *Set) askedAbout(session, project, title string) *projectAsk {
 // both calls. It does not wait for a question that has come maxProjectAsks times
 // or is left from the exchange before. The question givenUp is not open.
 //
-// A call of an exchange that a later one has followed (later: it is open now)
-// gets no question either: the room can have said the yes before it came.
+// A call of an exchange that a later one has followed (later), also one that has
+// ended, gets no question either: the room can have said the yes before it came.
 //
 // Only a call for a project sends the question about it, and openAsk counts
 // each here, whatever was asked or filed in between; past maxProjectAsks it is
@@ -354,9 +379,11 @@ func (s *Set) openAsk(session string, ask, givenUp *projectAsk, later bool) (fir
 	open := last != nil && !*last.taken
 	if later || last != nil && ask.exchange < last.exchange {
 		ask.byKey, ask.late = true, true
-		if last != nil {
-			last.add(ask)
+		if last == nil {
+			last = noQuestion(ask.exchange)
+			s.asked[session] = last
 		}
+		last.add(ask)
 		return last, true
 	}
 	if open && last.project != ask.project && last != givenUp && ask.exchange <= last.exchange+1 {
@@ -388,29 +415,22 @@ func (s *Set) openAsk(session string, ask, givenUp *projectAsk, later bool) (fir
 	return ask, ask.byKey
 }
 
-// oneMeaning reports why answer, what the room said after asked, can only be for
-// key's project: a yes in it is to the question about that project (yes), or it
-// has the key (said). When the voice was told to ask something about another
-// project after that, and the room has spoken since, a yes can be to that, and
-// only the key in those words counts. A wish for a key in one turn with the
-// question does not take its yes. After a late one nothing counts, until the voice
-// was told to ask about this project again. room is what the call, of exchange,
-// has read.
+// oneMeaning reports why answer, what the room said after asked, can only be
+// for key's project: a yes in it is to the question about that project (yes),
+// or it has the key (said). When the voice was told to ask something about
+// another project after that, and the room has spoken since, a yes can be to
+// that, and only the key in those words counts. After a late one nothing
+// counts, until the voice was told to ask about this project again. room is
+// what the call, of exchange, has read.
 func (s *Set) oneMeaning(asked *projectAsk, key, answer string, exchange int, room string) (yes, said bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	question := asked
 	yes = answer != "" && asked.project == key && !asked.byKey
 	for n := asked.next; n != nil; n = n.next {
 		switch {
-		case n.project == "": // the counts alone
 		case n.project == asked.project:
-			if !n.byKey {
-				question = n
-			}
 		case n.late:
 			return false, false // which of the room's words came after it is not known
-		case n.byKey && !question.byKey && !question.spoken && question.since(n.exchange, n.heard) == "": // in one turn with the question
 		default:
 			if words := n.since(exchange, room); words != "" {
 				yes = false
@@ -451,19 +471,33 @@ func (s *Set) takeAsked(session string, asked *projectAsk, title string, exchang
 		last.next, s.asked[session] = &again, &again
 	default:
 		counts := &projectAsk{exchange: max(exchange, last.exchange), taken: last.taken, times: last.times}
-		last.add(counts)
 		s.asked[session] = counts
 	}
 	return true
 }
 
-// hasAsked reports whether the voice was sent to ask the room anything in
-// exchange of session, in the one before, or since.
-func (s *Set) hasAsked(session string, exchange int) bool {
+// noQuestion stands for what the room was asked in exchange that no yes answers.
+func noQuestion(exchange int) *projectAsk {
+	taken := true
+	return &projectAsk{exchange: exchange, taken: &taken, times: make(map[string]int)}
+}
+
+// markAsked records that the voice was sent to ask the room, in exchange of
+// session, which project an issue goes in (hasAsked).
+func (s *Set) markAsked(session string, exchange int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	last := s.asked[session]
-	return last != nil && last.exchange+1 >= exchange
+	if s.asked[session] == nil {
+		s.asked[session] = noQuestion(exchange)
+	}
+}
+
+// hasAsked reports whether the voice was ever sent to ask the room about a
+// project in session: an answer can come some exchanges later.
+func (s *Set) hasAsked(session string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.asked[session] != nil
 }
 
 // turnedDown reports whether said, what the room said of key's project or after,

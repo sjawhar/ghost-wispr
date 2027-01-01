@@ -35,14 +35,15 @@ type Call struct {
 	HeardFrom time.Time
 	HeardTo   time.Time
 	// HeardNow is Heard with the room's words that came since the call; nil:
-	// none came. HeardLater is what the room has said in a later exchange, and
-	// whether one is open; nil: none is.
+	// none came. HeardLater is what the room has said in later exchanges, and
+	// whether there is one, open or ended; nil: there is none.
 	HeardNow       func() string
-	HeardLater     func() (said string, open bool)
+	HeardLater     func() (said string, followed bool)
 	act            string
 	resolvedPerson string
 	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct
 	created        dispatch.Created // what runAct made, also when Dispatch did not confirm it
+	unanswered     bool             // Dispatch can have made it: runAct sent it and got no answer
 	filing         *filing          // the issue that this call files (filedAlready)
 
 	// Record, when set, reads the rows of recorder session SessionID as the
@@ -242,14 +243,17 @@ func (s *Set) Functions() []Function {
 // Run invokes the named function, or reports an unknown function to the voice.
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
-func (s *Set) Run(ctx context.Context, call Call) (told Result) {
-	defer func() { told = s.endFiling(&call, told) }()
+func (s *Set) Run(ctx context.Context, call Call) Result {
+	return s.endFiling(&call, s.runCall(ctx, &call))
+}
+
+func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	if err := ctx.Err(); err != nil {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]
 		if ok && handler.function.Writes {
 			call.act = s.nextAct(call.SessionID)
-			result := s.recordRejected(&call, Result{Status: StatusCancelled})
+			result := s.recordRejected(call, Result{Status: StatusCancelled})
 			s.mu.Unlock()
 			return result
 		}
@@ -274,7 +278,7 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 			return Result{Status: StatusError}
 		}
 		if s.callInFlightLocked(call.ID) {
-			result := s.refuseDuplicateLocked(&call, handler.function.Writes)
+			result := s.refuseDuplicateLocked(call, handler.function.Writes)
 			s.mu.Unlock()
 			return result
 		}
@@ -284,7 +288,7 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 		s.calls[call.ID] = running
 		s.mu.Unlock()
 
-		result := prepare(callCtx, &call)
+		result := prepare(callCtx, call)
 		s.mu.Lock()
 		owned := s.calls[call.ID] == running
 		if owned {
@@ -306,12 +310,12 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 	}
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
-		result := s.recordRejected(&call, *preparation)
+		result := s.recordRejected(call, *preparation)
 		s.mu.Unlock()
 		return result
 	}
 	if s.callInFlightLocked(call.ID) {
-		result := s.refuseDuplicateLocked(&call, handler.function.Writes)
+		result := s.refuseDuplicateLocked(call, handler.function.Writes)
 		s.mu.Unlock()
 		return result
 	}
@@ -319,7 +323,7 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 		call.act = s.nextAct(call.SessionID)
 	}
 	if preparation != nil {
-		result := s.recordRejected(&call, *preparation)
+		result := s.recordRejected(call, *preparation)
 		s.mu.Unlock()
 		return result
 	}
@@ -327,9 +331,9 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 	// under the lock that allocates its act id, so an undo always finds it.
 	undoes := ""
 	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
-		a, refused, ok := s.admitAct(ctx, &call)
+		a, refused, ok := s.admitAct(ctx, call)
 		if !ok {
-			result := s.recordRejected(&call, refused)
+			result := s.recordRejected(call, refused)
 			s.mu.Unlock()
 			return result
 		}
@@ -351,7 +355,7 @@ func (s *Set) Run(ctx context.Context, call Call) (told Result) {
 		}
 		s.mu.Unlock()
 	}()
-	result := handler.run(callCtx, &call)
+	result := handler.run(callCtx, call)
 	if callCtx.Err() != nil {
 		return Result{Status: StatusCancelled}
 	}

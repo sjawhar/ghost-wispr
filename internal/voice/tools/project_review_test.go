@@ -1039,6 +1039,61 @@ func TestAQuestionLeftOpenHoldsBackOthersInTheNextExchange(t *testing.T) {
 	}
 }
 
+// A review that says no has the room asked which project it means, so in the
+// answer only a key after a "no" counts, also when the review takes one before it.
+// The control is the same answer to no question.
+func TestANoCountsInTheAnswerToWhichProject(t *testing.T) {
+	for name, tc := range map[string]struct {
+		asked bool
+		want  int
+	}{"asked which project": {true, 0}, "asked nothing": {false, 1}} {
+		t.Run(name, func(t *testing.T) {
+			writer, verdict := &actWriter{}, ProjectNotNamed
+			set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return verdict, nil }})
+			call := func(id, project, heard string) Result {
+				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
+			}
+			if tc.asked {
+				call("call-1", "KITCHEN", "Wispr, the gate sticks. Please file it.")
+			}
+			verdict = ProjectNamed
+			result := call("call-2", "GARDEN", "Wispr, the gate sticks. Please file it. Garden. No, docs.")
+			if len(writer.issues) != tc.want {
+				t.Errorf("filed %d, and the voice was told %s; want %d", len(writer.issues), result.Output, tc.want)
+			}
+		})
+	}
+}
+
+// The words of an exchange can be forgotten, as after a pause. Then a no to the
+// question can be among them, so a yes in the next exchange files nothing.
+func TestAYesAfterForgottenWordsFilesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		said string
+		want int
+	}{"forgotten": {"", 0}, "nothing more was said": {"Wispr, the gate sticks. Please file it.", 1}} {
+		t.Run(name, func(t *testing.T) {
+			writer := &actWriter{}
+			set, _ := heldReview(writer, "", "")
+			said := "Wispr, the gate sticks. Please file it."
+			call := func(id string, exchange int, heard string) Result {
+				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: exchange, Heard: heard, HeardNow: func() string {
+					if exchange == 2 {
+						return heard
+					}
+					return said
+				}})
+			}
+			call("call-1", 1, said)
+			said = tc.said
+			result := call("call-2", 2, "Wispr, yes.")
+			if len(writer.issues) != tc.want {
+				t.Errorf("filed %d, and the voice was told %s; want %d", len(writer.issues), result.Output, tc.want)
+			}
+		})
+	}
+}
+
 // heldReview is a unit that files with writer, whose review takes a yes for the
 // project it was asked about and any word that starts with the project's key. It
 // holds the call for title in project until the channel is closed.
