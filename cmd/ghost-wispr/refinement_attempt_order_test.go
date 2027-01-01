@@ -143,7 +143,7 @@ type orderCase struct {
 	newerFails bool
 }
 
-func (c orderCase) name() string {
+func (c *orderCase) name() string {
 	place, outcome := "local", "succeeds"
 	if c.removed {
 		place = "removed"
@@ -155,7 +155,7 @@ func (c orderCase) name() string {
 }
 
 // hold is where the gate holds the older attempt for the case's step.
-func (c orderCase) hold() orderHold {
+func (c *orderCase) hold() orderHold {
 	switch c.at {
 	case orderAtRestore:
 		return holdRestore
@@ -176,7 +176,7 @@ func (c orderCase) hold() orderHold {
 	return ""
 }
 
-func (c orderCase) restarts() bool { return c.ending == orderRestartA || c.ending == orderRestartB }
+func (c *orderCase) restarts() bool { return c.ending == orderRestartA || c.ending == orderRestartB }
 
 // orderStep is a held step with one of its endings.
 type orderStep struct {
@@ -412,8 +412,8 @@ func orderDefaultCases(all []orderCase) []orderCase {
 			}
 		}
 	}
-	for i, c := range all {
-		if orderNamedCase(c) {
+	for i := range all {
+		if orderNamedCase(&all[i]) {
 			pick(i)
 		}
 	}
@@ -460,7 +460,7 @@ func orderDefaultCases(all []orderCase) []orderCase {
 //
 // The M1, R4, I8 and R8 controls each fail in cases the cover holds, and the
 // entry checks and the batch fence have tests of their own.
-func orderNamedCase(c orderCase) bool {
+func orderNamedCase(c *orderCase) bool {
 	refineNewer := c.newer == orderRetry || c.newer == orderMerge || c.newer == orderRecovery
 	endings := c.ending == orderSucceeds || c.ending == orderFails || c.ending == orderCancelled
 	switch {
@@ -579,7 +579,7 @@ func startFault(k orderKind) orderFault {
 }
 
 // faultLets reports whether log line l is a write that fault fails.
-func faultLets(fault orderFault, l orderLogLine) bool {
+func faultLets(fault orderFault, l *orderLogLine) bool {
 	switch fault {
 	case faultRefinementStart:
 		return l.OldStatus == storage.SessionEnded && (l.NewRA > l.OldRA || (l.NewResume != l.OldResume && slices.Contains([]string{"seal_wait", "restoring", "attempted"}, l.NewResume)))
@@ -963,9 +963,10 @@ func (r *orderRun) disarmChecked() {
 		r.t.Errorf("harness: read the log: %v", err)
 		return
 	}
-	for _, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if faultLets(fault, l) {
-			r.t.Errorf("UNKNOWN: the store error at %s let write %d through: %+v", faultName(fault), l.Seq, l)
+			r.t.Errorf("UNKNOWN: the store error at %s let write %d through: %+v", faultName(fault), l.Seq, *l)
 		}
 	}
 }
@@ -1139,7 +1140,7 @@ func (r *orderRun) deliver(u *orderUnit, id string) {
 // deliveryFaults is I4's count of summary_ready deliveries: per label, the
 // deliveries equal the summaries stored (stored), by the rules in it. It
 // returns a fault for each label that breaks them.
-func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orderLogLine, row orderRow) []string {
+func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orderLogLine, row *orderRow) []string {
 	stores := maps.Clone(stored)
 	for label := range delivered {
 		if _, ok := stores[label]; !ok {
@@ -1151,7 +1152,8 @@ func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orde
 	// replaced it, which then has one delivery more than it stored for each
 	// earlier summary with one fewer.
 	firstStore, lastStore := map[string]int{}, map[string]int{}
-	for i, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if !orderSummaryStore(l) {
 			continue
 		}
@@ -1181,7 +1183,8 @@ func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orde
 	// read the session is not sent: the delivery sends what the session
 	// holds, and nothing for an empty or unfinished summary.
 	replacedAfter := map[string]bool{}
-	for i, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		old := summaryLabel(l.OldSummary)
 		if last, ok := lastStore[old]; ok && i > last && l.NewSummary != l.OldSummary {
 			replacedAfter[old] = true
@@ -1226,7 +1229,7 @@ func (p orderPublisher) PublishSummaryReady(_ context.Context, id string) error 
 // is the phase's.
 func (u *orderUnit) sealed(string) error {
 	r := u.r
-	label := r.label(nil)
+	label := r.phaseLabel()
 	r.see(u, label, r.refAttempt, false)
 	r.count(r.sealedCalls, label)
 	ending, ok := r.step(holdSealed, label)
@@ -1766,7 +1769,7 @@ func (r *orderRun) settle(u *orderUnit) bool { return r.settleWithin(u, 5*time.S
 // (seal_wait), its start took no number, and the next start's recovery owes
 // it one automatic retry (session.Manager's end, manager.go:948-954).
 // Nothing of this process runs it: the row is at rest, as I1 allows.
-func (r *orderRun) owedToTheNextStart(row orderRow) bool {
+func (r *orderRun) owedToTheNextStart(row *orderRow) bool {
 	c := r.c
 	return c.older == orderEnd && c.at == orderAtStart && c.ending == orderStoreError &&
 		row.RefinementStatus == storage.RefinementPending && row.Resume == "seal_wait" &&
@@ -1790,7 +1793,7 @@ func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 			last, lastSummary, quietSince = n, summary, time.Now()
 		}
 		atRest := row.RefinementStatus != storage.RefinementRunning && row.SummaryStatus != storage.SummaryRunning &&
-			(!slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume) || r.owedToTheNextStart(row))
+			(!slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume) || r.owedToTheNextStart(&row))
 		if atRest && time.Since(quietSince) > 20*time.Millisecond {
 			return true
 		}
@@ -2275,7 +2278,7 @@ func backfillCandidate(db *storage.SQLiteStore, id string) (bool, error) {
 // automatic retry was cut off" for an exhausted retry, and "its refinement
 // failed"; whether Retry can run is the check Retry runs (a recording on this
 // unit, or one removed from it whose synced Drive folder still exists).
-func orderWarningText(row orderRow, local bool) string {
+func orderWarningText(row *orderRow, local bool) string {
 	reason := row.RefinementError
 	switch {
 	case reason != "":
@@ -2310,7 +2313,7 @@ func orderWarningText(row orderRow, local bool) string {
 
 // wantWarnings is I3: exactly one refinement warning for a row that plan
 // 2.7's query lists, and none otherwise.
-func (r *orderRun) wantWarnings(row orderRow) []string {
+func (r *orderRun) wantWarnings(row *orderRow) []string {
 	notRefined := (row.RefinementStatus == storage.RefinementFailed || row.RefinementStatus == storage.RefinementNoAudio) &&
 		(row.RefinementStatus == storage.RefinementFailed || row.RefinementError != "" || row.Resume == "exhausted")
 	// Ruling (b): a completed row whose Retry failed before its claim.
@@ -2338,7 +2341,7 @@ func (r *orderRun) wantWarnings(row orderRow) []string {
 
 // checkWarnings compares GET /api/status's warnings of the session with I3's
 // (M4 while the older is held).
-func (r *orderRun) checkWarnings(u *orderUnit, row orderRow, what string) {
+func (r *orderRun) checkWarnings(u *orderUnit, row *orderRow, what string) {
 	got, err := u.statusWarnings()
 	if err != nil {
 		r.t.Errorf("%s: %v", what, err)
@@ -2357,7 +2360,7 @@ func (r *orderRun) checkWarnings(u *orderUnit, row orderRow, what string) {
 // recordKeptRecordingUnowed and a merge without OwesRefinement leave it so,
 // and no start runs it), and every mark is a violation. Running is one on
 // both.
-func orderI1(row orderRow, refines bool) string {
+func orderI1(row *orderRow, refines bool) string {
 	switch row.RefinementStatus {
 	case storage.RefinementCompleted, storage.RefinementFailed, storage.RefinementNoAudio, storage.RefinementPending:
 	default:
@@ -2373,7 +2376,7 @@ func orderI1(row orderRow, refines bool) string {
 }
 
 // checkRow is I1-I3 for row, read at rest on u.
-func (r *orderRun) checkRow(u *orderUnit, row orderRow, when string) {
+func (r *orderRun) checkRow(u *orderUnit, row *orderRow, when string) {
 	t := r.t
 	// I1.
 	if v := orderI1(row, !r.refinesNothing); v != "" {
@@ -2445,7 +2448,7 @@ func (r *orderRun) midState(u *orderUnit) {
 		t.Errorf("M1: the backfill lists the session while the older %s attempt holds refinement_attempt %d at %s", c.older, refNumber, c.at)
 	}
 	// M2.
-	if row.SummaryStatus == storage.SummaryRunning && !sumOwner && !(refOwner && c.at.beforeCommit()) {
+	if row.SummaryStatus == storage.SummaryRunning && !sumOwner && (!refOwner || !c.at.beforeCommit()) {
 		t.Errorf("M2: the summary is running (summary_attempt %d) and no held attempt owns it (older saw refinement %d/%t, summary %d/%t)", row.SummaryAttempt, refNumber, refSeen, sumNumber, sumSeen)
 	}
 	// M3.
@@ -2453,7 +2456,7 @@ func (r *orderRun) midState(u *orderUnit) {
 		t.Errorf("M3: the refinement is running (refinement_attempt %d) and the held older attempt does not own it (it saw %d)", row.RefinementAttempt, refNumber)
 	}
 	// M4.
-	r.checkWarnings(u, row, "M4")
+	r.checkWarnings(u, &row, "M4")
 }
 
 // checkBatchFence is I2 for a batch job's summary (JoinRoster's ruling): its
@@ -2464,7 +2467,8 @@ func (r *orderRun) checkBatchFence(lines []orderLogLine) {
 	r.mu.Lock()
 	claims := maps.Clone(r.batchClaims)
 	r.mu.Unlock()
-	for _, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if !orderSummaryStore(l) {
 			continue
 		}
@@ -2481,7 +2485,7 @@ func (r *orderRun) checkBatchFence(lines []orderLogLine) {
 
 // orderSummaryStore is a log line's summary write: one that changed the text, or
 // completed a running summary.
-func orderSummaryStore(l orderLogLine) bool {
+func orderSummaryStore(l *orderLogLine) bool {
 	// A write that clears the text (a deletion owes a new summary) or
 	// completes a running summary with the text it had (the empty path,
 	// whose summary Envoy has) stores no new summary and owes no delivery;
@@ -2493,7 +2497,8 @@ func orderSummaryStore(l orderLogLine) bool {
 // down.
 func numbersDecrease(lines []orderLogLine) []string {
 	var out []string
-	for _, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if l.NewRA < l.OldRA || l.NewSA < l.OldSA {
 			out = append(out, fmt.Sprintf("line %d: refinement_attempt %d->%d, summary_attempt %d->%d", l.Seq, l.OldRA, l.NewRA, l.OldSA, l.NewSA))
 		}
@@ -2507,7 +2512,7 @@ func (r *orderRun) checkAtRest() {
 	if !r.atRest {
 		t.Errorf("UNKNOWN: the session did not come to rest within 5 s: refinement=%s resume=%q summary=%s", row.RefinementStatus, row.Resume, row.SummaryStatus)
 	}
-	r.checkRow(u, row, "at rest")
+	r.checkRow(u, &row, "at rest")
 	lines, err := readOrderLog(u.db, r.beforeSeq)
 	if err != nil {
 		t.Errorf("harness: read the log: %v", err)
@@ -2516,7 +2521,8 @@ func (r *orderRun) checkAtRest() {
 
 	// I4.
 	stores := map[string]int{}
-	for _, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if !orderSummaryStore(l) {
 			continue
 		}
@@ -2550,12 +2556,12 @@ func (r *orderRun) checkAtRest() {
 	// goroutine the rest (settle) does not wait for: a count that fails is
 	// taken again, for at most 1 s, while deliveries still come.
 	delivered := r.counted(r.delivered)
-	faults := r.deliveryFaults(stores, delivered, lines, row)
+	faults := r.deliveryFaults(stores, delivered, lines, &row)
 	for deadline := time.Now().Add(time.Second); len(faults) > 0 && time.Now().Before(deadline); {
 		time.Sleep(5 * time.Millisecond)
 		if now := r.counted(r.delivered); !maps.Equal(now, delivered) {
 			delivered = now
-			faults = r.deliveryFaults(stores, delivered, lines, row)
+			faults = r.deliveryFaults(stores, delivered, lines, &row)
 		}
 	}
 	for _, fault := range faults {
@@ -2583,13 +2589,14 @@ func (r *orderRun) checkAtRest() {
 	r.mu.Lock()
 	returns := slices.Clone(r.returns)
 	r.mu.Unlock()
-	for _, ret := range returns {
-		r.checkReturn(ret)
+	for i := range returns {
+		r.checkReturn(&returns[i])
 	}
 
 	// I8.
 	changed := false
-	for _, l := range lines {
+	for i := range lines {
+		l := &lines[i]
 		if l.NewSummary != l.OldSummary {
 			changed = true
 		}
@@ -2616,7 +2623,7 @@ func (r *orderRun) checkAtRest() {
 // refinement (internal/storage/refined_delete.go).
 const orderDeletionReason = "a segment deletion changed the text while it was refined"
 
-func (r *orderRun) checkReturn(ret orderRefineReturn) {
+func (r *orderRun) checkReturn(ret *orderRefineReturn) {
 	t := r.t
 	if ret.outcome == "other" {
 		t.Errorf("I7: RefineSession returned %v to the %s attempt, which is no outcome", ret.err, ret.label)
@@ -2654,7 +2661,7 @@ func (r *orderRun) checkReturn(ret orderRefineReturn) {
 // owner is whose refinement outcome the row shows: the attempt whose
 // transcript is published, else the one whose failure it stores, else the
 // one whose summary it holds.
-func orderOwner(row orderRow) string {
+func orderOwner(row *orderRow) string {
 	if row.RefinementStatus == storage.RefinementCompleted {
 		if label := labelOfText(row.RefinedTranscript); label != "" {
 			return label
@@ -2673,7 +2680,7 @@ func (r *orderRun) logWinner() {
 	if transcript == "" {
 		transcript = "-"
 	}
-	r.winner = orderWinner{owner: orderOwner(row), transcript: transcript, summary: summaryLabel(row.Summary)}
+	r.winner = orderWinner{owner: orderOwner(&row), transcript: transcript, summary: summaryLabel(row.Summary)}
 	r.mu.Lock()
 	var codes []string
 	for _, c := range r.codes {
@@ -2691,7 +2698,8 @@ func (r *orderRun) checkGC() {
 	r.mu.Lock()
 	marks := slices.Clone(r.gcMarked)
 	r.mu.Unlock()
-	for _, m := range marks {
+	for i := range marks {
+		m := &marks[i]
 		if !m.synced {
 			r.t.Errorf("UNKNOWN: gc: the Drive sync before the disk cleanup's mark did not finish (%v), so the mark's refusal tells nothing (refinement %s, resume %q)", m.syncErr, m.before.RefinementStatus, m.before.Resume)
 			continue
@@ -2810,7 +2818,7 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 	for range orderWorkers() {
 		workers.Go(func() {
 			for c := range jobs {
-				runOrderSubtest(t, root, c, oracle, &ran, &unreached)
+				runOrderSubtest(t, root, &c, oracle, &ran, &unreached)
 			}
 		})
 	}
@@ -2828,10 +2836,10 @@ func orderWorkers() int {
 }
 
 // runOrderSubtest runs case c as a subtest of t.
-func runOrderSubtest(t *testing.T, root string, c orderCase, oracle *orderOracle, ran, unreached *atomic.Int64) {
+func runOrderSubtest(t *testing.T, root string, c *orderCase, oracle *orderOracle, ran, unreached *atomic.Int64) {
 	t.Run(c.name(), func(t *testing.T) {
 		ran.Add(1)
-		r := runOrderCase(t, root, &c)
+		r := runOrderCase(t, root, c)
 		defer func() {
 			for _, n := range r.notes {
 				t.Log(n)
@@ -2975,14 +2983,14 @@ func runOrderEntry(t *testing.T, root, name string) {
 func (r *orderRun) controlI1OnAUnitThatRefinesNothing(u *orderUnit) {
 	t := r.t
 	row := r.mustRow(u)
-	if row.RefinementStatus == storage.RefinementPending && row.Resume == "" && orderI1(row, true) == "" {
+	if row.RefinementStatus == storage.RefinementPending && row.Resume == "" && orderI1(&row, true) == "" {
 		t.Error("control: I1 on a unit that refines lets a pending refinement with no mark pass")
 	}
 	for _, write := range []string{`refinement_resume = 'seal_wait'`, `refinement_status = 'running'`} {
 		if _, err := u.db.DB().Exec(`UPDATE sessions SET `+write+` WHERE id = ?`, r.id); err != nil {
 			t.Fatal(err)
 		}
-		if v := orderI1(r.mustRow(u), false); v == "" {
+		if v := orderI1(new(r.mustRow(u)), false); v == "" {
 			t.Errorf("control: with %s, I1 on a unit that refines nothing passes the row", write)
 		} else {
 			t.Logf("control: with %s, I1 on a unit that refines nothing fails: %s", write, v)
@@ -3019,7 +3027,7 @@ func (r *orderRun) checkEntry(u *orderUnit, when string) {
 			t.Errorf("%s: the failed restore stored no reason: refinement %s, error %q", when, row.RefinementStatus, row.RefinementError)
 		}
 	}
-	r.checkRow(u, row, when)
+	r.checkRow(u, &row, when)
 }
 
 // TestTheOrdersThatCannotOccur: the newer end and the newer kept recording
@@ -3114,13 +3122,19 @@ func TestTheOrderTestsNumbersTriggerRefusesADecrease(t *testing.T) {
 	u := r.open(labelOlder)
 	r.fixture(u)
 	conns := make([]*sql.DB, 4)
+	defer func() {
+		for _, conn := range conns {
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
 	for i := range conns {
 		conn, err := sql.Open("sqlite", r.dbPath+"?_pragma=busy_timeout(5000)")
 		if err != nil {
 			t.Fatal(err)
 		}
 		conn.SetMaxOpenConns(1)
-		defer func() { _ = conn.Close() }()
 		conns[i] = conn
 	}
 	for i, conn := range conns {
@@ -3174,7 +3188,7 @@ func newOrderOracle(root string, runs *atomic.Int64) *orderOracle {
 	return &orderOracle{root: root, runs: runs, cache: map[string]*orderOutcome{}}
 }
 
-func outcomeOf(row orderRow) orderOutcome {
+func outcomeOf(row *orderRow) orderOutcome {
 	return orderOutcome{row.RefinementStatus, row.RefinedTranscript, row.SummaryStatus, row.Summary}
 }
 
@@ -3191,7 +3205,7 @@ func (o *orderOracle) check(r *orderRun) {
 		return
 	}
 	kinds := map[string]orderKind{labelOlder: c.older, labelNewer: c.newer}
-	owner, whole := refinementLabel(r.final), true
+	owner, whole := refinementLabel(&r.final), true
 	if owner != labelOlder && owner != labelNewer || !kinds[owner].refines() {
 		owner, whole = summaryLabel(r.final.Summary), false
 	}
@@ -3247,12 +3261,12 @@ func (o *orderOracle) compare(r *orderRun, owner, part string) {
 	case owner == labelNewer && r.found != nil:
 		alone = orderCase{group: c.group, removed: c.removed, older: c.newer, at: "alone", ending: orderSucceeds, newerFails: c.newerFails}
 		key = fmt.Sprintf("newer|%s|%t|%s", c.newer, c.newerFails, r.found.digest)
-		run = func() orderOutcome { return runOrderAloneFrom(r.t, o.root, alone, r.found) }
+		run = func() orderOutcome { return runOrderAloneFrom(r.t, o.root, &alone, r.found) }
 	case owner == labelOlder && (c.ending == orderSucceeds || c.ending == orderFails) && c.at != orderAtRelease:
 		alone = orderCase{group: c.group, removed: c.removed, older: c.older, at: c.at, ending: c.ending}
 		fixtureNewer := orderFixtureNewer(c.newer)
 		key = fmt.Sprintf("older|%t|%s|%s|%s|%s", c.removed, c.older, c.at, c.ending, fixtureNewer)
-		run = func() orderOutcome { return runOrderAlone(r.t, o.root, alone, c.older, fixtureNewer) }
+		run = func() orderOutcome { return runOrderAlone(r.t, o.root, &alone, c.older, fixtureNewer) }
 	default:
 		return
 	}
@@ -3285,7 +3299,7 @@ func (o *orderOracle) compare(r *orderRun, owner, part string) {
 			exp.Summary = text
 		}
 	}
-	got := outcomeOf(r.final)
+	got := outcomeOf(&r.final)
 	switch part {
 	case "summary":
 		got.Refinement, got.Transcript = exp.Refinement, exp.Transcript
@@ -3300,7 +3314,7 @@ func (o *orderOracle) compare(r *orderRun, owner, part string) {
 // refinementLabel is the attempt whose refinement outcome the row shows:
 // the one whose transcript is published, else the one whose failure it
 // stores, or "".
-func refinementLabel(row orderRow) string {
+func refinementLabel(row *orderRow) string {
 	if row.RefinementStatus == storage.RefinementCompleted {
 		if label := labelOfText(row.RefinedTranscript); label != "" {
 			return label
@@ -3330,7 +3344,7 @@ func (r *orderRun) takeFound(u *orderUnit) {
 		r.note("I6: the session as the newer writer found it could not be copied: %v", err)
 		return
 	}
-	defer os.Remove(path)
+	defer func() { _ = os.Remove(path) }()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		r.note("I6: read the copy of the session: %v", err)
@@ -3383,10 +3397,10 @@ func orderFixtureNewer(k orderKind) orderKind {
 	return orderRetry
 }
 
-func runOrderAlone(t *testing.T, root string, alone orderCase, fixtureOlder, fixtureNewer orderKind) orderOutcome {
+func runOrderAlone(t *testing.T, root string, alone *orderCase, fixtureOlder, fixtureNewer orderKind) orderOutcome {
 	t.Helper()
 	r := newOrderRun(t, root, &orderCase{group: alone.group, removed: alone.removed, older: fixtureOlder, newer: fixtureNewer})
-	r.alone, r.aloneLabel = &alone, labelOlder
+	r.alone, r.aloneLabel = new(*alone), labelOlder
 	u := r.open(labelOlder)
 	r.fixture(u)
 	r.setPhase(labelOlder)
@@ -3395,17 +3409,17 @@ func runOrderAlone(t *testing.T, root string, alone orderCase, fixtureOlder, fix
 	if !r.settle(u) {
 		t.Logf("I6: the alone run of the older attempt did not come to rest")
 	}
-	return outcomeOf(r.mustRow(u))
+	return outcomeOf(new(r.mustRow(u)))
 }
 
 // runOrderAloneFrom runs the newer attempt alone on the session as it found
 // it, and returns the session once that attempt's work has ended. A claim
 // the held older attempt had taken stays in the copy, as the newer one found
 // it, and nothing ends it.
-func runOrderAloneFrom(t *testing.T, root string, alone orderCase, found *orderFound) orderOutcome {
+func runOrderAloneFrom(t *testing.T, root string, alone *orderCase, found *orderFound) orderOutcome {
 	t.Helper()
 	r := newOrderRun(t, root, &orderCase{group: alone.group, removed: alone.removed, older: alone.older, newer: alone.older})
-	r.alone, r.aloneLabel, r.id = &alone, labelNewer, found.id
+	r.alone, r.aloneLabel, r.id = new(*alone), labelNewer, found.id
 	if err := os.WriteFile(r.dbPath, found.db, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -3422,7 +3436,7 @@ func runOrderAloneFrom(t *testing.T, root string, alone orderCase, found *orderF
 	r.runKind(u, alone.older, labelNewer)
 	r.quiet(labelNewer)
 	r.settleWithin(u, time.Second)
-	return outcomeOf(r.mustRow(u))
+	return outcomeOf(new(r.mustRow(u)))
 }
 
 // ---- the seams: every call of an API the round-12 plan changes or deletes,
