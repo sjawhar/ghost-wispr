@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -146,6 +147,95 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	}
 	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {
 		t.Errorf("a third undo = %+v, want the answer named, and how to change it", r)
+	}
+}
+
+// TestSentListsEveryWrite fails if sent leaves out a write of the call, or
+// says that one was made which was refused or taken back.
+func TestSentListsEveryWrite(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	call(t, f, "undo", `{}`)
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	call(t, f, "comment", `{"issue":"ISSUE-2","body":"Yes."}`)
+	if got, want := sentStates(t, f), []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
+		t.Errorf("sent = %q, want %q", got, want)
+	}
+}
+
+// TestSentTellsWhatAnAgentHas fails if sent gives a message, or the word that
+// takes it back, as one the agent has while Dispatch still keeps it.
+func TestSentTellsWhatAnAgentHas(t *testing.T) {
+	const not = ", but the agent did not have "
+	for _, tc := range []struct {
+		message, undo string
+		want          []string
+	}{
+		{"sent", "sent", []string{"tell_agent taken back", "undo done"}},
+		{"sent", "queued", []string{"tell_agent taken back" + not + "the word of it", "undo done" + not + "it"}},
+		{"queued", "", []string{"tell_agent done" + not + "it"}},
+	} {
+		s := newStandIn()
+		f := testFunctions(t, s)
+		s.delivery = tc.message
+		call(t, f, "tell_agent", tellWatch)
+		if tc.undo != "" {
+			s.delivery = tc.undo
+			if r := call(t, f, "undo", `{}`); strings.Contains(r.Output, "not_delivered_yet") != (tc.undo == "queued") {
+				t.Errorf("%+v: undo = %+v", tc, r)
+			}
+		}
+		got := sentStates(t, f)
+		for i := range got {
+			got[i], _, _ = strings.Cut(got[i], " when it was sent")
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%+v: sent = %q", tc, got)
+		}
+	}
+}
+
+// sentStates is each write that sent lists: its function and its state.
+func sentStates(t *testing.T, f *Functions) []string {
+	t.Helper()
+	var out struct {
+		Writes []map[string]string `json:"writes"`
+	}
+	if err := json.Unmarshal([]byte(call(t, f, "sent", `{}`).Output), &out); err != nil {
+		t.Fatal(err)
+	}
+	got := []string{}
+	for _, w := range out.Writes {
+		got = append(got, w["function"]+" "+w["state"])
+	}
+	return got
+}
+
+// TestSentWaitsForAnUndo fails if a write reads as taken back while its undo
+// is under way, or after Dispatch refused it.
+func TestSentWaitsForAnUndo(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.hold = hold
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); call(t, f, "undo", `{}`) }()
+	waitFor(t, "the undo to begin", func() bool { return len(sentStates(t, f)) == 2 })
+	waitFor(t, "the comment to be held", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.written[0].undone })
+	if got, want := sentStates(t, f), []string{"comment being taken back", "undo still being made"}; !slices.Equal(got, want) {
+		t.Errorf("during the undo: sent = %q, want %q", got, want)
+	}
+	close(hold)
+	<-done
+	if got := sentStates(t, f); got[0] != "comment done" {
+		t.Errorf("after Dispatch refused the undo: sent = %q, want the comment done", got)
 	}
 }
 
@@ -443,13 +533,45 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 	}
 }
 
+// TestTheVoiceHasOnlyTheFunctionsNamed fails if a function that the
+// configuration does not name is declared or runs, or if a name with no
+// function is not reported. Names of both function sets are in it.
+func TestTheVoiceHasOnlyTheFunctionsNamed(t *testing.T) {
+	s := newStandIn()
+	for _, tc := range []struct{ names, declared, missing []string }{
+		{[]string{"inbox", "dispatch_read", "no_such"}, []string{"dispatch_read", "inbox"}, []string{"no_such"}},
+		{[]string{"inbox"}, []string{"inbox"}, nil},
+	} {
+		f := testFunctions(t, s)
+		records, err := dispatch.NewClient("http://dispatch.test", "token", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.Set = tools.New(&tools.Config{Records: records})
+		if all := f.Only(nil); all != nil || len(f.Functions()) < 15 {
+			t.Fatalf("control: with no name, %q is missing and %d are declared", all, len(f.Functions()))
+		}
+		missing := f.Only(tc.names)
+		var declared []string
+		for _, fn := range f.Functions() {
+			declared = append(declared, fn.Name)
+		}
+		if !slices.Equal(declared, tc.declared) || !slices.Equal(missing, tc.missing) {
+			t.Errorf("%q declares %q and misses %q", tc.names, declared, missing)
+		}
+		if r := call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`); r.Status != tools.StatusError || len(s.took()) > 0 {
+			t.Errorf("%q: comment = %+v, want no such function", tc.names, r)
+		}
+	}
+}
+
 // TestTheFunctionsFitEveryThinkModel fails if a function's parameters use a
 // JSON Schema keyword that a google think model cannot carry: Deepgram
 // would be given no Settings at all.
 func TestTheFunctionsFitEveryThinkModel(t *testing.T) {
 	keywords := dgagent.GeminiKeywords()
 	f := testFunctions(t, newStandIn())
-	f.cfg.GitHub = NewGitHub("", "token", nil, nil)
+	f.cfg.GitHub = NewGitHub("", func(string) (string, error) { return "token", nil }, nil, nil)
 	f.register()
 	functions := f.Functions()
 	if len(functions) < 15 {

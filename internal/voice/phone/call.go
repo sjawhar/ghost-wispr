@@ -152,6 +152,7 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 			return c.speaker, SpeakerRate, nil
 		},
 	})
+	cfg.Functions.begin(cfg.SessionID, len(cfg.Seed.Turns) > 0)
 	conv, err := cfg.Voice.Open(c.ctx, &voice.Start{SessionID: cfg.SessionID, Seed: cfg.Seed, Functions: cfg.Functions.Functions(), Audio: c.mic, Out: c.out})
 	if err != nil {
 		c.cancel()

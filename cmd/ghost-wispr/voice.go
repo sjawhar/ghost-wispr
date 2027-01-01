@@ -16,10 +16,10 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
+	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -474,12 +474,10 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 	}
 }
 
-// newVoiceB builds voice B: GPT-Live on the OpenAI provider
-// voice.gptlive.model names, signed in as that provider signs in (by OpenAI
-// workload identity on the office Pi), which hands each turn to
-// voice.backend_model through Responses delegation.
+// newVoiceB builds voice B, GPT-Live (engines.GPTLive), signed in as its
+// provider signs in: by OpenAI workload identity on the office Pi.
 func newVoiceB(cfg *config.Config) (voice.Voice, error) {
-	conf, _, err := voiceBConfig(cfg)
+	conf, _, err := engines.GPTLive(cfg, unitProviders.of(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -490,38 +488,11 @@ func newVoiceB(cfg *config.Config) (voice.Voice, error) {
 	return live, nil
 }
 
-// voiceBConfig is voice B's GPT-Live configuration, and the provider it signs
-// in to: what newVoiceB builds, and ghost-wispr measure gptlive-timeline too.
-func voiceBConfig(cfg *config.Config) (gptlive.Config, *providers.Provider, error) {
-	if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
-		return gptlive.Config{}, nil, errors.New("voice B: set voice.backend_model to the model GPT-Live hands its turns to")
-	}
-	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-	if err != nil {
-		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
-	}
-	if err := p.Ready(); err != nil {
-		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
-	}
-	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel),
-		ReasoningEffort: cfg.Voice.GPTLive.ReasoningEffort, ServiceTier: cfg.Voice.GPTLive.ServiceTier, Token: p.Credential}, p, nil
-}
-
-// socketURL is the WebSocket URL of path on a provider that names a url
-// (providers.Provider.SocketURL); "" when it names none, for the client's
-// default.
-func socketURL(p *providers.Provider, path string) string {
-	if p.URL == "" {
-		return ""
-	}
-	return p.SocketURL() + path
-}
-
-// newVoiceC builds the Deepgram Voice Agent for the exchange loop.
+// newVoiceC builds voice C, Deepgram's Voice Agent, for the exchange loop.
 func newVoiceC(cfg *config.Config) (voice.Voice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("voice C: %w", err)
+		return nil, err
 	}
 	agent, err := dgagent.New(c)
 	if err != nil {
@@ -530,29 +501,10 @@ func newVoiceC(cfg *config.Config) (voice.Voice, error) {
 	return agent, nil
 }
 
-// voiceCConfig is voice C's configuration: the key of the Deepgram provider
-// voice.dgagent.provider names (Deepgram has no workload identity), the wake
-// phrases as keyterms, so Flux hears the name the room calls the voice by,
-// and the model voice.dgagent.think_model names.
+// voiceCConfig is voice C's configuration, with the wake phrases as
+// keyterms, so Flux hears the name the room calls the voice by.
 func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
-	m, err := cfg.ResolveProvider(config.RoleVoiceAgent, cfg.Voice.DGAgent.Provider)
-	if err != nil {
-		return nil, err
-	}
-	p, err := unitProviders.of(cfg).Get(m.Provider)
-	if err != nil {
-		return nil, err
-	}
-	key, err := p.Credential(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return &dgagent.Config{
-		APIKey:     key,
-		URL:        socketURL(p, "/v1/agent/converse"),
-		Keyterms:   transcript.Keyterms(cfg.Voice.WakePhrases, nil),
-		ThinkModel: cfg.Voice.DGAgent.ThinkModel,
-	}, nil
+	return engines.Deepgram(cfg, unitProviders.of(cfg), transcript.Keyterms(cfg.Voice.WakePhrases, nil))
 }
 
 // wireVoiceSessionHooks makes every session start and end reach the voice, and

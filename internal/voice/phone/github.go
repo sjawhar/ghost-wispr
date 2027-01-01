@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,21 +21,45 @@ import (
 // hard-coded: INFRA-4592, "What Sami decided").
 type GitHub struct {
 	base   string
-	token  string
+	token  func(owner string) (string, error)
 	owners []string
 	client *http.Client
 }
 
 // NewGitHub returns a reader of the API at base ("" is api.github.com) with
-// token, for owners (none: any).
-func NewGitHub(base, token string, owners []string, client *http.Client) *GitHub {
+// what token gives for a repository's owner at each request, for owners
+// (none: any).
+func NewGitHub(base string, token func(owner string) (string, error), owners []string, client *http.Client) *GitHub {
 	if base == "" {
 		base = "https://api.github.com"
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	}
-	return &GitHub{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token), owners: owners, client: client}
+	return &GitHub{base: strings.TrimRight(base, "/"), token: token, owners: owners, client: client}
+}
+
+// TokenFile gives each account's token from the JSON object of account to
+// token that the file at path holds, read anew each time: an app's token
+// reaches one account and ends after an hour, and who starts the program
+// keeps the file fresh.
+func TokenFile(path string) func(owner string) (string, error) {
+	return func(owner string) (string, error) {
+		data, err := os.ReadFile(path) //nolint:gosec // who starts the program names the file.
+		if err != nil {
+			return "", err
+		}
+		var tokens map[string]string
+		if json.Unmarshal(data, &tokens) != nil {
+			return "", errors.New("the token file is not a JSON object of account to token")
+		}
+		for account, token := range tokens {
+			if strings.EqualFold(account, owner) {
+				return token, nil
+			}
+		}
+		return "", errors.New("the token file has none for it")
+	}
 }
 
 func (g *GitHub) checkRepo(repo string) error {
@@ -71,19 +96,25 @@ func (g *GitHub) get(ctx context.Context, route, path, accept string) ([]byte, e
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if g.token != "" {
-		req.Header.Set("Authorization", "Bearer "+g.token)
+	owner, _, _ := strings.Cut(strings.TrimPrefix(path, "/repos/"), "/")
+	token, err := g.token(owner)
+	if token = strings.TrimSpace(token); err == nil && token == "" {
+		err = errors.New("it is empty")
 	}
+	if err != nil {
+		return nil, fmt.Errorf("no GitHub token for the account %s: %w", owner, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, redactErr(fmt.Errorf("GitHub %s: %w", route, err), g.token)
+		return nil, redactErr(fmt.Errorf("GitHub %s: %w", route, err), token)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return nil, redactErr(fmt.Errorf("GitHub %s: read: %w", route, err), g.token)
+		return nil, redactErr(fmt.Errorf("GitHub %s: read: %w", route, err), token)
 	}
-	data = redact(data, g.token)
+	data = redact(data, token)
 	if resp.StatusCode >= 300 {
 		return nil, answerError(http.MethodGet, "GitHub "+route, resp.StatusCode, data)
 	}

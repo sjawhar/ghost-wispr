@@ -31,6 +31,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
@@ -301,10 +302,10 @@ type timelineBackends struct {
 }
 
 // timelineBackendsFor builds a run's backends from the unit's config: GPT-Live as newVoiceB
-// builds it (voiceBConfig), Deepgram as the recorder reaches it (timelineDeepgramFor), and an
+// builds it (engines.GPTLive), Deepgram as the recorder reaches it (timelineDeepgramFor), and an
 // Output on ALSA's null PCM.
 func timelineBackendsFor(cfg *config.Config) (timelineBackends, error) {
-	live, _, err := voiceBConfig(cfg)
+	live, _, err := engines.GPTLive(cfg, unitProviders.of(cfg))
 	if err != nil {
 		return timelineBackends{}, err
 	}
