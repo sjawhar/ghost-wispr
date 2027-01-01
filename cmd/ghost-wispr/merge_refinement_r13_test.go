@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // TestR13MergeRouteRefinesBeforeDeletion fails if a normal merge route leaves
@@ -48,7 +49,7 @@ func TestR13MergeRouteRefinesBeforeDeletion(t *testing.T) {
 			for i, path := range paths {
 				words = append(words, storage.RefinedWord{RecordingPath: path, RecordingSHA256: path, RecordingOrdinal: i, Ordinal: 0, Text: "merged words", Start: 0, End: 1})
 			}
-			if _, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), 0); err != nil {
+			if _, _, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words)); err != nil {
 				t.Errorf("publish merged refinement: %v", err)
 				return
 			}

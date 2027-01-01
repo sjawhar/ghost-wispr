@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -114,12 +115,13 @@ func publishRefinedSegmentsWithModel(t *testing.T, store *storage.SQLiteStore, s
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(sessionID)
+	revision, summary, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), model, words, refined)
 	if err != nil {
 		t.Fatal(err)
 	}
-	revision, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), model, words, refined, generation)
-	if err != nil {
+	// The publish started the summary of the refined text; a test that
+	// wants one makes it, so the summary is put back to pending.
+	if _, err := store.ReleaseSummary(summary); err != nil {
 		t.Fatal(err)
 	}
 	segments, err := store.GetSegments(sessionID)

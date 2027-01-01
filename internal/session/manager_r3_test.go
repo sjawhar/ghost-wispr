@@ -82,6 +82,26 @@ func r3SessionStore(t *testing.T) (*storage.SQLiteStore, int64) {
 	return store, segs[1].ID
 }
 
+// r3Deletion is the segment deletion a person can make while a refinement
+// attempt of session r3 runs: "Delete text" of an untimed segment at
+// revision 0 (the delete runner's path for a segment with no audio span),
+// which moves the transcript generation and fails the running refinement
+// with its reason. It marks segment id untimed now, before any attempt
+// starts, and returns the deletion. A deletion of refined audio reads a
+// completed refinement, which no attempt leaves while it runs.
+func r3Deletion(t *testing.T, store *storage.SQLiteStore, id int64) func() {
+	t.Helper()
+	if _, err := store.DB().Exec(`UPDATE segments SET untimed = 1, transcript_revision = 0 WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := store.DeleteRefinedSegmentText("r3", id, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func deleteR3Session(t *testing.T, store *storage.SQLiteStore, id int64) {
 	t.Helper()
 	if err := deleteRefinedAudioForTest(t, store, "r3", id, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "b", SHA256After: "a"}); err != nil {

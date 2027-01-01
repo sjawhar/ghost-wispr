@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -76,7 +77,7 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 				t.Fatalf("canonicalize: %v", err)
 			}
 			const speakers = `{"0":{"name":"Sam","confidence":"high"}}`
-			if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", 0); err != nil {
+			if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Launch planning", Summary: "The last good summary.", Preset: "default", SpeakerNames: speakers, Model: ""}); err != nil {
 				t.Fatalf("summarize: %v", err)
 			}
 			if err := store.UpdateTitle(id, "Launch planning, renamed"); err != nil {

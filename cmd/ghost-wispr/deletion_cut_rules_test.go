@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -312,7 +313,7 @@ func refusedCutDatabaseThen(t *testing.T, then float64) (dbPath, recording strin
 		word(3, 1, "Orange", 63.0, 63.4), word(4, 1, "tractor", 63.5, 63.9), word(5, 1, "ninety.", 64.0, 64.4),
 		word(6, 0, "Then", then, then+0.3), word(7, 0, "left.", then+0.4, then+0.7),
 	}
-	revision, err = store.PublishRefinementAtGeneration("s", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), 0)
+	revision, _, err = storagetest.PublishRefinement(store, "s", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

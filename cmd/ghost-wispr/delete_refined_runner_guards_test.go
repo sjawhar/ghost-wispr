@@ -10,6 +10,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 type refinedRunnerFixture struct {
@@ -45,7 +46,7 @@ func newRefinedRunnerFixture(t *testing.T) refinedRunnerFixture {
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 0, Text: "Cut.", Start: 0, End: 1},
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 1, Text: "Keep.", Start: 1, End: 2},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), 0)
+	revision, _, err := storagetest.PublishRefinement(store, "s", storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

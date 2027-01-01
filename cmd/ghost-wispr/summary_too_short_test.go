@@ -14,6 +14,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/summary"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -154,7 +155,12 @@ func (u *summaryUnit) refined(t *testing.T, id, text string) {
 }
 
 // publishRefinement publishes on store a refinement of session id whose words
-// are text's, as a batch refinement does.
+// are text's, as a batch refinement does: a start, its claim of the
+// session's recording, and the publication under the claim. The publication
+// starts the summary the refinement's commit makes, and so takes the
+// summary from any summary that read the text before it; here no commit
+// makes it, so it is put back to pending, owed, as a stop before the commit
+// made it leaves it at the next start.
 func publishRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) {
 	t.Helper()
 	var words []storage.RefinedWord
@@ -162,12 +168,15 @@ func publishRefinement(t *testing.T, store *storage.SQLiteStore, id, text string
 		start := float64(i) / 2
 		words = append(words, storage.RefinedWord{RecordingPath: id + ".mp3", RecordingSHA256: "sha-" + id, Ordinal: i, Text: word, Start: start, End: start + 0.4})
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
+	// A refinement reads the session's recording, and only a session with
+	// one starts it: a session that ended with none names the recording the
+	// words are of (id.mp3).
+	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = ? WHERE id = ? AND audio_path = ''`, id+".mp3", id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), generation); err != nil {
-		t.Fatal(err)
+	_, summary := storagetest.Refine(t, store, id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
+	if released, err := store.ReleaseSummary(summary); err != nil || !released {
+		t.Fatalf("put the refinement's summary of session %s back to pending: %t, %v", id, released, err)
 	}
 }
 
@@ -394,8 +403,10 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 // empty summary, of a transcript too short to summarize or of no words, is
 // taken for the summary of a refinement that gives the session enough words
 // and was published after the summary read the text and before it was
-// stored: the session must still be owed (GetSessionsForBackfill), and the
-// next start must make the refined text's summary, once. Each path that
+// stored: the publication starts the refinement's own summary, so the empty
+// one is refused, and the session must still be owed
+// (GetSessionsForBackfill), and the next start must make the refined text's
+// summary, once. Each path that
 // reads the text and then stores an empty summary is raced so: the session's
 // end, a start's backlog, a merged session's summary, Resummarize, and a
 // summary batch job's empty transcripts. A refinement published once the
@@ -466,7 +477,9 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 			},
 			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
 				summarizer := &refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between}
-				if err := resummarize(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil {
+				// A refinement published while it ran took the summary: its
+				// write is refused (ErrSuperseded).
+				if err := resummarize(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil && !errors.Is(err, storage.ErrSuperseded) {
 					t.Fatal(err)
 				}
 			},
@@ -518,8 +531,8 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 					if err != nil {
 						t.Fatal(err)
 					}
-					if sess.SummaryStatus != storage.SummaryCompleted || sess.Summary != "" {
-						t.Fatalf("the summary stored: %q (%s); want no text, completed", sess.Summary, sess.SummaryStatus)
+					if sess.SummaryStatus != storage.SummaryPending || sess.Summary != "" {
+						t.Fatalf("the summary after the refinement: %q (%s); want no text, pending: the refinement's summary is owed", sess.Summary, sess.SummaryStatus)
 					}
 					if owed, err := store.GetSessionsForBackfill(); err != nil || !slices.Equal(owed, []string{id}) {
 						t.Fatalf("the backlog after the refinement = %v, %v; want [%s]: the empty summary is of the text before it", owed, err, id)

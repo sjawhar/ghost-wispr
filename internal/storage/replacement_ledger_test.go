@@ -51,7 +51,7 @@ func nestedMerge(t *testing.T, store *SQLiteStore) refinedSegmentSelection {
 	if err := store.MergeSessions("m1", []string{"s1", "s2"}, base, base.Add(31*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("m1", "About "+ledgerSecret, "The summary of "+ledgerSecret+".", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "m1", SummaryFields{Title: "About " + ledgerSecret, Summary: "The summary of " + ledgerSecret + ".", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MergeSessions("m2", []string{"m1", "s3"}, base, base.Add(61*time.Minute)); err != nil {
@@ -83,7 +83,7 @@ func nestedMerge(t *testing.T, store *SQLiteStore) refinedSegmentSelection {
 			FirstWordOrdinal: word.Ordinal, LastWordOrdinal: word.Ordinal, Text: word.Text, Start: word.Start, End: word.End,
 		})
 	}
-	revision, err := store.PublishRefinementAtGeneration("m2", RefinedTranscript(words), "nova-3", words, segments, 0)
+	revision, _, err := publishRefinementForTest(store, "m2", RefinedTranscript(words), "nova-3", words, segments)
 	if err != nil {
 		t.Fatal(err)
 	}

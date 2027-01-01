@@ -34,10 +34,10 @@ func TestDeleteRefinedSegmentScrubsMergedSourcesByRecording(t *testing.T) {
 	}
 	wordsA := []RefinedWord{{RecordingPath: recordingA, RecordingSHA256: "a", Ordinal: 0, Text: "Secret.", Start: 2, End: 3}}
 	wordsB := []RefinedWord{{RecordingPath: recordingB, RecordingSHA256: "b", Ordinal: 0, Text: "Charlie stays.", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("a", RefinedTranscript(wordsA), "nova-3", wordsA, BuildRefinedSegments(wordsA), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "a", RefinedTranscript(wordsA), "nova-3", wordsA, BuildRefinedSegments(wordsA)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PublishRefinementAtGeneration("b", RefinedTranscript(wordsB), "nova-3", wordsB, BuildRefinedSegments(wordsB), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "b", RefinedTranscript(wordsB), "nova-3", wordsB, BuildRefinedSegments(wordsB)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.StoreEvent(t.Context(), "live_transcript", `{"session_id":"a","type":"live_transcript","text":"Secret.","start_time":2,"end_time":3}`); err != nil {
@@ -47,7 +47,7 @@ func TestDeleteRefinedSegmentScrubsMergedSourcesByRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := append(append([]RefinedWord{}, wordsA...), wordsB...)
-	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestRefinedDeleteKeepsAnAudiolessSourceText(t *testing.T) {
 		{RecordingPath: "a.mp3", RecordingSHA256: "a", Ordinal: 0, Text: "Alpha stays.", Start: 0, End: 1},
 		{RecordingPath: "a.mp3", RecordingSHA256: "a", Ordinal: 1, Text: "secret.", Start: 2, End: 3},
 	}
-	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

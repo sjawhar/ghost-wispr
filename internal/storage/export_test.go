@@ -93,6 +93,68 @@ func readForTest(t *testing.T, store *SQLiteStore, id string) SummaryRead {
 	return read
 }
 
+// storeSummaryForTest completes session id's summary with f, as a
+// summarizer's run does: a start (StartSummary), then f stored under its
+// claim at the session's transcript generation now, with no summarized
+// revision (SummaryReadAt), so an empty summary stays owed. It returns the
+// error of the first step the store refused.
+func storeSummaryForTest(store *SQLiteStore, id string, f SummaryFields) error {
+	generation, err := store.DeletionGeneration(id)
+	if err != nil {
+		return err
+	}
+	return storeSummaryAtForTest(store, id, f, generation)
+}
+
+// storeSummaryAtForTest is storeSummaryForTest for a run that read the text
+// at transcript generation generation: once a deletion has moved the
+// generation, the start still takes the summary and the write stores
+// nothing (ErrSuperseded).
+func storeSummaryAtForTest(store *SQLiteStore, id string, f SummaryFields, generation int) error {
+	claim, err := store.StartSummary(id, nil)
+	if err != nil {
+		return err
+	}
+	return store.UpdateSummary(claim, SummaryReadAt(generation), f)
+}
+
+// startAndClaimRefinementForTest starts an attempt at session id's
+// refinement on a unit that refines (StartRefinement with OwesRefinement)
+// and claims its transcription of the recording the session names
+// (ClaimRefinement). It returns the claim, with which the refinement runs,
+// or the error of the first step the store refused; a claim that finds the
+// session no longer names its recording is an error too.
+func startAndClaimRefinementForTest(store *SQLiteStore, id string) (RefinementClaim, error) {
+	session, err := store.GetSession(id)
+	if err != nil {
+		return RefinementClaim{}, err
+	}
+	claim, err := store.StartRefinement(id, OwesRefinement)
+	if err != nil {
+		return RefinementClaim{}, err
+	}
+	claim, claimed, err := store.ClaimRefinement(claim, session.AudioPath)
+	if err != nil {
+		return RefinementClaim{}, err
+	}
+	if !claimed {
+		return RefinementClaim{}, errors.New("the session no longer names recording " + session.AudioPath)
+	}
+	return claim, nil
+}
+
+// publishRefinementForTest publishes a completed refinement of session id
+// as an attempt does: startAndClaimRefinementForTest, then
+// PublishRefinement under its claim. It returns the new transcript revision
+// and the claim of the summary the publication started.
+func publishRefinementForTest(store *SQLiteStore, id, transcript, model string, words []RefinedWord, segments []RefinedSegment) (int, SummaryClaim, error) {
+	claim, err := startAndClaimRefinementForTest(store, id)
+	if err != nil {
+		return 0, SummaryClaim{}, err
+	}
+	return store.PublishRefinement(claim, transcript, model, words, segments)
+}
+
 // gcRemovedHeldForTest writes what GC's removal of session id's recording
 // before (leaving left) wrote before GC held the recordings of a session a
 // refinement attempt holds (MarkAudioRemoved, removableCondition), for a

@@ -549,8 +549,9 @@ func (s *SQLiteStore) PublishRefinement(claim RefinementClaim, transcript, model
 // running or pending refinement becomes failed; any other keeps its status:
 // an attempt whose recording could not be restored leaves no_audio, and one
 // that failed before it claimed a completed refinement leaves it completed.
-// The attempt's mark goes (seal_wait, restoring), but for the automatic
-// retry's own (attempted, FinishRefinementResume).
+// The attempt's mark goes (seal_wait, restoring), and so does the
+// automatic retry's own (attempted): the failure ends that retry, which is
+// owed no more, and its end (FinishRefinementResume) then finds no mark.
 //
 // In the same transaction it starts the session's summary, whose claim it
 // returns with true, when the attempt claimed the transcription (the

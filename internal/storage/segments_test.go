@@ -56,13 +56,14 @@ func publishRefinedSegmentTestSession(t *testing.T, store *SQLiteStore, id, reco
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
-		t.Fatalf("read deletion generation: %v", err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(id, RefinedTranscript(words), "test", words, refined, generation)
+	revision, summary, err := publishRefinementForTest(store, id, RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		t.Fatalf("publish refinement: %v", err)
+	}
+	// The publish started the summary of the refined text; a test that
+	// wants one makes it, so the summary is put back to pending.
+	if _, err := store.ReleaseSummary(summary); err != nil {
+		t.Fatalf("release the summary the publish started: %v", err)
 	}
 	segments, err := store.GetSegments(id)
 	if err != nil {
@@ -152,7 +153,7 @@ func TestDeleteRefinedSegmentRemovesTextEverywhere(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "delete-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "delete-everywhere", "recording.mp3", "before")
-	if err := store.UpdateSummaryAtGeneration("delete-everywhere", "private deletion token title", "summary names private deletion token", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "delete-everywhere", SummaryFields{Title: "private deletion token title", Summary: "summary names private deletion token", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("set summary: %v", err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET envoy_publish_status = ?, sync_status = ?, sync_state = ? WHERE id = ?`,

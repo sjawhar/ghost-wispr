@@ -43,6 +43,7 @@ func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 	} {
 		t.Run(old.name, func(t *testing.T) {
 			store, segmentID := r3SessionStore(t)
+			deleteSegment := r3Deletion(t, store, segmentID)
 			transcriber := &gateTranscriber{entered: make(chan struct{}), release: make(chan struct{}), result: old.result, err: old.err}
 			manager := NewManager(store, nil, nil, nil, nil, 0)
 			manager.SetBatchTranscriber(transcriber)
@@ -52,7 +53,7 @@ func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 				done <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{})
 			}()
 			waitR3(t, transcriber.entered, "the refinement did not read the recording")
-			deleteR3Session(t, store, segmentID)
+			deleteSegment()
 			newer, err := store.StartRefinement("r3", storage.OwesRefinement)
 			if err != nil {
 				t.Fatalf("the deletion's refinement did not start: %v", err)

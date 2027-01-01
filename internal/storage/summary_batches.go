@@ -10,16 +10,6 @@ import (
 // of: this unit never submitted it.
 var ErrUnknownSummaryBatch = errors.New("this unit submitted no summary batch job of that name")
 
-// LegacySummaryClaim is a summary batch job's claim of a session's summary
-// as the legacy writes take it: the transcript generation its request read,
-// and the summary attempt it started (StartBatchSummaryLegacy). The job's
-// result or failure applies only while both are still the session's
-// (UpdateSummaryAtClaim, FailSummaryAtClaim). Step 6 deletes it with them.
-type LegacySummaryClaim struct {
-	Generation int
-	Attempt    int
-}
-
 // SummaryBatchSession is a batch job's claim of a session's summary, as its
 // start returned it (StartBatchSummary) and the job recorded it
 // (RecordSummaryBatch), and whether a terminal poll of the job has handled

@@ -167,7 +167,11 @@ func TestStoreMockSeparatesSessionAndSummaryStatus(t *testing.T) {
 	if err := store.EndSession("session", started.Add(time.Minute), "session.mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("session", "title", "summary", storage.SummaryCompleted, "default", "{}", "model", 0); err != nil {
+	claim, err := store.StartSummary("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSummary(claim, storage.SummaryReadAt(0), storage.SummaryFields{Title: "title", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: "model"}); err != nil {
 		t.Fatal(err)
 	}
 	store.mu.Lock()
@@ -195,25 +199,28 @@ func (s *storeMock) GetSegments(sessionID string) ([]transcribe.Segment, error) 
 	return list, nil
 }
 
-func (s *storeMock) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, _, model string, generation int) error {
+// storeSummaryAt stores f as the session's completed summary only while
+// generation is the session's transcript generation, as the store does; the
+// caller (UpdateSummary) has checked the claim.
+func (s *storeMock) storeSummaryAt(sessionID string, f storage.SummaryFields, generation int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.summaryWriteGenerations = append(s.summaryWriteGenerations, generation)
 	if generation != s.canonicalizeGeneration[sessionID] {
 		return sql.ErrNoRows
 	}
-	s.title[sessionID] = title
-	s.summary[sessionID] = summary
-	s.summaryStatus[sessionID] = status
-	s.preset[sessionID] = preset
-	s.summaryModel[sessionID] = model
+	s.title[sessionID] = f.Title
+	s.summary[sessionID] = f.Summary
+	s.summaryStatus[sessionID] = storage.SummaryCompleted
+	s.preset[sessionID] = f.Preset
+	s.summaryModel[sessionID] = f.Model
 	return nil
 }
 
-// FailSummaryAtGeneration keeps the title and summary, and fails the summary
-// only while generation is the session's transcript generation, as the store
-// does.
-func (s *storeMock) FailSummaryAtGeneration(sessionID, errMsg string, generation int) (storage.Session, error) {
+// failSummaryAt keeps the title and summary, and fails the summary only
+// while generation is the session's transcript generation, as the store
+// does; the caller (FailSummary) has checked the claim.
+func (s *storeMock) failSummaryAt(sessionID, errMsg string, generation int) (storage.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if generation != s.canonicalizeGeneration[sessionID] {

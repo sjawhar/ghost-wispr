@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -49,7 +50,7 @@ func r4Store(t *testing.T) (*storage.SQLiteStore, int64, int) {
 		words = append(words, storage.RefinedWord{RecordingPath: "recording.mp3", RecordingSHA256: "b", Ordinal: i, Text: text, Start: float64(i), End: float64(i + 1)})
 		refined = append(refined, storage.RefinedSegment{RecordingPath: "recording.mp3", RecordingSHA256: "b", FirstWordOrdinal: i, LastWordOrdinal: i, Text: text, Start: float64(i), End: float64(i + 1)})
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", storage.RefinedTranscript(words), "test", words, refined, 0)
+	revision, _, err := storagetest.PublishRefinement(store, "s", storage.RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		t.Fatal(err)
 	}

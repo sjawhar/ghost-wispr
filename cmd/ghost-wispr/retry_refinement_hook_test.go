@@ -44,8 +44,8 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 	refined := make(chan struct{}, 1)
 	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &current, dir, drive, "")
-	}, func(_ context.Context, id, audioPath string, at time.Time) error {
-		generation, claimed, err := store.ClaimRefinementLegacy(id, audioPath)
+	}, func(ctx context.Context, id, audioPath string, at time.Time) error {
+		claim, claimed, err := claimForTestRefine(ctx, store, id, audioPath)
 		if err != nil {
 			return err
 		}
@@ -53,7 +53,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 			return context.Canceled
 		}
 		words := []storage.RefinedWord{{RecordingPath: audioPath, RecordingSHA256: "audio", Ordinal: 0, Text: "Restored words.", Start: 0, End: 1}}
-		_, err = store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), generation)
+		_, _, err = store.PublishRefinement(claim, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words))
 		if err == nil {
 			refined <- struct{}{}
 		}

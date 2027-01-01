@@ -10,6 +10,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -39,7 +40,7 @@ func TestDeleteRefinedTextUsesStoredWordOccurrence(t *testing.T) {
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 0, Text: "Again.", Start: 0, End: 0.5},
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 1, Text: "Again.", Start: 1, End: 1.5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s1", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), 0)
+	revision, _, err := storagetest.PublishRefinement(store, "s1", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +104,7 @@ func TestDeleteRefinedAudioSplicesWithFFmpegAndShiftsWords(t *testing.T) {
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 0, Text: "Cut.", Start: 0.2, End: 0.5},
 		{RecordingPath: recording, RecordingSHA256: hash, Ordinal: 1, Text: "Later.", Start: 1, End: 1.5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s1", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), 0)
+	revision, _, err := storagetest.PublishRefinement(store, "s1", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
