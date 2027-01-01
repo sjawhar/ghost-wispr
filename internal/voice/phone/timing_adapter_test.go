@@ -100,9 +100,13 @@ func timingRace(c *Call, words []pageWord, during func()) {
 
 // timingReceipt waits until the page's reports show that the audio at pos
 // in speaker s's play order could be heard, at most bound past its audible
-// time (Speaker.heardThrough), and returns why not.
+// time (Speaker.heardThrough), and returns why not. The clip's stream is
+// the one that plays when it is called.
 func timingReceipt(ctx context.Context, s *Speaker, pos int64, bound time.Duration) error {
-	_, err := s.heardThrough(ctx, pos, 0, bound)
+	s.mu.Lock()
+	rec := streamRecord{gen: s.gen, drops: s.drops, ok: true}
+	s.mu.Unlock()
+	_, err := s.heardThrough(ctx, pos, 0, bound, &rec)
 	return err
 }
 

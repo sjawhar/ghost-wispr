@@ -137,17 +137,26 @@ type act struct {
 	againCount  int
 	// route is the audio route of its conversation when its clip came up
 	// to play, and routeGen that route's generation, once routed
-	// (routeStart): its yes is timed by that route's threshold, and commits
-	// it only while the page's route is still of that generation
-	// (onRouteLocked; Sol's tenth review, finding 14).
+	// (routeStart): it commits only while the page's route is still of
+	// that generation (onRouteLocked; Sol's tenth review, finding 14).
+	// readings is that route and each later reading of it the page gave
+	// in that generation that differs from the one before: its yes is
+	// timed by the highest threshold any of them gives with its prompt
+	// clip's echo (maxThreshold), so T never falls for it, and the commit
+	// compares the yes with that T under its own lock (Functions.answered;
+	// Sol's eleventh review, finding 14).
 	route    pageRoute
 	routeGen int64
 	routed   bool
-	// held is Sami's utterances that ended while no prompt of it was ready
-	// for an answer (its clip not heard yet, or a line that asks again
-	// waiting): the hold and the take are under f.mu, with the readiness
-	// they depend on (holdAnswer, clipHeard), so each is taken once.
-	held []utterance
+	readings []pageRoute
+	// answers is Sami's utterances for it, in the order his speech-to-text
+	// ended them, not yet judged: one queue, whether a prompt of it was
+	// ready for an answer when each came or not (queueAnswer). One drain
+	// at a time, while draining is set, judges them in that order, one at
+	// a time, each decided before the next is taken (Call.drainAnswers;
+	// Sol's eleventh review, finding 9).
+	answers  []utterance
+	draining bool
 	// State is StateProposed, StateDropped (with Why) or stateCommitted.
 	State, Why string
 	send       func(context.Context) error
@@ -728,6 +737,7 @@ type heldProposal struct {
 	end                pageEnd
 	route              pageRoute
 	routed             bool
+	readings           []pageRoute
 }
 
 // proposalOf is the pending proposal of conversation conv, if any.
@@ -744,30 +754,62 @@ func (f *Functions) proposalOf(conv string) (heldProposal, bool) {
 // heldOf is w as the call asks Sami about it. f.mu is held.
 func (w *act) heldOf() heldProposal {
 	return heldProposal{id: w.ID, sentence: w.Sentence, said: w.said, verbs: w.verbs, heard: w.prompt > 0, asking: w.asking,
-		prompt: w.prompt, end: w.end, route: w.route, routed: w.routed}
+		prompt: w.prompt, end: w.end, route: w.route, routed: w.routed, readings: slices.Clone(w.readings)}
 }
 
-// holdAnswer takes utterance u of Sami's for the pending proposal of
-// conversation conv: when a prompt of it is ready for his answer (heard,
-// and no line that asks again waits), it returns the proposal, to judge u
-// against now; else it holds u (held), and the clipHeard that makes a
-// prompt ready takes it. The look at the readiness and the hold are under
-// one hold of f.mu, as the readiness and the take are in clipHeard: no
-// utterance is held after the take that would judge it, and none is put
-// back (Sol's tenth review, finding 9). ok is false when no proposal of
-// conv waits.
-func (f *Functions) holdAnswer(conv string, u utterance) (p heldProposal, ok, held bool) {
+// queueAnswer puts utterance u of Sami's at the end of the answers of
+// the pending proposal of conversation conv, whether a prompt of it is
+// ready for his answer or not: one queue, in the order his speech-to-text
+// ended them (Sol's eleventh review, finding 9: an answer judged at once
+// overtook an older one held for the prompt). It reports whether a
+// proposal waits, and whether the caller starts the drain that judges
+// them (Call.drainAnswers): a prompt is ready and no drain runs. Under one
+// hold of f.mu with the readiness, as the drain's take is (nextAnswer)
+// and the start by the prompt's mark (clipHeard): at most one drain runs,
+// and none leaves an answer behind.
+func (f *Functions) queueAnswer(conv string, u utterance) (ok, drain bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w := f.proposed
 	if w == nil || w.Conv != conv {
-		return heldProposal{}, false, false
+		return false, false
 	}
-	if w.prompt == 0 || w.asking {
-		w.held = append(w.held, u)
-		return w.heldOf(), true, true
+	w.answers = append(w.answers, u)
+	return true, w.startDrainLocked()
+}
+
+// startDrainLocked reports whether the caller starts the drain of w's
+// answers, and marks it running: a prompt of w is ready for an answer,
+// answers wait, and no drain runs. f.mu is held.
+func (w *act) startDrainLocked() bool {
+	if w.draining || w.prompt == 0 || w.asking || len(w.answers) == 0 {
+		return false
 	}
-	return w.heldOf(), true, false
+	w.draining = true
+	return true
+}
+
+// nextAnswer takes the oldest answer of proposal id of conversation conv
+// for its drain, with the proposal as it is now, while it is pending and
+// a prompt of it is ready for an answer; else it ends the drain (ok
+// false): the next prompt heard, or the next answer, starts another.
+func (f *Functions) nextAnswer(conv, id string) (p heldProposal, u utterance, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := f.pendingLocked(conv, id)
+	if w == nil {
+		if w = f.findLocked(id); w != nil {
+			w.draining = false
+		}
+		return heldProposal{}, utterance{}, false
+	}
+	if w.prompt == 0 || w.asking || len(w.answers) == 0 {
+		w.draining = false
+		return heldProposal{}, utterance{}, false
+	}
+	u = w.answers[0]
+	w.answers = w.answers[1:]
+	return w.heldOf(), u, true
 }
 
 // waitsFor reports whether w, the pending proposal, waits for its prompt
@@ -835,11 +877,40 @@ const noRoute = "the page reported no audio route, so a yes to it could not be t
 // (setRoute, routeChanging) read and write it under that one lock, so no
 // answer reads one route and commits under another (Sol's tenth review,
 // finding 14: the route and its generation were published under two).
+//
+// reads counts the readings that changed the route's latencies, whatever
+// their generation: an outcome note's line is heard only if none came
+// while it played (routeMark; Sol's eleventh review, finding 16).
 type routeState struct {
 	route    pageRoute
 	gen      int64
 	routed   bool
 	changing bool
+	reads    int64
+}
+
+// routeMark is a conversation's audio route as a line of the program's
+// began to play: its generation, its count of readings, and whether the
+// page said it is changing (Functions.routeMark).
+type routeMark struct {
+	gen, reads int64
+	changing   bool
+}
+
+// routeMark is conversation conv's route mark now.
+func (f *Functions) routeMark(conv string) routeMark {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.routeMarkLocked(conv)
+}
+
+// routeMarkLocked is routeMark with f.mu held.
+func (f *Functions) routeMarkLocked(conv string) routeMark {
+	st := f.routes[conv]
+	if st == nil {
+		return routeMark{}
+	}
+	return routeMark{gen: st.gen, reads: st.reads, changing: st.changing}
 }
 
 // routeStateLocked is conversation conv's audio route, made empty when it
@@ -875,6 +946,7 @@ func (f *Functions) routeStart(conv, id string) string {
 	}
 	if st := f.routes[conv]; st != nil && st.routed && !st.changing && st.route.live {
 		w.route, w.routeGen, w.routed = st.route, st.gen, true
+		w.readings = []pageRoute{st.route}
 		f.mu.Unlock()
 		return ""
 	}
@@ -889,20 +961,25 @@ func (f *Functions) routeStart(conv, id string) string {
 // route it had), from a route report (report) or a latency message, and
 // returns its generation, whether it changed, and the route. The first
 // report, a report after the page said the route is changing, and each
-// change (pageRoute.same: another device, a latency past the slack, or a
-// threshold past it) start a new generation; before the first report, and
-// while the page said the route is changing, a latency message only sets
-// the latencies. A proposal whose clip came up to play on an older
-// generation drops in the same hold of f.mu (Sol's tenth review, finding
-// 14): the threshold its yes is timed by was set for that route. A reading
-// of the same generation that raises T within the slack raises the
-// pending proposal's with it; one that lowers T leaves it: T is never
-// lowered for a proposal. It returns the line the voice must be told, or
-// "".
+// change of its devices or their processing (pageRoute.same) start a new
+// generation; before the first report, and while the page said the route
+// is changing, a latency message only sets the latencies. A proposal whose
+// clip came up to play on an older generation drops in the same hold of
+// f.mu (Sol's tenth review, finding 14): the threshold its yes is timed by
+// was set for that route. A reading of the same generation that differs
+// is kept with the pending proposal's readings: its yes is timed by the
+// highest threshold of any of them (maxThreshold), so no reading lowers T
+// for it, and one that raises T after its yes was judged holds the commit
+// (Functions.answered; Sol's eleventh review, finding 14). Each reading
+// that changes a latency is counted (routeState.reads). It returns the
+// line the voice must be told, or "".
 func (f *Functions) setRoute(conv string, report bool, next func(pageRoute) pageRoute) (gen int64, changed bool, route pageRoute, line string) {
 	f.mu.Lock()
 	st := f.routeStateLocked(conv)
 	route = next(st.route)
+	if route != st.route {
+		st.reads++
+	}
 	if !report && (!st.routed || st.changing) {
 		st.route = route
 		gen = st.gen
@@ -921,8 +998,8 @@ func (f *Functions) setRoute(conv string, report bool, next func(pageRoute) page
 	case w == nil || w.Conv != conv || !w.routed:
 	case !f.onRouteLocked(w):
 		n, line = f.routeDropLocked(w, routeChanged)
-	case thresholdOf(route, echoFound{}).t > thresholdOf(w.route, echoFound{}).t:
-		w.route = route
+	case len(w.readings) == 0 || route != w.readings[len(w.readings)-1]:
+		w.readings = append(w.readings, route)
 	}
 	f.mu.Unlock()
 	f.note(n)
@@ -965,18 +1042,20 @@ func (f *Functions) routeNow(conv string) (pageRoute, bool) {
 	return st.route, st.routed && !st.changing
 }
 
-// promptRoute is the audio route the clip of proposal id of conversation
-// conv came up to play on (routeStart), while it is the pending proposal:
-// the checks of its prompt clips take their capture allowance from it
-// (Call.promptCheck), as the judge of the yes takes T.
-func (f *Functions) promptRoute(conv, id string) (pageRoute, bool) {
+// promptRoute is the readings of the audio route the clip of proposal id
+// of conversation conv came up to play on (routeStart: its snapshot
+// first, then each later reading of that generation), while it is the
+// pending proposal: the checks of its prompt clips take their capture
+// allowance from the highest of them (Call.promptCheck), as the judge of
+// the yes takes T.
+func (f *Functions) promptRoute(conv, id string) ([]pageRoute, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w := f.pendingLocked(conv, id)
 	if w == nil || !w.routed {
-		return pageRoute{}, false
+		return nil, false
 	}
-	return w.route, true
+	return slices.Clone(readingsOf(w.route, w.readings)), true
 }
 
 // onRouteLocked reports whether proposal w is on the audio route its clip
@@ -1000,33 +1079,54 @@ func (f *Functions) routeDropLocked(w *act, why string) (*Note, string) {
 		". If Sami still wants it, make the call again: the program says its proposal itself."
 }
 
+// clipMark is what the mark of a prompt clip as heard did
+// (Functions.clipHeard): why it was not marked, "" when it was, and drain
+// when the caller starts the drain of the proposal's answers
+// (Call.drainAnswers).
+type clipMark struct {
+	why   string
+	drain bool
+}
+
 // clipHeard takes the prompt clip of kind of proposal id of conversation
 // conv as heard to its end, with audible end e on the page's clock, and
 // returns its prompt's number, which Sami's answer must be to (answered),
-// or 0 when no answer is awaited, with the utterances held for the
-// proposal (holdAnswer), which it takes: the prompt becomes ready for his
-// answer and they are taken in one hold of f.mu, so none is held after
-// the take, nor put back (Sol's tenth review, finding 9). A clip the
-// proposal no longer waits for changes nothing, nor does one whose call
-// ended (live, when set, is false): the check is under the lock that
-// marks it heard (Sol's tenth review, finding 3). In at-once mode the
-// proposal's undo time starts now, at its audible end, give or take the
-// page's report. A clip whose audible end is not placed was not heard
-// (Call.clipHeard drops its proposal), and changes nothing here (Sol's
-// ninth review, finding 1); in at-once mode a proposal whose route changed
-// since its clip came up to play drops (onRouteLocked).
-func (f *Functions) clipHeard(conv, id, kind string, e pageEnd, live func() bool) (int, []utterance) {
+// or 0 when no answer is awaited, and what the mark did. Every condition
+// of the mark is checked in the one hold of f.mu that makes it (Sol's
+// eleventh review, findings 2, 3 and 8): the proposal still waits for this
+// clip; e is placed (Sol's ninth review, finding 1); check, the call's,
+// finds the call up, the line's own context not done (its deadline, a
+// cut) and its stream unbroken since its first loud frame (Call.heardNow);
+// and the page's route is of the generation the clip came up to play on and not
+// changing (onRouteLocked: else the proposal drops). A check computed
+// before the lock is no licence. Once marked, the prompt is ready for his
+// answer, and the caller starts the drain of the answers queued for it
+// (queueAnswer) when none runs. In at-once mode the proposal is committed
+// instead, in the same hold: its undo time starts now, at its audible
+// end, give or take the page's report. A nil check is a test's, whose
+// clip has no line.
+func (f *Functions) clipHeard(conv, id, kind string, e pageEnd, check func() string) (int, clipMark) {
 	f.mu.Lock()
 	w := f.pendingLocked(conv, id)
-	if w == nil || !w.waitsFor(kind) || !e.ok || live != nil && !live() {
+	switch {
+	case w == nil || !w.waitsFor(kind):
 		f.mu.Unlock()
-		return 0, nil
+		return 0, clipMark{why: "the proposal it asks about no longer waits for it"}
+	case !e.ok:
+		f.mu.Unlock()
+		return 0, clipMark{why: "its audible end cannot be placed on the page's clock"}
 	}
-	if f.mode == PostAtOnce && !f.onRouteLocked(w) {
+	if check != nil {
+		if why := check(); why != "" {
+			f.mu.Unlock()
+			return 0, clipMark{why: why}
+		}
+	}
+	if (f.mode == PostAtOnce || w.routed) && !f.onRouteLocked(w) {
 		n, _ := f.routeDropLocked(w, routeChanged)
 		f.mu.Unlock()
 		f.note(n)
-		return 0, nil
+		return 0, clipMark{why: routeChanged}
 	}
 	w.prompt++
 	w.end, w.asking, w.said = e, false, w.Sentence
@@ -1036,21 +1136,23 @@ func (f *Functions) clipHeard(conv, id, kind string, e pageEnd, live func() bool
 		w.HeardAt = time.Now()
 	}
 	heard, prompt := w.prompt, w.prompt
-	held := w.held
-	w.held = nil
+	queued := len(w.answers)
 	var n *Note
+	var mark clipMark
 	if f.mode == PostAtOnce {
 		f.proposed = nil
-		prompt, held = 0, nil
+		prompt, w.answers = 0, nil
 		if err := f.commitLocked(w, f.queue.Wait(), "heard, in at-once mode"); err != nil {
 			n = &Note{Kind: "failed", Act: w.ID, Ask: w.AskID, Title: w.Title, Text: "the proposed " + w.Summary + " was not sent: " + err.Error()}
 		}
+	} else {
+		mark.drain = w.startDrainLocked()
 	}
 	f.mu.Unlock()
 	f.cfg.Audit.Write(w.Call, "proposal_heard", map[string]any{"act": w.ID, "kind": w.Kind, "ask": w.AskID, "clip": kind, "prompt": heard,
-		"end_ok": e.ok, "end_lo": e.lo.sec(), "end_hi": e.hi.sec(), "held": len(held)})
+		"end_ok": e.ok, "end_lo": e.lo.sec(), "end_hi": e.hi.sec(), "held": queued})
 	f.note(n)
-	return prompt, held
+	return prompt, mark
 }
 
 // clipLost drops proposal id of conversation conv when its prompt clip of
@@ -1261,6 +1363,17 @@ func (f *Functions) answered(conv, id string, prompt int, v *yesVerdict) answerO
 		return answerOut{}
 	}
 	what := w.Summary + " on " + w.Title
+	if v.kind == answerYes {
+		// Under the lock of the commit, the yes is timed again by the
+		// highest threshold of every reading of the route so far: one that
+		// came after it was judged, and raised T past it, makes it unsure,
+		// never a send (Sol's eleventh review, finding 14).
+		if why := lateYes(w, v); why != "" {
+			again := *v
+			again.kind, again.why = answerUnsure, why
+			v = &again
+		}
+	}
 	switch v.kind {
 	case answerYes:
 		// Under the lock of the commit: a route change after the yes was
@@ -1305,6 +1418,20 @@ func (f *Functions) answered(conv, id string, prompt int, v *yesVerdict) answerO
 	}
 	f.mu.Unlock()
 	return answerOut{}
+}
+
+// lateYes is why plain yes v, judged against the last prompt of pending
+// proposal w, does not begin at or after that prompt's audible end plus
+// the highest threshold any reading of w's route gives with the prompt
+// clip's echo (maxThreshold), with the word alignment the judge took; ""
+// when it does. f.mu is held.
+func lateYes(w *act, v *yesVerdict) string {
+	t := maxThreshold(readingsOf(w.route, w.readings), v.echo).t + v.th.align
+	if !v.late || v.start < w.end.hi.add(t) {
+		return fmt.Sprintf("the yes began %d ms after the prompt's end, inside the %d ms threshold of the route's readings so far",
+			v.start.sub(w.end.hi).Milliseconds(), t.Milliseconds())
+	}
+	return ""
 }
 
 // turnActOf is act id as a write of Sami's turn.

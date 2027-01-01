@@ -1534,7 +1534,7 @@ func TestThePagesPlayReportsTheRawFramesAndItsClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := string(js)
-	for _, want := range []string{`send({ type: "played", gen: m.gen, frames: m.frames, now: m.now, at: m.at })`, `type: "route"`,
+	for _, want := range []string{`send({ type: "played", gen: m.gen, frames: m.frames, now: m.now, at: m.at, idle: m.idle })`, `type: "route"`,
 		`"devicechange"`, `"sinkchange"`, `"statechange"`, "enumerateDevices", `"mute", "unmute", "ended"`} {
 		if !strings.Contains(app, want) {
 			t.Errorf("app.js lacks %q", want)
