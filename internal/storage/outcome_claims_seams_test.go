@@ -15,8 +15,7 @@ package storage
 // reads. TestEachClaimMethodLandsOnlyUnderTheCurrentClaim gives every
 // *SQLiteStore method that takes a claim (seamTakesAClaim) its setup and
 // argument list (seamClaimWrites) or its reader check (seamClaimReaders), and
-// fails for a method on neither list. The Legacy methods, which take
-// LegacySummaryClaim, are not claim methods here: step 6 deletes them.
+// fails for a method on neither list.
 
 import (
 	"errors"

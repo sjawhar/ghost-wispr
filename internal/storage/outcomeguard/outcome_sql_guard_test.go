@@ -721,7 +721,7 @@ func TestEveryOutcomeStatementNamesItsAttempt(t *testing.T) {
 		}
 	}
 	// Anchors: writers the guard must find, or it reads the wrong files.
-	for _, fn := range []string{"releaseSummary", "ClaimRefinement", "startSummary", "RecoverInterruptedSummaries", "RecoverStaleRefinements", "EndSession", "MergeSessions"} {
+	for _, fn := range []string{"releaseSummary", "ClaimRefinement", "startSummaryIn", "RecoverInterruptedSummaries", "RecoverStaleRefinements", "EndSession", "MergeSessions"} {
 		if !seenFn[fn] {
 			t.Errorf("control: no outcome statement found in %s, which writes one; the guard reads the wrong files", fn)
 		}

@@ -23,23 +23,7 @@ import (
 // An entry is the finding's text with line and column numbers and the root
 // directory removed (keyOf), so it survives edits above it. Run the guard
 // with OUTCOME_GUARD_KEYS=1 to print the key of every finding.
-var expectedViolations = []string{
-	"internal/storage/kept_recording.go RecordKeptRecordingLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
-	"internal/storage/recording_restore.go RestoreAudioForRefinementLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
-	"internal/storage/refined_segments.go PublishRefinementAtGeneration sets refinement_status,refined_transcript,refinement_model,refined_revision: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go ClaimRefinementLegacy sets refinement_status,refined_transcript,refinement_resume,refinement_model,refinement_generation: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go ClaimRefinementResumeLegacy sets refinement_resume: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go FailRefinementUnlessCompleted sets refinement_status,refined_transcript: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go FinishRefinementResumeLegacy sets refinement_resume: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go MarkRefinementSealWait sets refinement_resume: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go ReleaseSummaryLegacy sets summary_status: VIOLATION; missing: summary_attempt > 0 beside summary_attempt = ? (a zero claim matches a row no start claimed)",
-	"internal/storage/sqlite.go StartEmptySummary sets summary_status,summary_generation: VIOLATION; missing: a start that takes summary_attempt outside the claim makers (StartEmptySummary is not one)",
-	"internal/storage/sqlite.go StartEmptySummaryAtGeneration sets summary_status,summary_generation: VIOLATION; missing: a start that takes summary_attempt outside the claim makers (StartEmptySummaryAtGeneration is not one)",
-	"internal/storage/sqlite.go UpdateRefinementAtGeneration sets refinement_status,refined_transcript,refinement_model: VIOLATION; missing: refinement_attempt",
-	"internal/storage/sqlite.go failSummary sets summary_status,summary_error: VIOLATION; missing: summary_attempt (WHERE has a non-constant part)",
-	"internal/storage/sqlite.go startSummary sets summary_status,summary_generation: VIOLATION; missing: a start that takes summary_attempt outside the claim makers (startSummary is not one)",
-	"internal/storage/sqlite.go updateSummary sets summary,summary_status,summary_error,summary_model,summary_preset,title,summarized_revision,speaker_names: VIOLATION; missing: summary_attempt (WHERE has a non-constant part)",
-}
+var expectedViolations = []string{}
 
 var (
 	positions = regexp.MustCompile(`(\.go):\d+(?::\d+)?`)
