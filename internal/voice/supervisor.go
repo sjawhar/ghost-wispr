@@ -334,14 +334,20 @@ type talk struct {
 	refuseCancel context.CancelFunc // interrupts deletion refusals independently of finish
 	discard      bool               // its turns are not saved
 	// markFor is the session the mark of the wake that opened it named (the
-	// mark wakeLocked reads). heardOK says each result its exchanges heard, their
-	// wakes included, is proven of markFor (tagLocked), and seedOK that its
-	// seed is; seedTurnOK is each seed turn's flag. They decide which of its
-	// saved turns outlive an end of an earlier meeting (flagSavedLocked).
+	// mark wakeLocked reads), and markAt that wake's time. heardOK says each
+	// result its exchanges heard, their wakes included, is proven of markFor
+	// (tagLocked), and seedOK that its seed is; seedTurnOK is each seed turn's
+	// flag. They decide which of its saved turns outlive an end of an earlier
+	// meeting (flagSavedLocked), and markFor and markAt which kept words and
+	// turns its seed takes (addKeptLocked); keptWords and keptTurns are those
+	// it took, which open checks again before the voice opens.
 	markFor    string
+	markAt     time.Time
 	heardOK    bool
 	seedOK     bool
 	seedTurnOK map[turnKey]bool
+	keptWords  []TurnText
+	keptTurns  []SeedTurn
 	// openCtx is the context its Open runs under, cancelled when it closes:
 	// a close during the open stops it, and no session opens after.
 	openCtx    context.Context
@@ -1266,7 +1272,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	tk, unmuted := l.talkForLocked(v, ex)
 	ex.talk = tk
 	if len(tk.exchanges) == 0 {
-		tk.markFor, tk.heardOK = sessionID, true
+		tk.markFor, tk.markAt, tk.heardOK = sessionID, now, true
 	} else if sessionID != tk.markFor {
 		tk.heardOK = false
 	}
@@ -1438,7 +1444,7 @@ wait:
 		return
 	}
 	start.Seed = l.seedLocked(start.SessionID)
-	l.noteSeedLocked(tk, &start.Seed, start.SessionID)
+	l.addKeptLocked(tk, &start.Seed, start.SessionID)
 	record := l.readRecordLocked(tk, start.SessionID, nil)
 	cut := l.cutRowsLocked(tk) // after the writes just queued, which give rows to cut words too
 	l.mu.Unlock()
@@ -1463,6 +1469,9 @@ wait:
 	}
 	var conv Conversation
 	if err == nil {
+		l.mu.Lock()
+		l.recheckKeptLocked(tk, &start.Seed, start.SessionID)
+		l.mu.Unlock()
 		conv, err = v.Open(tk.openCtx, start)
 	}
 	if err == nil && conv == nil {
@@ -4153,6 +4162,69 @@ func (l *Loop) flagSavedLocked(tk *talk, saved []SeedTurn) {
 		}
 		l.savedOK[keyOf(t)] = ok
 	}
+}
+
+// addKeptLocked adds to seed, tk's seed in sessionID, the room words and
+// saved turns of sessionID that the loop kept across an end or delete
+// (dropRecentLocked, endSavedLocked), which seedLocked's seed lacks, then
+// notes how proven the seed is (noteSeedLocked). It adds them only when the
+// wake that opened tk marked sessionID and sessionID is the latest start the
+// loop learned and has not ended: a conversation of a later meeting, or of
+// one the loop cannot place, gets none. A kept word goes in only if it
+// reached the loop before that wake: the manager kept it before then, while
+// the next start had not settled. Every kept word came before every word
+// that is not kept, as an end or delete marks every word it leaves kept, so
+// they go first.
+func (l *Loop) addKeptLocked(tk *talk, seed *Seed, sessionID string) {
+	words, turns := l.keptForLocked(tk, sessionID)
+	seed.Recent = append(slices.Clip(words), seed.Recent...)
+	if len(turns) > 0 {
+		seed.Turns = JoinSaved(seed.Turns, turns)
+	}
+	tk.keptWords, tk.keptTurns = slices.Clone(words), turns
+	l.noteSeedLocked(tk, seed, sessionID)
+}
+
+// keptForLocked is what addKeptLocked adds to tk's seed in sessionID: the
+// kept room words that reached the loop before tk's wake, and the kept saved
+// turns.
+func (l *Loop) keptForLocked(tk *talk, sessionID string) ([]TurnText, []SeedTurn) {
+	if sessionID == "" || tk.markFor != sessionID || l.learned.session != sessionID || l.learned.ended {
+		return nil, nil
+	}
+	var words []TurnText
+	for _, r := range l.recentLocked(l.now()) {
+		if r.kept && r.session == sessionID && r.At.Before(tk.markAt) {
+			words = append(words, r.TurnText)
+		}
+	}
+	var turns []SeedTurn
+	if sessionID == l.savedFor {
+		turns = slices.Clone(l.savedKept)
+	}
+	return words, turns
+}
+
+// recheckKeptLocked takes out of seed each kept word and turn that
+// addKeptLocked gave it and the loop no longer keeps for it: open reads the
+// record unlocked between the two, and an end or delete then may drop them.
+// The seed's flags stay as noted, or as a delete since left them.
+func (l *Loop) recheckKeptLocked(tk *talk, seed *Seed, sessionID string) {
+	if len(tk.keptWords) == 0 && len(tk.keptTurns) == 0 {
+		return
+	}
+	words, turns := l.keptForLocked(tk, sessionID)
+	seed.Recent = slices.DeleteFunc(seed.Recent, func(w TurnText) bool {
+		return slices.Contains(tk.keptWords, w) && !slices.Contains(words, w)
+	})
+	keyed := func(list []SeedTurn, t SeedTurn) bool {
+		return slices.ContainsFunc(list, func(s SeedTurn) bool { return keyOf(s) == keyOf(t) })
+	}
+	seed.Turns = slices.DeleteFunc(seed.Turns, func(t SeedTurn) bool {
+		return keyed(tk.keptTurns, t) && !keyed(turns, t)
+	})
+	tk.keptWords = slices.DeleteFunc(tk.keptWords, func(w TurnText) bool { return !slices.Contains(words, w) })
+	tk.keptTurns = slices.DeleteFunc(tk.keptTurns, func(t SeedTurn) bool { return !keyed(turns, t) })
 }
 
 // noteSeedLocked notes whether seed, tk's seed in sessionID, is proven of
