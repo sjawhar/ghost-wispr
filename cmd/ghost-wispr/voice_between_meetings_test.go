@@ -17,8 +17,8 @@ import (
 )
 
 // hookSignals is the session manager, whose start and end hooks also send
-// each session they told of to started and ended. With gate set, the end
-// hook tells the voice only once gate closes.
+// each session they told of to started and ended, where set. With gate set,
+// the end hook tells the voice only once gate closes.
 type hookSignals struct {
 	*session.Manager
 	started, ended chan<- string
@@ -28,7 +28,9 @@ type hookSignals struct {
 func (m hookSignals) SetSessionStartedHook(hook func(string, uint64)) {
 	m.Manager.SetSessionStartedHook(func(id string, seq uint64) {
 		hook(id, seq)
-		m.started <- id
+		if m.started != nil {
+			m.started <- id
+		}
 	})
 }
 
@@ -72,18 +74,6 @@ func (v *stopBeforeVoice) OnTranscript(t *voice.Transcript) {
 		v.stop()
 	}
 	v.voiceLink.OnTranscript(t)
-}
-
-// meetingFinal is a final Deepgram result that ends its speech, of words 0.4 s
-// apart.
-func meetingFinal(words ...string) *api.MessageResponse {
-	speaker := 0
-	alt := api.Alternative{Transcript: strings.Join(words, " ")}
-	for i, w := range words {
-		at := 0.4 * float64(i)
-		alt.Words = append(alt.Words, api.Word{Word: w, PunctuatedWord: w, Start: at, End: at + 0.3, Speaker: &speaker})
-	}
-	return &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: true, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
 }
 
 // TestAFinalOfAStoppedMeetingIsNotInTheNextMeetingsSeed fails if, with the
@@ -144,7 +134,7 @@ func stoppedMeetingsFinal(t *testing.T, when, del string) {
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart,
+		session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart, markStart: manager.SessionMarkAndStart,
 		red: func() bool { return true }, notify: func(string, string) {},
 	}); err != nil {
 		t.Fatal(err)
@@ -158,7 +148,7 @@ func stoppedMeetingsFinal(t *testing.T, when, del string) {
 	}
 	hear := func(words ...string) {
 		t.Helper()
-		if err := callback.Message(meetingFinal(words...)); err != nil {
+		if err := callback.Message(spokenResult(0, words...)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -253,6 +243,118 @@ func stoppedMeetingsFinal(t *testing.T, when, del string) {
 		t.Fatal(err)
 	}
 	told(ended, b, "ended")
+}
+
+// TestAFirstFinalReadAfterItsMeetingWasDeletedReachesNoVoice fails if, with
+// the voice as startVoice builds it, the session hooks as main wires them and
+// the transcript callback handing on each result, a wake that meeting A
+// stores, which reaches the voice once A stopped and was deleted, opens a
+// conversation or is in the seed of one: its words are A's, deleted. The wake
+// is A's first final, which the session manager took before it started A for
+// it, or, for the control, a final of A started by hand. The next meeting's
+// first conversation opens, and holds none of the wake.
+func TestAFirstFinalReadAfterItsMeetingWasDeletedReachesNoVoice(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		name := "the wake starts A"
+		if !first {
+			name = "control: A started by hand"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			dir := t.TempDir()
+			db, err := storage.NewSQLiteStore(filepath.Join(dir, "record.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := session.NewManager(db, audio.NewRecorder(dir), nil, nil, session.NewDetector(time.Hour), 0)
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				_ = manager.ForceEndSession(ctx)
+				_ = manager.StopBackground(ctx)
+				_ = db.Close()
+			})
+			output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+			t.Cleanup(func() { _ = output.Close() })
+			opened := make(chan *voice.Start, 4)
+			started, ended := make(chan string, 8), make(chan string, 8)
+			var link voiceLink
+			wireVoiceSessionHooks(hookSignals{Manager: manager, started: started, ended: ended}, &link)
+			if err := startVoice(&voiceDeps{
+				output: output, tap: voice.NewTap(), link: &link, recorder: db,
+				live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
+				enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
+				session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart, markStart: manager.SessionMarkAndStart,
+				red: func() bool { return true }, notify: func(string, string) {},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(link.Close)
+			told := func(hook <-chan string, what string) string {
+				t.Helper()
+				select {
+				case id := <-hook:
+					return id
+				case <-time.After(time.Minute):
+					t.Fatalf("the %s hook did not tell the voice", what)
+					return ""
+				}
+			}
+			var a string
+			if !first {
+				if a, err = manager.ManualStartSession(context.Background(), ""); err != nil {
+					t.Fatal(err)
+				}
+				told(started, "started")
+			}
+			callback := transcriptCallback{manager: manager, voice: &stopBeforeVoice{voiceLink: &link, word: "FIRST-DELETED", stop: func() {
+				if first {
+					a = told(started, "started")
+				}
+				if err := manager.StopSession(context.Background(), a); err != nil {
+					t.Error(err)
+				}
+				told(ended, "ended")
+				if _, err := db.DeleteSession(a, dir); err != nil {
+					t.Error(err)
+				}
+				link.SessionsDeleted([]string{a})
+			}}}
+			if err := callback.Message(spokenResult(0, "Wispr,", "FIRST-DELETED", "private", "question?")); err != nil {
+				t.Fatal(err)
+			}
+			if a == "" {
+				t.Fatal("control: no meeting was started and deleted")
+			}
+			select {
+			case s := <-opened:
+				t.Errorf("the wake of %s, read once %s was deleted, opened a conversation of %q seeded with %q", a, a, s.SessionID, seedTexts(s.Seed))
+			case <-time.After(250 * time.Millisecond):
+			}
+
+			b, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id := told(started, "started"); id != b {
+				t.Fatalf("the started hook told the voice of %s, want %s", id, b)
+			}
+			if err := callback.Message(spokenResult(5, "Wispr,", "B-OPEN", "question?")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case s := <-opened:
+				if s.SessionID != b || !seedHolds(s.Seed, "B-OPEN") {
+					t.Fatalf("control: the first conversation after %s opened in %q seeded with %q; want one of %s seeded with its wake", a, s.SessionID, seedTexts(s.Seed), b)
+				}
+				if seedHolds(s.Seed, "FIRST-DELETED") {
+					t.Errorf("the first conversation of %s was seeded with %q, which holds the words of %s, deleted", b, seedTexts(s.Seed), a)
+				}
+			case <-time.After(time.Minute):
+				t.Fatalf("a wake in %s opened no conversation of the voice", b)
+			}
+		})
+	}
 }
 
 // seedTexts is the text of each recent turn of seed.

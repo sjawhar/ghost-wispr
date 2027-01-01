@@ -2002,6 +2002,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			session:     manager.SettledSession,
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
+			markStart:   manager.SessionMarkAndStart,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,

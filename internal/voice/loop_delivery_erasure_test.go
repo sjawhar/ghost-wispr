@@ -118,14 +118,18 @@ func TestDeletionDoesNotRecreateAnUnwrittenRun(t *testing.T) {
 // A held decision tells the voice its answer was not heard even when the
 // fragment has no record run: a segment delete of the conversation's own
 // recording session, while its exchange still runs, leaves it open until that
-// exchange ends, and records nothing it says.
+// exchange ends, and records nothing it says. A segment delete of another
+// session leaves the conversation open, and its answer in a record run.
 func TestHeldContextAfterSegmentDeletion(t *testing.T) {
-	for _, deleted := range []bool{false, true} {
-		name := "held_control"
-		if deleted {
-			name = "own_session_segments_deleted"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		deleted string // the session whose words are deleted; "" for none
+	}{
+		{"held_control", ""},
+		{"own_session_segments_deleted", "sess-1"},
+		{"unrelated_session_deleted", "sess-0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
 			c := r.wake("first question")
 			c.barrier(t) // wake returns before the loop has the conversation
@@ -135,8 +139,8 @@ func TestHeldContextAfterSegmentDeletion(t *testing.T) {
 			tk := r.l.ex.talk
 			r.l.mu.Unlock()
 			r.quiet()
-			if deleted {
-				r.l.SegmentsDeleted("sess-1")
+			if tc.deleted != "" {
+				r.l.SegmentsDeleted(tc.deleted)
 				r.l.mu.Lock()
 				open := r.l.ex != nil && r.l.ex.talk == tk && !tk.closing
 				r.l.mu.Unlock()
@@ -146,51 +150,13 @@ func TestHeldContextAfterSegmentDeletion(t *testing.T) {
 			}
 			c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "held-fragment", Text: "A late answer."})
 			c.send(TalkEvent{Kind: Delivered, Speech: 12, Fragments: []string{"held-fragment"}, Outcome: OutcomeHeld})
+			own := tc.deleted == "sess-1"
 			r.l.mu.Lock()
 			inRun := tk.fragments["held-fragment"].row != nil
 			r.l.mu.Unlock()
-			if inRun == deleted {
-				t.Fatalf("control: the fragment is in a record run %v, want %v", inRun, !deleted)
+			if inRun == own {
+				t.Fatalf("control: the fragment is in a record run %v, want %v", inRun, !own)
 			}
-			ready := make(chan struct{})
-			r.l.mu.Lock()
-			tk.ops.push(func() { close(ready) })
-			r.l.mu.Unlock()
-			select {
-			case <-ready:
-			case <-time.After(testWait):
-				t.Fatal("voice operations not consumed")
-			}
-			if !slices.Contains(c.contextsNow(), heldAnswerContext) {
-				t.Fatal("the voice was not told the late answer was unheard")
-			}
-		})
-	}
-}
-
-// A held decision tells the voice its answer was not heard, also after a line
-// of another recording session was deleted: that leaves this conversation open.
-func TestHeldContextAfterOtherSessionDeletion(t *testing.T) {
-	for _, deleted := range []bool{false, true} {
-		name := "held_control"
-		if deleted {
-			name = "unrelated_session_deleted"
-		}
-		t.Run(name, func(t *testing.T) {
-			r := newLoopRig(t, true, nil)
-			c := r.wake("first question")
-			c.barrier(t) // wake returns before the loop has the conversation
-			c.toldAtOpen(t)
-			c.setPending(1)
-			r.l.mu.Lock()
-			tk := r.l.ex.talk
-			r.l.mu.Unlock()
-			r.quiet()
-			if deleted {
-				r.l.SegmentsDeleted("sess-0")
-			}
-			c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "held-fragment", Text: "A late answer."})
-			c.send(TalkEvent{Kind: Delivered, Speech: 12, Fragments: []string{"held-fragment"}, Outcome: OutcomeHeld})
 			ready := make(chan struct{})
 			r.l.mu.Lock()
 			tk.ops.push(func() { close(ready) })

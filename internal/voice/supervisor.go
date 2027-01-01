@@ -40,10 +40,14 @@ type LoopConfig struct {
 	// SessionMark and SessionOfStart bind an exchange that opened with no
 	// settled session: the session a start's sequence settles on. A result
 	// whose words the session manager placed (Transcript.Placement) is kept,
-	// and binds a wake, where it placed them.
-	SessionMark    func() (string, uint64)
-	SessionOfStart func(uint64) string
-	Waiting        WaitingLight
+	// and binds a wake, where it placed them. SessionMarkAndStart reads both
+	// at once, as the session manager's SessionMarkAndStart does: a
+	// placement's meeting is read from one moment (resolveLocked). Without it
+	// the loop reads the other two one after the other.
+	SessionMark         func() (string, uint64)
+	SessionOfStart      func(uint64) string
+	SessionMarkAndStart func(uint64) (string, uint64, string)
+	Waiting             WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.
 	Red func() bool
@@ -232,6 +236,7 @@ type Loop struct {
 	heldTimer      loopTimer
 	heldGeneration uint64
 	heldChanged    map[string]bool // the sessions ended or deleted since the delivery under way began (Deliver)
+	delivering     atomic.Bool     // a delivery holds heldMu (Deliver): only then are changed sessions noted
 	heldLit        bool
 	heldFor        string
 	later          []func() // run once mu is released (unlock)
@@ -590,7 +595,7 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	l := &Loop{
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
-		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
+		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{}, heldChanged: map[string]bool{},
 	}
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
@@ -643,7 +648,7 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	// end may reach the loop later: the exchange hears none of this meeting's
 	// words. A start the exchange opened after reaches the loop late and
 	// changes nothing.
-	if ex := l.ex; ex != nil && startsAfter(seq, ex.openSeq) && l.sessionOfExchangeLocked(ex) != cmp.Or(l.sessionOfStart(seq), sessionID) {
+	if ex := l.ex; ex != nil && startsAfter(seq, ex.openSeq) && l.sessionOfExchangeLocked(ex) != sessionID {
 		l.endExchangeLocked(ex, "its recording session ended")
 	}
 }
@@ -749,9 +754,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.heldChangedLocked(sessionIDs...)
 	defer l.unlock()
 	l.dropOwedLocked(sessionIDs...)
-	for _, id := range sessionIDs {
-		l.dropRecentLocked(id)
-	}
+	l.dropRecentLocked(sessionIDs...)
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
@@ -1076,6 +1079,18 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		if ex := l.ex; ex != nil && l.anotherMeetingLocked(ex, t) {
 			l.endExchangeLocked(ex, "its recording session ended")
 		}
+		// A wake said once the exchange's meeting ended its recording, while
+		// that meeting's end is still written, is placed in the next start:
+		// the exchange hears the words of its own meeting and ends, and the
+		// wake opens an exchange of the meeting that stores it.
+		if ex := l.ex; ex != nil && wake && !ex.isOwnWake(t, m) {
+			if mt := l.wakePlaceLocked(t, wakeIndex(t, m)); mt.live() && !l.meetingOfExchangeLocked(ex).is(mt) {
+				if heard, text := l.heardOfLocked(ex, t, m, false); heard != nil {
+					ex.hear(heard, text)
+				}
+				l.endExchangeLocked(ex, "a wake of the next meeting")
+			}
+		}
 		switch ex := l.ex; {
 		case ex != nil:
 			l.bindLocked(ex)
@@ -1148,11 +1163,13 @@ func replayOf(t *Transcript, m transcript.Match, now time.Time) time.Duration {
 
 // wakeLocked opens an exchange on the wake m in t: the wake sound plays, and
 // the voice's session opens, or its kept one unmutes. A wake the session
-// manager stored in a meeting that has stopped since opens none: that
-// meeting has ended, and an exchange of the next one would hold its words.
+// manager stored in a meeting that has stopped since opens none
+// (resolveLocked): that meeting has ended, and an exchange of the next one
+// would hold its words. A wake of the current meeting takes its session at
+// once; one of a start still to settle waits for it.
 func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
-	sessionID, starts, current := l.wakePlaceLocked(t, wakeIndex(t, m))
-	if !current {
+	mt := l.wakePlaceLocked(t, wakeIndex(t, m))
+	if !mt.live() {
 		l.logf("voice: a wake of a meeting that has stopped opens no exchange")
 		return
 	}
@@ -1172,15 +1189,15 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		})
 		return
 	}
-	ex := &loopExchange{openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
+	ex := &loopExchange{openSeq: mt.starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
 	l.ex = ex
 	l.floor = make(chan struct{})
 	if out := l.cfg.Output; out != nil {
 		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
 	}
-	if sessionID != "" {
+	if mt.session != "" {
 		l.takeStartsLocked() // the wake tells what waits in the exchanges before ex
-		l.settleLocked(ex, sessionID)
+		l.settleLocked(ex, mt.session)
 	}
 	l.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
 	// The wake goes to /ws now, naming ex's session, or none before it has
@@ -1332,21 +1349,21 @@ func (ex *loopExchange) session() loopSession { return sessionOf(ex.sessionID, e
 // sameSession reports whether tk's recorder session is ex's.
 func sameSession(tk *talk, ex *loopExchange) bool { return tk.session() == ex.session() }
 
-// seedLocked is a new conversation's seed in sessionID: its saved
+// seedLocked is a new conversation's seed in meeting mt: its saved
 // conversation and the last two minutes of the room (NewSeed) said in that
-// meeting; with no session settled yet (""), the words whose start has not
-// settled either. Words kept for the next start, captured after an ending
+// meeting (meeting.is); while its start has not settled, the words placed in
+// that start. Words kept for the next start, captured after an ending
 // meeting's recording closed, are not that meeting's. An ended meeting's end
 // can reach the loop after the next meeting started, and a conversation of
 // the next one gets none of its words meanwhile.
-func (l *Loop) seedLocked(sessionID string) Seed {
+func (l *Loop) seedLocked(mt meeting) Seed {
 	var saved []SeedTurn
-	if sessionID != "" && sessionID == l.savedFor {
+	if mt.session != "" && mt.session == l.savedFor {
 		saved = l.saved
 	}
 	var recent []TurnText
 	for i := range l.recent {
-		if l.sessionOfTurnLocked(&l.recent[i]) == sessionID {
+		if mt.is(l.meetingOfTurnLocked(&l.recent[i])) {
 			recent = append(recent, l.recent[i].TurnText)
 		}
 	}
@@ -1388,7 +1405,7 @@ wait:
 	}
 	// A conversation opened before its meeting's start settled takes the
 	// words of the meeting that start has settled on since.
-	start.Seed = l.seedLocked(l.sessionOfTalkLocked(tk))
+	start.Seed = l.seedLocked(l.meetingOfTalkLocked(tk))
 	record := l.readRecordLocked(tk, start.SessionID, nil)
 	cut := l.cutRowsLocked(tk) // after the writes just queued, which give rows to cut words too
 	l.mu.Unlock()
@@ -3307,7 +3324,7 @@ func (l *Loop) takeStartsLocked() {
 			if ex.sessionID != "" || ex.bound && !ex.waits() {
 				continue
 			}
-			if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
+			if id := l.sessionOfExchangeLocked(ex); id != "" {
 				l.takeSessionLocked(ex, id)
 				took = true
 			}
@@ -3391,27 +3408,23 @@ func (l *Loop) startWaitingLocked(ex *loopExchange) {
 }
 
 // anotherMeetingLocked reports whether ex's meeting has stopped, though its
-// end may not have reached the loop: the session manager names another
-// session now, or none, and placed none of t's words in ex's meeting
-// (runsLocked). An exchange that waits for its start has no meeting to stop
-// yet. A result with no placement is in the meeting SessionMark names, so a
-// last final of ex's meeting read once that meeting stopped ends ex
-// unheard.
+// end may not have reached the loop (resolveLocked), and the session manager
+// placed none of t's words in ex's meeting (runsLocked). An exchange that
+// waits for its start has no meeting to stop yet. A result with no placement
+// is in the meeting SessionMark names, so a last final of ex's meeting read
+// once that meeting stopped ends ex unheard.
 func (l *Loop) anotherMeetingLocked(ex *loopExchange, t *Transcript) bool {
-	owner := l.sessionOfExchangeLocked(ex)
-	if session, _ := l.sessionMark(); owner == "" || owner == session {
+	own := l.meetingOfExchangeLocked(ex)
+	if own.live() {
 		return false
 	}
-	return !slices.ContainsFunc(l.runsLocked(t), func(run wordRun) bool { return l.ofExchangeLocked(ex, run) })
+	return !slices.ContainsFunc(l.runsLocked(t), func(run wordRun) bool { return own.is(l.runMeetingLocked(run)) })
 }
 
 // ofExchangeLocked reports whether the words of run are stored in ex's
 // meeting: its session, or while ex waits for its start, that start.
 func (l *Loop) ofExchangeLocked(ex *loopExchange, run wordRun) bool {
-	if owner := l.sessionOfExchangeLocked(ex); owner != "" {
-		return cmp.Or(run.session, l.sessionOfStart(run.starts+1)) == owner
-	}
-	return run.session == "" && run.starts == ex.openSeq
+	return l.meetingOfExchangeLocked(ex).is(l.runMeetingLocked(run))
 }
 
 // startsAfter reports whether start count a comes after b, in the start
@@ -3420,25 +3433,103 @@ func startsAfter(a, b uint64) bool {
 	return int64(a-b) > 0
 }
 
-// sessionOfTalkLocked is tk's recorder session, or the one its open waits
-// for.
-func (l *Loop) sessionOfTalkLocked(tk *talk) string {
-	if tk.sessionID != "" {
-		return tk.sessionID
-	}
-	return l.sessionOfStart(tk.openSeq + 1)
+// meetingState is where a meeting stands as the session manager tells it
+// (resolveLocked).
+type meetingState int
+
+const (
+	// meetingStopped is a meeting whose start settled on a session that is
+	// not current: it ended, or was deleted, since; or whose start the start
+	// record forgot, which is long past.
+	meetingStopped meetingState = iota
+	// meetingCurrent is the session manager's current session.
+	meetingCurrent
+	// meetingPending is a start that has not settled.
+	meetingPending
+)
+
+// meeting is the meeting that words, an exchange or a conversation belong
+// to, read at one moment (resolveLocked): session, once the start it waited
+// for settled, else the start after starts.
+type meeting struct {
+	session string
+	starts  uint64
+	state   meetingState
 }
 
-// sessionOfExchangeLocked is ex's recorder session, or the one its start has
-// become, also for an exchange that ended before that and took none; "" while
-// that start has not settled, or once the start record forgot it. The start
-// can settle before SessionStarted reaches the loop, and a delete or end of
-// that session must reach ex meanwhile.
-func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
-	if ex.sessionID != "" {
-		return ex.sessionID
+// live reports whether mt has not stopped. The loop keeps words, opens an
+// exchange, and hears a result or a wake only in a live meeting, whose words
+// alone can reach a voice's seed or a call's heard text.
+func (mt meeting) live() bool { return mt.state != meetingStopped }
+
+// is reports whether mt and o are one meeting: one session, or the one start
+// that has not settled. A start the record forgot is none the loop can name.
+func (mt meeting) is(o meeting) bool {
+	if mt.session != "" || o.session != "" {
+		return mt.session == o.session
 	}
-	return l.sessionOfStart(ex.openSeq + 1)
+	return mt.state == meetingPending && o.state == meetingPending && mt.starts == o.starts
+}
+
+// resolveLocked is the meeting of session, or with none, of the start after
+// starts: the session that start settled on (SessionOfStart), and whether it
+// is current or the start still waits (SessionMark), read at one moment.
+// Every word, exchange and conversation the loop compares with the current
+// meeting goes through it first: a start that settled on a meeting that has
+// stopped since is that meeting's, never the current one's or a start's
+// still to come, however long after its placement the loop reads it.
+func (l *Loop) resolveLocked(session string, starts uint64) meeting {
+	current, count, ofStart := l.markAndStart(starts + 1)
+	mt := meeting{session: cmp.Or(session, ofStart), starts: starts}
+	switch {
+	case mt.session == "" && count == starts:
+		mt.state = meetingPending
+	case mt.session != "" && mt.session == current:
+		mt.state = meetingCurrent
+	}
+	return mt
+}
+
+// runMeetingLocked is the meeting that stores the words of run.
+func (l *Loop) runMeetingLocked(run wordRun) meeting {
+	return l.resolveLocked(run.session, run.starts)
+}
+
+// meetingOfExchangeLocked is ex's meeting: its recorder session, or the one
+// its start has become, also for an exchange that ended before that and took
+// none. The start can settle before SessionStarted reaches the loop, and a
+// delete or end of that session must reach ex meanwhile.
+func (l *Loop) meetingOfExchangeLocked(ex *loopExchange) meeting {
+	return l.resolveLocked(ex.sessionID, ex.openSeq)
+}
+
+// meetingOfTalkLocked is tk's meeting: its recorder session, or the one its
+// open waits for.
+func (l *Loop) meetingOfTalkLocked(tk *talk) meeting {
+	return l.resolveLocked(tk.sessionID, tk.openSeq)
+}
+
+// sessionOfTalkLocked is the session of tk's meeting (meetingOfTalkLocked):
+// "" while its start has not settled, or once the start record forgot it.
+func (l *Loop) sessionOfTalkLocked(tk *talk) string {
+	return l.meetingOfTalkLocked(tk).session
+}
+
+// sessionOfExchangeLocked is the session of ex's meeting
+// (meetingOfExchangeLocked): "" while its start has not settled, or once the
+// start record forgot it.
+func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
+	return l.meetingOfExchangeLocked(ex).session
+}
+
+// markAndStart is SessionMark and SessionOfStart(seq), read at one moment
+// where the session manager can (LoopConfig.SessionMarkAndStart).
+func (l *Loop) markAndStart(seq uint64) (session string, starts uint64, ofStart string) {
+	if f := l.cfg.SessionMarkAndStart; f != nil {
+		return f(seq)
+	}
+	session, starts = l.sessionMark()
+	return session, starts, l.sessionOfStart(seq)
 }
 
 func (l *Loop) sessionMark() (string, uint64) {
@@ -3806,12 +3897,19 @@ type wordRun struct {
 }
 
 // placedLocked is t's words in runs, each stored in one recorder session, as
-// the session manager placed them (runsLocked), without those of a session
-// that SessionMark no longer names: its end came after the session manager
-// placed them, and its end's hook may have run already.
+// the session manager placed them (runsLocked), without those of a meeting
+// that has stopped (resolveLocked): its end came after the session manager
+// placed them, and its end's hook may have run already. A run whose start
+// has settled on the current meeting names its session.
 func (l *Loop) placedLocked(t *Transcript) []wordRun {
-	session, _ := l.sessionMark()
-	return slices.DeleteFunc(l.runsLocked(t), func(run wordRun) bool { return run.session != "" && run.session != session })
+	var runs []wordRun
+	for _, run := range l.runsLocked(t) {
+		if mt := l.runMeetingLocked(run); mt.live() {
+			run.session = mt.session
+			runs = append(runs, run)
+		}
+	}
+	return runs
 }
 
 // runsLocked is t's words in runs, each stored in one recorder session, as
@@ -3834,62 +3932,56 @@ func (l *Loop) runsLocked(t *Transcript) []wordRun {
 	return runs
 }
 
-// ofNoMeeting is the meeting of t's words that the session manager placed in
-// no meeting (runsLocked leaves them out), by SessionMark's session and count
-// of starts: the meeting whose end SessionMark still names, or none ("")
-// once a start has settled since the manager placed them, as their meeting
-// had stopped by then.
-func ofNoMeeting(t *Transcript, session string, starts uint64) string {
-	if t.Placement != nil && starts != t.Placement.Starts {
-		return ""
+// noMeetingLocked is the meeting of t's words that the session manager
+// placed in no meeting (runsLocked leaves them out), by SessionMark's
+// session and count of starts: the meeting whose end SessionMark still
+// names, or a stopped one once a start has settled since the manager placed
+// them, as their meeting had stopped by then.
+func (l *Loop) noMeetingLocked(t *Transcript) meeting {
+	session, starts := l.sessionMark()
+	if session == "" || t.Placement != nil && starts != t.Placement.Starts {
+		return meeting{starts: starts}
 	}
-	return session
+	return meeting{session: session, starts: starts, state: meetingCurrent}
 }
 
-// wakePlaceLocked is the recorder session of t's word i, as the session
-// manager placed it (runsLocked), and whether its meeting has not stopped:
-// false for a session that SessionMark no longer names. A word placed in no
-// meeting is of the meeting ofNoMeeting names, or with none named, of a
-// meeting that has stopped.
-func (l *Loop) wakePlaceLocked(t *Transcript, i int) (string, uint64, bool) {
-	session, starts := l.sessionMark()
+// wakePlaceLocked is the meeting of t's word i, as the session manager
+// placed it (runsLocked), or for a word placed in no meeting, the one
+// noMeetingLocked names.
+func (l *Loop) wakePlaceLocked(t *Transcript, i int) meeting {
 	for _, run := range l.runsLocked(t) {
 		if run.from <= i && i < run.to {
-			return run.session, run.starts, run.session == "" || run.session == session
+			return l.runMeetingLocked(run)
 		}
 	}
-	session = ofNoMeeting(t, session, starts)
-	return session, starts, session != ""
+	return l.noMeetingLocked(t)
 }
 
 // heardOfLocked is what ex hears of t, and its text: all of t, from its wake
 // phrase m on when fromWakeOn is set, but for the words the session manager
 // placed in another meeting, as a delete of that meeting would not find them
 // in ex; nil when it placed every word there. A word placed in no meeting is
-// of the meeting ofNoMeeting names, or of none.
+// of the meeting noMeetingLocked names.
 func (l *Loop) heardOfLocked(ex *loopExchange, t *Transcript, m transcript.Match, fromWakeOn bool) (*Transcript, string) {
-	whole := func() (*Transcript, string) {
-		if fromWakeOn {
-			return t, fromWake(t, m)
-		}
-		return t, t.Text
+	text := t.Text
+	if fromWakeOn {
+		text = fromWake(t, m)
 	}
 	if t.Placement == nil {
-		return whole()
+		return t, text
 	}
-	session, starts := l.sessionMark()
-	session = ofNoMeeting(t, session, starts)
 	// Each word is ex's or not by its run, read once per run, as each read
-	// can ask the session manager which session a start settled on.
-	ofEx := slices.Repeat([]bool{session != "" && l.sessionOfExchangeLocked(ex) == session}, max(len(t.Words), 1))
+	// asks the session manager which session a start settled on.
+	own := l.meetingOfExchangeLocked(ex)
+	ofEx := slices.Repeat([]bool{own.is(l.noMeetingLocked(t))}, max(len(t.Words), 1))
 	for _, run := range l.runsLocked(t) {
-		in := l.ofExchangeLocked(ex, run)
-		for i := run.from; i < min(run.to, len(ofEx)); i++ {
+		in := own.is(l.runMeetingLocked(run))
+		for i := run.from; i < run.to; i++ {
 			ofEx[i] = in
 		}
 	}
 	if !slices.Contains(ofEx, false) {
-		return whole()
+		return t, text
 	}
 	from := 0
 	if fromWakeOn {
@@ -3924,15 +4016,15 @@ func runText(t *Transcript, from, to int) string {
 	return strings.Join(texts, " ")
 }
 
-// dropRecentLocked drops the room's words that sessionID's meeting stores.
-func (l *Loop) dropRecentLocked(sessionID string) {
-	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return l.sessionOfTurnLocked(&r) == sessionID })
+// dropRecentLocked drops the room's words that the meetings of sessionIDs
+// store.
+func (l *Loop) dropRecentLocked(sessionIDs ...string) {
+	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return slices.Contains(sessionIDs, l.meetingOfTurnLocked(&r).session) })
 }
 
-// sessionOfTurnLocked is r's recorder session, or "" while the start it
-// waits for has not settled.
-func (l *Loop) sessionOfTurnLocked(r *recentTurn) string {
-	return cmp.Or(r.session, l.sessionOfStart(r.starts+1))
+// meetingOfTurnLocked is the meeting that stores r's words.
+func (l *Loop) meetingOfTurnLocked(r *recentTurn) meeting {
+	return l.resolveLocked(r.session, r.starts)
 }
 
 // recentWithin is the finals of recent that came within recentKept before now.

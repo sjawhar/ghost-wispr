@@ -54,20 +54,6 @@ func (*countedStream) CapturedBefore(at time.Duration) time.Duration { return at
 
 func (*countedStream) MaxBehind() time.Duration { return time.Minute }
 
-// endSignalled is the session manager, whose session-ended hook also sends
-// each session it told of to ended.
-type endSignalled struct {
-	*session.Manager
-	ended chan<- string
-}
-
-func (m endSignalled) SetSessionEndedHook(hook func(string)) {
-	m.Manager.SetSessionEndedHook(func(id string) {
-		hook(id)
-		m.ended <- id
-	})
-}
-
 // spokenResult is a final Deepgram result that ends its speech, of words
 // from start into the live stream, each 0.3 s long and 0.1 s apart.
 func spokenResult(start float64, words ...string) *api.MessageResponse {
@@ -126,12 +112,12 @@ func TestTheVoiceKeepsWordsHeardAfterAClosedRecordingWithTheNextMeeting(t *testi
 	opened := make(chan *voice.Start, 4)
 	ended := make(chan string, 8)
 	var link voiceLink
-	wireVoiceSessionHooks(endSignalled{Manager: manager, ended: ended}, &link)
+	wireVoiceSessionHooks(hookSignals{Manager: manager, ended: ended}, &link)
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart,
+		session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart, markStart: manager.SessionMarkAndStart,
 		red: func() bool { return true }, notify: func(string, string) {},
 	}); err != nil {
 		t.Fatal(err)
@@ -203,15 +189,11 @@ func TestTheVoiceKeepsWordsHeardAfterAClosedRecordingWithTheNextMeeting(t *testi
 	case <-time.After(time.Minute):
 		t.Fatal("the wake opened no session of the voice")
 	}
-	var recent []string
-	for _, turn := range start.Seed.Recent {
-		recent = append(recent, turn.Text)
-	}
-	seed := strings.Join(recent, " | ")
-	if !strings.Contains(seed, "AFTER-CLOSE") {
+	seed := seedTexts(start.Seed)
+	if !seedHolds(start.Seed, "AFTER-CLOSE") {
 		t.Errorf("the voice's first session in %s was seeded with %q; the end of %s dropped the words captured after its recording closed, which %s stores", next, seed, first, next)
 	}
-	if strings.Contains(seed, "BEFORE-CLOSE") {
+	if seedHolds(start.Seed, "BEFORE-CLOSE") {
 		t.Errorf("control: the voice's first session in %s was seeded with %q, words captured before %s's recording closed", next, seed, first)
 	}
 }

@@ -2,7 +2,9 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
@@ -24,33 +27,62 @@ type endHold struct {
 	once, freed   sync.Once
 }
 
-func (h *endHold) wait() { h.once.Do(func() { close(h.held); <-h.release }) }
+// wait holds the first call until free, and reports whether it was that one.
+func (h *endHold) wait() (first bool) {
+	h.once.Do(func() { first = true; close(h.held); <-h.release })
+	return first
+}
 
 func (h *endHold) free() { h.freed.Do(func() { close(h.release) }) }
 
 // heldEndStore is the record, whose first session end waits on hold, if set,
-// before it writes.
+// before it writes, and with fail set, is then refused, as a busy or full
+// database refuses it.
 type heldEndStore struct {
 	*storage.SQLiteStore
 	hold *endHold
+	fail bool
 }
 
 func (s *heldEndStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
-	if s.hold != nil {
-		s.hold.wait()
+	if s.hold != nil && s.hold.wait() && s.fail {
+		return errors.New("planted: the store refused the end")
 	}
 	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent)
 }
 
 // heldSaveRecorder is the recorder, whose first end of a recording waits on
-// hold, if set, once the recording closed and was saved.
+// hold, if set, once the recording closed and was saved. With fail set, that
+// save fails, as on a full disk: the raw recording is away while it saves,
+// so the recording stays closed and unsaved for the next end to save.
 type heldSaveRecorder struct {
 	*audio.Recorder
-	hold *endHold
+	hold   *endHold
+	dir    string
+	fail   bool
+	failed sync.Once
 }
 
 func (r *heldSaveRecorder) EndSession(id string) (string, error) {
+	failing := false
+	if r.fail {
+		r.failed.Do(func() { failing = true })
+	}
+	raw := recording.RawPath(r.dir, id)
+	if failing {
+		if err := os.Rename(raw, raw+".away"); err != nil {
+			return "", err
+		}
+	}
 	path, err := r.Recorder.EndSession(id)
+	if failing {
+		if back := os.Rename(raw+".away", raw); back != nil {
+			return "", errors.Join(err, back)
+		}
+		if err == nil {
+			return "", errors.New("control: the save of a recording with no raw file succeeded")
+		}
+	}
 	if r.hold != nil {
 		r.hold.wait()
 	}
@@ -106,6 +138,14 @@ type windowRig struct {
 
 func newWindowRig(t *testing.T, window endWindow) *windowRig {
 	t.Helper()
+	return newEndingWindowRig(t, window, false)
+}
+
+// newEndingWindowRig is newWindowRig, whose held end then fails, with fail
+// set: the save fails while the recording is saved, and the write of the end
+// is refused while it is written.
+func newEndingWindowRig(t *testing.T, window endWindow, fail bool) *windowRig {
+	t.Helper()
 	dir := t.TempDir()
 	db, err := storage.NewSQLiteStore(filepath.Join(dir, "record.db"))
 	if err != nil {
@@ -114,17 +154,17 @@ func newWindowRig(t *testing.T, window endWindow) *windowRig {
 	hold := &endHold{held: make(chan struct{}), release: make(chan struct{})}
 	store := &heldEndStore{SQLiteStore: db}
 	raw := audio.NewRecorder(dir)
-	recorder := &heldSaveRecorder{Recorder: raw}
+	recorder := &heldSaveRecorder{Recorder: raw, dir: dir}
 	if window == whileSaved {
-		recorder.hold = hold
+		recorder.hold, recorder.fail = hold, fail
 	} else {
-		store.hold = hold
+		store.hold, store.fail = hold, fail
 	}
 	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
 	w := &windowRig{manager: manager, store: db, stream: &micStream{}, mic: raw.Writer(io.Discard), hold: hold, ended: make(chan string, 8), started: make(chan string, 8)}
 	manager.SetLiveStream(w.stream)
 	w.loopRig = newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
-		cfg.Session, cfg.SessionMark, cfg.SessionOfStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart
+		cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStart
 	})
 	manager.SetSessionStartedHook(func(id string, seq uint64) {
 		w.l.SessionStarted(id, seq)
@@ -188,6 +228,17 @@ func (w *windowRig) hearInterim(words ...heardWord) {
 
 func (w *windowRig) hearResult(final, speechFinal bool, words ...heardWord) {
 	w.t.Helper()
+	if tr := w.take(final, speechFinal, words...); tr != nil {
+		w.l.OnTranscript(tr)
+	}
+}
+
+// take hands the session manager a Deepgram result of words, and returns
+// what the loop is to read of it, with where the manager stores its words, as
+// the unit's transcript callback hands it on; nil when the manager kept none.
+// The loop reads it only when the test hands it on.
+func (w *windowRig) take(final, speechFinal bool, words ...heardWord) *Transcript {
+	w.t.Helper()
 	speaker := 0
 	alt := api.Alternative{}
 	var text []string
@@ -202,7 +253,7 @@ func (w *windowRig) hearResult(final, speechFinal bool, words ...heardWord) {
 		w.t.Fatal(err)
 	}
 	if kept == nil {
-		return
+		return nil
 	}
 	got := kept.Channel.Alternatives[0]
 	tr := &Transcript{Text: got.Transcript, IsFinal: final, SpeechFinal: speechFinal, GateOpen: true, At: w.clock.Now()}
@@ -211,7 +262,7 @@ func (w *windowRig) hearResult(final, speechFinal bool, words ...heardWord) {
 	}
 	placement := Placement(placed)
 	tr.Placement = &placement
-	w.l.OnTranscript(tr)
+	return tr
 }
 
 // startMeeting starts a meeting on the first words, at 0.5 s into the
@@ -242,27 +293,62 @@ func (w *windowRig) endInWindow() <-chan error {
 	return done
 }
 
-// finishEnd lets the end of meeting ended finish, and returns the meeting
-// that opened after it, once the loop was told that ended ended and that it
-// started.
+// finishEnd lets the end of meeting ended finish (endFinishes), and returns
+// the meeting that opened after it (nextStarted).
 func (w *windowRig) finishEnd(done <-chan error, ended string) string {
+	w.t.Helper()
+	w.endFinishes(done, ended)
+	return w.nextStarted(ended)
+}
+
+// endFinishes lets the end of meeting ended finish, and returns once the loop
+// was told that ended ended.
+func (w *windowRig) endFinishes(done <-chan error, ended string) {
+	w.t.Helper()
+	if err := w.endReturns(done, ended); err != nil {
+		w.t.Fatalf("the end of %s: %v", ended, err)
+	}
+	w.waitHook(w.ended, ended, "ended")
+}
+
+// endReturns lets the held end of meeting ended go on, and returns what it
+// returned.
+func (w *windowRig) endReturns(done <-chan error, ended string) error {
 	w.t.Helper()
 	w.hold.free()
 	select {
 	case err := <-done:
-		if err != nil {
-			w.t.Fatalf("the end of %s: %v", ended, err)
-		}
+		return err
 	case <-time.After(testWait):
 		w.t.Fatalf("the end of %s did not finish", ended)
+		return nil
 	}
-	w.waitHook(w.ended, ended, "ended")
+}
+
+// nextStarted is the meeting that opened after ended, once the loop was told
+// that it started. A meeting whose end failed takes a start again once it
+// stores words (session.Manager.SetSessionStartedHook): a start of ended told
+// meanwhile is passed over.
+func (w *windowRig) nextStarted(ended string) string {
+	w.t.Helper()
 	next := w.manager.SettledSession()
 	if next == "" || next == ended {
 		w.t.Fatalf("no meeting opened after %s ended (current %q)", ended, next)
 	}
-	w.waitHook(w.started, next, "started")
-	return next
+	for {
+		select {
+		case got := <-w.started:
+			switch got {
+			case next:
+				return next
+			case ended:
+			default:
+				w.t.Fatalf("the started hook told the loop of %s, want %s", got, next)
+			}
+		case <-time.After(testWait):
+			w.t.Fatalf("the started hook did not tell the loop of %s", next)
+		}
+	}
 }
 
 func (w *windowRig) waitHook(hook <-chan string, id, what string) {
@@ -295,7 +381,23 @@ func (w *windowRig) storedText(id string) string {
 func (w *windowRig) seed(id string) Seed {
 	w.l.mu.Lock()
 	defer w.l.mu.Unlock()
-	return w.l.seedLocked(id)
+	return w.l.seedLocked(meeting{session: id})
+}
+
+// drop deletes meeting id as del names it, and tells the loop: "segment
+// delete" deletes its words, "session delete" the meeting, and any other
+// deletes nothing.
+func (w *windowRig) drop(del, id string) {
+	w.t.Helper()
+	switch del {
+	case "segment delete":
+		w.l.SegmentsDeleted(id)
+	case "session delete":
+		if _, err := w.store.DeleteSession(id, w.t.TempDir()); err != nil {
+			w.t.Fatal(err)
+		}
+		w.l.SessionsDeleted([]string{id})
+	}
 }
 
 // TestAWordHeardAfterAClosedRecordingGoesWithTheMeetingThatStoresIt fails if
@@ -478,24 +580,13 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 				if ex == nil {
 					t.Fatal("the wake opened no exchange")
 				}
-				var next string
+				// The interim settled no meeting: the next one starts on the
+				// final that follows the end.
+				w.endFinishes(done, ended)
 				if shape == inInterim {
-					w.hold.free()
-					select {
-					case err := <-done:
-						if err != nil {
-							t.Fatalf("the end of %s: %v", ended, err)
-						}
-					case <-time.After(testWait):
-						t.Fatalf("the end of %s did not finish", ended)
-					}
-					w.waitHook(w.ended, ended, "ended")
 					w.hear(append(wake, tail)...)
-					next = w.manager.SettledSession()
-					w.waitHook(w.started, next, "started")
-				} else {
-					next = w.finishEnd(done, ended)
 				}
+				next := w.nextStarted(ended)
 				drainRecord(t, w.loopRig)
 				if !strings.Contains(w.storedText(next), tail.text) || strings.Contains(w.storedText(ended), tail.text) {
 					t.Fatalf("control: %s stores %q and %s stores %q; want the word after the close in %s only", ended, w.storedText(ended), next, w.storedText(next), next)
@@ -559,7 +650,7 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 					t.Fatal(err)
 				}
 				r := newLoopRig(t, false, func(cfg *LoopConfig, _ *loopRig) {
-					cfg.Session, cfg.SessionMark, cfg.SessionOfStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart
+					cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStart
 				})
 				r.wake("OLD-MEETING question")
 				forward := func(text string, final bool) {
@@ -750,6 +841,23 @@ func TestWordsInNoMeetingReadAfterTheNextStartAreNotHeardThere(t *testing.T) {
 	}
 }
 
+// exchangeInSess1 is a loop whose conversations are not kept, with an
+// exchange of sess-1 open and its conversation opened, that exchange, and the
+// count of starts sess-1's start brought the rig to.
+func exchangeInSess1(t *testing.T) (*loopRig, *loopExchange, uint64) {
+	t.Helper()
+	r := newLoopRig(t, false, nil)
+	r.startSession("sess-1")
+	r.wake("OLD-MEETING question")
+	r.waitConversation()
+	r.l.mu.Lock()
+	ex := r.l.ex
+	r.l.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r, ex, r.seq
+}
+
 // TestAResultPlacedInAnExchangesMeetingDoesNotEndIt fails if a result the
 // session manager placed in the meeting of the open exchange, read once the
 // manager has settled the next meeting but before either meeting's hook
@@ -764,20 +872,7 @@ func TestAResultPlacedInAnExchangesMeetingDoesNotEndIt(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			runParallel(t)
-			r := newLoopRig(t, false, nil)
-			r.startSession("sess-1")
-			r.wake("OLD-MEETING question")
-			eventually(t, "the conversation to open", func() bool {
-				r.l.mu.Lock()
-				defer r.l.mu.Unlock()
-				return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
-			})
-			r.l.mu.Lock()
-			ex := r.l.ex
-			r.l.mu.Unlock()
-			r.mu.Lock()
-			starts := r.seq
-			r.mu.Unlock()
+			r, ex, starts := exchangeInSess1(t)
 			if placedIn == "sess-2" {
 				starts++
 			}
@@ -815,20 +910,7 @@ func TestALastFinalReadAfterItsMeetingStoppedIsHeardOnlyWhenPlaced(t *testing.T)
 		}
 		t.Run(name, func(t *testing.T) {
 			runParallel(t)
-			r := newLoopRig(t, false, nil)
-			r.startSession("sess-1")
-			r.wake("OLD-MEETING question")
-			eventually(t, "the conversation to open", func() bool {
-				r.l.mu.Lock()
-				defer r.l.mu.Unlock()
-				return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
-			})
-			r.l.mu.Lock()
-			ex := r.l.ex
-			r.l.mu.Unlock()
-			r.mu.Lock()
-			starts := r.seq
-			r.mu.Unlock()
+			r, ex, starts := exchangeInSess1(t)
 			r.setSession("")
 			tr := r.result("A-LAST words of the meeting.", true)
 			if placed {

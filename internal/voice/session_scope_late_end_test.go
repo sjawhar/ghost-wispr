@@ -17,23 +17,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// replyWriteGate holds a delivered reply's write, so that another meeting's
-// end can come while the delivery is under way.
-type replyWriteGate struct {
-	*storage.SQLiteStore
-	adding  chan struct{}
-	release chan struct{}
-}
-
-//nolint:gocritic // Recorder's AddVoiceItem method takes a value.
-func (s *replyWriteGate) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	if item.Kind == "reply" {
-		close(s.adding)
-		<-s.release
-	}
-	return s.SQLiteStore.AddVoiceItem(item)
-}
-
 // TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay fails if an old
 // meeting's end or delete, reaching the loop while it stores an agent's
 // message for the current meeting, makes that delivery fail as though the
@@ -51,7 +34,9 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 		{"control: the current meeting's delete", func(l *Loop) { l.SessionsDeleted([]string{"sess-2"}) }, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			store := &replyWriteGate{SQLiteStore: scopeStore(t, "sess-1", "sess-2"), adding: make(chan struct{}), release: make(chan struct{})}
+			// endedReplyRecorder (held_disable_test.go) holds the reply's write,
+			// so another meeting's event can come while the delivery is under way.
+			store := &endedReplyRecorder{SQLiteStore: scopeStore(t, "sess-1", "sess-2"), entered: make(chan bool, 1), release: make(chan struct{})}
 			r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
 				cfg.Recorder = store
 				cfg.Red = func() bool { return true }
@@ -62,7 +47,7 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 				done <- r.l.Deliver(context.Background(), &envoy.Message{EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: r.clock.Now()})
 			}()
 			select {
-			case <-store.adding:
+			case <-store.entered:
 			case <-time.After(10 * time.Second):
 				t.Fatal("the delivery never wrote its reply")
 			}
@@ -96,7 +81,7 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 func TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate(t *testing.T) {
 	s := newTwoSessions(t)
 	s.r.l.mu.Lock()
-	seed := s.r.l.seedLocked("sess-2")
+	seed := s.r.l.seedLocked(meeting{session: "sess-2"})
 	s.r.l.mu.Unlock()
 	has := func(prefix string) bool {
 		return slices.ContainsFunc(seed.Recent, func(turn TurnText) bool { return strings.HasPrefix(turn.Text, prefix) })
@@ -248,16 +233,7 @@ func TestADeleteBeforeItsStartReachesTheLoopDropsTheWordsHeardInIt(t *testing.T)
 				t.Fatalf("setup: want an open exchange with no session settled, got %+v", ex)
 			}
 			r.l.mu.Unlock()
-			r.setSession("sess-2")
-			switch event {
-			case "its words deleted":
-				r.l.SegmentsDeleted("sess-2")
-			case "it deleted":
-				r.l.SessionsDeleted([]string{"sess-2"})
-			default:
-				r.l.SessionsDeleted([]string{"sess-3"})
-			}
-			r.l.SessionStarted("sess-2", 2)
+			deleteBeforeStart(r, event)
 			r.l.mu.Lock()
 			text, from, to := ex.heardText()
 			deleted, noRows, sessionID := ex.deleted, ex.talk.noRows, ex.sessionID
@@ -306,16 +282,7 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 			if waiting != 1 {
 				t.Fatalf("setup: %d calls wait for the session, want 1", waiting)
 			}
-			r.setSession("sess-2")
-			switch event {
-			case "its words deleted":
-				r.l.SegmentsDeleted("sess-2")
-			case "it deleted":
-				r.l.SessionsDeleted([]string{"sess-2"})
-			default:
-				r.l.SessionsDeleted([]string{"sess-3"})
-			}
-			r.l.SessionStarted("sess-2", 2)
+			deleteBeforeStart(r, event)
 			eventually(t, "the waiting call to run or be refused", func() bool {
 				return len(r.tools.runsNow()) > 0 || len(c.answersNow()) > 0
 			})
@@ -341,6 +308,23 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deleteBeforeStart settles the start of sess-2, runs event, a delete that
+// comes before SessionStarted reaches the loop, and then that hook: "its
+// words deleted" is a segment delete of sess-2, "it deleted" its session
+// delete, and any other a session delete of another meeting, sess-3.
+func deleteBeforeStart(r *loopRig, event string) {
+	r.setSession("sess-2")
+	switch event {
+	case "its words deleted":
+		r.l.SegmentsDeleted("sess-2")
+	case "it deleted":
+		r.l.SessionsDeleted([]string{"sess-2"})
+	default:
+		r.l.SessionsDeleted([]string{"sess-3"})
+	}
+	r.l.SessionStarted("sess-2", 2)
 }
 
 // TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion fails if a
@@ -400,11 +384,7 @@ func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *test
 				if keeps {
 					c.toldAtOpen(t)
 				}
-				eventually(t, "the conversation to open", func() bool {
-					r.l.mu.Lock()
-					defer r.l.mu.Unlock()
-					return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
-				})
+				r.waitConversation()
 				c.call(t, "waiting", r.clock.Now())
 				if withdrawn {
 					c.send(TalkEvent{Kind: Cancelled, CallID: "waiting"})
@@ -466,11 +446,7 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	if keeps {
 		c.toldAtOpen(t)
 	}
-	eventually(t, "the conversation to open", func() bool {
-		r.l.mu.Lock()
-		defer r.l.mu.Unlock()
-		return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
-	})
+	r.waitConversation()
 	r.l.mu.Lock()
 	ex := r.l.ex
 	oldTo := ex.heardTo
@@ -527,6 +503,17 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	if len(heard) == 1 && (heard[0].HeardTo == nil || !heard[0].HeardTo.Equal(oldTo)) {
 		t.Errorf("the old meeting's heard row ends at %v, want %v, where its own words end", heard[0].HeardTo, oldTo)
 	}
+}
+
+// waitConversation waits until the open exchange's conversation has opened:
+// wake returns at the exchange's open, before the voice's Open returned.
+func (r *loopRig) waitConversation() {
+	r.t.Helper()
+	eventually(r.t, "the conversation to open", func() bool {
+		r.l.mu.Lock()
+		defer r.l.mu.Unlock()
+		return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
+	})
 }
 
 // quietBarrier waits until the loop has read every earlier event of c, as

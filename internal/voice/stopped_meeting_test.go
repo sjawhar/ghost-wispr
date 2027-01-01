@@ -66,7 +66,7 @@ func TestAStoppedMeetingsLateFinalIsInNoSeedOfTheNext(t *testing.T) {
 					r.startSession("sess-2")
 					deleteSess1(r.l, del)
 					r.l.mu.Lock()
-					seed := r.l.seedLocked("sess-2")
+					seed := r.l.seedLocked(meeting{session: "sess-2"})
 					r.l.mu.Unlock()
 					has := seedHas(seed, "LATE-FINAL")
 					if inSess1 && has {
@@ -204,7 +204,7 @@ func newManagerRig(t *testing.T) *managerRig {
 	f.m.SetSessionEndedHook(func(id string) { f.ends <- id })
 	t.Cleanup(func() { _ = f.m.StopBackground(context.Background()) })
 	f.loopRig = newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) {
-		c.Session, c.SessionMark, c.SessionOfStart, c.Recorder = f.m.SettledSession, f.m.SessionMark, f.m.SessionOfStart, f.store
+		c.Session, c.SessionMark, c.SessionOfStart, c.SessionMarkAndStart, c.Recorder = f.m.SettledSession, f.m.SessionMark, f.m.SessionOfStart, f.m.SessionMarkAndStart, f.store
 	})
 	return f
 }
@@ -292,50 +292,68 @@ func (f *managerRig) deleteMeeting(t *testing.T, id string, session bool) {
 // session manager, a final the manager stored in meeting A that the loop
 // reads after A stopped, before or after A's end reached the loop, is in the
 // seed of the next meeting's first conversation, with or without a delete of
-// A. The control is the same final read before A stopped, which A's end
-// drops; B's own words are in its seed in every case.
+// A. The final is A's last, or A's first, which the manager took before it
+// started A for it. The control is the same final read before A stopped,
+// which A's end drops; B's own words are in its seed in every case.
 func TestADeletedMeetingsLastWordsReachNoSeedOfTheNext(t *testing.T) {
-	for _, order := range []string{"control: read before the stop", "read, then the end", "the end, then read"} {
-		for _, deleted := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/deleted=%v", order, deleted), func(t *testing.T) {
-				runParallel(t)
-				f := newManagerRig(t)
-				l := f.l
-				l.OnTranscript(f.placed(t, "A-FIRST words."))
-				a := f.started(t)
-				l.SessionStarted(a.id, a.seq)
-				late := f.placed(t, "A-LATE the room's last words.")
-				if strings.HasPrefix(order, "control") {
-					l.OnTranscript(late)
+	for _, first := range []bool{false, true} {
+		for _, order := range []string{"control: read before the stop", "read, then the end", "the end, then read"} {
+			for _, deleted := range []bool{false, true} {
+				name := fmt.Sprintf("%s/deleted=%v", order, deleted)
+				if first {
+					name = "A's first final/" + name
 				}
-				f.stop(t, a.id)
-				switch order {
-				case "read, then the end":
-					l.OnTranscript(late)
-					l.SessionEnded(a.id)
-				case "the end, then read":
-					l.SessionEnded(a.id)
-					l.OnTranscript(late)
-				default:
-					l.SessionEnded(a.id)
-				}
-				f.storesText(t, a.id, "A-LATE")
-				if deleted {
-					f.deleteMeeting(t, a.id, true)
-				}
-				l.OnTranscript(f.placed(t, "B-FIRST words."))
-				b := f.started(t)
-				l.SessionStarted(b.id, b.seq)
-				l.OnTranscript(f.placed(t, "Wispr, B-QUESTION please."))
-				c := f.waitOpen()
-				if c.start.SessionID != b.id || !seedHas(c.start.Seed, "B-QUESTION") || !seedHas(c.start.Seed, "B-FIRST") {
-					t.Fatalf("control: the conversation opened in %q seeded with %+v, want one of %s with its own words", c.start.SessionID, c.start.Seed.Recent, b.id)
-				}
-				if seedHas(c.start.Seed, "A-LATE") {
-					t.Errorf("the next meeting's conversation was seeded with A's last words: %+v", c.start.Seed.Recent)
-				}
-			})
+				t.Run(name, func(t *testing.T) {
+					lastWordsOfADeletedMeeting(t, first, order, deleted)
+				})
+			}
 		}
+	}
+}
+
+func lastWordsOfADeletedMeeting(t *testing.T, first bool, order string, deleted bool) {
+	runParallel(t)
+	f := newManagerRig(t)
+	l := f.l
+	var late *Transcript
+	if first {
+		late = f.placed(t, "A-LATE the room's first words.")
+	} else {
+		l.OnTranscript(f.placed(t, "A-FIRST words."))
+	}
+	a := f.started(t)
+	l.SessionStarted(a.id, a.seq)
+	if !first {
+		late = f.placed(t, "A-LATE the room's last words.")
+	}
+	if strings.HasPrefix(order, "control") {
+		l.OnTranscript(late)
+	}
+	f.stop(t, a.id)
+	switch order {
+	case "read, then the end":
+		l.OnTranscript(late)
+		l.SessionEnded(a.id)
+	case "the end, then read":
+		l.SessionEnded(a.id)
+		l.OnTranscript(late)
+	default:
+		l.SessionEnded(a.id)
+	}
+	f.storesText(t, a.id, "A-LATE")
+	if deleted {
+		f.deleteMeeting(t, a.id, true)
+	}
+	l.OnTranscript(f.placed(t, "B-FIRST words."))
+	b := f.started(t)
+	l.SessionStarted(b.id, b.seq)
+	l.OnTranscript(f.placed(t, "Wispr, B-QUESTION please."))
+	c := f.waitOpen()
+	if c.start.SessionID != b.id || !seedHas(c.start.Seed, "B-QUESTION") || !seedHas(c.start.Seed, "B-FIRST") {
+		t.Fatalf("control: the conversation opened in %q seeded with %+v, want one of %s with its own words", c.start.SessionID, c.start.Seed.Recent, b.id)
+	}
+	if seedHas(c.start.Seed, "A-LATE") {
+		t.Errorf("the next meeting's conversation was seeded with A's words: %+v", c.start.Seed.Recent)
 	}
 }
 
@@ -344,20 +362,28 @@ func TestADeletedMeetingsLastWordsReachNoSeedOfTheNext(t *testing.T) {
 // A's closed recording in none, that the loop reads after A stopped, before
 // or after A's end reached the loop, opens an exchange, or its words reach
 // the seed or a function call of the next meeting's conversation after a
-// delete of A or of A's words. The control is the same wake read before A
-// stopped, which opens a conversation of A.
+// delete of A or of A's words. The wake stored in A is A's last final, or A's
+// first, which the manager took before it started A for it. The control is
+// the same wake read before A stopped, which opens a conversation of A.
 func TestADeletedMeetingsLastWakeReachesNoCallOfTheNext(t *testing.T) {
-	for _, where := range []string{"stored in A", "stored in no meeting"} {
+	for _, where := range []string{"stored in A", "stored in no meeting", "A's first final"} {
 		for _, order := range []string{"control: read before the stop", "read, then the end", "the end, then read"} {
 			for _, whole := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/session delete=%v", where, order, whole), func(t *testing.T) {
 					runParallel(t)
 					f := newManagerRig(t)
 					l := f.l
-					l.OnTranscript(f.placed(t, "A-FIRST words."))
+					var late *Transcript
+					if where == "A's first final" {
+						late = f.placed(t, "Wispr, A-LATE what was the figure?")
+					} else {
+						l.OnTranscript(f.placed(t, "A-FIRST words."))
+					}
 					a := f.started(t)
 					l.SessionStarted(a.id, a.seq)
-					late := f.placed(t, "Wispr, A-LATE what was the figure?")
+					if late == nil {
+						late = f.placed(t, "Wispr, A-LATE what was the figure?")
+					}
 					if where == "stored in no meeting" {
 						late.Placement.Gone, late.Placement.Split = len(late.Words), len(late.Words)
 					}

@@ -31,16 +31,21 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	}
 	l.heldMu.Lock()
 	locked := true
+	release := func() {
+		l.delivering.Store(false)
+		l.heldMu.Unlock()
+	}
 	defer func() {
 		if locked {
-			l.heldMu.Unlock()
+			release()
 		}
 	}()
-	unlock := func() { locked = false; l.heldMu.Unlock() }
+	unlock := func() { locked = false; release() }
 	// heldMu lets one delivery run at a time, so the sessions changed before
 	// this one began concern no delivery any more.
 	l.mu.Lock()
-	l.heldChanged = nil
+	clear(l.heldChanged)
+	l.delivering.Store(true)
 	l.mu.Unlock()
 
 	rec := l.cfg.Recorder
@@ -279,10 +284,11 @@ type pendingReplyAnnouncement struct {
 
 // heldChangedLocked notes that each of ids ended or was deleted, so the
 // delivery under way, which read its reply before, announces nothing of it
-// (announceReply).
+// (announceReply). With no delivery under way it notes nothing: the next
+// one begins with none noted (Deliver).
 func (l *Loop) heldChangedLocked(ids ...string) {
-	if l.heldChanged == nil {
-		l.heldChanged = make(map[string]bool)
+	if !l.delivering.Load() {
+		return
 	}
 	for _, id := range ids {
 		l.heldChanged[id] = true
