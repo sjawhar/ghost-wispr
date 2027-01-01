@@ -100,6 +100,7 @@ type Thread struct {
 type AskAnswer struct {
 	Selected []string `json:"selected"`
 	Text     *string  `json:"text"`
+	At       *string  `json:"at"`
 }
 
 // Ask is an ask as the Inbox and the ask read give it.
@@ -256,6 +257,9 @@ type HTTPError struct {
 	Status        int
 	Code          string
 	Message       string
+	// Body is the answer, cut to 1500 characters: a refusal can say what to
+	// do next, such as the issues a new one would repeat.
+	Body string
 }
 
 func (e *HTTPError) Error() string {
@@ -329,7 +333,7 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 // answerError reads a refusal's code and message, as Dispatch and GitHub
 // shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}).
 func answerError(method, route string, status int, data []byte) error {
-	e := &HTTPError{Method: method, Route: route, Status: status}
+	e := &HTTPError{Method: method, Route: route, Status: status, Body: cut(string(data), 1500)}
 	var flat struct {
 		Code    string          `json:"code"`
 		Error   json.RawMessage `json:"error"`
@@ -430,6 +434,9 @@ func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version i
 	return v.Content, nil
 }
 
+// errNotSent marks a write's error as one from before any request went out.
+var errNotSent = errors.New("not sent")
+
 // errNoReceipt marks an answer to a write that does not show the write
 // made: Dispatch may or may not have made it.
 var errNoReceipt = errors.New("the answer does not show the write made")
@@ -439,9 +446,11 @@ var errNoReceipt = errors.New("the answer does not show the write made")
 // as text). expectedEditedAt is the ask's edited_at when it was read to
 // Sami: Dispatch refuses the answer at once if the ask changed since (409
 // ASK_EDITED; a new version of any document an approval holds moves it) or
-// closed (409 ASK_CLOSED). The answer must come back as the ask, answered
-// with the labels and the text sent; any other answer is errNoReceipt.
-func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt *string) error {
+// closed (409 ASK_CLOSED). replaces is the time of the answer this one
+// replaces, nil for the first. The answer must come back as the ask,
+// answered with the labels and the text sent; any other answer is
+// errNoReceipt.
+func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt, replaces *string) error {
 	if !safeID(askID) {
 		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
 	}
@@ -449,6 +458,9 @@ func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, 
 		selected = []string{}
 	}
 	body := map[string]any{"selected": selected, "expected_edited_at": expectedEditedAt}
+	if replaces != nil {
+		body["expected_answer_at"] = replaces
+	}
 	if text != "" {
 		body["text"] = text
 	} else {
@@ -496,19 +508,26 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 	return d.call(ctx, http.MethodPost, "decline", "/api/v1/asks/"+askID+"/decline", body, nil)
 }
 
-// Comment comments on an issue as the token's person and returns the
-// comment's id. An answer that gives the comment's body must give the body
-// sent; any other is errNoReceipt.
-func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error) {
+// Comment comments on issue key as the token's person, under ask askID or
+// comment replyTo when one is given, and returns the comment's id. An answer
+// that gives the comment's body must give the body sent; any other is
+// errNoReceipt.
+func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
+	}
+	in := map[string]string{"body": body}
+	if askID != "" {
+		in["ask_id"] = askID
+	} else if replyTo != "" {
+		in["reply_to"] = replyTo
 	}
 	var answer struct {
 		ID   string `json:"id"`
 		Body string `json:"body"`
 	}
-	if err := d.call(ctx, http.MethodPost, "comment", "/api/v1/issues/"+key+"/comments", map[string]string{"body": body}, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "comment", "/api/v1/issues/"+key+"/comments", in, &answer); err != nil {
 		return "", err
 	}
 	switch {
@@ -518,6 +537,60 @@ func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error
 		return "", fmt.Errorf("%w: POST comment: the answer holds another body than was sent", errNoReceipt)
 	}
 	return answer.ID, nil
+}
+
+// NewIssue is an issue to create.
+type NewIssue struct {
+	Project string `json:"project"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	Parent  string `json:"parent"`
+}
+
+// CreateIssue creates n as the token's person and returns its key.
+func (d *Dispatch) CreateIssue(ctx context.Context, n *NewIssue) (string, error) {
+	in := map[string]string{"project": strings.ToUpper(strings.TrimSpace(n.Project)), "title": n.Title, "spec": n.Body}
+	if n.Parent != "" {
+		in["parent"] = strings.ToUpper(strings.TrimSpace(n.Parent))
+	}
+	var answer struct {
+		Key string `json:"key"`
+	}
+	if err := d.call(ctx, http.MethodPost, "issue", "/api/v1/issues", in, &answer); err != nil {
+		return "", err
+	}
+	if answer.Key == "" {
+		return "", fmt.Errorf("%w: POST issue: the answer has no key", errNoReceipt)
+	}
+	return answer.Key, nil
+}
+
+// Agent is an agent session Dispatch lists.
+type Agent struct {
+	SessionID    string `json:"session_id"`
+	Title        string `json:"title"`
+	State        string `json:"state"` // live or unresponsive
+	LastActivity string `json:"last_activity"`
+}
+
+// Agents are the agent sessions that run now.
+func (d *Dispatch) Agents(ctx context.Context) ([]Agent, error) {
+	var out []Agent
+	err := d.call(ctx, http.MethodGet, "agents", "/api/v1/agents", nil, &out)
+	return out, err
+}
+
+// API calls any route of Dispatch's API, path with its query, with body, and
+// returns its answer.
+func (d *Dispatch) API(ctx context.Context, method, path string, body json.RawMessage) (json.RawMessage, error) {
+	var in any
+	if len(body) > 0 {
+		in = body
+	}
+	route, _, _ := strings.Cut(path, "?")
+	var out json.RawMessage
+	err := d.call(ctx, method, route, path, in, &out)
+	return out, err
 }
 
 // DeleteComment deletes a comment the token's person wrote.

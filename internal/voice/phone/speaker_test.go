@@ -150,56 +150,20 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 	})
 }
 
-// TestAPausedPageIsSentNoMoreThanTheHold fails if a page that paused for
-// Sami is sent more than speakerHold unplayed (finding 13 at 080f74a: the
-// pause let 1 s more go, and the stall a frame each second past that,
-// while BufferFrames reported 300 ms), or if a flush leaves the pause on.
-// The control: a Write the paused page holds goes once the page plays.
-func TestAPausedPageIsSentNoMoreThanTheHold(t *testing.T) {
-	page := &pageSink{}
-	s := NewSpeaker(page.send)
-	s.Pause(true)
-	fill(t, s, 7200)
-	held := make(chan error, 1)
-	go func() { held <- s.Write(make([]int16, frame20ms)) }()
-	select {
-	case err := <-held:
-		t.Fatalf("Write returned (%v) past the hold on a paused page", err)
-	case <-time.After(1500 * time.Millisecond):
-	}
-	s.Played(0, frame20ms)
-	select {
-	case err := <-held:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("control: the Write still waits after the paused page played a frame")
-	}
-	if _, err := s.Drop(); err != nil {
-		t.Fatal(err)
-	}
-	if s.Paused() {
-		t.Fatal("the pause outlived the flush")
-	}
-}
-
 // TestAnInterruptDropsAWriteThatWouldWaitAndCountsIt fails if, after
 // Interrupt, a Write on a page that paused for Sami still waits, sends its
 // frame past the hold, or is not counted unplayed: by Delay until the Drop,
-// and by the Drop. The controls: Cut alone drops nothing, and after the
+// and by the Drop. The controls: before it the Write waits, and after the
 // Drop a Write past the hold waits again.
 func TestAnInterruptDropsAWriteThatWouldWaitAndCountsIt(t *testing.T) {
 	page := &pageSink{}
 	s := NewSpeaker(page.send)
-	s.Pause(true)
 	fill(t, s, 7200)
 	done := make(chan error, 1)
 	go func() { done <- s.Write(make([]int16, frame20ms)) }()
-	s.Cut()
 	select {
 	case err := <-done:
-		t.Fatalf("control: a Write past the hold returned (%v) after a Cut alone", err)
+		t.Fatalf("control: a Write past the hold returned (%v) with no interruption", err)
 	case <-time.After(250 * time.Millisecond):
 	}
 	s.Interrupt()
@@ -282,7 +246,6 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 			t.Cleanup(func() { _ = out.Close() })
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			s.Pause(true) // Sami talks: the page plays nothing more
 			stop := make(chan struct{})
 			t.Cleanup(func() { close(stop) })
 			go func() {

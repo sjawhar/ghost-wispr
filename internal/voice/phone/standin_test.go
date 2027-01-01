@@ -1,0 +1,160 @@
+package phone
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+)
+
+// write is one write the stand-in Dispatch took.
+type write struct {
+	Method, Path string
+	Body         map[string]any
+}
+
+// standIn is a Dispatch the tests drive: an Inbox of two asks, three agent
+// sessions, and every write it was sent.
+type standIn struct {
+	mu      sync.Mutex
+	asks    []Ask
+	writes  []write
+	replies []ConversationReply // of agents, to each message
+	// fail, when set, answers a write in the place of the stand-in, and
+	// reports whether it did.
+	fail func(w http.ResponseWriter, r *http.Request) bool
+	// hold, when set, is waited on by each write before it is taken.
+	hold chan struct{}
+}
+
+func newStandIn() *standIn {
+	text := "2026-12-30T10:00:00Z"
+	return &standIn{asks: []Ask{
+		{ID: "ask-0001", IssueKey: "ISSUE-1", Kind: "question", Question: "How do we serve queries?", EditedAt: &text, WaitingOn: "human", State: "open",
+			Issue: &IssueRef{Key: "ISSUE-1", Title: "Hosted queries"}, Options: []Option{{ID: "o1", Label: "Keep the hosted query service"}, {ID: "o2", Label: "Cut the hosted query service"}}},
+		{ID: "ask-0002", IssueKey: "ISSUE-2", Kind: "approval", Question: "Approve the release plan.", EditedAt: &text, WaitingOn: "human", State: "open",
+			Issue: &IssueRef{Key: "ISSUE-2", Title: "Release plan"}, Options: []Option{{ID: "o1", Label: "Approve"}, {ID: "o2", Label: "Request changes"}}},
+	}}
+}
+
+func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
+	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		switch {
+		case path == "/inbox" || path == "/asks":
+			out(s.asks)
+		case path == "/agents":
+			out([]Agent{
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WRANGL: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000002", Title: "TRAIN: agent-infra", State: "live", LastActivity: "2027-01-01T11:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000003", Title: "TRAIN: legion", State: "live", LastActivity: "2027-01-01T09:00:00Z"},
+				{SessionID: "11111111-aaaa-bbbb-cccc-000000000004", Title: "Legion tester · ISSUE-9", State: "live", LastActivity: "2027-01-01T12:00:00Z"},
+			})
+		case strings.HasPrefix(path, "/asks/"):
+			for i := range s.asks {
+				if s.asks[i].ID == strings.TrimPrefix(path, "/asks/") {
+					out(s.asks[i])
+					return
+				}
+			}
+			http.NotFound(w, r)
+		case strings.HasPrefix(path, "/messages/"):
+			out(map[string]any{"replies": s.replies})
+		case path == "":
+			out(map[string]any{"routes": []route{{Method: "POST", Path: "/api/v1/issues/{key}/status-change", Description: "Write the status of an issue."},
+				{Method: "GET", Path: "/api/v1/people", Description: "List the people."}}})
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	got := write{Method: r.Method, Path: path}
+	_ = json.Unmarshal(body, &got.Body)
+	s.mu.Lock()
+	hold, fail := s.hold, s.fail
+	s.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	if fail != nil && fail(w, r) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.HasSuffix(path, "/answer") {
+		for i := range s.asks {
+			a := &s.asks[i]
+			if !strings.Contains(path, a.ID) {
+				continue
+			}
+			code := ""
+			switch at := got.Body["expected_answer_at"]; {
+			case *a.EditedAt != got.Body["expected_edited_at"]:
+				code = "ASK_EDITED"
+			case a.Answer != nil && at == nil:
+				code = "ASK_CLOSED"
+			case a.Answer != nil && at != *a.Answer.At:
+				code = "ASK_ANSWER_CHANGED"
+			}
+			if code != "" {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = fmt.Fprintf(w, `{"code":%q,"error":"no"}`, code)
+				return
+			}
+			at := fmt.Sprintf("2027-01-01T10:00:%02dZ", len(s.writes))
+			a.State, a.Answer = "answered", &AskAnswer{At: &at}
+		}
+	}
+	s.writes = append(s.writes, got)
+	n := len(s.writes)
+	switch {
+	case strings.HasSuffix(path, "/answer"):
+		out(map[string]any{"id": strings.Split(path, "/")[2], "state": "answered", "answer": map[string]any{"selected": got.Body["selected"], "text": cmp.Or(got.Body["text"], any(nil))}})
+	case strings.HasSuffix(path, "/messages"):
+		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": "sent"}}})
+	case strings.HasSuffix(path, "/comments"):
+		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
+	case path == "/issues":
+		out(map[string]any{"key": "INFRA-7"})
+	default:
+		out(map[string]any{"ok": true})
+	}
+}
+
+// took is the writes the stand-in took.
+func (s *standIn) took() []write {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.writes)
+}
+
+func testFunctions(t *testing.T, s *standIn) *Functions {
+	t.Helper()
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	audit, err := OpenAudit("", t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFunctions(&FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf})
+	t.Cleanup(f.Close)
+	return f
+}
+
+func call(t *testing.T, f *Functions, name, args string) tools.Result {
+	t.Helper()
+	return f.Run(t.Context(), &tools.Call{ID: "c", Name: name, Args: json.RawMessage(args)})
+}
