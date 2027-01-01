@@ -82,9 +82,10 @@ type fakePoolPatch struct {
 
 // newMemPoolServer starts the fake with the pool's count at count, set by
 // each setup before the first call, and gives it with the poolAPI the watcher
-// uses, pointed at it. A count change reads its operation every millisecond
-// and waits for it at most fakePoolWait. Call it inside a testing/synctest
-// bubble, as startMemPoolServer.
+// uses, pointed at it. A count change reads its operation every 20 ms (a read
+// each millisecond would be the most work of these tests) and waits for it at
+// most fakePoolWait. Call it inside a testing/synctest bubble, as
+// startMemPoolServer.
 func newMemPoolServer(t *testing.T, count int64, setup ...func(*fakePoolServer)) (*fakePoolServer, poolAPI) {
 	t.Helper()
 	f, opts := startMemPoolServer(t, count)
@@ -94,7 +95,7 @@ func newMemPoolServer(t *testing.T, count int64, setup ...func(*fakePoolServer))
 		}
 	})
 	pool := realPool(t, opts...)
-	pool.wait, pool.poll = fakePoolWait, time.Millisecond
+	pool.wait, pool.poll = fakePoolWait, 20*time.Millisecond
 	return f, timedPool{pool, t}
 }
 

@@ -755,8 +755,7 @@ func (h *botHarness) start() {
 	d := h.deps()
 	logBridgeStart(h.ctx, s.MetadataURL, d.Log)
 	h.b = newBridge(&s, &d)
-	h.b.start(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.start(h.ctx) })
 }
 
 // settle applies the results of the calls that run beside the bridge's

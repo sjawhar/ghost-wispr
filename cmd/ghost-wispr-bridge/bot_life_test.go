@@ -113,7 +113,7 @@ func TestANewBotAfterALostLinkWaitsForTheLink(t *testing.T) {
 	h.inCall()
 	h.linkDown()
 	h.advance(2 * time.Minute)
-	h.b.leave(h.ctx, calendar.EndLinkLost)
+	h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 	h.advance(5 * time.Second)
 	h.end(id, "ended", botRecord(h.clk.Now(), "leave_requested/user_requested", "left_meeting", "post_processing_completed")...)
 	h.advance(3 * time.Minute)

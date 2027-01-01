@@ -35,8 +35,7 @@ func TestBotDataIsKeptUntilTheDoneRecordIsDurable(t *testing.T) {
 		t.Fatalf("DeleteData ran %d times while the calendar had not recorded done", n)
 	}
 	cal.fail = false
-	h.b.joinPass(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.joinPass(h.ctx) })
 	if !h.cal.event("ev1").Done || len(h.api.callsOf("DeleteData")) != 1 {
 		t.Fatal("retry did not record done before deleting the bot's data")
 	}

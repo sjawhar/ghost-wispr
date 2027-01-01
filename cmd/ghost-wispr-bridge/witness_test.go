@@ -220,24 +220,33 @@ func momentNow() moment { return moment{at: time.Now(), host: hostClock()} }
 // thread while the bridge is in a system call on another, which goes on all the
 // same, and the witness cannot tell that from outside. So a time that is within
 // the limit only by what the host took says nothing, and the bubble goes again
-// (bubbleTries).
+// (keepsLimits).
 func (m moment) after(t testing.TB, from moment, limit time.Duration) time.Duration {
 	t.Helper()
 	took := m.at.Sub(from.at) + busyFor(t, from.host, m.host)
 	if took <= limit && m.at.Sub(from.at)+m.host-from.host > limit {
-		unsure(t)
+		unsure(t, took, limit)
 	}
 	return took
 }
 
-// bubbles holds the tests that run in a bubble now, each with its *atomic.Bool:
-// the run says nothing of a limit (unsure).
+// bubbles holds the tests that run in a bubble now, each with its *bubbleRun.
 var bubbles sync.Map
 
-// unsure marks the run of t's bubble as one that says nothing of a limit.
-func unsure(t testing.TB) {
+// bubbleRun is what one run of a bubble says of the limits that it kept.
+type bubbleRun struct {
+	unsure atomic.Bool // it kept one only by what the host took
+	near   atomic.Bool // and took more than half of that one all the same
+}
+
+// unsure marks the run of t's bubble as one that says nothing of limit: the
+// bridge itself took no more than that, and with what the host took it was more.
+func unsure(t testing.TB, took, limit time.Duration) {
 	if b, ok := bubbles.Load(t); ok {
-		b.(*atomic.Bool).Store(true)
+		b.(*bubbleRun).unsure.Store(true)
+		if took > limit/2 {
+			b.(*bubbleRun).near.Store(true)
+		}
 	}
 }
 
@@ -671,7 +680,7 @@ const (
 	// only once the watch has ended.
 	bubbleWatched = time.Hour
 	// bubbleTries is how often a bubble runs while each run is unsure.
-	bubbleTries = 5
+	bubbleTries = 20
 )
 
 // bubbleMark is one reading of a bubble's clock, from its start, and of the
@@ -737,25 +746,44 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 	bubbleWithin(t, bubbleLate, f)
 }
 
-// bubbleWithin is bubble with a limit of its own in place of bubbleLate. It runs
-// f again, bubbleTries times at most, while f passes and only what the host took
-// kept a time in it within its limit.
+// bubbleWithin is bubble with a limit of its own in place of bubbleLate.
 func bubbleWithin(t *testing.T, limit time.Duration, f func(t *testing.T)) {
 	t.Helper()
-	for try := 1; bubbleOnce(t, limit, f) && !t.Failed(); try++ {
-		if try == bubbleTries {
-			t.Logf("in each of %d runs the host took so much time that a bridge just over a limit could have passed", try)
-			return
-		}
+	if !keepsLimits(func() (unsure, near bool) {
+		unsure, near = bubbleOnce(t, limit, f)
+		return unsure && !t.Failed(), near
+	}) {
+		t.Errorf("in each of %d runs only the time that the host took kept the bridge within a limit, and in most of them it used more than half of one itself: it is late, or the host leaves it too little time to tell", bubbleTries)
 	}
 }
 
-// bubbleOnce is one run of a bubble. It tells whether the run is unsure.
-func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) bool {
+// keepsLimits calls run, a run of a bubble, again while it is unsure, and tells
+// whether the bridge kept its limits. It did if a run was sure. It did also if
+// no more than half of bubbleTries runs were near a limit: with a quarter of one
+// CPU, the work of some tests is a second behind the bubble's clock in each run,
+// and hardly any of that is their own. A bridge that is over a limit passes so
+// only if the host took, in half of the runs, more than half the limit while the
+// bridge was in a system call.
+func keepsLimits(run func() (unsure, near bool)) bool {
+	var came int
+	for range bubbleTries {
+		unsure, near := run()
+		if !unsure {
+			return true
+		}
+		if near {
+			came++
+		}
+	}
+	return came <= bubbleTries/2
+}
+
+// bubbleOnce is one run of a bubble. It tells what the run says (bubbleRun).
+func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) (isUnsure, near bool) {
 	t.Helper()
-	var again atomic.Bool
+	var run bubbleRun
 	synctest.Test(t, func(t *testing.T) {
-		bubbles.Store(t, &again)
+		bubbles.Store(t, &run)
 		time.Sleep(time.Until(bubbleStart))
 		quit, done := make(chan struct{}), make(chan struct{})
 		began := time.Now()
@@ -779,7 +807,7 @@ func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) bool {
 			look()
 			late, at := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
 			if all, _ := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return to - from }); late < limit && all >= limit {
-				unsure(t)
+				unsure(t, late, limit)
 			}
 			bubbles.Delete(t)
 			if late >= limit {
@@ -798,7 +826,7 @@ func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) bool {
 		})
 		f(t)
 	})
-	return again.Load()
+	return run.unsure.Load(), run.near.Load()
 }
 
 // runInBubble runs f as a subtest in a testing/synctest bubble. f runs no
@@ -832,41 +860,61 @@ func TestALimitInABubbleCountsSystemCalls(t *testing.T) {
 	})
 }
 
-// TestABubbleGoesAgainWhileOnlyTheHostsShareKeepsALimit holds that a run in
-// which a time was within its limit only by what the host took does not count
-// for the bridge, and that a time far from its limit asks for no other run. The
-// test's own wait for the witness counts for the host, so the test can make one.
-func TestABubbleGoesAgainWhileOnlyTheHostsShareKeepsALimit(t *testing.T) {
-	const wait, asking = 80 * time.Millisecond, 60 * time.Millisecond
+// TestARunThatOnlyTheHostsShareKeepsWithinALimitIsUnsure holds that such a run
+// does not count for the bridge, and that one far from its limit does. The test's
+// own wait for the witness counts for the host, so the test can make one. Such a
+// run is near the limit when the bridge's own time is more than half of it.
+func TestARunThatOnlyTheHostsShareKeepsWithinALimitIsUnsure(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		limit time.Duration
-		again bool
+		name         string
+		wait, asking time.Duration
+		limit        time.Duration
+		unsure, near bool
 	}{
-		{"the time passes the limit but for the host's share", wait + asking - 5*time.Millisecond, true},
-		{"the limit is far", time.Hour, false},
+		{"the time passes the limit but for the host's share", 80 * time.Millisecond, 60 * time.Millisecond, 135 * time.Millisecond, true, true},
+		{"most of it is the host's share", 20 * time.Millisecond, 120 * time.Millisecond, 135 * time.Millisecond, true, false},
+		{"the limit is far", 80 * time.Millisecond, 60 * time.Millisecond, time.Hour, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runs := 0
-			bubble(t, func(t *testing.T) {
-				runs++
+			unsure, near := bubbleOnce(t, bubbleLate, func(t *testing.T) {
 				from := momentNow()
-				time.Sleep(wait)
-				for hostClock()-from.host < asking {
+				time.Sleep(tc.wait)
+				for hostClock()-from.host < tc.asking {
 					hostTook(t, from.host, hostClock())
 				}
 				if took := momentNow().after(t, from, tc.limit); took > tc.limit {
-					t.Fatalf("a wait of %v, and %v of asking the witness, took %v; want less than %v, as the asking counts for the host", wait, asking, took, tc.limit)
-				}
-				b, _ := bubbles.Load(t)
-				if again := b.(*atomic.Bool).Load(); again != tc.again {
-					t.Fatalf("the run asks for another: %v, want %v", again, tc.again)
+					t.Fatalf("a wait of %v, and %v of asking the witness, took %v; want less than %v, as the asking counts for the host", tc.wait, tc.asking, took, tc.limit)
 				}
 			})
-			if tc.again && runs != bubbleTries {
-				t.Fatalf("the bubble ran %d times, want %d", runs, bubbleTries)
+			if unsure != tc.unsure || near != tc.near {
+				t.Fatalf("the run is unsure %v, near the limit %v; want %v, %v", unsure, near, tc.unsure, tc.near)
 			}
 		})
+	}
+}
+
+// TestABubbleThatIsNeverSureFails holds how often an unsure bubble goes again, up
+// to the first run that is sure and no more than bubbleTries times, and that it
+// then fails if more than half of its runs were near a limit.
+func TestABubbleThatIsNeverSureFails(t *testing.T) {
+	for _, tc := range []struct {
+		unsure, near int // the unsure runs before a sure one, and how many of them are near
+		runs         int
+		keeps        bool
+	}{
+		{0, 0, 1, true},
+		{1, 1, 2, true},
+		{19, 19, 20, true},
+		{20, 20, 20, false},
+		{20, 11, 20, false},
+		{20, 10, 20, true},
+		{20, 0, 20, true},
+	} {
+		runs := 0
+		keeps := keepsLimits(func() (bool, bool) { runs++; return runs <= tc.unsure, runs <= tc.near })
+		if keeps != tc.keeps || runs != tc.runs {
+			t.Errorf("%d unsure runs first, %d of them near a limit: %d runs, the limits kept %v; want %d, %v", tc.unsure, tc.near, runs, keeps, tc.runs, tc.keeps)
+		}
 	}
 }
 

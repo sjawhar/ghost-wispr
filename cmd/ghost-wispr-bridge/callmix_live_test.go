@@ -158,11 +158,11 @@ func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
 }
 
 // lastAudio gives when the last frame of the call mix that is not silence came
-// within [from, to]; from's own moment for none.
-func (p *livePi) lastAudio(from, to time.Time) moment {
-	last := moment{}
+// within [from, to]; from itself for none.
+func (p *livePi) lastAudio(from, to moment) moment {
+	last := from
 	for _, e := range p.mix() {
-		if !e.silent && !e.at.Before(from) && !e.at.After(to) {
+		if !e.silent && !e.at.Before(from.at) && !e.at.After(to.at) {
 			last = e.moment
 		}
 	}
@@ -411,7 +411,7 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 		if n, silent := r.side.mixFrames(gapTo.at.Add(200*time.Millisecond), end); n == 0 || silent == n {
 			t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
 		}
-		if d := r.side.lastAudio(gapFrom.at, gapTo.at).after(t, gapFrom, 200*time.Millisecond); d >= 200*time.Millisecond {
+		if d := r.side.lastAudio(gapFrom, gapTo).after(t, gapFrom, 200*time.Millisecond); d >= 200*time.Millisecond {
 			t.Fatalf("the last of Attendee's audio came %v after it stopped, want less than 200ms", d)
 		}
 	})

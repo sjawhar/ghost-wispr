@@ -563,8 +563,7 @@ func TestABridgesOwnLeaveSurvivesARestartBeforeTheBotsEnd(t *testing.T) {
 		{"a leave for a lost link", func(h *botHarness) {
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLinkLost)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 		}, true},
 		{"a leave for a failed socket", func(h *botHarness) {
 			h.sockets.setClosed(true)
@@ -574,8 +573,7 @@ func TestABridgesOwnLeaveSurvivesARestartBeforeTheBotsEnd(t *testing.T) {
 		{"a leave by the leave rule, in the lost link's place", func(h *botHarness) {
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLeaveRule)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLeaveRule) })
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -656,8 +654,7 @@ func TestTheLeaveReasonIsOnRecordFromBeforeTheLeaveUntilTheEndIsDecided(t *testi
 			h.inCall()
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLinkLost)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 		}, calendar.Pending{Passed: "bot_1", Sender: "bot-device"}, true, true},
 		{"a failed socket", calendar.EndSocketFailed, func(h *botHarness, _ string) {
 			h.inCall()

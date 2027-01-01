@@ -1429,8 +1429,7 @@ func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
 		d := h.deps()
 		d.Link = l
 		h.b = newBridge(&h.s, &d)
-		h.b.start(h.ctx)
-		h.settle()
+		h.turn(func() { h.b.start(h.ctx) })
 		owes := func() bool { return h.cal.event("ev1").Pending.Busy }
 
 		c1 := m.pi.next(t)

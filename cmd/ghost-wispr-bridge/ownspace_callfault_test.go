@@ -537,6 +537,11 @@ func (r *ownSpaceStart) messages(t *testing.T) []string {
 // endLine gives the end's last line, cleared or UNKNOWN, when the log has it.
 func (r *ownSpaceStart) endLine(t *testing.T) (faultLine, bool) {
 	t.Helper()
+	// driveEnd asks each millisecond, for 5 s of a bubble's clock: to read each
+	// line each time is seconds of computing under -race.
+	if s := r.log.String(); !strings.Contains(s, "OWN-SPACE-END cleared") && !strings.Contains(s, "OWN-SPACE-END UNKNOWN") {
+		return faultLine{}, false
+	}
 	for _, l := range r.log.lines(t) {
 		if l.Message == "OWN-SPACE-END cleared" || strings.HasPrefix(l.Message, "OWN-SPACE-END UNKNOWN") {
 			return l, true

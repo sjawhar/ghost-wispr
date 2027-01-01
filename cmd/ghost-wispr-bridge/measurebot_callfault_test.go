@@ -328,8 +328,7 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 		t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", stop, err, h.logs.messages(t))
 	}
 	h.b = newBridge(&s, &d)
-	h.b.start(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.start(h.ctx) })
 
 	clockWaitFor(t, func() bool {
 		left := h.api.callsOf("Leave")
