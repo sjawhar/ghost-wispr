@@ -343,3 +343,63 @@ func TestKeptAndNewSavedTurnsKeepTheirOrderAndTheirProof(t *testing.T) {
 		t.Errorf("after another older meeting's end a new conversation of B holds its saved turns %q, want only the proven one %q", got, want)
 	}
 }
+
+// TestAnEventNamingOnlyAMergeLeavesNoKeptWordInASeed fails if, after an
+// event that names a merged session and none of its sources, a conversation
+// of B gets a room final or a saved turn of B that the loop held: the store
+// tells the voice of the merge's sources only in later notices. One form
+// reads the seed of a new conversation after the words and turn were kept
+// across A's end. The other is a conversation woken before the event whose
+// open waits on A's closing conversation, so it reads its seed between the
+// merge's notice and its sources'; its control, with no event, finds B's
+// final in that seed.
+func TestAnEventNamingOnlyAMergeLeavesNoKeptWordInASeed(t *testing.T) {
+	runParallel(t)
+	merged := meetingA + "-merged"
+	t.Run("kept across A's end", func(t *testing.T) {
+		r, release := keptOfB(t)
+		release()
+		r.l.SegmentsDeleted(merged)
+		seed := r.wake("what comes next?").start.Seed
+		if seedRecentHas(seed, "ROOM-B ") || seedTurnsOf(seed, meetingB) != "user=false reply=false" {
+			t.Errorf("after a line delete of a merge a new conversation of B holds B's words or saved turns: %+v", seed)
+		}
+	})
+	for _, event := range []string{"a line delete of the merge", "control: no event"} {
+		t.Run("an open that waited/"+event, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.startSession(meetingA)
+			r.clock.Advance(time.Millisecond)
+			old := r.wake("what is happening?")
+			r.l.mu.Lock()
+			oldTalk := r.l.ex.talk
+			r.l.mu.Unlock()
+			release := old.gate(func(g chan struct{}) { old.closeGate = g })
+			t.Cleanup(release)
+			endExchange(t, r)
+			r.startSession(meetingB)
+			r.clock.Advance(time.Millisecond)
+			r.hear("ROOM-B the launch is on Friday.", true)
+			r.clock.Advance(time.Millisecond)        // the final comes before the wake, so a seed may hold it
+			r.hear("Wispr, and who presents?", true) // it closes A's conversation, and its open waits for it
+			eventually(t, "A's conversation to close", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return oldTalk.closing
+			})
+			if event != "control: no event" {
+				r.l.SegmentsDeleted(merged)
+			}
+			select {
+			case c := <-r.voice.opened:
+				t.Fatalf("control: B's conversation opened before A's closing conversation let it: %+v", c.start.Seed)
+			default:
+			}
+			release()
+			seed := r.waitOpen().start.Seed
+			if got, want := seedRecentHas(seed, "ROOM-B "), event == "control: no event"; got != want {
+				t.Errorf("after %s the seed of B's waiting conversation holds B's room final: %v, want %v: %+v", event, got, want, seed.Recent)
+			}
+		})
+	}
+}
