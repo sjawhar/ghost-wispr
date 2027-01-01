@@ -585,7 +585,7 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 					t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 				}
 				between()
-				completeEmptySummaries(store, batch.empty)
+				completeEmptySummaries(store, nil, nil, batch.empty)
 			},
 		},
 	} {

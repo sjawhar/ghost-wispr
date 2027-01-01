@@ -197,7 +197,9 @@ func summarizeClaimed(ctx context.Context, store *storage.SQLiteStore, summarize
 		return
 	}
 	if strings.TrimSpace(transcript) == "" {
-		stored = completeEmptySummary(store, claim, read)
+		if stored = completeEmptySummary(store, claim, read); stored {
+			announceEmptySummary(store, hub, publish, id)
+		}
 		return
 	}
 	hub.BroadcastSummaryReady(id, "", "", storage.SummaryRunning, "")
@@ -246,6 +248,27 @@ func completeEmptySummary(store *storage.SQLiteStore, claim storage.SummaryClaim
 		return false
 	}
 	return true
+}
+
+// announceEmptySummary announces session id's summary, which an empty write
+// just completed (completeEmptySummary), as a completed summary is announced:
+// on hub, with the title, summary and preset the session keeps, which an
+// empty write does not change, so an open page shows it completed with no
+// reload. Then it hands it to publish (Envoy's PublishSummaryReady, which
+// sends only a summary Envoy does not have). A session it cannot read is
+// announced with no title. A nil hub or publish is skipped, as failSummary
+// skips them.
+func announceEmptySummary(store *storage.SQLiteStore, hub summaryBroadcaster, publish func(sessionID string), id string) {
+	kept, err := store.GetSession(id)
+	if err != nil {
+		slog.Warn("failed to read the session to announce its empty summary; it is announced with no title", "session_id", id, "error", err)
+	}
+	if hub != nil {
+		hub.BroadcastSummaryReady(id, kept.Title, kept.Summary, storage.SummaryCompleted, kept.SummaryPreset)
+	}
+	if publish != nil {
+		publish(id)
+	}
 }
 
 // endSummaryAttempt ends the summary claim started, when its worker returns
