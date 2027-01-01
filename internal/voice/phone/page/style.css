@@ -3,13 +3,10 @@ header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; position
 button { font-size: 18px; padding: 10px 18px; border-radius: 10px; border: 0; background: #2d6cdf; color: #fff; }
 button:disabled { background: #444; color: #999; }
 #state { width: 100%; color: #9cf; }
-.row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px; margin: 4px 0; border-radius: 8px; background: #222; }
-.row.failed, .row.unknown { background: #5a1d1d; }
-.row.sent { background: #1d4a2a; }
-.row button { padding: 6px 12px; font-size: 16px; background: #c0392b; }
 .card { padding: 8px; margin: 4px 0; border-radius: 8px; background: #22303f; }
 .card.bad { background: #5a1d1d; }
 .card.ok { background: #1d4a2a; }
+.card.waits { background: #5a4a1d; }
 .line { padding: 4px 0; border-bottom: 1px solid #222; white-space: pre-wrap; }
 .line.heard { color: #fc6; }
 .line.call { color: #888; font-size: 14px; }
