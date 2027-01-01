@@ -360,6 +360,7 @@ func TestAReadOfTheTestBridgesMetadataEndsAfter10s(t *testing.T) {
 		return resp, err
 	}))
 	bubble(t, func(t *testing.T) {
+		took = nil // the bubble can run again (keepsLimits)
 		// The test's own end, for a client with no limit.
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()

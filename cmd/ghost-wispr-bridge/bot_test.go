@@ -768,15 +768,17 @@ func (h *botHarness) settle() {
 }
 
 // turnLimit is far more than the bridge's loop takes for one turn with fakes
-// that answer at once.
-const turnLimit = 5 * time.Second
+// that answer at once. In a bubble a turn has bubbleTurnLimit: a fake that never
+// answers holds it up to the bridge's own limits, which the tests there measure.
+const (
+	turnLimit       = 5 * time.Second
+	bubbleTurnLimit = 10 * time.Minute
+)
 
 // turn gives the bridge's loop one turn, do, and waits for all that it began.
 // The clock of a harness stands still meanwhile, so a turn that waits by the
 // machine's clock would make a test of some hundred turns last for hours, and
-// one that never ends would hold it for good: past turnLimit the test fails. In
-// a bubble a wait costs no time, and the test there holds the bridge to its
-// limits.
+// one that never ends would hold it for good: past turnLimit the test fails.
 func (h *botHarness) turn(do func()) {
 	h.t.Helper()
 	all := func() {
@@ -787,11 +789,11 @@ func (h *botHarness) turn(do func()) {
 		h.b.bg.Wait()
 		h.b.publish()
 	}
+	limit := turnLimit
 	if _, ok := bubbles.Load(h.t); ok {
-		all()
-		return
+		limit = bubbleTurnLimit
 	}
-	clockDo(h.t, turnLimit, all, "one turn of the bridge's loop to end")
+	clockDo(h.t, limit, all, "one turn of the bridge's loop to end")
 }
 
 // advance moves the clock d forward, one tick a second.

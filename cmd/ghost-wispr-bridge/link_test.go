@@ -1168,6 +1168,22 @@ func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
 	})
 }
 
+// TestALinksOwnAnswerIsToOneLinkUp holds that the hello with which the link
+// answered a link-up itself is given for that link-up alone: the bridge's loop
+// answers each other one.
+func TestALinksOwnAnswerIsToOneLinkUp(t *testing.T) {
+	l := &linkClient{selfGen: 2, selfHello: call.Hello{BotState: botInCall}, selfAt: botT0}
+	for gen := range uint64(4) {
+		h, at, ok := l.answeredWith(gen)
+		if want := gen == 2; ok != want || (h.BotState == botInCall) != want || at.Equal(botT0) != want {
+			t.Errorf("the link's own answer to link-up %d: %q at %v, %v; want one to link-up 2 alone", gen, h.BotState, at, ok)
+		}
+	}
+	if _, _, ok := (&linkClient{}).answeredWith(0); ok {
+		t.Error("a link that never came up gave an answer of its own")
+	}
+}
+
 // A bridge that stops tells the Pi so: the Pi reads the close 1001, going away,
 // and not a link that dropped. The bridge writes that close before it closes
 // the socket.
