@@ -1079,10 +1079,10 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		if ex := l.ex; ex != nil && l.anotherMeetingLocked(ex, t) {
 			l.endExchangeLocked(ex, "its recording session ended")
 		}
-		// A wake said once the exchange's meeting ended its recording, while
-		// that meeting's end is still written, is placed in the next start:
-		// the exchange hears the words of its own meeting and ends, and the
-		// wake opens an exchange of the meeting that stores it.
+		// A wake said once the exchange's meeting closed its recording, while
+		// that meeting's end is under way, is placed in the next start: the
+		// exchange hears the words of its own meeting and ends, and the wake
+		// opens an exchange of the meeting that stores it.
 		if ex := l.ex; ex != nil && wake && !ex.isOwnWake(t, m) {
 			if mt := l.wakePlaceLocked(t, wakeIndex(t, m)); mt.live() && !l.meetingOfExchangeLocked(ex).is(mt) {
 				if heard, text := l.heardOfLocked(ex, t, m, false); heard != nil {
