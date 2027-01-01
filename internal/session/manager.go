@@ -1385,14 +1385,18 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 	return m.startIDs[seq]
 }
 
-// SessionMarkAndStart is SessionMark and SessionOfStart(seq), read in one
-// hold of the manager's lock, so that they tell of one moment: between two
-// reads, start seq could settle and its session end.
-func (m *Manager) SessionMarkAndStart(seq uint64) (sessionID string, starts uint64, ofStart string) {
+// SessionMarkAndStarts is SessionMark and SessionOfStart of each of seqs, in
+// that order, read in one hold of the manager's lock, so that they tell of
+// one moment: between two reads, a start could settle and its session end.
+func (m *Manager) SessionMarkAndStarts(seqs ...uint64) (sessionID string, starts uint64, ofStarts []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sessionID, starts = m.sessionMarkLocked()
-	return sessionID, starts, m.startIDs[seq]
+	ofStarts = make([]string, len(seqs))
+	for i, seq := range seqs {
+		ofStarts[i] = m.startIDs[seq]
+	}
+	return sessionID, starts, ofStarts
 }
 
 // Placement is where the session stores the words of a result

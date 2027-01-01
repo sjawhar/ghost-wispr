@@ -137,20 +137,20 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	// (wallClock), and captures it as the unit does, so both run at its pace.
 	tap := voice.NewTap()
 	r.loop = voice.NewLoop(&voice.LoopConfig{
-		Voice:               func() (voice.Voice, error) { return logged, nil },
-		Enabled:             func() bool { return true },
-		Tools:               loggedTools{Tools: functions, log: rc.log},
-		Recorder:            store,
-		Tap:                 tap,
-		Output:              r.output,
-		Detector:            transcript.New(cfg.Voice.WakePhrases),
-		Session:             r.sessions.settled,
-		SessionMark:         r.sessions.mark,
-		SessionOfStart:      r.sessions.ofStart,
-		SessionMarkAndStart: r.sessions.markAndStart,
-		Red:                 r.sessions.recording,
-		Timing:              replayTiming(voiceTiming(rc.logger), rc.log),
-		Notice:              dryNotice(rc.log),
+		Voice:                func() (voice.Voice, error) { return logged, nil },
+		Enabled:              func() bool { return true },
+		Tools:                loggedTools{Tools: functions, log: rc.log},
+		Recorder:             store,
+		Tap:                  tap,
+		Output:               r.output,
+		Detector:             transcript.New(cfg.Voice.WakePhrases),
+		Session:              r.sessions.settled,
+		SessionMark:          r.sessions.mark,
+		SessionOfStart:       r.sessions.ofStart,
+		SessionMarkAndStarts: r.sessions.markAndStarts,
+		Red:                  r.sessions.recording,
+		Timing:               replayTiming(voiceTiming(rc.logger), rc.log),
+		Notice:               dryNotice(rc.log),
 		// The loop's lines go to the replay's redacted output.
 		Logf: rc.logf,
 	})
@@ -495,10 +495,14 @@ func (s *replaySessions) ofStart(seq uint64) string {
 	return s.ids[seq]
 }
 
-func (s *replaySessions) markAndStart(seq uint64) (string, uint64, string) {
+func (s *replaySessions) markAndStarts(seqs ...uint64) (string, uint64, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.current, s.starts, s.ids[seq]
+	of := make([]string, len(seqs))
+	for i, seq := range seqs {
+		of[i] = s.ids[seq]
+	}
+	return s.current, s.starts, of
 }
 
 func (s *replaySessions) recording() bool { return s.settled() != "" }

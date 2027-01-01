@@ -244,11 +244,11 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string                         // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64)               // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) string                   // the id of the settled start with that sequence (SessionOfStart)
-	markStart   func(uint64) (string, uint64, string) // mark and ofStart, read at one moment (SessionMarkAndStart)
-	red         func() bool                           // the light reads red and audio passes the gate
+	session     func() string                              // the recording session now, once its start is done ("" before)
+	mark        func() (string, uint64)                    // the settled session and the count of settled starts, together (SessionMark)
+	ofStart     func(uint64) string                        // the id of the settled start with that sequence (SessionOfStart)
+	markStarts  func(...uint64) (string, uint64, []string) // mark and ofStart of several starts, read at one moment (SessionMarkAndStarts)
+	red         func() bool                                // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
@@ -269,22 +269,22 @@ func startVoice(deps *voiceDeps) error {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
 	deps.link.set(voice.NewLoop(&voice.LoopConfig{
-		Voice:               deps.live,
-		Enabled:             deps.enabled,
-		Tools:               deps.functions,
-		Recorder:            deps.recorder,
-		Tap:                 deps.tap,
-		Output:              deps.output,
-		Detector:            transcript.New(deps.wakePhrases),
-		Session:             deps.session,
-		SessionMark:         deps.mark,
-		SessionOfStart:      deps.ofStart,
-		SessionMarkAndStart: deps.markStart,
-		Waiting:             deps.waiting,
-		Red:                 deps.red,
-		Timing:              deps.timing,
-		Notify:              deps.notify,
-		Notice:              deps.notice,
+		Voice:                deps.live,
+		Enabled:              deps.enabled,
+		Tools:                deps.functions,
+		Recorder:             deps.recorder,
+		Tap:                  deps.tap,
+		Output:               deps.output,
+		Detector:             transcript.New(deps.wakePhrases),
+		Session:              deps.session,
+		SessionMark:          deps.mark,
+		SessionOfStart:       deps.ofStart,
+		SessionMarkAndStarts: deps.markStarts,
+		Waiting:              deps.waiting,
+		Red:                  deps.red,
+		Timing:               deps.timing,
+		Notify:               deps.notify,
+		Notice:               deps.notice,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil

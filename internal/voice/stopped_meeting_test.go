@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // lateFinal is a final the loop reads after meeting sess-1 stopped and before
@@ -67,7 +69,7 @@ func TestAStoppedMeetingsLateFinalIsInNoSeedOfTheNext(t *testing.T) {
 					r.startSession("sess-2")
 					deleteSess1(r.l, del)
 					r.l.mu.Lock()
-					seed := r.l.seedLocked(meeting{session: "sess-2"})
+					seed := r.l.seedLocked("sess-2", 0)
 					r.l.mu.Unlock()
 					has := seedHas(seed, "LATE-FINAL")
 					if inSess1 && has {
@@ -205,7 +207,7 @@ func newManagerRig(t *testing.T) *managerRig {
 	f.m.SetSessionEndedHook(func(id string) { f.ends <- id })
 	t.Cleanup(func() { _ = f.m.StopBackground(context.Background()) })
 	f.loopRig = newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) {
-		c.Session, c.SessionMark, c.SessionOfStart, c.SessionMarkAndStart, c.Recorder = f.m.SettledSession, f.m.SessionMark, f.m.SessionOfStart, f.m.SessionMarkAndStart, f.store
+		c.Session, c.SessionMark, c.SessionOfStart, c.SessionMarkAndStarts, c.Recorder = f.m.SettledSession, f.m.SessionMark, f.m.SessionOfStart, f.m.SessionMarkAndStarts, f.store
 	})
 	return f
 }
@@ -465,6 +467,161 @@ func TestWordsPlacedBeforeTheirStartSettledAreHeardByItsExchange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// settleAfterRead settles the start that waits in f's session manager right
+// after the loop's read of the manager that after counts, once it is armed.
+type settleAfterRead struct {
+	f       *managerRig
+	after   int
+	mu      sync.Mutex
+	armed   bool
+	reads   int
+	settled bool
+	err     error
+}
+
+// hook has every read the loop makes of f's session manager count, and
+// settle the start right after the read that after counts. The loop is not
+// told of the start: the test hands it SessionStarted.
+func (s *settleAfterRead) hook() {
+	read := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.armed || s.settled {
+			return
+		}
+		if s.reads++; s.reads == s.after {
+			s.settle()
+		}
+	}
+	cfg := &s.f.l.cfg
+	s.f.l.mu.Lock()
+	defer s.f.l.mu.Unlock()
+	session, mark, ofStart := cfg.Session, cfg.SessionMark, cfg.SessionOfStart
+	cfg.Session = func() string { id := session(); read(); return id }
+	cfg.SessionMark = func() (string, uint64) { id, starts := mark(); read(); return id, starts }
+	cfg.SessionOfStart = func(seq uint64) string { id := ofStart(seq); read(); return id }
+	if markAndStarts := cfg.SessionMarkAndStarts; markAndStarts != nil {
+		cfg.SessionMarkAndStarts = func(seqs ...uint64) (string, uint64, []string) {
+			id, starts, of := markAndStarts(seqs...)
+			read()
+			return id, starts, of
+		}
+	}
+}
+
+func (s *settleAfterRead) settle() {
+	s.settled = true
+	_, s.err = s.f.m.ManualStartSession(context.Background(), "")
+}
+
+func (s *settleAfterRead) arm(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.armed = on
+}
+
+// settleNow settles the start unless a read did, and reports whether one did.
+func (s *settleAfterRead) settleNow(t *testing.T) (byRead bool) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byRead = s.settled
+	if !s.settled {
+		s.settle()
+	}
+	if s.err != nil {
+		t.Fatalf("settling the start: %v", s.err)
+	}
+	return byRead
+}
+
+// settleSweep has the loop read result, which the session manager placed in
+// a start that has not settled, after it read before there, and runs a row
+// for each of the loop's reads of the manager from result's read to the
+// conversation's open: each row settles the start right after one more of
+// those reads, and the last row after them all. The control settles the
+// start before the loop reads result. Once the start settled and a call of
+// the conversation ran, check judges the row.
+func settleSweep(t *testing.T, before, result string, check func(t *testing.T, id string, c *fakeTalk, run tools.Call)) {
+	const last = 16
+	for after := range last + 1 {
+		name := fmt.Sprintf("settled after read %d", after)
+		if after == 0 {
+			name = "control: settled before the loop reads it"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			f := newManagerRig(t)
+			s := &settleAfterRead{f: f, after: after}
+			s.hook()
+			f.l.OnTranscript(f.placedMidSpeech(t, before))
+			var c *fakeTalk
+			if f.exchangeOpen() {
+				c = f.waitOpen()
+			}
+			if after == 0 {
+				s.settleNow(t)
+			}
+			s.arm(true)
+			f.l.OnTranscript(f.placedMidSpeech(t, result))
+			if c == nil {
+				c = f.waitOpen()
+			}
+			s.arm(false)
+			if byRead := s.settleNow(t); after == last && byRead {
+				t.Fatalf("control: the loop read the session manager %d times or more; the rows settle the start after fewer", last)
+			}
+			a := f.started(t)
+			f.l.SessionStarted(a.id, a.seq)
+			c.call(t, "c1", f.clock.Now())
+			run := f.tools.waitRun(t)
+			if !strings.Contains(run.Heard, "PENDING-WAKE") {
+				t.Fatalf("the call of %s heard %q; want its wake", a.id, run.Heard)
+			}
+			check(t, a.id, c, run)
+		})
+	}
+}
+
+// TestAStartThatSettlesWhileTheLoopReadsAResultKeepsItsWordsInItsExchange
+// fails if words the session manager placed in a start that has not settled
+// are lost to the call of that start's exchange when the start settles while
+// the loop reads them (settleSweep): the loop asks the manager where a
+// result's words and the exchange belong, and a start that waits at one read
+// and has settled at the next is one meeting. The result is a final of the
+// exchange's question; a second wake, said 5 s after the exchange's, which
+// the exchange hears; or the wake itself, which opens the exchange.
+func TestAStartThatSettlesWhileTheLoopReadsAResultKeepsItsWordsInItsExchange(t *testing.T) {
+	for _, tc := range []struct{ name, before, result, word string }{
+		{"the question's final", "Wispr, PENDING-WAKE when is", "LAST-QUESTION the budget due?", "LAST-QUESTION"},
+		{"a second wake", "Wispr, PENDING-WAKE when is", "Wispr, SECOND-WAKE is the budget due?", "SECOND-WAKE"},
+		{"the wake", "ROOM-BEFORE the budget is due.", "Wispr, PENDING-WAKE when is it due?", "PENDING-WAKE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runParallel(t)
+			settleSweep(t, tc.before, tc.result, func(t *testing.T, id string, _ *fakeTalk, run tools.Call) {
+				if !strings.Contains(run.Heard, tc.word) {
+					t.Errorf("the call of %s heard %q; want %s, placed in its start", id, run.Heard, tc.word)
+				}
+			})
+		})
+	}
+}
+
+// TestAConversationThatOpensAsItsStartSettlesIsSeededWithThatStartsWords
+// fails if the conversation of a wake the session manager placed in a start
+// that has not settled is seeded without the room's words placed in that
+// start before the wake, when the start settles while the loop reads the
+// wake or opens the conversation (settleSweep): the conversation's meeting
+// and each of the room's turns are to be one meeting at every read.
+func TestAConversationThatOpensAsItsStartSettlesIsSeededWithThatStartsWords(t *testing.T) {
+	settleSweep(t, "ROOM-BEFORE the budget is due.", "Wispr, PENDING-WAKE when is it due?", func(t *testing.T, id string, c *fakeTalk, _ tools.Call) {
+		if !seedHas(c.start.Seed, "ROOM-BEFORE") {
+			t.Errorf("the conversation of %s is seeded with %+v; want the room's words placed in its start", id, c.start.Seed.Recent)
+		}
+	})
 }
 
 // TestADeletedMeetingsLastWakeReachesNoCallOfTheNext fails if, with the

@@ -384,7 +384,7 @@ func (s *twoSessions) items(t *testing.T, id string) sessionItems {
 	f := ex.talk.fragments["answer-"+id]
 	got.linked = f != nil && f.row != nil
 	got.heard = !ex.heardFrom.IsZero() && !ex.heardTo.IsZero()
-	seed := s.r.l.seedLocked(meeting{session: id})
+	seed := s.r.l.seedLocked(id, 0)
 	s.r.l.mu.Unlock()
 	got.recent = slices.ContainsFunc(seed.Recent, func(turn TurnText) bool { return strings.HasPrefix(turn.Text, "ROOM-"+id+" ") })
 	got.saved = slices.ContainsFunc(seed.Turns, func(turn SeedTurn) bool { return strings.HasPrefix(turn.Text, "SAVED-"+id+" ") })
@@ -494,7 +494,7 @@ func TestARoomWordHeardBeforeItsSessionSettledGoesWithThatSession(t *testing.T) 
 	inSeed := func() bool {
 		r.l.mu.Lock()
 		defer r.l.mu.Unlock()
-		return seedHas(r.l.seedLocked(meeting{session: "sess-2"}), "BEFORE-START")
+		return seedHas(r.l.seedLocked("sess-2", 0), "BEFORE-START")
 	}
 	r.setSession("")
 	r.hear("BEFORE-START the room talks as the recording starts.", true)

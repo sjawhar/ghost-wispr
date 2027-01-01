@@ -81,7 +81,7 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 func TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate(t *testing.T) {
 	s := newTwoSessions(t)
 	s.r.l.mu.Lock()
-	seed := s.r.l.seedLocked(meeting{session: "sess-2"})
+	seed := s.r.l.seedLocked("sess-2", 0)
 	s.r.l.mu.Unlock()
 	has := func(prefix string) bool {
 		return slices.ContainsFunc(seed.Recent, func(turn TurnText) bool { return strings.HasPrefix(turn.Text, prefix) })

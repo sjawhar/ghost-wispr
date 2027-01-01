@@ -164,7 +164,7 @@ func newEndingWindowRig(t *testing.T, window endWindow, fail bool) *windowRig {
 	w := &windowRig{manager: manager, store: db, stream: &micStream{}, mic: raw.Writer(io.Discard), hold: hold, ended: make(chan string, 8), started: make(chan string, 8)}
 	manager.SetLiveStream(w.stream)
 	w.loopRig = newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
-		cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStart
+		cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStarts = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStarts
 	})
 	manager.SetSessionStartedHook(func(id string, seq uint64) {
 		w.l.SessionStarted(id, seq)
@@ -381,7 +381,7 @@ func (w *windowRig) storedText(id string) string {
 func (w *windowRig) seed(id string) Seed {
 	w.l.mu.Lock()
 	defer w.l.mu.Unlock()
-	return w.l.seedLocked(meeting{session: id})
+	return w.l.seedLocked(id, 0)
 }
 
 // drop deletes meeting id as del names it, and tells the loop: "segment
@@ -650,7 +650,7 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 					t.Fatal(err)
 				}
 				r := newLoopRig(t, false, func(cfg *LoopConfig, _ *loopRig) {
-					cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStart = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStart
+					cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStarts = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStarts
 				})
 				r.wake("OLD-MEETING question")
 				forward := func(text string, final bool) {
