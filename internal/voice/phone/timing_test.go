@@ -55,15 +55,21 @@ type timingRoute struct {
 var timingNone = timingRoute{input: -1, base: -1, out: -1, echo: -1}
 
 // timingRule is the threshold rule the coordinator decided for Sol's ninth
-// review, finding 4, as these tests state it: T = 300 ms + A + W, with A
-// the largest of 300 ms, the reported input latency, and the echo's delay
-// past the reported base and output latencies plus 20 ms; and W the
-// reported output latency for a Bluetooth output or one over 300 ms.
+// review, finding 4, with M for Sol's tenth review, finding 3, as these
+// tests state it: T = 300 ms + A + W, with A the largest of 300 ms, the
+// reported input latency plus M, and the echo's delay past the reported
+// base and output latencies plus 20 ms; M 300 ms when the page reports no
+// output latency, else 0; and W the reported output latency for a
+// Bluetooth output or one over 300 ms.
 func timingRule(r timingRoute) (t, a, w time.Duration) {
 	const ms = time.Millisecond
 	a = 300 * ms
+	m := time.Duration(0)
+	if r.out < 0 {
+		m = 300 * ms
+	}
 	if r.input >= 0 {
-		a = max(a, r.input)
+		a = max(a, r.input+m)
 	}
 	if r.echo >= 0 {
 		a = max(a, r.echo-max(r.base, 0)-max(r.out, 0)+20*ms)
@@ -94,10 +100,14 @@ func timingTone(k int) int16 {
 
 // timingTalk is the fake Aura of a harness case: each text is gateClipLen
 // of timingTone, 100 ms a message, after delay. zero makes each sample
-// zero: a clip with no audible end (Sol's ninth review, finding 1).
+// zero: a clip with no audible end (Sol's ninth review, finding 1). With
+// stuckAfter set, it sends that many messages and then nothing more,
+// returning only when its ctx ends: a socket that keeps warning and never
+// flushes (Sol's tenth review, finding 8).
 type timingTalk struct {
-	zero  bool
-	delay time.Duration
+	zero       bool
+	delay      time.Duration
+	stuckAfter int
 }
 
 func (s *timingTalk) open(context.Context) (SpeechConn, error) { return s, nil }
@@ -110,9 +120,14 @@ func (s *timingTalk) Speak(ctx context.Context, _ string, emit func([]byte) erro
 	}
 	n := int(gateClipLen.Seconds() * SpeakerRate)
 	chunk := SpeakerRate / 10
+	sent := 0
 	for k := 0; k < n; k += chunk {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if s.stuckAfter > 0 && sent == s.stuckAfter {
+			<-ctx.Done()
+			return ctx.Err()
 		}
 		pcm := make([]byte, 2*chunk)
 		if !s.zero {
@@ -123,6 +138,7 @@ func (s *timingTalk) Speak(ctx context.Context, _ string, emit func([]byte) erro
 		if err := emit(pcm); err != nil {
 			return err
 		}
+		sent++
 	}
 	return nil
 }
@@ -1297,12 +1313,15 @@ func TestARouteChangeDropsAProposalItsYesWasTimedFor(t *testing.T) {
 				}
 				return
 			}
-			end, ok := gateEnd(t, tc.gateCall)
-			if !ok {
-				t.Fatalf("the clip was not heard (state %s)", tc.f.ActState(act))
-			}
+			// The yes is placed before the call took the clip as heard, as
+			// the gate cases place theirs: the heard check waits for the
+			// microphone audio past the end (promptCheck), so a yes said
+			// then is held, and judged as the clip is heard. The microphone
+			// audio is held back from before a second past the end, which
+			// both the heard check and the judge wait for.
+			end := loud + gateClipLen.Seconds()
 			yes := end + 0.65
-			release := tc.mc.hold(end + 0.8)
+			release := tc.mc.hold(end + 0.9)
 			defer release()
 			tc.speak(gateSpan{yes, yes + 0.1})
 			gateAnswer(t, tc.gateCall, "Yes.", yes, yes+0.1, 0)

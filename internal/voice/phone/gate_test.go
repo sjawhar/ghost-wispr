@@ -311,12 +311,14 @@ func (g *gateCall) committed(act string) bool {
 
 // gateMargin is how long after E a plain yes must begin (I2): the
 // threshold for a page that reports this input latency, no output latency
-// and no echo (thresholdOf).
+// and no echo (thresholdOf), with M, 300 ms more on the input latency for
+// the output latency the page does not report (Sol's tenth review,
+// finding 3).
 func gateMargin(latency *float64) float64 {
 	if latency == nil {
 		return 0.6
 	}
-	return 0.3 + max(*latency, 0.3)
+	return 0.3 + max(*latency+0.3, 0.3)
 }
 
 // gateOver reports whether any of spans, Sami's speech, overlaps the loud
@@ -383,9 +385,11 @@ func TestAPlainYesCommitsOnlyWhenItBeganTheMarginAfterTheEnd(t *testing.T) {
 		{name: "control: a capture 250 ms behind, a yes past the margin", yes: 0.3, fromMargin: true, offset: 250 * time.Millisecond},
 		{name: "control: its transcript 2.5 s late", yes: 0.3, fromMargin: true, delay: 2500 * time.Millisecond},
 		{name: "a 250 ms input latency, a yes 450 ms after the end", yes: 0.45, latency: lat(0.25)},
-		{name: "control: a 250 ms input latency, a yes 650 ms after the end", yes: 0.65, latency: lat(0.25)},
+		{name: "a 250 ms input latency, a yes 700 ms after the end, inside M", yes: 0.7, latency: lat(0.25)},
+		{name: "control: a 250 ms input latency, a yes 950 ms after the end", yes: 0.95, latency: lat(0.25)},
 		{name: "a 400 ms input latency, a yes 650 ms after the end", yes: 0.65, latency: lat(0.4)},
-		{name: "control: a 400 ms input latency, a yes 800 ms after the end", yes: 0.8, latency: lat(0.4)},
+		{name: "a 400 ms input latency, a yes 850 ms after the end, inside M", yes: 0.85, latency: lat(0.4)},
+		{name: "control: a 400 ms input latency, a yes 1.1 s after the end", yes: 1.1, latency: lat(0.4)},
 		{name: "no input latency reported, a yes 450 ms after the end", yes: 0.45},
 		{name: "control: no input latency reported, a yes 750 ms after the end", yes: 0.75},
 		{name: "speech over the clip's middle, then a yes past the margin", yes: 0.4, fromMargin: true, spans: []gateSpan{{-0.6, -0.4}}},
