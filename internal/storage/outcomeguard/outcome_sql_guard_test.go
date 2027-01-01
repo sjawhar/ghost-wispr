@@ -346,7 +346,7 @@ func topLevel(s string, sep *regexp.Regexp) []string {
 		case wordAt(upper, i, "END"):
 			depth--
 		case depth == 0:
-			if loc := sep.FindStringIndex(s[i:]); loc != nil && loc[0] == 0 {
+			if loc := sep.FindStringIndex(s[i:]); len(loc) == 2 && loc[0] == 0 {
 				parts = append(parts, s[last:i])
 				last = i + loc[1]
 				i = last - 1
@@ -368,7 +368,6 @@ func wordAt(upper string, i int, w string) bool {
 }
 
 var (
-	setKw   = regexp.MustCompile(`(?i)^\s*SET\b`)
 	whereKw = regexp.MustCompile(`(?i)^\bWHERE\b`)
 	tailKw  = regexp.MustCompile(`(?i)^\b(RETURNING|ON\s+CONFLICT)\b`)
 	andKw   = regexp.MustCompile(`(?i)^\bAND\b`)
@@ -383,13 +382,13 @@ type verdict struct {
 	missing []string
 }
 
-func classify(st sqlStmt) *verdict {
+func classify(st *sqlStmt) *verdict {
 	body := st.text[st.start:]
 	if i := strings.Index(body, ";"); i >= 0 {
 		body = body[:i]
 	}
 	upper := strings.ToUpper(body)
-	v := &verdict{stmt: st}
+	v := &verdict{stmt: *st}
 	if strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "REPLACE") {
 		v.class = "new-row"
 		for _, number := range familyOrder {
@@ -708,13 +707,13 @@ func TestEveryOutcomeStatementNamesItsAttempt(t *testing.T) {
 	var verdicts []*verdict
 	seenFn := map[string]bool{}
 	for _, st := range inStorage {
-		if v := classify(st); v != nil {
+		if v := classify(&st); v != nil {
 			verdicts = append(verdicts, v)
 			seenFn[st.fn] = true
 		}
 	}
 	for _, st := range outside {
-		if v := classify(st); v != nil {
+		if v := classify(&st); v != nil {
 			v.class = "VIOLATION"
 			v.missing = append(v.missing, "an outcome write outside internal/storage")
 			verdicts = append(verdicts, v)
@@ -1277,7 +1276,7 @@ func TestStartUpRecoveryRunsOnlyAtStartUp(t *testing.T) {
 					return true
 				}
 				name := calleeName(call)
-				if !slices.Contains(startupCallees, name) && !(name == "init" && isMethodCall(call)) {
+				if !slices.Contains(startupCallees, name) && (name != "init" || !isMethodCall(call)) {
 					return true
 				}
 				calls++

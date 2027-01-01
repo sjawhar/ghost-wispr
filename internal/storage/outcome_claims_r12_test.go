@@ -38,7 +38,7 @@ func claimWriters(t *testing.T) []reflect.Method {
 }
 
 // claimType is the claim parameter's type of writer m.
-func claimType(m reflect.Method) reflect.Type {
+func claimType(m *reflect.Method) reflect.Type {
 	types := seamClaimTypes()
 	for j := 1; j < m.Type.NumIn(); j++ {
 		if slices.Contains(types, m.Type.In(j)) {
@@ -50,7 +50,7 @@ func claimType(m reflect.Method) reflect.Type {
 
 // callWriter calls writer m on session id with claim, the session id as the
 // first string, word as every other string, and zero values elsewhere.
-func callWriter(s *SQLiteStore, m reflect.Method, id string, claim reflect.Value, word string) {
+func callWriter(s *SQLiteStore, m *reflect.Method, id string, claim reflect.Value, word string) {
 	args := []reflect.Value{reflect.ValueOf(s)}
 	idSet := false
 	for j := 1; j < m.Type.NumIn(); j++ {
@@ -98,13 +98,13 @@ func openClaimStore(t *testing.T) *SQLiteStore {
 // change the row, or this test could not see a write at all.
 func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
 	for _, m := range claimWriters(t) {
-		typ := claimType(m)
+		typ := claimType(&m)
 		t.Run(m.Name+"/stale", func(t *testing.T) {
 			s := openClaimStore(t)
 			stale := seamStart(t, s, ownedClaimSession, typ)
 			seamStart(t, s, ownedClaimSession, typ)
 			before := claimRow(t, s, ownedClaimSession)
-			callWriter(s, m, ownedClaimSession, stale, "stale")
+			callWriter(s, &m, ownedClaimSession, stale, "stale")
 			if after := claimRow(t, s, ownedClaimSession); after != before {
 				t.Errorf("%s under a superseded claim changed the row: %q -> %q", m.Name, before, after)
 			}
@@ -112,7 +112,7 @@ func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
 		t.Run(m.Name+"/zero", func(t *testing.T) {
 			s := openClaimStore(t)
 			before := claimRow(t, s, ownedClaimSession)
-			callWriter(s, m, ownedClaimSession, reflect.Zero(typ), "zero")
+			callWriter(s, &m, ownedClaimSession, reflect.Zero(typ), "zero")
 			if after := claimRow(t, s, ownedClaimSession); after != before {
 				t.Errorf("%s under the zero claim changed the row: %q -> %q", m.Name, before, after)
 			}
@@ -121,7 +121,7 @@ func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
 			s := openClaimStore(t)
 			current := seamStart(t, s, ownedClaimSession, typ)
 			before := claimRow(t, s, ownedClaimSession)
-			callWriter(s, m, ownedClaimSession, current, "completed")
+			callWriter(s, &m, ownedClaimSession, current, "completed")
 			if after := claimRow(t, s, ownedClaimSession); after == before {
 				t.Errorf("UNKNOWN: %s under the current claim changed nothing (%q), so the stale and zero cases cannot show a refusal", m.Name, before)
 			}
@@ -133,17 +133,17 @@ func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
 // outcome column and no delivery column.
 func TestAClaimWritesOnce(t *testing.T) {
 	for _, m := range claimWriters(t) {
-		typ := claimType(m)
+		typ := claimType(&m)
 		t.Run(m.Name, func(t *testing.T) {
 			s := openClaimStore(t)
 			claim := seamStart(t, s, ownedClaimSession, typ)
 			before := claimRow(t, s, ownedClaimSession)
-			callWriter(s, m, ownedClaimSession, claim, "completed")
+			callWriter(s, &m, ownedClaimSession, claim, "completed")
 			first := claimRow(t, s, ownedClaimSession)
 			if first == before {
 				t.Fatalf("UNKNOWN: %s under its claim changed nothing (%q), so a second write cannot show", m.Name, first)
 			}
-			callWriter(s, m, ownedClaimSession, claim, "second")
+			callWriter(s, &m, ownedClaimSession, claim, "second")
 			if second := claimRow(t, s, ownedClaimSession); second != first {
 				t.Errorf("%s wrote twice under one claim: %q -> %q", m.Name, first, second)
 			}

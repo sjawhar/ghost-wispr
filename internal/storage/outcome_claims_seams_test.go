@@ -325,8 +325,8 @@ func seamClaimReaders() map[string]seamClaimRead {
 // seamClaimRecorders are the claim methods that keep claims, as their
 // starts returned them, for a later write under each, and write no session
 // column; each has its check (seamCheckSummaryBatchRecord).
-func seamClaimRecorders() map[string]func(*testing.T, reflect.Method) {
-	return map[string]func(*testing.T, reflect.Method){
+func seamClaimRecorders() map[string]func(*testing.T, *reflect.Method) {
+	return map[string]func(*testing.T, *reflect.Method){
 		// RecordSummaryBatch: a batch job's claims, kept for the results
 		// (SummaryBatchSessions), also after a restart.
 		"RecordSummaryBatch": seamCheckSummaryBatchRecord,
@@ -351,7 +351,7 @@ func seamTakesAClaim(in reflect.Type) bool {
 }
 
 // seamClaimParam is the index, in m's parameters, of its claim.
-func seamClaimParam(m reflect.Method) int {
+func seamClaimParam(m *reflect.Method) int {
 	for j := 1; j < m.Type.NumIn(); j++ {
 		if seamTakesAClaim(m.Type.In(j)) {
 			return j
@@ -378,7 +378,7 @@ func seamUnheldClaims(typ reflect.Type, id string) map[string]reflect.Value {
 }
 
 // seamCall calls method m on s with args, and returns its results.
-func seamCall(s *SQLiteStore, m reflect.Method, args []reflect.Value) []reflect.Value {
+func seamCall(s *SQLiteStore, m *reflect.Method, args []reflect.Value) []reflect.Value {
 	return m.Func.Call(append([]reflect.Value{reflect.ValueOf(s)}, args...))
 }
 
@@ -396,7 +396,7 @@ func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
 	var found []string
 	for i := range st.NumMethod() {
 		m := st.Method(i)
-		param := seamClaimParam(m)
+		param := seamClaimParam(&m)
 		if param < 0 {
 			continue
 		}
@@ -409,11 +409,11 @@ func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
 		case btoi(isWrite)+btoi(isReader)+btoi(isRecorder) > 1:
 			t.Errorf("%s is on more than one of seamClaimWrites, seamClaimReaders and seamClaimRecorders", m.Name)
 		case isWrite:
-			seamCheckWrite(t, m, typ, w)
+			seamCheckWrite(t, &m, typ, w)
 		case isReader:
-			seamCheckReader(t, m, typ, r)
+			seamCheckReader(t, &m, typ, r)
 		case isRecorder:
-			rec(t, m)
+			rec(t, &m)
 		default:
 			t.Errorf("%s takes a claim (%v) and is on none of seamClaimWrites, seamClaimReaders and seamClaimRecorders: give it a setup and an argument list, a reader check, or a recorder check", m.Name, typ)
 		}
@@ -440,7 +440,7 @@ func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
 	t.Logf("claim methods: %v", found)
 }
 
-func seamCheckWrite(t *testing.T, m reflect.Method, typ reflect.Type, w seamClaimWrite) {
+func seamCheckWrite(t *testing.T, m *reflect.Method, typ reflect.Type, w seamClaimWrite) {
 	t.Run(m.Name+"/stale", func(t *testing.T) {
 		s := openClaimStore(t)
 		stale := w.start(t, s, ownedClaimSession)
@@ -499,7 +499,7 @@ func seamCheckWrite(t *testing.T, m reflect.Method, typ reflect.Type, w seamClai
 	})
 }
 
-func seamCheckReader(t *testing.T, m reflect.Method, typ reflect.Type, r seamClaimRead) {
+func seamCheckReader(t *testing.T, m *reflect.Method, typ reflect.Type, r seamClaimRead) {
 	read := func(t *testing.T, s *SQLiteStore, claim reflect.Value) bool {
 		t.Helper()
 		before := claimRow(t, s, ownedClaimSession)
@@ -558,7 +558,7 @@ func btoi(b bool) int {
 // any claim. A kept claim that a newer start overtook writes nothing later:
 // UpdateSummary and FailSummary under it return ErrSuperseded and leave the
 // row. Control: the kept claim with no newer start writes.
-func seamCheckSummaryBatchRecord(t *testing.T, m reflect.Method) {
+func seamCheckSummaryBatchRecord(t *testing.T, m *reflect.Method) {
 	// record keeps claim in batch and checks that the session row did not
 	// change; it returns the method's error.
 	record := func(t *testing.T, s *SQLiteStore, batch string, claim SummaryClaim) error {
