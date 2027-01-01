@@ -1,0 +1,481 @@
+package phone
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// norm is text as the claim check and the echo count compare it: lower
+// case, apostrophes dropped, every other mark a space.
+func norm(s string) string {
+	s = strings.ToLower(s)
+	s = strings.NewReplacer("’", "", "'", "").Replace(s)
+	var b strings.Builder
+	space := true
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+			space = false
+			continue
+		}
+		if !space {
+			b.WriteByte(' ')
+			space = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// The claim check's words, as version 2's (prototypes/inbox-voice/intent.ts
+// at 1aaeb40, claimsPost).
+const (
+	claimDone = `(?:approved|sent|posted|answered|declined|chosen|chose|selected|submitted|confirmed|picked|recorded|rejected|accepted|queued|requested changes|commented|messaged|told)`
+	claimAct  = `(?:approv(?:e|ed|es|ing)|send(?:s|ing)?|sent|post(?:s|ed|ing)?|answer(?:s|ed|ing)?|declin(?:e|ed|es|ing)|choos(?:e|es|ing)|chose|chosen|select(?:s|ed|ing)?|submit(?:s|ted|ting)?|confirm(?:s|ed|ing)?|pick(?:s|ed|ing)?|record(?:s|ed|ing)?|reject(?:s|ed|ing)?|accept(?:s|ed|ing)?|queue(?:s|d)?|queuing|comment(?:s|ed|ing)?|messag(?:e|ed|es|ing)|told)`
+	claimAdv  = `(?:(?:just|now|already|successfully|gone ahead and|go ahead and|went ahead and) )*`
+)
+
+var claimFixed = func() []*regexp.Regexp {
+	return []*regexp.Regexp{
+		// the voice acting: "I've approved it", "I'll send that", "I'm sending"
+		regexp.MustCompile(`\b(?:i|ive|i have|ill|i will|im|i am|we|weve|we have|well|we will)\s+` + claimAdv + claimAct + `\b`),
+		// a bare verdict: "Approved.", "Done, sent."
+		regexp.MustCompile(`^(?:(?:done|okay|ok|got it)\s+)?(?:approved|sent|posted|answered|declined|submitted|done)$`),
+	}
+}()
+
+// ClaimsWrite reports whether spoken text says a decision or a write was
+// made, or that the voice makes it now: "I've approved option 2", "your
+// answer was posted", "Approved." labels are the option labels of the asks
+// in the conversation. A fact from the record in the simple past ("you
+// approved version 17 last week") is no such claim.
+func ClaimsWrite(text string, labels []string) bool {
+	t := norm(text)
+	if t == "" {
+		return false
+	}
+	for _, r := range claimFixed {
+		if r.MatchString(t) {
+			return true
+		}
+	}
+	decision := []string{`option \w+`, `(?:your|the|his|samis) (?:answer|choice|decision|reply|approval|vote|review|response|selection|comment|message)`}
+	for _, l := range labels {
+		l = norm(strings.ReplaceAll(strings.ToLower(l), "(recommended)", ""))
+		if len(l) >= 2 {
+			decision = append(decision, regexp.QuoteMeta(l))
+		}
+	}
+	strong := `(?:` + strings.Join(decision, "|") + `)`
+	anyRef := `(?:` + strings.Join(append(decision, "it", "that", "this", "them"), "|") + `)`
+	for _, pattern := range []string{
+		`\b(?:youve|you have)\s+` + claimAdv + claimDone + `\b(?:.*\b` + anyRef + `\b|\s*$)`,
+		`\byou\s+` + claimAdv + claimDone + `\s+(?:\w+\s+){0,2}` + strong + `\b`,
+		`\b` + strong + `\s+(?:has|have|is|are|was|were)\s+(?:been\s+)?` + claimAdv + claimDone + `\b`,
+		`\b(?:it|that|this|its|thats)\s+(?:has been|have been|is now|been|now)\s+` + claimAdv + claimDone + `\b`,
+	} {
+		r, err := regexp.Compile(pattern)
+		if err == nil && r.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	mdImage    = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	mdLink     = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	bareURL    = regexp.MustCompile(`(?:https?|dispatch)://[^\s)>\]]+`)
+	codeFence  = regexp.MustCompile("(?s)```.*?```")
+	inlineCode = regexp.MustCompile("`([^`]*)`")
+	heading    = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s+`)
+	listMark   = regexp.MustCompile(`(?m)^\s*(?:[-*+]|\d+[.)])\s+`)
+	emphasis   = regexp.MustCompile(`(\*\*|__|\*|~~)`)
+	longHex    = regexp.MustCompile(`\b[0-9a-f]{7,}(?:-[0-9a-f]{4,})*\b`)
+	blockMark  = regexp.MustCompile(`(?m)^:::+.*$`)
+	spaces     = regexp.MustCompile(`[ \t]+`)
+	blankLines = regexp.MustCompile(`\n{3,}`)
+)
+
+// Plain is text from Dispatch or GitHub made fit to be read for the ear
+// before the model sees it: a link becomes its words, a bare link "a link",
+// code loses its marks, a block of code becomes "(code)", a hash or an id
+// "(an id)", and headings, list marks and emphasis go. The model can still
+// say a number such as a pull request's.
+func Plain(text string) string {
+	t := codeFence.ReplaceAllString(text, "(code)")
+	t = blockMark.ReplaceAllString(t, "")
+	t = mdImage.ReplaceAllString(t, "$1")
+	t = mdLink.ReplaceAllString(t, "$1")
+	t = bareURL.ReplaceAllString(t, "a link")
+	t = inlineCode.ReplaceAllString(t, "$1")
+	t = heading.ReplaceAllString(t, "")
+	t = listMark.ReplaceAllString(t, "- ")
+	t = emphasis.ReplaceAllString(t, "")
+	t = longHex.ReplaceAllStringFunc(t, func(s string) string {
+		if strings.ContainsAny(s, "abcdef") && strings.ContainsAny(s, "0123456789") {
+			return "(an id)"
+		}
+		return s
+	})
+	t = spaces.ReplaceAllString(t, " ")
+	t = blankLines.ReplaceAllString(t, "\n\n")
+	return strings.TrimSpace(t)
+}
+
+// cut is s cut to at most n runes at a word, with "…" when cut.
+func cut(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	c := string(r[:n])
+	if i := strings.LastIndexAny(c, " \n"); i > n/2 {
+		c = c[:i]
+	}
+	return c + "…"
+}
+
+// echoShare is the share of heard's words that said holds in the same
+// order (their longest common subsequence), and how many words heard has.
+// Order and every word count: "don't approve option two" is three quarters
+// of "approve option two", not all of it, so a negation is never taken for
+// the voice's echo.
+func echoShare(heard, said string) (share float64, words int) {
+	h := strings.Fields(norm(heard))
+	if len(h) == 0 {
+		return 0, 0
+	}
+	s := strings.Fields(norm(said))
+	// One row of the table at a time: row[j] is the common subsequence of
+	// the heard words so far and said's first j words.
+	row := make([]int, len(s)+1)
+	for _, w := range h {
+		diag := 0
+		for j := 1; j <= len(s); j++ {
+			up := row[j]
+			if s[j-1] == w {
+				row[j] = diag + 1
+			} else if row[j-1] > row[j] {
+				row[j] = row[j-1]
+			}
+			diag = up
+		}
+	}
+	return float64(row[len(s)]) / float64(len(h)), len(h)
+}
+
+// sentWords are the words that say a write went out, or a decision was
+// made: a queued approval is not approved, nor a queued answer answered,
+// until it leaves. A review's verdict is made by approving or by
+// requesting changes ("I requested changes", "I asked for changes", "I
+// sent it back", "I rejected it").
+const sentWords = `(?:sent|posted|submitted|approved|declined|answered|done|rejected|requested changes|asked for changes|signed off|commented|messaged|left (?:a |the |your |his )?(?:comment|note|message))`
+
+// writeNouns are what a claim names as sent: "your answer was sent". A
+// document is not among them: "the spec was approved last week" is a fact.
+const writeNouns = `(?:answer|choice|decision|reply|approval|review|response|selection|comment|message|vote|request|verdict)`
+
+// claimSent matches words that say a write has reached Dispatch: "I've
+// sent it", "your answer was posted", "it's been submitted", "Approved.",
+// "Changes requested.", "changes have been requested", "it went through".
+var claimSent = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:i|ive|i have|we|weve|we have)\s+` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+(?:has|have|was|were)\s+(?:been\s+)?` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:its|thats)\s+(?:been\s+|all\s+)?` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+` + claimAdv + `(?:went|has gone|have gone|got) (?:through|out)\b`),
+	regexp.MustCompile(`\b(?:its|thats)\s+` + claimAdv + `gone (?:through|out)\b`),
+	regexp.MustCompile(`\bchanges\s+(?:have|has)\s+(?:now\s+)?been\s+` + claimAdv + `requested\b`),
+	regexp.MustCompile(`^(?:(?:done|okay|ok|got it|all set)\s+)?(?:` + sentWords + `|changes requested)$`),
+}
+
+// ClaimsSent reports whether spoken text says a write has already gone
+// out, not that it is queued or will go: a queued write is not sent until
+// its undo time has passed.
+func ClaimsSent(text string) bool {
+	t := norm(text)
+	for _, r := range claimSent {
+		if r.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// claimKindWords are, for the functions whose writes a claim can speak
+// of, the words that name them.
+var claimKindWords = []struct {
+	re    *regexp.Regexp
+	kinds []string
+}{
+	{regexp.MustCompile(`\b(?:approv|changes|sign(?:ed)? off|reject|sent it back)`), []string{"review"}},
+	{regexp.MustCompile(`\b(?:answer|option|choice|chose|picked|selected|selection)`), []string{"answer_ask"}},
+	{regexp.MustCompile(`\b(?:declin|reject)`), []string{"decline_ask"}},
+	{regexp.MustCompile(`\b(?:comment|posted)`), []string{"comment"}},
+	{regexp.MustCompile(`\b(?:messag|told|asked)`), []string{"ask_agent", "tell_agent"}},
+	{regexp.MustCompile(`\b(?:delet|remov)`), []string{kindDelete}},
+	{regexp.MustCompile(`\b(?:withdr|took (?:it |that )?back|taken back)`), []string{kindWithdraw}},
+}
+
+// claimKinds are the functions whose writes a claim speaks of, by its
+// words; none for a claim that names no kind ("it was sent").
+func claimKinds(text string) []string {
+	t := norm(text)
+	var kinds []string
+	for _, k := range claimKindWords {
+		if k.re.MatchString(t) {
+			kinds = append(kinds, k.kinds...)
+		}
+	}
+	return kinds
+}
+
+// claimVerdictWords are the words that name a review's verdict in a claim.
+var claimVerdictWords = []struct {
+	re      *regexp.Regexp
+	verdict string
+}{
+	{regexp.MustCompile(`\b(?:approv|sign(?:ed)? off)`), verdictApprove},
+	{regexp.MustCompile(`\b(?:changes|reject|sent it back)`), verdictChanges},
+}
+
+// undoLead and undoTail are the words a plain spoken undo may begin and
+// end with besides its own.
+var (
+	undoLead = map[string]bool{"no": true, "stop": true, "wait": true, "please": true, "oh": true, "oops": true, "hey": true}
+	undoTail = map[string]bool{"please": true, "now": true}
+)
+
+// plainUndos are the whole requests a plain spoken undo is, as norm
+// gives them.
+var plainUndos = map[string]bool{
+	"undo": true, "undo that": true, "undo it": true, "undo this": true,
+	"cancel": true, "cancel that": true, "cancel it": true, "cancel this": true,
+	"dont send": true, "do not send": true,
+	"dont send it": true, "dont send that": true, "dont send this": true,
+	"do not send it": true, "do not send that": true, "do not send this": true,
+	"dont do it": true, "dont do that": true, "do not do it": true, "do not do that": true,
+}
+
+// plainUndo reports whether text is a plain request to take back the
+// newest write, and nothing else: "Undo.", "No, cancel that.", "Don't send
+// it." A question, or words that name a write ("undo the comment"), is
+// not one: the voice's undo call takes those.
+func plainUndo(text string) bool {
+	if strings.Contains(text, "?") {
+		return false
+	}
+	toks := strings.Fields(norm(text))
+	for len(toks) > 0 && undoLead[toks[0]] {
+		toks = toks[1:]
+	}
+	for len(toks) > 0 && undoTail[toks[len(toks)-1]] {
+		toks = toks[:len(toks)-1]
+	}
+	return plainUndos[strings.Join(toks, " ")]
+}
+
+// undoVerb is a request to take a write back, in norm's words. "dont send"
+// is one: Sami asks that a write not go out.
+var undoVerb = regexp.MustCompile(`\b(?:undo|cancel|take (?:it |that |this |them )?back|pull (?:it |that |this )?back|delete|remove|withdraw|retract|revert|unsend|scratch|(?:dont|do not) (?:send|post))\b`)
+
+// undoKindWords are the words that name a kind of write, and the kinds
+// each names: "Undo the comment." names a comment.
+var undoKindWords = map[string][]string{
+	"comment": {"comment", kindDelete}, "comments": {"comment", kindDelete},
+	"message": {"ask_agent", "tell_agent", kindWithdraw}, "messages": {"ask_agent", "tell_agent", kindWithdraw},
+	"answer": {"answer_ask"}, "reply": {"answer_ask"}, "option": {"answer_ask"}, "choice": {"answer_ask"},
+	"approval": {"review"}, "review": {"review"}, "approve": {"review"}, "changes": {"review"},
+	"decline": {"decline_ask"}, "deletion": {kindDelete}, "withdrawal": {kindWithdraw},
+}
+
+// plainNos are the whole answers a plain no is, as norm gives them.
+var plainNos = map[string]bool{
+	"no": true, "nope": true, "nah": true, "no no": true, "not yet": true, "no not yet": true, "not now": true,
+	"no not now": true, "no thanks": true, "no thank you": true, "no dont": true, "dont": true, "no wait": true,
+}
+
+// plainNo reports whether text is a plain no, and nothing else: "No.",
+// "Nope.", "No, not yet.", or a plain undo ("Don't send it."). A question
+// is not one.
+func plainNo(text string) bool {
+	if strings.Contains(text, "?") {
+		return false
+	}
+	return plainNos[strings.Join(strings.Fields(norm(text)), " ")] || plainUndo(text)
+}
+
+// anyVerbs are the action words of every proposal: a plain yes with no
+// proposal waiting may hold any of them ("Yes, approve it.").
+var anyVerbs = phrases("answer", "send", "approve", "request changes", "decline", "post", "comment", "delete", "withdraw", "ask", "tell")
+
+// lineEcho reports whether heard is words of one of lines, the program's
+// own spoken lines, in order and with nothing else: such a transcript is
+// the line come back through the microphone, at any length. The echo check
+// (echoOf) judges two words or more, and a program line can be one word
+// ("Sent.").
+func lineEcho(heard string, lines []string) bool {
+	h := wordsOf(heard)
+	if len(h) == 0 {
+		return false
+	}
+	for _, l := range lines {
+		w := wordsOf(l)
+		for k := 0; k+len(h) <= len(w); k++ {
+			if slices.Equal(w[k:k+len(h)], h) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// echoNegations are words that turn what the voice said around: heard
+// words that hold one the voice did not say are Sami's, never its echo.
+var echoNegations = map[string]bool{"dont": true, "doesnt": true, "didnt": true, "wont": true, "cant": true, "shouldnt": true,
+	"not": true, "no": true, "never": true, "stop": true, "wait": true}
+
+// newNegation reports whether heard holds a negation that said does not
+// hold before the same word: one the voice never said, or said about
+// something else. "Don't approve the rollout option now" holds "don't
+// approve"; "Don't close the tab. Approve the rollout option now" holds
+// "don't" only before "close", so the first is Sami's, not its echo. A
+// negation that ends the heard words is compared with the word before it.
+func newNegation(heard, said string) bool {
+	s := strings.Fields(norm(said))
+	pairs := map[[2]string]bool{}
+	for i := 0; i+1 < len(s); i++ {
+		pairs[[2]string{s[i], s[i+1]}] = true
+	}
+	h := strings.Fields(norm(heard))
+	for i, w := range h {
+		if !echoNegations[w] {
+			continue
+		}
+		switch {
+		case i+1 < len(h):
+			if !pairs[[2]string{w, h[i+1]}] {
+				return true
+			}
+		case i > 0:
+			if !pairs[[2]string{h[i-1], w}] {
+				return true
+			}
+		case !slices.Contains(s, w):
+			return true
+		}
+	}
+	return false
+}
+
+// echoOf reports whether heard is the echo of said: two words or more, at
+// least echoAt of them in said in order, and no negation said lacks.
+func echoOf(heard, said string) (echo bool, share float64) {
+	share, words := echoShare(heard, said)
+	return words >= 2 && share >= echoAt && !newNegation(heard, said), share
+}
+
+// echoRunesPerSecond is how fast the voices speak, in characters of their
+// text a second, at the quick end (about 180 words a minute): the words of
+// a speech past what its audio played so far holds at this rate have not
+// played, so they are not compared for its echo.
+const echoRunesPerSecond = 18
+
+// echoRunes is how many characters of a speech's text frames of its audio,
+// played, can hold: none when none played. Nothing is added for what the
+// page may have played since its last report: a word counts only once the
+// reports show its audio played (Sol's finding 15).
+func echoRunes(frames int64) int {
+	played := time.Duration(max(frames, 0)) * time.Second / SpeakerRate
+	return int(played.Seconds() * echoRunesPerSecond)
+}
+
+// echoPrefix is the whole words of text (letters, digits and apostrophes)
+// that end within its first n characters, with the marks between them,
+// and n less the characters text has: what is left of n for the text that
+// follows it. A word that n cuts is left out: what played of it is not
+// the word.
+func echoPrefix(text string, n int) (prefix string, left int) {
+	runes := utf8.RuneCountInString(text)
+	left = n - runes
+	switch {
+	case n <= 0:
+		return "", left
+	case n >= runes:
+		return text, left
+	}
+	end, i, inWord := 0, 0, false
+	for at, r := range text {
+		if i > n {
+			break
+		}
+		word := unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' || r == '’'
+		if inWord && !word {
+			end = at
+		}
+		inWord = word
+		i++
+	}
+	return text[:end], left
+}
+
+// stopwords are words too common to name an ask by.
+var stopwords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`the and but for with from its this that these those are was were been does did have has had
+		will would should could can shall may might must not yes please okay one two three four five first second third fourth fifth
+		last next ask asks option options version versions document documents doc docs issue issues agent agents session about what which
+		who why how when where there here then than them they their him his her she you your yours mine our all any some just now also too
+		very really want wants think say says said tell told going get got make made let lets know like need needs new old more most
+		sami wispr voice dispatch inbox thing things one ones that thats yeah yep sure right okay into onto out over under again only same
+		approve approved approves approving accept accepted answer answered answers choose chose chosen pick picked select selected
+		reply decline declined reject rejected comment comments note notes add write post posted message messages send sent undo
+		cancel stop request requested requests change changes back down mind scratch`) {
+		m[w] = true
+	}
+	return m
+}()
+
+// contentWords are text's words that can name a thing: no stopword, no
+// number, three letters or more.
+func contentWords(text string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(norm(text)) {
+		if len(w) >= 3 && !stopwords[w] && strings.Trim(w, "0123456789") != "" {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// stem is a normalized word without the endings that do not change what it
+// names: "rollouts" is "rollout", "released" and "releases" are "release".
+func stem(w string) string {
+	switch {
+	case len(w) > 4 && strings.HasSuffix(w, "ies"):
+		w = w[:len(w)-3] + "y"
+	case len(w) > 5 && strings.HasSuffix(w, "ing"):
+		w = w[:len(w)-3]
+	case len(w) > 4 && strings.HasSuffix(w, "ed"):
+		w = w[:len(w)-2]
+	case len(w) > 3 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss"):
+		w = w[:len(w)-1]
+	}
+	if len(w) > 3 && strings.HasSuffix(w, "e") {
+		w = w[:len(w)-1]
+	}
+	return w
+}
+
+// nameStems are the stems of text's words that can name a thing
+// (contentWords).
+func nameStems(text string) map[string]bool {
+	out := map[string]bool{}
+	for w := range contentWords(text) {
+		out[stem(w)] = true
+	}
+	return out
+}

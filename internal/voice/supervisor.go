@@ -1458,6 +1458,12 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			"gap_ms", e.Gap.Milliseconds(), "speech", e.Speech, "fragment", e.Fragment)
 		return
 	}
+	if e.Kind == UserSpeechStarted {
+		// The meeting loop takes the room's words from Heard, and cuts its
+		// voice through the engine; the start of the room's turn is the
+		// phone's, and binds no exchange here.
+		return
+	}
 	if tk.closing {
 		switch e.Kind {
 		case Call:
