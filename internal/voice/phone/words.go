@@ -296,52 +296,81 @@ func plainUndo(text string) bool {
 // is one: Sami asks that a write not go out.
 var undoVerb = regexp.MustCompile(`\b(?:undo|cancel|take (?:it |that |this |them )?back|pull (?:it |that |this )?back|delete|remove|withdraw|retract|revert|unsend|scratch|(?:dont|do not) (?:send|post))\b`)
 
-// undoNegations are the words that, in the three words before an undo
-// verb, ask for no undo: "don't undo that", "I don't want to cancel it".
-// "no need" is one too ("No need to undo it.").
+// undoNegations are the words that, before an undo verb in its clause, ask
+// for no undo: "don't undo that", "I don't want you to cancel it", "never
+// undo it". "no need" is one too ("No need to undo it.").
 var undoNegations = map[string]bool{"dont": true, "not": true, "never": true, "wont": true, "shouldnt": true, "cant": true,
 	"didnt": true, "doesnt": true}
 
-// undoRequest reads Sami's words for an undo: asked when they hold an undo
-// verb that no negation comes before, negated when each undo verb they
-// hold has one ("Don't undo that."). Words with no undo verb are neither
-// (Sol's seventh review: the voice's undo call after such words took back
-// his newest write).
-func undoRequest(heard string) (asked, negated bool) {
-	t := norm(heard)
-	for _, m := range undoVerb.FindAllStringIndex(t, -1) {
-		before := strings.Fields(t[:m[0]])
-		neg := false
-		for i := len(before) - 1; i >= 0 && i >= len(before)-3; i-- {
-			neg = neg || undoNegations[before[i]] || before[i] == "need" && i > 0 && before[i-1] == "no"
+// undoNegated reports whether the undo verb at m in t, one clause as norm
+// gives it, asks for no undo: a word of undoNegations, or "no need", comes
+// before it in its clause, after the undo verb before it. Only the clause
+// counts: in "Don't send the billing one, undo the nightly one." the
+// second verb is asked for, and the "dont" of a "dont send" negates no
+// verb after it.
+func undoNegated(t string, m []int) bool {
+	from := 0
+	for _, v := range undoVerb.FindAllStringIndex(t[:m[0]], -1) {
+		from = v[1]
+	}
+	before := strings.Fields(t[from:m[0]])
+	for i, w := range before {
+		if undoNegations[w] || w == "need" && i > 0 && before[i-1] == "no" {
+			return true
 		}
-		if neg {
-			negated = true
-		} else {
-			asked = true
+	}
+	return false
+}
+
+// undoRequest reads Sami's words for an undo: asked when they hold an undo
+// verb that no negation comes before in its clause (undoNegated), negated
+// when each undo verb they hold has one ("Don't undo that."). Words with
+// no undo verb are neither (Sol's seventh review: the voice's undo call
+// after such words took back his newest write).
+func undoRequest(heard string) (asked, negated bool) {
+	for _, clause := range undoClause.Split(heard, -1) {
+		t := norm(clause)
+		for _, m := range undoVerb.FindAllStringIndex(t, -1) {
+			if undoNegated(t, m) {
+				negated = true
+			} else {
+				asked = true
+			}
 		}
 	}
 	return asked, negated && !asked
 }
 
-// undoClause splits an undo request into its clauses, at punctuation.
-var undoClause = regexp.MustCompile(`[,.;:!?]+`)
+// undoClause splits an undo request into its clauses: at punctuation, and
+// at the words that join two ("Undo the last answer but don't undo the
+// nightly one.").
+var undoClause = regexp.MustCompile(`(?i)[,.;:!?]+|\s+(?:and|but|or|so|then|because|though|although|while)\s+`)
 
 // undoSentence splits Sami's words since the voice last spoke into his
 // sentences.
 var undoSentence = regexp.MustCompile(`[.!?]+`)
 
+// undoLast is the index of the last of sentences that holds an undo verb,
+// asked for or not, or -1 when none does: his last undo request.
+func undoLast(sentences []string) int {
+	for i := len(sentences) - 1; i >= 0; i-- {
+		if undoVerb.MatchString(norm(sentences[i])) {
+			return i
+		}
+	}
+	return -1
+}
+
 // undoScope is the part of heard that his last undo request holds: from
-// the last sentence that asks for an undo (undoRequest) to the end. Words
+// the last sentence that holds an undo verb (undoLast) to the end. Words
 // since the voice last spoke can hold more than one request ("Take back the
 // billing one. Take back the nightly one."), and the last one is what he
-// asks now; heard holds none of his sentences that ask, it is all of heard.
+// asks now, also when it asks for none ("Undo the nightly one. Actually,
+// don't undo it."); heard holds no undo verb, it is all of heard.
 func undoScope(heard string) string {
 	parts := undoSentence.Split(heard, -1)
-	for i := len(parts) - 1; i >= 0; i-- {
-		if asked, _ := undoRequest(parts[i]); asked {
-			return strings.Join(parts[i:], ". ")
-		}
+	if i := undoLast(parts); i >= 0 {
+		return strings.Join(parts[i:], ". ")
 	}
 	return heard
 }
@@ -349,35 +378,56 @@ func undoScope(heard string) string {
 // nameNegations are the words that set aside what their clause names after
 // them: "not the nightly one", "everything but the nightly one", "keep the
 // nightly one".
-var nameNegations = map[string]bool{"not": true, "never": true, "but": true, "except": true, "without": true, "keep": true, "leave": true}
+var nameNegations = map[string]bool{"not": true, "never": true, "but": true, "except": true, "without": true, "keep": true, "leave": true,
+	"keeping": true, "leaving": true}
 
 // undoNames are the stems of the words in heard that can name a write
-// (contentWords, and not undoGeneric): named, those an undo request takes,
-// and aside, those that a word of nameNegations sets aside, after it in its
-// clause and before an undo verb that starts again what is taken back
-// (Sol's eighth review, high: "Undo the billing comment, not the nightly
-// one." took the nightly one back). A "not" in an undo verb ("do not
-// send") sets nothing aside.
+// (contentWords, and not undoGeneric): named, those his last undo request
+// (undoLast) takes, and aside, those that can never be taken back. Each
+// clause (undoClause) is read on its own. A clause that holds an undo
+// verb no negation comes before (undoNegated) asks for an undo: what it
+// names is taken, but what follows a word of nameNegations, or an undo
+// verb that is negated, is set aside ("Undo the billing comment, not the
+// nightly one."). Every other clause sets aside all it names: one whose
+// undo verbs are negated ("but don't undo the nightly answer"), one that
+// keeps a write ("and keep the nightly one"), and one with no undo verb,
+// such as a sentence after the request ("Undo it. The nightly answer was
+// fine."). A clause that asks for an undo in an earlier request names
+// nothing: the last request is what he asks now (Sol's eighth review,
+// high: "Undo the billing comment, not the nightly one." took the nightly
+// one back; Sol's ninth, finding 7: a negated undo verb started again what
+// was taken back, and the sentences after the request were read as part
+// of it). A "not" in an undo verb ("do not send") sets nothing aside.
 func undoNames(heard string) (named, aside map[string]bool) {
 	named, aside = map[string]bool{}, map[string]bool{}
-	for _, clause := range undoClause.Split(heard, -1) {
-		t := norm(clause)
-		verbs := undoVerb.FindAllStringIndex(t, -1)
-		off, at := false, 0
-		// norm parts words with one space, so each word starts at at.
-		for _, word := range strings.Fields(t) {
-			p := at
-			at += len(word) + 1
-			switch {
-			case slices.ContainsFunc(verbs, func(m []int) bool { return m[0] <= p && p < m[1] }):
-				off = false
-			case nameNegations[word]:
-				off = true
-			case contentWords(word)[word] && !undoGeneric[word]:
-				if off {
-					aside[stem(word)] = true
-				} else {
-					named[stem(word)] = true
+	sentences := undoSentence.Split(heard, -1)
+	last := undoLast(sentences)
+	for s, sentence := range sentences {
+		for _, clause := range undoClause.Split(sentence, -1) {
+			t := norm(clause)
+			verbs := undoVerb.FindAllStringIndex(t, -1)
+			asks := slices.ContainsFunc(verbs, func(m []int) bool { return !undoNegated(t, m) })
+			off, at := !asks, 0
+			// norm parts words with one space, so each word starts at at.
+			for _, word := range strings.Fields(t) {
+				p := at
+				at += len(word) + 1
+				if i := slices.IndexFunc(verbs, func(m []int) bool { return m[0] <= p && p < m[1] }); i >= 0 {
+					if asks {
+						off = undoNegated(t, verbs[i])
+					}
+					continue
+				}
+				switch {
+				case nameNegations[word]:
+					off = true
+				case contentWords(word)[word] && !undoGeneric[word]:
+					switch {
+					case off:
+						aside[stem(word)] = true
+					case s == last:
+						named[stem(word)] = true
+					}
 				}
 			}
 		}

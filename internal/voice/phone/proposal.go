@@ -1462,26 +1462,31 @@ func (f *Functions) undoableLocked(w *act) bool {
 }
 
 // undoTargetLocked is why the voice's undo call may not take back act w,
-// given heard, Sami's words, or "" if it may. His words must ask for an
-// undo, and not ask for none ("Don't undo that.": undoRequest). Each write
-// that can be taken back (undoableLocked), and w, has its own words: those
-// of its title, its issue, its summary, its text (a comment's body, a
-// message's words) and its agent's title that no other such write holds.
-// The one write whose own words his undo request names (undoNames) is the
-// one he asks to take back, and it must be w. Words that name two writes
-// ("the billing one, no, the nightly one" may correct or contrast), or set
-// one aside ("not the nightly one") and name none other, or name and set
-// aside one write, take back nothing (Sol's eighth review: the write named
-// last was taken, and its "not" ignored). When he said no own word of any,
-// w must be his newest such write, and his words an undo that names no
-// write but by its kind
-// (unqualifiedUndo): "Undo the comment that says hold staging." names a
-// write whose own words the voice may have misheard, and is refused, never
-// taken as the newest (Sol's seventh review: two comments on one issue
-// share title, issue and summary, and such words took back the newer).
-// f.mu is held.
+// given heard, Sami's words, or "" if it may. His last undo request
+// (undoScope) must ask for an undo, and not ask for none ("Don't undo
+// that.", "Undo it. Actually, don't.": undoRequest). Each write that can be
+// taken back (undoableLocked), and w, has its own words: those of its
+// title, its issue, its summary, its text (a comment's body, a message's
+// words) and its agent's title that no other such write holds. The one
+// write whose own words a clause of his last request that asks for an undo
+// names (undoNames) is the one he asks to take back, and it must be w.
+// Words in any other clause, or after a "not" or a negated undo verb, set
+// a write aside, and it is never taken back: "Undo the last answer, but
+// don't undo the nightly answer.", "Undo it. The nightly answer was fine."
+// Words that name two writes ("the billing one, no, the nightly one" may
+// correct or contrast), or set one aside and name none other, or name and
+// set aside one write, take back nothing (Sol's eighth review: the write
+// named last was taken, and its "not" ignored; Sol's ninth, finding 7: a
+// negated undo verb, or a sentence after the request, made the write it
+// excluded the one named). When he said no own word of any, w must be his
+// newest such write, and his words an undo that names no write but by its
+// kind (unqualifiedUndo): "Undo the comment that says hold staging." names
+// a write whose own words the voice may have misheard, and is refused,
+// never taken as the newest (Sol's seventh review: two comments on one
+// issue share title, issue and summary, and such words took back the
+// newer). f.mu is held.
 func (f *Functions) undoTargetLocked(w *act, heard string) string {
-	switch asked, negated := undoRequest(heard); {
+	switch asked, negated := undoRequest(undoScope(heard)); {
 	case negated:
 		return "Nothing was taken back: Sami's words ask for no undo (" + quoted(cut(heard, 200)) + "). Ask him what he wants."
 	case !asked:
@@ -1502,9 +1507,9 @@ func (f *Functions) undoTargetLocked(w *act, heard string) string {
 		}
 	}
 	// The writes Sami's words name by words no other such write holds, as
-	// his last undo request takes them or sets them aside (undoScope,
-	// undoNames).
-	saidNamed, saidAside := undoNames(undoScope(heard))
+	// his last undo request takes them, or any of his words since the
+	// voice last spoke set them aside (undoNames).
+	saidNamed, saidAside := undoNames(heard)
 	var named, aside []*act
 	for i, a := range live {
 		in, out := false, false

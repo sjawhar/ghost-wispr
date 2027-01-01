@@ -423,23 +423,30 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 }
 
 // decide acts on v, the verdict on Sami's answer to the prompt of proposal
-// p (Functions.answered), and tells the voice what came of it.
+// p (Functions.answered), and tells the voice what came of it. A plain yes
+// or no that answered acted on (it committed, dropped, or asked again) is
+// kept with its words (takenAnswer), so the voice's transcript of the same
+// words is known as its copy, not taken for a new turn of his
+// (answerCopyLocked); a verdict that changed nothing, such as one on a
+// stale prompt, keeps nothing (Sol's ninth review, finding 13). It is kept
+// in the same hold of c.mu as the write the answer committed joins his
+// turn: a copy that comes before then is a new turn, whose watch the
+// write's own line ends, or the write on its way holds (watchFired).
 func (c *Call) decide(p *heldProposal, v *yesVerdict) {
-	// Stamped before the proposal can leave, so the voice's transcript of
-	// the same words, however soon it comes, finds it (watchTurn).
-	if v.kind != answerNone {
-		c.mu.Lock()
-		c.tookAnswer = time.Now()
-		c.mu.Unlock()
-	}
 	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, v)
+	committed, made := turnAct{}, false
 	if out.committed != "" {
-		if a, ok := c.cfg.Functions.turnActOf(out.committed); ok {
-			c.mu.Lock()
-			c.turnActs = append(c.turnActs, a)
-			c.mu.Unlock()
-		}
+		committed, made = c.cfg.Functions.turnActOf(out.committed)
 	}
+	yes := plainYes(v.text, anyVerbs)
+	c.mu.Lock()
+	if out.tell != "" && (yes || plainNo(v.text)) {
+		c.tookAnswer = takenAnswer{words: norm(v.text), yes: yes, at: time.Now()}
+	}
+	if made {
+		c.turnActs = append(c.turnActs, committed)
+	}
+	c.mu.Unlock()
 	if out.tell != "" {
 		c.sendQueue()
 		go c.tell(out.tell)
