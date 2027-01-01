@@ -1563,9 +1563,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// Summarize recovered sessions (and any with pending/empty summaries), as
 	// work the stop cuts off and waits for, each with the summarizer of the
 	// settings saved last. It leaves the sessions the start's deletion
-	// recovery (deletion.recoverAtStart, below) owns to that recovery, which
-	// makes their summaries (storage's GetSessionsForStartBackfill). Neither
-	// waits for the other.
+	// recovery (deletion.recoverAtStart, below) owns to that recovery, and
+	// those the start's automatic retries (recovery.retry, below) owe to
+	// them, which make their summaries (storage's
+	// GetSessionsForStartBackfill). None waits for another.
 	if summaries.get() != nil {
 		startSummaryBackfill(ctx, manager, summaryBackfill{
 			store:     store,
@@ -2010,6 +2011,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// The refinements a stop cut off (recoverAtStart above) are retried, after
 	// the cleanup above, since a retry may restore recordings.
 	recovery.retryRefused = deletion.automaticRetryRefused
+	recovery.summarizeOwed = deletion.summarizeOwedAfterRetry
 	recovery.retry(ctx, warningRegistry, deletion.retryRefinement)
 	if cfg.GCEnabled {
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)

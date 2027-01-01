@@ -510,12 +510,16 @@ func (s *SQLiteStore) OldestPendingSplice(sessionID string) (time.Time, bool, er
 // pending first (PendingSplices), then takes the rest (DeletionsToRefine).
 // The start's summary backfill leaves these sessions to it
 // (GetSessionsForStartBackfill), so each summary has one maker at the start.
-// One with no audio to refine is the backfill's.
+// One with no audio to refine is the backfill's. One whose refinement a stop
+// cut off, which the start's automatic retry owes (startRetryOwns), is that
+// retry's: the retry refines it, and its refinement's commit or its end
+// makes the summary.
 const deletionRecoveryOwns = `status NOT IN ('` + SessionActive + `', '` + SessionMerged + `')
 	AND (EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id)
 	     OR EXISTS (SELECT 1 FROM deleted_text_spans WHERE deleted_text_spans.session_id = sessions.id))
 	AND audio_path != '' AND refinement_status != '` + RefinementNoAudio + `'
-	AND (refinement_status = '` + RefinementPending + `' OR summary_status = '` + SummaryPending + `')`
+	AND (refinement_status = '` + RefinementPending + `' OR summary_status = '` + SummaryPending + `')
+	AND NOT (` + startRetryOwns + `)`
 
 // DeletionsToRefine returns the sessions the start's deletion recovery owns
 // (deletionRecoveryOwns) whose recording has no splice pending: their

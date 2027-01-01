@@ -372,7 +372,7 @@ func TestAnAutomaticRetryWaitsForNoDriveSync(t *testing.T) {
 			resumeStoppedRefinementsChecked(context.Background(), s.db, func(_ context.Context, id string) error {
 				retried = append(retried, id)
 				return nil
-			}, runner.automaticRetryRefused)
+			}, runner.automaticRetryRefused, nil)
 			after := marksOf(t, s.db, s.id)
 			t.Logf("retried %v; the row %+v", retried, after)
 			if got := len(retried) == 1; got != test.retried {

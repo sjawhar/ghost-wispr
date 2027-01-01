@@ -2826,12 +2826,23 @@ func (s *SQLiteStore) GetSessionsForBackfill() ([]string, error) {
 	return s.backfillSessions(`SELECT id FROM sessions WHERE ` + backfillable + ` ORDER BY started_at ASC`)
 }
 
+// startRetryOwns is the SQL condition of a session whose refinement a stop
+// cut off and the start owes one automatic retry (RefinementResumes,
+// pending). That retry makes the session's summary: its refinement's
+// commit does, and after an end that makes none the retry makes it
+// (cmd/ghost-wispr, resumeStoppedRefinementsChecked). So the start's
+// backfill leaves the session to it (GetSessionsForStartBackfill), and the
+// start's deletion recovery does not own it (deletionRecoveryOwns).
+const startRetryOwns = `refinement_resume = '` + refinementResumePending + `' AND status != '` + SessionMerged + `'`
+
 // GetSessionsForStartBackfill returns the sessions the start's summary
 // backfill makes: those of GetSessionsForBackfill but the ones the start's
 // deletion recovery owns (deletionRecoveryOwns), which that recovery
-// summarizes, whatever the summaries setting, online and once.
+// summarizes, whatever the summaries setting, online and once, and the ones
+// the start's automatic retry owes (startRetryOwns), whose summary that
+// retry makes.
 func (s *SQLiteStore) GetSessionsForStartBackfill() ([]string, error) {
-	return s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) ORDER BY started_at ASC`)
+	return s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) AND NOT (` + startRetryOwns + `) ORDER BY started_at ASC`)
 }
 
 // SummaryBackfillable reports whether a backfill makes session id's summary

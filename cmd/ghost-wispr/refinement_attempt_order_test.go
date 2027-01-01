@@ -3680,18 +3680,19 @@ func orderRecoverAtStart(db *storage.SQLiteStore, _ *warningsRegistry) *stopReco
 }
 
 // orderRetryAtStart starts the start's automatic retries (stopRecovery.retry),
-// with the runner's entry check, as main wires them; recovery.retries waits
-// for them. Step 5 drops the warnings registry.
+// with the runner's entry check and owed summary, as main wires them;
+// recovery.retries waits for them. Step 5 drops the warnings registry.
 func orderRetryAtStart(ctx context.Context, recovery *stopRecovery, warnings *warningsRegistry, runner *segmentDeleteRunner) {
 	recovery.retryRefused = runner.automaticRetryRefused
+	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
 	recovery.retry(ctx, warnings, runner.retryRefinement)
 }
 
 // orderResumeStopped is the start's automatic retry of the refinements a stop
-// cut off (resumeStoppedRefinementsChecked, with the runner's entry check as
-// main wires it), run to its end.
+// cut off (resumeStoppedRefinementsChecked, with the runner's entry check
+// and owed summary as main wires them), run to its end.
 func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, _ *warningsRegistry, runner *segmentDeleteRunner) {
-	resumeStoppedRefinementsChecked(ctx, db, runner.retryRefinement, runner.automaticRetryRefused)
+	resumeStoppedRefinementsChecked(ctx, db, runner.retryRefinement, runner.automaticRetryRefused, runner.summarizeOwedAfterRetry)
 }
 
 // orderRefineUnfinishedDeletion is the start's recovery of session id's refinement after a

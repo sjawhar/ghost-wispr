@@ -295,17 +295,54 @@ func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, se
 	if err != nil {
 		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)
 	}
+	return d.summarizeOwed(ctx, &session, "after its segment deletion")
+}
+
+// summarizeOwedAfterRetry makes session sessionID's summary after the
+// start's automatic retry of its refinement ended as end, which made none
+// (stopRecovery.summarizeOwed). The start's backfill left the session to
+// that retry (storage's GetSessionsForStartBackfill), so this is that
+// summary's one maker at the start, by summarizeOwedAfterDeletion's rule:
+// a pending summary whatever the summaries setting, and while summaries are
+// on one the backfill makes. It makes none for a session no longer ended
+// (merged or discarded since) or a test session; none while another
+// attempt's refinement is pending or running, unless the retry's wait for
+// the sealed lines ended: that attempt's commit makes it; and none after a
+// recorded failure that left the summary other than completed: the
+// failure's write started that summary (storage's FailRefinement), which
+// its commit made.
+func (d *segmentDeleteRunner) summarizeOwedAfterRetry(ctx context.Context, sessionID string, end retryEnd) error {
+	session, err := d.store.GetSession(sessionID)
+	if err != nil {
+		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)
+	}
+	switch {
+	case session.Status != storage.SessionEnded || session.TestSession:
+		return nil
+	case end != retryWaitEnded && (session.RefinementStatus == storage.RefinementPending || session.RefinementStatus == storage.RefinementRunning):
+		return nil
+	case end == retryFailed && session.SummaryStatus != storage.SummaryCompleted:
+		return nil
+	}
+	return d.summarizeOwed(ctx, &session, "after its automatic refinement retry")
+}
+
+// summarizeOwed makes session's summary if the start owes it
+// (summarizeOwedAfterDeletion's rule), as the session was read; after names
+// the pass, for the error.
+func (d *segmentDeleteRunner) summarizeOwed(ctx context.Context, session *storage.Session, after string) error {
 	owed := session.SummaryStatus == storage.SummaryPending
 	if !owed && d.summarizes() {
-		if owed, err = d.store.SummaryBackfillable(sessionID); err != nil {
-			return fmt.Errorf("read whether session %s owes its summary: %w", sessionID, err)
+		var err error
+		if owed, err = d.store.SummaryBackfillable(session.ID); err != nil {
+			return fmt.Errorf("read whether session %s owes its summary: %w", session.ID, err)
 		}
 	}
 	if !owed {
 		return nil
 	}
-	if err := d.summarize(ctx, sessionID, session.StartedAt); err != nil {
-		return fmt.Errorf("summarize session %s after its segment deletion: %w", sessionID, err)
+	if err := d.summarize(ctx, session.ID, session.StartedAt); err != nil {
+		return fmt.Errorf("summarize session %s %s: %w", session.ID, after, err)
 	}
 	return nil
 }

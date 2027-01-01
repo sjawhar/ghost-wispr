@@ -259,9 +259,11 @@ func TestRTRegenerateFailureAfterACompletedRetry(t *testing.T) {
 	}
 }
 
-// R5b. A stop cut off a meeting's refinement. The next start runs its summary
-// backfill and the automatic retry together, as main does: the backfill's
-// model call over the live words outlasts the retry, then fails.
+// R5b. A stop cut off a meeting's refinement. At the next start a person's
+// backfill (POST /api/sessions/backfill) runs beside the automatic retry: the
+// backfill's model call over the live words outlasts the retry, then fails.
+// The start's own backfill leaves the session to the retry (storage's
+// GetSessionsForStartBackfill); a person's lists it.
 func TestRTStartBackfillFailureAfterTheAutomaticRetry(t *testing.T) {
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, true)
@@ -285,12 +287,12 @@ func TestRTStartBackfillFailureAfterTheAutomaticRetry(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The start's backfill reaches its model call before the automatic retry
-	// starts, so its call outlasts the retry. (The other order refuses the
-	// backfill's start: the retry's mark takes the session out of the
+	// The person's backfill reaches its model call before the automatic
+	// retry starts, so its call outlasts the retry. (The other order refuses
+	// the backfill's start: the retry's mark takes the session out of the
 	// backlog.)
-	u.backfillPass(ctx)
-	rtEntered(t, "the start's backfill's summary call of the live words", old.entered)
+	u.post("/api/sessions/backfill", "")
+	rtEntered(t, "the person's backfill's summary call of the live words", old.entered)
 	u.retryAtStart(ctx)
 	rtMust(t, "the automatic retry's completion", func() bool {
 		s := u.state(rtID)
@@ -303,17 +305,19 @@ func TestRTStartBackfillFailureAfterTheAutomaticRetry(t *testing.T) {
 	t.Logf("before the backfill's call ends: %+v", before)
 	t.Logf("after it:                        %+v", after)
 	if changed {
-		t.Errorf("FAULT: the automatic retry's completed summary reads %q (%q), the outcome of the start's backfill", after.SummaryStatus, after.SummaryError)
+		t.Errorf("FAULT: the automatic retry's completed summary reads %q (%q), the outcome of the person's backfill", after.SummaryStatus, after.SummaryError)
 	}
 }
 
-// R5c. A stop cut off a meeting's refinement; the next start runs its summary
-// backfill and the automatic retry together, with the app's own context and
-// stop cause (newAppContext), as main's shutdown. The backfill's older
-// summary of the live words lands while the automatic retry's summary is at
-// its model, and a stop then cuts that one off. The next start owes the
-// refined words a summary. The control leaves the backfill's call held, so
-// the stop cuts it off too.
+// R5c. A stop cut off a meeting's refinement; at the next start a person's
+// backfill (POST /api/sessions/backfill) runs beside the automatic retry,
+// with the app's own context and stop cause (newAppContext), as main's
+// shutdown. The backfill's older summary of the live words lands while the
+// automatic retry's summary is at its model, and a stop then cuts that one
+// off. The next start owes the refined words a summary. The control leaves
+// the backfill's call held, so the stop cuts it off too. The start's own
+// backfill leaves the session to the retry (storage's
+// GetSessionsForStartBackfill); a person's lists it.
 func TestRTOlderSummaryLandsThenARealStop(t *testing.T) {
 	for _, lands := range []bool{false, true} {
 		name := "control-the-older-summary-is-cut-off-too"
@@ -343,12 +347,12 @@ func TestRTOlderSummaryLandsThenARealStop(t *testing.T) {
 			})
 			ctx, stopApp := newAppContext()
 			defer stopApp()
-			// The start's backfill reaches its model call before the
+			// The person's backfill reaches its model call before the
 			// automatic retry starts: the interleaving in which its older
 			// summary could land. (The other order refuses the backfill's
 			// start: the retry's mark takes the session out of the backlog.)
-			u.backfillPass(ctx)
-			rtEntered(t, "the start's backfill's summary call of the live words", old.entered)
+			u.post("/api/sessions/backfill", "")
+			rtEntered(t, "the person's backfill's summary call of the live words", old.entered)
 			u.retryAtStart(ctx)
 			rtEntered(t, "the automatic retry's summary call", newer.entered)
 			if lands {
