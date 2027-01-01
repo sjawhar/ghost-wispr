@@ -141,7 +141,10 @@ type Agent struct {
 	think []thinkModel // in order: Deepgram falls back to the next
 }
 
-var _ voice.Voice = (*Agent)(nil)
+var (
+	_ voice.Voice      = (*Agent)(nil)
+	_ voice.WholeTurns = (*Agent)(nil)
+)
 
 // Engine names the voice as voice.engine does.
 func (*Agent) Engine() string { return config.VoiceEngineDGAgent }
@@ -149,6 +152,12 @@ func (*Agent) Engine() string { return config.VoiceEngineDGAgent }
 // KeepsSession is false: the Deepgram voice opens a session for each
 // exchange (K1).
 func (*Agent) KeepsSession() bool { return false }
+
+// WholeTurns is true: Deepgram ends each turn of the room's speech with one
+// ConversationText (role user), which the session gives as one Heard, and
+// says when the room began to speak (UserStartedSpeaking), which it gives
+// as UserSpeechStarted.
+func (*Agent) WholeTurns() bool { return true }
 
 // New returns the Deepgram voice with cfg's defaults filled in. It keeps its
 // own copy of cfg's lists, so a change the caller makes to cfg afterwards
