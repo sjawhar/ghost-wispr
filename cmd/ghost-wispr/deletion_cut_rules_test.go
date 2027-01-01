@@ -350,7 +350,7 @@ func TestRefusedCutShowsOnTheStatusPageWithoutItsWords(t *testing.T) {
 	refused := newRefusedCuts(store)
 	registry := newWarningsRegistry()
 	registry.Set("other", "Another warning")
-	status := apiStatusWarnings(registry, refused)
+	status := apiStatusWarnings(registry, refused, func() string { return filepath.Dir(recording) })
 	runner := testDeleteRunner(t, &segmentDeleteRunner{
 		store: store,
 		ensureRecordings: func(context.Context, storage.Session) (deletionRecordingSet, error) {

@@ -173,21 +173,3 @@ func TestRestoreRefinementKeepsDownloadsNamedByTheWinningWrite(t *testing.T) {
 		t.Fatalf("raced restore removed recording named by the winning write: %v", err)
 	}
 }
-
-func TestRetryRefinementFailureWarnsBySession(t *testing.T) {
-	registry := newWarningsRegistry()
-	failure := errors.New("Drive listing timed out")
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, &refinementRestoreStoreFake{}, "s1", func(context.Context, string) error { return failure }); !errors.Is(err, failure) {
-		t.Fatalf("retry error = %v, want %v", err, failure)
-	}
-	warnings := strings.Join(statusWarnings(t, registry), "\n")
-	if !strings.Contains(warnings, "s1") || !strings.Contains(warnings, "Drive listing timed out") {
-		t.Fatalf("retry failure warning = %q", warnings)
-	}
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, &refinementRestoreStoreFake{}, "s1", func(context.Context, string) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if warnings := statusWarnings(t, registry); len(warnings) != 0 {
-		t.Fatalf("successful retry left warnings: %q", warnings)
-	}
-}

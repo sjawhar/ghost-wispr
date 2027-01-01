@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -138,7 +137,6 @@ func runPasses(ctx context.Context, background backgroundWork, interval time.Dur
 type stopRecoveryStore interface {
 	RecoverStaleRefinements() error
 	RefinementResumes() (pending, exhausted []string, err error)
-	RefinementsToRetry() ([]string, error)
 	ClaimRefinementResume(id string) (storage.RefinementClaim, bool, error)
 	FinishRefinementResume(claim storage.RefinementClaim) error
 	DropRefinementResume(id, reason string) error
@@ -158,9 +156,6 @@ type shutdownSessionEnder interface {
 type stopRecovery struct {
 	store   stopRecoveryStore
 	retries sync.WaitGroup
-	// toRetry are the sessions whose refinement had failed by this start,
-	// and that only a person's Retry refines (warnRefinementsToRetry).
-	toRetry []string
 	// retryRefused, when set, is the automatic retry's entry check: why
 	// session sessionID's refinement cannot be retried on this unit now
 	// (it refines no recording, or the recording is on neither the unit
@@ -173,35 +168,14 @@ type stopRecovery struct {
 // records, in the store, the one automatic retry the start owes each
 // (storage.RecoverStaleRefinements). It must run before anything can start a
 // refinement: one this run started would be taken for one a stop cut off.
-//
-// It also reads the refinements that failed before this start and that only
-// a person's Retry runs now (storage.SQLiteStore.RefinementsToRetry), for
-// warnRefinementsToRetry: read before anything can start a refinement, the
-// list holds none that a refinement of this run has since refined.
+// The refinements that failed, and those whose automatic retry a stop cut
+// off, warn from their rows (refinementWarnings), after a restart as
+// before it.
 func recoverAtStart(store stopRecoveryStore) *stopRecovery {
 	if err := store.RecoverStaleRefinements(); err != nil {
 		slog.Warn("failed to recover stale refinements", "error", err)
 	}
-	toRetry, err := store.RefinementsToRetry()
-	if err != nil {
-		slog.Warn("the failed refinements are not warned of after this start", "error", err)
-	}
-	return &stopRecovery{store: store, toRetry: toRetry}
-}
-
-// warnRefinementsToRetry tells, on /api/status, of each refinement that had
-// failed by this start and that only a person's Retry refines: the warning
-// that told the person to press Retry was in memory, and a restart drops it,
-// while the failed refinement is in the store. It is the Retry's warning
-// (refinementRetryWarningKeyPrefix), so a Retry that succeeds, or any
-// refinement of the session that publishes (refinementWarningHook), clears
-// it. Its reason is not kept: the store keeps that the refinement failed,
-// not why. main calls it once the registry exists, before the manager that
-// starts refinements does.
-func (r *stopRecovery) warnRefinementsToRetry(warnings *warningsRegistry) {
-	for _, id := range r.toRetry {
-		warnings.Set(refinementRetryWarningKeyPrefix+id, fmt.Sprintf("Session %s is not refined: its refinement failed before this start. Press Retry refinement.", id))
-	}
+	return &stopRecovery{store: store}
 }
 
 // retry runs in the background, one at a time and oldest first, the
@@ -211,15 +185,15 @@ func (r *stopRecovery) warnRefinementsToRetry(warnings *warningsRegistry) {
 // It runs after the recording directories are cleaned up, since a retry may
 // restore recordings. Each retry is recorded before it starts, so a crash or
 // a hang in it is not followed by another: from the next start on, that
-// refinement keeps failed, with Retry's warning, until a person's Retry. A
-// retry that fails leaves its session failed, with that warning, and the next
-// one still runs. The retries stop when ctx ends; those not reached stay owed,
-// and the one cut off is not retried again on its own.
-func (r *stopRecovery) retry(ctx context.Context, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {
+// refinement keeps failed, and its row warns, until a person's Retry. A
+// retry that fails leaves its session failed, and its row warns, and the
+// next one still runs. The retries stop when ctx ends; those not reached
+// stay owed, and the one cut off is not retried again on its own.
+func (r *stopRecovery) retry(ctx context.Context, _ *warningsRegistry, retryRefinement func(context.Context, string) error) {
 	r.retries.Add(1)
 	go func() {
 		defer r.retries.Done()
-		resumeStoppedRefinementsChecked(ctx, r.store, warnings, retryRefinement, r.retryRefused)
+		resumeStoppedRefinementsChecked(ctx, r.store, retryRefinement, r.retryRefused)
 	}()
 }
 
@@ -255,16 +229,10 @@ func (r *stopRecovery) stop(shutdownCtx context.Context, manager shutdownSession
 	}
 }
 
-// errRefinementRetryCutOff is why a refinement whose automatic retry ended
-// without refining it is not retried again on its own: a stop cut that
-// retry off, or it was under way when a person's Retry made the refinement
-// pending again and nothing claimed it.
-var errRefinementRetryCutOff = errors.New("the automatic retry of its refinement ended without refining it; it is not retried again on its own: press Retry refinement")
-
 // resumeStoppedRefinements is the retries' loop with no entry check
 // (resumeStoppedRefinementsChecked).
-func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {
-	resumeStoppedRefinementsChecked(ctx, store, warnings, retryRefinement, nil)
+func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, _ *warningsRegistry, retryRefinement func(context.Context, string) error) {
+	resumeStoppedRefinementsChecked(ctx, store, retryRefinement, nil)
 }
 
 // resumeStoppedRefinementsChecked is the retries' loop (stopRecovery.retry).
@@ -276,14 +244,11 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warn
 // (attempted) stays until its end is recorded (FinishRefinementResume)
 // after every outcome but a stop's cut-off and a wait for the sealed lines
 // that ended.
-func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error, refused func(context.Context, string) error) {
-	pending, exhausted, err := store.RefinementResumes()
+func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStore, retryRefinement func(context.Context, string) error, refused func(context.Context, string) error) {
+	pending, _, err := store.RefinementResumes()
 	if err != nil {
 		slog.Warn("the refinements a stop cut off are not retried", "error", err)
 		return
-	}
-	for _, id := range exhausted {
-		recordRefinementRetryFailure(warnings, id, errRefinementRetryCutOff)
 	}
 	for _, id := range pending {
 		if ctx.Err() != nil {
@@ -295,7 +260,6 @@ func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStor
 				if err := store.DropRefinementResume(id, why.Error()); err != nil {
 					slog.Warn("the refinement a stop cut off cannot be retried, and why is not recorded", "session_id", id, "error", err)
 				}
-				recordRefinementRetryFailure(warnings, id, why)
 				continue
 			}
 		}
@@ -311,7 +275,7 @@ func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStor
 		err = retryRefinement(session.WithRefinementClaim(ctx, id, claim), id)
 		if ctx.Err() != nil {
 			// A stop cut this retry off: it stays attempted, so the next
-			// start leaves the refinement failed, with Retry's warning.
+			// start leaves the refinement failed, and its row warns.
 			return
 		}
 		if errors.Is(err, session.ErrRefinementWaitEnded) {

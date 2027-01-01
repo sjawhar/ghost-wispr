@@ -83,16 +83,21 @@ func clockOffset(seconds float64) string {
 	return fmt.Sprintf("%d:%02d", whole/60, whole%60)
 }
 
-// apiStatusWarnings is what GET /api/status lists: the registry's warnings
-// and the refused cuts'. It first clears the registry's warnings about a
-// session the store no longer has (forgetWarningsOfGoneSessions): a delete
-// clears them, but work that was running then can set one after.
-func apiStatusWarnings(registry *warningsRegistry, refused *refusedCuts) func() []string {
+// apiStatusWarnings is what GET /api/status lists: the registry's warnings,
+// the refused cuts', and the failed refinements', which are read from the
+// sessions' rows on each request (refinementWarnings) with the unit's
+// recording directory as audioDir returns it now. It first clears the
+// registry's warnings about a session the store no longer has
+// (forgetWarningsOfGoneSessions): a delete clears them, but work that was
+// running then can set one after.
+func apiStatusWarnings(registry *warningsRegistry, refused *refusedCuts, audioDir func() string) func() []string {
 	return func() []string {
+		warnings := registry.List()
 		if refused.store != nil {
 			forgetWarningsOfGoneSessions(registry, refused.store)
+			warnings = append(registry.List(), refinementWarnings(refused.store, audioDir())...)
 		}
-		return append(registry.List(), refused.Warnings()...)
+		return append(warnings, refused.Warnings()...)
 	}
 }
 
@@ -100,7 +105,7 @@ func apiStatusWarnings(registry *warningsRegistry, refused *refusedCuts) func() 
 // GET /api/status's warnings, which list the cuts "Delete text and audio"
 // refused: one refused-cut record serves both.
 func wireSegmentDeletion(hooks *server.ControlHooks, registry *warningsRegistry, refused *refusedCuts, runner *segmentDeleteRunner) {
-	hooks.Warnings = apiStatusWarnings(registry, refused)
+	hooks.Warnings = apiStatusWarnings(registry, refused, runner.audioDir)
 	hooks.DeleteSegment = runner.DeleteRefinedAudio
 	hooks.DeleteSegmentText = runner.DeleteRefinedText
 }

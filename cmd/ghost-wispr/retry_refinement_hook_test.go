@@ -134,7 +134,7 @@ func TestRetryRefinementHookWarnsWhenRestoreFails(t *testing.T) {
 	if err := hook(context.Background(), "restored"); err == nil {
 		t.Fatal("retry succeeded after the Drive restoration failed")
 	}
-	warnings := strings.Join(statusWarnings(t, registry), "\n")
+	warnings := strings.Join(apiStatusWarnings(registry, newRefusedCuts(store), t.TempDir)(), "\n")
 	if !strings.Contains(warnings, "restored") || !strings.Contains(warnings, "Drive listing timed out") {
 		t.Fatalf("retry warning = %q", warnings)
 	}

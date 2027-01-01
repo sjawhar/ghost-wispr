@@ -1153,7 +1153,6 @@ func main() {
 
 	// The status page's warnings; the search indexer below already sets one.
 	warningRegistry := newWarningsRegistry()
-	recovery.warnRefinementsToRetry(warningRegistry)
 	embeddingClient, embeddingModel, err := newEmbeddingClient(&cfg)
 	if err != nil {
 		slog.Warn("embedding indexer disabled", "error", err)

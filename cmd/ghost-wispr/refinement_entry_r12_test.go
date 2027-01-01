@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/logtest"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -258,9 +259,10 @@ func TestAMergeThatOwesNoRefinementSummarizesAtTheMerge(t *testing.T) {
 // one, or makes a summary (R12Reviewer D-5): the running attempt's commit
 // makes the outcome and the summary. The callers are the merge hook and the
 // start's recovery of a segment deletion; the kept recording's pass is
-// TestASupersededRefinementOfAKeptRecordingLogsNoFailure's.
+// TestASupersededRefinementOfAKeptRecordingLogsNoFailure's. Neither logs a
+// warning either: the refusal is logged as information. It reads slog's
+// default logger (logtest.Capture), so it does not run in parallel.
 func TestACallerRefusedWhileARefinementRunsWarnsOfNothing(t *testing.T) {
-	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -281,6 +283,9 @@ func TestACallerRefusedWhileARefinementRunsWarnsOfNothing(t *testing.T) {
 		t.Fatalf("control: while the other attempt transcribes the refinement is %q; want running", running.Status)
 	}
 
+	logs := logtest.Capture(t)
+	summaryBefore := summaryRowOf(t, s.db, s.id)
+
 	// The merge hook.
 	summarizer := &countingEntrySummarizer{}
 	retry := func(context.Context, string) error {
@@ -290,6 +295,9 @@ func TestACallerRefusedWhileARefinementRunsWarnsOfNothing(t *testing.T) {
 	mergedSessionHook(s.manager, s.db, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {}, retry)(context.Background(), s.id)
 	if n := summarizer.calls.Load(); n != 0 {
 		t.Errorf("the merge, refused while another attempt's refinement runs, made %d summaries; want none", n)
+	}
+	if after := summaryRowOf(t, s.db, s.id); after != summaryBefore {
+		t.Errorf("the merge, refused while another attempt's refinement runs, moved the summary from %q to %q; want it as the running attempt has it", summaryBefore, after)
 	}
 
 	// The start's recovery of a segment deletion.
@@ -302,6 +310,11 @@ func TestACallerRefusedWhileARefinementRunsWarnsOfNothing(t *testing.T) {
 	}
 	if now := marksOf(t, s.db, s.id); now.Attempt != running.Attempt || now.Error != "" {
 		t.Errorf("the refused callers moved the refinement to %+v from %+v; want it as the running attempt has it", now, running)
+	}
+	for _, record := range logs.Records() {
+		if record.Level == "WARN" || record.Level == "ERROR" {
+			t.Errorf("a refused caller logged %s %q; want the refusal logged as information only", record.Level, record.Message)
+		}
 	}
 
 	close(release)
@@ -316,5 +329,58 @@ func TestACallerRefusedWhileARefinementRunsWarnsOfNothing(t *testing.T) {
 	}
 	if errors.Is(outcome.Err, storage.ErrRefinementRunning) {
 		t.Errorf("the deletion recovery returned the refused start as its error: %v", outcome.Err)
+	}
+}
+
+// summaryRowOf is session id's summary number and status, as
+// "<summary_attempt>|<summary_status>".
+func summaryRowOf(t *testing.T, db *storage.SQLiteStore, id string) string {
+	t.Helper()
+	var row string
+	if err := db.DB().QueryRow(`SELECT summary_attempt || '|' || summary_status FROM sessions WHERE id = ?`, id).Scan(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+// TestAnAutomaticRetryWaitsForNoDriveSync fails if the start drops the
+// automatic retry a stop owes a session whose recording was removed from the
+// unit because its Drive copy is not synced now. The copy's sync state
+// changes with any later write to the session (the start's backfill of its
+// summary makes it pending), while the recording stays on Drive, where the
+// retry's restore reads it: the retry runs. The control: a session whose
+// recording is neither on the unit nor listed on Drive is dropped, with
+// that reason.
+func TestAnAutomaticRetryWaitsForNoDriveSync(t *testing.T) {
+	runParallel(t)
+	for _, test := range []struct {
+		name, folder string
+		retried      bool
+	}{
+		{name: "the Drive copy is not synced", folder: "folder", retried: true},
+		{name: "control: no Drive folder is listed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
+			if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ?, gdrive_folder_id = ?, sync_status = ?,
+				refinement_status = ?, refinement_resume = 'pending', refinement_resume_generation = deletion_generation WHERE id = ?`,
+				"2026-11-20T09:00:00Z", test.folder, storage.SyncPending, storage.RefinementFailed, s.id); err != nil {
+				t.Fatal(err)
+			}
+			runner := withTestDefaults(&segmentDeleteRunner{store: s.db, audioDir: func() string { return s.dir }})
+			var retried []string
+			resumeStoppedRefinementsChecked(context.Background(), s.db, func(_ context.Context, id string) error {
+				retried = append(retried, id)
+				return nil
+			}, runner.automaticRetryRefused)
+			after := marksOf(t, s.db, s.id)
+			t.Logf("retried %v; the row %+v", retried, after)
+			if got := len(retried) == 1; got != test.retried {
+				t.Errorf("the start retried %v; want the owed automatic retry run: %t", retried, test.retried)
+			}
+			if !test.retried && after.Error != "the recording was removed from this unit, but no Drive folder is listed" {
+				t.Errorf("control: the dropped retry stored %q; want the check's reason", after.Error)
+			}
+		})
 	}
 }

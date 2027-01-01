@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +97,8 @@ func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string)
 // and the stop recovery main drives.
 type app struct {
 	t        *testing.T
+	store    *storage.SQLiteStore
+	dir      string
 	recovery *stopRecovery
 	manager  *session.Manager
 	warnings *warningsRegistry
@@ -128,9 +131,13 @@ func startWith(ctx context.Context, t *testing.T, store *storage.SQLiteStore, di
 	manager.SetSessionSealedHook(sealed)
 	warnings := newWarningsRegistry()
 	retry := retryRunner(store, func() string { return dir }, restore, manager.RefineSession, warnings).retryRefinement
-	ctx, cancel := context.WithCancel(ctx)
+	// The app's context, which the stop ends with stopping.ErrStopped, as
+	// main's does (newAppContext): a retry the stop cuts off reads as
+	// stopped, and not as failed.
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(stopping.ErrStopped) }
 	recovery.retry(ctx, warnings, retry)
-	a := &app{t: t, recovery: recovery, manager: manager, warnings: warnings, cancel: cancel}
+	a := &app{t: t, store: store, dir: dir, recovery: recovery, manager: manager, warnings: warnings, cancel: cancel}
 	t.Cleanup(cancel)
 	return a
 }
@@ -182,13 +189,22 @@ func refinementOf(t *testing.T, store *storage.SQLiteStore, id string) storage.S
 	return got
 }
 
-func retryWarning(warnings *warningsRegistry, id string) string {
-	for _, text := range warnings.List() {
-		if strings.HasPrefix(text, "Retry refinement failed for session "+id+":") {
+// retryWarning is the warning GET /api/status lists for session id's
+// refinement in app a (apiStatusWarnings, which reads it from the session's
+// row), or "" if it lists none.
+func retryWarning(a *app, id string) string {
+	for _, text := range apiStatusWarnings(a.warnings, newRefusedCuts(a.store), func() string { return a.dir })() {
+		if strings.HasPrefix(text, "Session "+id+" ") {
 			return text
 		}
 	}
 	return ""
+}
+
+// cutOffWarning is the warning of session id, whose automatic retry a stop
+// cut off, with its recording on the unit (decision D3).
+func cutOffWarning(id string) string {
+	return "Session " + id + " is not refined: its automatic retry was cut off. Press Retry refinement."
 }
 
 // TestARefinementAStopCutOffRunsAgainOnce fails if a refinement the app was
@@ -232,7 +248,7 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 				t.Fatalf("after run %d session %s refinement is %q, want completed", run, id, got)
 			}
 		}
-		if warning := retryWarning(a.warnings, cutOff); warning != "" {
+		if warning := retryWarning(a, cutOff); warning != "" {
 			t.Fatalf("after run %d the app shows %q", run, warning)
 		}
 	}
@@ -249,7 +265,7 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 // deadline was spent. The hung refinement is the app's background work too
 // (session.Manager.RefineSession runs inside Run), so the stop warns that this
 // work did not end, as well as the retries. The next start leaves the
-// refinement failed, with Retry's warning, and transcribes nothing.
+// refinement failed, with its row's warning, and transcribes nothing.
 func TestAStopDuringARetryEndsOnTimeAndTheRetryIsNotRunAgain(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "stop.db")
@@ -321,14 +337,17 @@ func TestAStopDuringARetryEndsOnTimeAndTheRetryIsNotRunAgain(t *testing.T) {
 	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementFailed {
 		t.Fatalf("the refinement is %q after the next start, want failed", got)
 	}
-	if warning := retryWarning(next.warnings, id); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Fatalf("the next start shows %q, want Retry's warning that the automatic retry was cut off", warning)
+	if warning := retryWarning(next, id); warning != cutOffWarning(id) {
+		t.Fatalf("the next start shows %q, want %q", warning, cutOffWarning(id))
 	}
 }
 
 // TestTheStopWaitsForARetryItCancels fails if the stop returns while a retry
-// it cancelled is still writing: the database closes after the stop, under
-// it. The retry's transcription takes 100 ms to give up once cancelled.
+// it cancelled is still running: the database closes after the stop, under
+// it. The retry's transcription takes 100 ms to give up once cancelled. The
+// stop cut the retry off, so it writes nothing, and the refinement stays
+// running for the next start's recovery, as a process that exits inside it
+// leaves it.
 func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	runParallel(t)
 	dir := t.TempDir()
@@ -337,10 +356,12 @@ func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	cutOffRefinement(t, store, id, endedResumeSession(t, store, dir, id))
 	entered := make(chan struct{})
 	var once sync.Once
+	var gaveUp atomic.Bool
 	slow := batchFunc(func(ctx context.Context, _ string) (transcribe.BatchResult, error) {
 		once.Do(func() { close(entered) })
 		<-ctx.Done()
 		time.Sleep(100 * time.Millisecond)
+		gaveUp.Store(true)
 		return transcribe.BatchResult{}, ctx.Err()
 	})
 	a := start(t.Context(), t, store, dir, slow, nil)
@@ -352,8 +373,11 @@ func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	if took := a.stop(2*time.Second, lifecyclePublishWait); took < 100*time.Millisecond || took > time.Second {
 		t.Fatalf("the stop took %v, want it to wait the 100 ms its cancelled retry takes, and no longer", took)
 	}
-	if got := refinementOf(t, store, id).RefinementStatus; got == storage.RefinementRunning {
-		t.Fatal("the stop returned with the retry's refinement still running")
+	if !gaveUp.Load() {
+		t.Fatal("the stop returned while the retry it cancelled was still transcribing")
+	}
+	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementRunning {
+		t.Fatalf("the refinement is %q after the stop; want running: the retry the stop cut off writes nothing, and the next start recovers it", got)
 	}
 }
 
@@ -874,8 +898,8 @@ func TestAnAutomaticRetryThatCrashesTheProcessRunsOnce(t *testing.T) {
 	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementFailed {
 		t.Fatalf("refinement %q after the crash in its retry, want failed", got)
 	}
-	if warning := retryWarning(a.warnings, id); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Fatalf("the start shows %q for the session, want Retry's warning that the automatic retry was cut off", warning)
+	if warning := retryWarning(a, id); warning != cutOffWarning(id) {
+		t.Fatalf("the start shows %q for the session, want %q", warning, cutOffWarning(id))
 	}
 
 	// A person presses Retry, and the next start shows no warning.
@@ -890,7 +914,7 @@ func TestAnAutomaticRetryThatCrashesTheProcessRunsOnce(t *testing.T) {
 	a.stop(2*time.Second, lifecyclePublishWait)
 	next := start(t.Context(), t, store, dir, transcriber, nil)
 	next.settle()
-	if warning := retryWarning(next.warnings, id); warning != "" {
+	if warning := retryWarning(next, id); warning != "" {
 		t.Fatalf("after a person's Retry the next start still shows %q", warning)
 	}
 }
@@ -949,8 +973,8 @@ func TestAStopDuringTheStartsRetriesKeepsTheRest(t *testing.T) {
 	if got := refinementOf(t, store, first).RefinementStatus; got != storage.RefinementFailed {
 		t.Errorf("the first session's refinement %q, want failed", got)
 	}
-	if warning := retryWarning(next.warnings, first); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Errorf("the first session shows %q, want Retry's warning that its automatic retry was cut off", warning)
+	if warning := retryWarning(next, first); warning != cutOffWarning(first) {
+		t.Errorf("the first session shows %q, want %q", warning, cutOffWarning(first))
 	}
 }
 

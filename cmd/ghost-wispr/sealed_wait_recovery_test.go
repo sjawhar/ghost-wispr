@@ -190,7 +190,7 @@ func refinedOnceAtTheNextStart(t *testing.T, store *storage.SQLiteStore, dir str
 	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementCompleted {
 		t.Fatalf("after the next start the meeting's refinement is %q, want completed", got)
 	}
-	if w := retryWarning(next.warnings, id); w != "" {
+	if w := retryWarning(next, id); w != "" {
 		t.Fatalf("after the next start a Retry warning remains: %q", w)
 	}
 	third := startSealed(t.Context(), t, store, dir, transcriber, sealed.seal)

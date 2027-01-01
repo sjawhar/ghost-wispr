@@ -323,8 +323,8 @@ func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t 
 	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
 		t.Errorf("the other attempt left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
 	}
-	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 0 {
-		t.Errorf("the refused press put %v on /api/status; want no Retry warning", warnings.List())
+	if got := apiStatusWarnings(warnings, newRefusedCuts(s.db), func() string { return s.dir })(); len(got) != 0 {
+		t.Errorf("after the refused press GET /api/status warns %q; want nothing", got)
 	}
 }
 

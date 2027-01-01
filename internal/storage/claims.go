@@ -715,8 +715,9 @@ func (s *SQLiteStore) FinishRefinementResume(claim RefinementClaim) error {
 }
 
 // RefinementWarning is a session whose refinement warns on the page: it is
-// failed, or no_audio with a reason, or its automatic retry was cut off, and
-// nothing holds or owes it now (RefinementWarnings).
+// failed, or no_audio with a reason, or its automatic retry was cut off, or
+// it is completed and a later attempt's failure left its reason, and nothing
+// holds or owes it now (RefinementWarnings).
 type RefinementWarning struct {
 	// Session holds the fields the warning reads: the id, the refinement's
 	// status and reason, and the recording fields a Retry's check reads.
@@ -730,15 +731,19 @@ func (w RefinementWarning) Exhausted() bool { return w.Resume == refinementResum
 
 // RefinementWarnings lists, oldest first, the sessions whose refinement the
 // page warns of: a failed refinement, a no_audio one with a reason (its
-// restore failed) or whose automatic retry was cut off, that no attempt
-// holds and no start owes (refinement_resume ” or exhausted), on a session
-// neither merged, discarded nor a test session. It is read on each status
-// request, so the warnings are what the rows say now.
+// restore failed) or whose automatic retry was cut off, or a completed one
+// with a reason (an attempt that failed before its claim, as a Retry whose
+// restore failed, keeps the earlier refinement: FailRefinement), that no
+// attempt holds and no start owes (refinement_resume empty or exhausted), on a
+// session neither merged, discarded nor a test session. It is read on each
+// status request, so the warnings are what the rows say now; a publication
+// clears the reason (PublishRefinement).
 func (s *SQLiteStore) RefinementWarnings() ([]RefinementWarning, error) {
 	rows, err := s.db.Query(`SELECT id, refinement_status, refinement_resume, refinement_error, audio_path, audio_removed_at, gdrive_folder_id, sync_state, sync_status
 		FROM sessions
-		WHERE refinement_status IN ('failed', 'no_audio')
-		  AND (refinement_status = 'failed' OR refinement_error != '' OR refinement_resume = 'exhausted')
+		WHERE ((refinement_status IN ('failed', 'no_audio')
+		        AND (refinement_status = 'failed' OR refinement_error != '' OR refinement_resume = 'exhausted'))
+		       OR (refinement_status = 'completed' AND refinement_error != ''))
 		  AND refinement_resume IN ('', 'exhausted')
 		  AND status NOT IN ('merged', 'discarded') AND test_session = 0
 		ORDER BY started_at, id`)
