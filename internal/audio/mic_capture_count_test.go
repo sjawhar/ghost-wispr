@@ -11,6 +11,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio/audiotest"
 )
 
+// early is how far before its capture a Mic on an audiotest.Capture may time
+// a buffer: the Mic takes the stream's start time before it starts the
+// stream, as a card can start before the start call returns, so the time the
+// call takes makes the times early by as much.
+const early = audio.CaptureStepTolerance
+
 // heldBuffer is one buffer as the writer behind a Mic got it: the capture
 // time Stream gave it, zero for none, and when it came.
 type heldBuffer struct {
@@ -97,8 +103,8 @@ func TestMicStreamTimesTheBuffersAfterAHoldByTheirCapture(t *testing.T) {
 					switch {
 					case b.captured.IsZero():
 						t.Errorf("buffer %d came with no capture time", i)
-					case off < 0 || off > near:
-						t.Errorf("buffer %d, read %v after its last frame was captured, timed %v after it, want 0 to %v", i, b.came.Sub(captured), off, near)
+					case off < -early || off > near:
+						t.Errorf("buffer %d, read %v after its last frame was captured, timed %v after it, want %v to %v", i, b.came.Sub(captured), off, -early, near)
 					case b.captured.After(b.came):
 						t.Errorf("buffer %d timed %v after it came", i, b.captured.Sub(b.came))
 					}
@@ -198,8 +204,8 @@ func TestMicStreamTimesTheBuffersAfterAReopenByTheirCapture(t *testing.T) {
 				captured := capture.Captured((i + 1) * frames)
 				off := at.Sub(captured)
 				offs = append(offs, off.Round(10*time.Microsecond))
-				if at.IsZero() || off < 0 || off > near {
-					t.Errorf("buffer %d after the reopen timed %v after its last frame was captured, want 0 to %v (the last buffer before the reopen was timed %v before that capture)", i, off, near, captured.Sub(last))
+				if at.IsZero() || off < -early || off > near {
+					t.Errorf("buffer %d after the reopen timed %v after its last frame was captured, want %v to %v (the last buffer before the reopen was timed %v before that capture)", i, off, -early, near, captured.Sub(last))
 				}
 			}
 			t.Logf("each buffer after the reopen timed after its last frame was captured by %v", offs)
@@ -209,11 +215,13 @@ func TestMicStreamTimesTheBuffersAfterAReopenByTheirCapture(t *testing.T) {
 
 // TestMicStreamTimesTheBuffersOfASlowCaptureClockByTheirCapture fails if
 // Stream times a buffer earlier than its capture when the capture clock runs
-// slower than the system's, by less than 0.1%. Stream holds each buffer's
-// time to the buffer before plus a buffer's length and 0.1% more. Without
-// that 0.1%, each buffer of a clock 0.05% slow is timed at least 0.125 ms
-// earlier, against its capture, than the buffer before, and the times drift
-// earlier than the capture for as long as the Stream runs.
+// 0.05% slower than the system's, on a stream that counts each frame and is
+// read on the system's time. At the nominal rate, each buffer of such a
+// clock comes 0.125 ms later, against its capture, than the buffer before;
+// a time held only to the buffer before plus a buffer's length drifts
+// earlier than the capture for as long as the Stream runs. The looks' lower
+// bound holds the times to the capture here, and the rate the Mic learns
+// follows the clock.
 func TestMicStreamTimesTheBuffersOfASlowCaptureClockByTheirCapture(t *testing.T) {
 	const (
 		frames  = 4000 // 250 ms at 16 kHz, as the unit's microphone reads
@@ -242,8 +250,8 @@ func TestMicStreamTimesTheBuffersOfASlowCaptureClockByTheirCapture(t *testing.T)
 		captured := capture.Captured((i + 1) * frames)
 		off := at.Sub(captured)
 		offs = append(offs, off.Round(10*time.Microsecond))
-		if at.IsZero() || off < 0 || off > near {
-			t.Errorf("buffer %d timed %v after its last frame was captured, want 0 to %v", i, off, near)
+		if at.IsZero() || off < -early || off > near {
+			t.Errorf("buffer %d timed %v after its last frame was captured, want %v to %v", i, off, -early, near)
 		}
 	}
 	t.Logf("each buffer timed after its last frame was captured by %v", offs)

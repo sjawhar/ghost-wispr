@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,13 +149,16 @@ type Mic struct {
 	sampleRate      int
 	framesPerBuffer int
 	held            atomic.Bool // a capture stream is open: from the open until Close closes it
+	// capture times each buffer by its capture, from the stream's start
+	// (Start, Open) and Stream's looks at it.
+	capture *CaptureClock
 }
 
 // NewMic opens a PortAudio capture stream on device, the mic_device setting
 // ("" for the default input), with the given sample rate and buffer size (in
 // frames).
 func NewMic(device string, sampleRate, framesPerBuffer int) (*Mic, error) {
-	m := &Mic{buf: make([]int16, framesPerBuffer), device: device, sampleRate: sampleRate, framesPerBuffer: framesPerBuffer}
+	m := &Mic{buf: make([]int16, framesPerBuffer), device: device, sampleRate: sampleRate, framesPerBuffer: framesPerBuffer, capture: NewCaptureClock(sampleRate)}
 	stream, err := openInputStreamFn(device, sampleRate, framesPerBuffer, &m.window)
 	if err != nil {
 		return nil, err
@@ -188,7 +192,12 @@ func (m *Mic) Start() error {
 	if stream == nil {
 		return fmt.Errorf("microphone stream unavailable")
 	}
-	return stream.Start()
+	// The time before the call: PortAudio can return well after the card
+	// has started. The time after it bounds when the card began.
+	m.captureClock().Start(micClock.Now())
+	err := stream.Start()
+	m.captureClock().Started(micClock.Now())
+	return err
 }
 
 // Stop stops the capture stream and keeps it open. Shutdown calls it once no
@@ -267,10 +276,12 @@ func (m *Mic) Open() error {
 	if err != nil {
 		return err
 	}
+	m.captureClock().Start(micClock.Now())
 	if err := stream.Start(); err != nil {
 		_ = stream.Close()
 		return err
 	}
+	m.captureClock().Started(micClock.Now())
 	m.mu.Lock()
 	m.stream = stream
 	m.mu.Unlock()
@@ -280,7 +291,9 @@ func (m *Mic) Open() error {
 
 // Reopen closes the current PortAudio stream, re-initializes PortAudio and
 // opens a fresh stream with the same parameters (Open). The re-initialization
-// picks up new device nodes after a USB reconnect.
+// picks up new device nodes after a USB reconnect. The capture clock keeps
+// its rate (CaptureClock), which the new stream's bounds move once they
+// exclude it, as for another card.
 func (m *Mic) Reopen() error {
 	if err := m.Close(); errors.Is(err, ErrMicStillReading) {
 		return err
@@ -299,25 +312,18 @@ func (m *Mic) Reopen() error {
 // Close has not begun, so once Close has closed the stream, Stream makes no
 // call on it: it returns errMicClosed at its next step, a write of its audio
 // included once that returns. Each buffer goes with when its last frame was
-// captured to a writer that takes that (CaptureTimedWriter): when the capture
-// stream told how many frames it held, less the frames it held after that
-// buffer's last, which it captured later, but no later than a buffer's length
-// after the time of the buffer before, since the frames of one Stream run on
-// without a gap (an overflow ends it with an error). The count alone can be
-// late: a stream that counts only whole periods, as ALSA's rate converter
-// does, does not count the frames it captured since its last whole period,
-// so the buffer read after a hold, with no frame counted after it, would seem
-// captured as late as its read. So a buffer that waited in the capture
-// stream, as each does while a write of the one before holds Stream up, is
-// timed by its capture, not by its read, whether the stream counts each frame
-// or only whole periods: on a stream that counts only whole periods, to
-// within a look (micReadPoll), since it shows a period only at the look after
-// the period ends, and the first buffer of a Stream, with no buffer before
-// it, by the count alone. No buffer is timed later than its read.
+// captured to a writer that takes that (CaptureTimedWriter), as the Mic's
+// CaptureClock times it from the stream's start and each look at how many
+// frames the stream holds: by its capture, not by its read, whether the
+// stream counts each frame or only whole periods, and after a write held
+// Stream up, after a late first read, across Streams on one open stream, and
+// on a capture clock off the system's. No buffer is timed later than its
+// read.
 func (m *Mic) Stream(w io.Writer) error {
 	if m == nil {
 		return fmt.Errorf("microphone stream unavailable")
 	}
+	capture := m.captureClock()
 	pa := m.paLock()
 	m.mu.Lock()
 	stream := m.stream
@@ -338,18 +344,10 @@ func (m *Mic) Stream(w io.Writer) error {
 		close(reading)
 	}()
 
-	// captured is when the last frame read was captured, by the count.
-	// before is the time of the buffer written before, zero for none yet. A
-	// buffer's last frame was captured no later than most after it: a
-	// buffer's length, and 0.1% more for a capture clock that much slower
-	// than the system's.
-	var captured, before time.Time
-	length := m.framesDuration(len(m.buf))
-	most := length + length/1000
 	// read makes one PortAudio step under pa: it reports how many frames it
 	// read into the buffer from filled on, and false once Close has begun.
-	// It sets captured for the last frame it reads: the frames the stream
-	// still holds after it were captured after it, one each 1/sampleRate s.
+	// It tells the capture clock what the stream held, between the times
+	// read on either side of the look, and how many frames it read.
 	read := func(filled int) (int, bool, error) {
 		select {
 		case pa <- struct{}{}:
@@ -362,15 +360,22 @@ func (m *Mic) Stream(w io.Writer) error {
 			return 0, false, nil
 		default:
 		}
+		looked := micClock.Now()
 		available, err := stream.AvailableToRead()
-		if err != nil || available == 0 {
+		if err != nil {
 			return 0, true, err
 		}
-		asked := micClock.Now()
+		capture.Look(looked, available, micClock.Now())
+		if available == 0 {
+			return 0, true, nil
+		}
 		n := min(available, len(m.buf)-filled)
 		m.window = m.buf[filled : filled+n]
-		captured = asked.Add(-m.framesDuration(available - n))
-		return n, true, stream.Read()
+		if err := stream.Read(); err != nil {
+			return 0, true, err
+		}
+		capture.Took(n)
+		return n, true, nil
 	}
 
 	out := make([]byte, 2*len(m.buf))
@@ -396,22 +401,73 @@ func (m *Mic) Stream(w io.Writer) error {
 		for i, sample := range m.buf {
 			binary.LittleEndian.PutUint16(out[2*i:], uint16(sample))
 		}
-		if !before.IsZero() && captured.After(before.Add(most)) {
-			captured = before.Add(most)
-		}
-		before = captured
-		if _, err := WriteCaptured(w, out, captured); err != nil {
+		if _, err := WriteCaptured(w, out, capture.Stamp()); err != nil {
 			return err
+		}
+		if report, ok := capture.Report(); ok {
+			logCaptureReport(report)
+		}
+		if learned, ok := capture.Learned(); ok {
+			logCaptureLearned(learned)
+		}
+		if caught, ok := capture.CaughtUp(); ok {
+			logCaptureCatchUp(caught)
 		}
 	}
 }
 
-// framesDuration is how long n frames at the mic's sample rate last.
-func (m *Mic) framesDuration(n int) time.Duration {
-	if m.sampleRate <= 0 {
-		return 0
+// captureClock is the Mic's capture clock, made on first use for a Mic made
+// without NewMic.
+func (m *Mic) captureClock() *CaptureClock {
+	if m.capture == nil {
+		m.capture = NewCaptureClock(m.sampleRate)
 	}
-	return time.Duration(n) * time.Second / time.Duration(m.sampleRate)
+	return m.capture
+}
+
+// logCaptureReport writes the journal line on the first 10 s of capture
+// after a start of the microphone's stream (CaptureClock.Report): what the
+// times of the buffers rest on, which only the unit's own card shows.
+func logCaptureReport(r CaptureReport) {
+	slog.Info("microphone capture after its start: the start call took start_call_ms, the count showed its frames from shown_after_ms to shown_by_ms after the start, less their length (the capture's start delay and the count's own delay), one period's end at least counted_late_ms after the others, and the count rose by least_rise_frames at least and by longest_rise_frames at most between looks no more than two looks apart; uneven_steps says it counts in steps that differ by more than 1 ms",
+		"start_call_ms", float64(r.StartCall.Microseconds())/1000,
+		"shown_after_ms", float64(r.ShownAfter.Microseconds())/1000,
+		"shown_by_ms", float64(r.ShownBy.Microseconds())/1000,
+		"counted_late_ms", float64(r.CountedLate.Microseconds())/1000,
+		"least_rise_frames", r.Step,
+		"longest_rise_frames", r.Longest,
+		"uneven_steps", r.Uneven,
+		"rises", r.Rises)
+}
+
+// logCaptureLearned writes the journal line once the capture clock first
+// learns its rate after the app starts (CaptureClock.Learned): the most a
+// buffer's time stepped back onto the end of the one before until then, which
+// a wake word there loses (LearnedReport.Loss). Over 11 ms on the unit, the
+// loss the PR's Limits accept is real there.
+func logCaptureLearned(r LearnedReport) {
+	slog.Info("microphone capture clock's rate learned: it runs drift_ppm from the nominal rate; before it, the reads came late for up to late_run_s in a row, and a buffer's time stepped back onto the end of the one before by up to loss_before_learning_ms, which a wake word there loses",
+		"drift_ppm", r.Drift*1e6,
+		"late_run_s", r.LateRun.Seconds(),
+		"loss_before_learning_ms", float64(r.Loss.Microseconds())/1000)
+}
+
+// logCaptureCatchUp writes the journal line once the reads caught up from a
+// run of late reads (CaptureClock.CaughtUp): how long they came late, and how
+// far a buffer's time moved from the end of the one before through the run
+// and the first second after it, later (the times were early) and back (the
+// times were late, and a wake word there loses it). Once the rate is learned,
+// the times drift by its error alone; a move over 11 ms on the unit there
+// makes the drift the PR's Limits accept a bug to fix at once. A run shorter
+// than a second that moved no time by more than 1 ms writes no line, and runs
+// that end between two buffers share one.
+func logCaptureCatchUp(r CatchUpReport) {
+	slog.Info("microphone reads caught up: they came late for late_s, up to read_late_ms after a buffer's time; from the run through the first second after it, a buffer's time moved later than the end of the one before by up to moved_later_ms (the times were early by that much), and stepped back onto it by up to moved_back_ms (the times were late, and a wake word there loses that much); rate_learned says the clock had learned its rate before the reads came late",
+		"late_s", r.Late.Seconds(),
+		"read_late_ms", float64(r.ReadLate.Microseconds())/1000,
+		"moved_later_ms", float64(r.Later.Microseconds())/1000,
+		"moved_back_ms", float64(r.Back.Microseconds())/1000,
+		"rate_learned", r.Learned)
 }
 
 // IsOpen reports whether the mic holds an open capture stream, and with it the
@@ -520,6 +576,13 @@ func openNamedInput(device string, sampleRate, framesPerBuffer int, window *[]in
 	if info == nil {
 		return nil, fmt.Errorf("mic_device %q: PortAudio lists no plug input (plughw:%s,%s) for card %s, device %s", device, card, dev, card, dev)
 	}
+	return openPlugInput(info, sampleRate, framesPerBuffer, window)
+}
+
+// openPlugInput opens info, a PortAudio input, as the microphone reads it:
+// one channel at sampleRate, buffers of framesPerBuffer frames, and ALSA
+// holding at least two of them.
+func openPlugInput(info *portaudio.DeviceInfo, sampleRate, framesPerBuffer int, window *[]int16) (InputStream, error) {
 	params := portaudio.HighLatencyParameters(info, nil)
 	params.Input.Channels = 1
 	params.SampleRate = float64(sampleRate)

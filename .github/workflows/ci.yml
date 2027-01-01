@@ -74,7 +74,7 @@ jobs:
           # name.
           for try in 1 2 3; do
             "${apt_get[@]}" "${ubuntu_only[@]}" update &&
-              "${apt_get[@]}" install -y --no-install-recommends ffmpeg portaudio19-dev &&
+              "${apt_get[@]}" install -y --no-install-recommends ffmpeg portaudio19-dev pulseaudio &&
               break
             if ((try == 3 || SECONDS > 360)); then
               exit 1
@@ -148,11 +148,25 @@ jobs:
         run: go vet ./...
 
       # go test runs as many packages at once, and as many parallel tests in each, as the runner
-      # has CPUs; the first line says how many.
+      # has CPUs; the first line says how many. The test of the microphone path through ALSA's rate
+      # converter runs in the next step instead.
       - name: Test
         run: |
           echo "$(nproc) CPUs"
-          go test -race -tags kws ./...
+          go test -race -tags kws -skip '^TestMicStreamCountsWholePeriodsThroughTheRateConverter$' ./...
+
+      # The unit's microphone path through ALSA's rate converter, on a card the test builds as an
+      # ALSA plugin. It skips on a machine with a sound card, so it runs alone and verbose here, and
+      # the step fails unless the log says it passed. Ubuntu's PortAudio starts a PulseAudio host
+      # API too, and cannot start at all when no PulseAudio server answers, so the step starts one;
+      # with no sound card, it serves a null sink and leaves the rig's card to ALSA.
+      - name: Test the microphone path through ALSA's rate converter
+        run: |
+          set -o pipefail
+          pulseaudio --start --exit-idle-time=-1
+          pulseaudio --check
+          go test -race -tags kws -v -run '^TestMicStreamCountsWholePeriodsThroughTheRateConverter$' ./internal/audio/ | tee "$RUNNER_TEMP/rate-converter.log"
+          grep -q '^--- PASS: TestMicStreamCountsWholePeriodsThroughTheRateConverter ' "$RUNNER_TEMP/rate-converter.log"
 
       # The test pool's bridge: the callfault build, its run spec and its faults; and the Pi's
       # callfault build as the release workflow builds it (-tags kws,callfault), whose /call admits

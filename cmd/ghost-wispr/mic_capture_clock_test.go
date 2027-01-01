@@ -1149,7 +1149,7 @@ func TestTheReplayHearsFromTheWakeWordAfterALoopbackHold(t *testing.T) {
 			virtual.Value = bufferValue(frames)
 			pcm := &virtualPCM{VirtualCapture: virtual, frames: buffers * frames}
 			mic := &loopbackMic{device: "loopback", rate: 16000, frames: frames, lock: make(chan struct{}, 1),
-				open: func(string, int) (capturePCM, error) { return pcm, nil }, now: virtual.Now}
+				open: func(string, int) (capturePCM, error) { return pcm, nil }, now: virtual.Now, capture: audio.NewCaptureClock(16000)}
 			if err := mic.Open(); err != nil {
 				t.Fatal(err)
 			}
@@ -1207,7 +1207,7 @@ func TestTheReplayTimesTheBuffersAfterALoopbackOverrun(t *testing.T) {
 				pcm.overrunAt, hold = 4*frames+1, 0
 			}
 			mic := &loopbackMic{device: "loopback", rate: 16000, frames: frames, lock: make(chan struct{}, 1),
-				open: func(string, int) (capturePCM, error) { return pcm, nil }, now: virtual.Now}
+				open: func(string, int) (capturePCM, error) { return pcm, nil }, now: virtual.Now, capture: audio.NewCaptureClock(16000)}
 			if err := mic.Open(); err != nil {
 				t.Fatal(err)
 			}

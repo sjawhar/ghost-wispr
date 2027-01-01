@@ -1283,7 +1283,16 @@ func (g *captureGate) Writer(dst io.Writer) io.Writer {
 type gatedWriter struct {
 	gate *captureGate
 	dst  io.Writer
+
+	// marked is the time the writer last marked a buffer captured
+	// (captureTime), zero before the first. Guarded by mu.
+	mu     sync.Mutex
+	marked time.Time
 }
+
+// captureStepTolerance is how much less than its length after the buffer
+// before the gate may time a buffer (gatedWriter.captureTime).
+const captureStepTolerance = time.Millisecond
 
 // gateStampedWriter receives the gate closing count captured when its Write
 // passed the capture gate. It uses the same count to refuse side effects once
@@ -1310,14 +1319,10 @@ func (w *gatedWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, t
 // WriteCaptured is Write for p, whose last frame the microphone captured at
 // captured (audio.Mic.Stream), or zero when it does not say. That time, marked
 // before the light's read can hold p back, times p's words and p's audio for
-// the voice (captureMarker). A zero time, and a time later than now, take
-// now, when the microphone read p: no buffer is timed after its read.
+// the voice (captureMarker), as captureTime corrects it.
 func (w *gatedWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
 	if m, ok := w.dst.(captureMarker); ok {
-		if now := w.gate.markTime(); captured.IsZero() || captured.After(now) {
-			captured = now
-		}
-		m.markCaptured(captured)
+		m.markCaptured(w.captureTime(p, captured))
 	}
 	g := w.gate
 	g.mu.Lock()
@@ -1353,6 +1358,36 @@ func (w *gatedWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
 		g.noteRecording(closings)
 	}
 	return n, err
+}
+
+// captureTime is the time WriteCaptured marks p captured at: captured, now
+// for a zero one, but no earlier than the time it marked the buffer before
+// plus p's length less captureStepTolerance, so no two buffers' audio share a
+// time, and a microphone time that steps back cannot put a wake word in the
+// buffer before its own; and above all no later than now, when the
+// microphone read p: no buffer is timed after its read. Before the gate has
+// the microphone's rate (SetSampleRate), p's length counts as nothing.
+func (w *gatedWriter) captureTime(p []byte, captured time.Time) time.Time {
+	now := w.gate.markTime()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if captured.IsZero() {
+		captured = now
+	}
+	if !w.marked.IsZero() {
+		var length time.Duration
+		if rate := w.gate.sampleRate.Load(); rate > 0 {
+			length = time.Duration(len(p)/2) * time.Second / time.Duration(rate)
+		}
+		if least := w.marked.Add(max(length-captureStepTolerance, 0)); captured.Before(least) {
+			captured = least
+		}
+	}
+	if captured.After(now) {
+		captured = now
+	}
+	w.marked = captured
+	return captured
 }
 
 // noteRecording runs onRecording at the first audio that reached the

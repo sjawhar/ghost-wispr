@@ -16,20 +16,16 @@ import (
 // by value reads fewer. It counts the frames it holds
 // (AvailableToRead) only in whole steps of step frames: step 1 is a stream
 // that counts each frame as it comes, a period's frames one that counts only
-// whole periods, as ALSA's rate converter does. Its clock starts so that the
-// first frames it counts were captured as the Mic first looks for them: the
-// Mic times those right, whatever the phase between its looks and the steps,
-// so a test sees what a hold of the Mic's writer does to the times of the
-// buffers after it.
+// whole periods, as ALSA's rate converter does. It captures frame 0 from the
+// moment its Start returns.
 type Capture struct {
 	rate, step, frames int
 	slow               int // millionths its clock runs slower than the system's (RunSlow)
 
-	mu      sync.Mutex
-	window  *[]int16
-	start   time.Time // when the capture of frame 0 began
-	counted bool      // AvailableToRead counted a frame since Start
-	taken   int       // frames Read took
+	mu     sync.Mutex
+	window *[]int16
+	start  time.Time // when the capture of frame 0 began
+	taken  int       // frames Read took
 }
 
 // NewCapture is a Capture of frames frames at rate frames per second that
@@ -87,7 +83,7 @@ func (c *Capture) capturedLocked(now time.Time) int {
 func (c *Capture) Start() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.start, c.counted, c.taken = time.Now(), false, 0
+	c.start, c.taken = time.Now(), 0
 	return nil
 }
 
@@ -97,14 +93,7 @@ func (c *Capture) Close() error { return nil }
 func (c *Capture) AvailableToRead() (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := time.Now()
-	if !c.counted {
-		if c.capturedLocked(now) < c.step {
-			return 0, nil
-		}
-		c.start, c.counted = now.Add(-c.duration(c.step)), true
-	}
-	return c.capturedLocked(now)/c.step*c.step - c.taken, nil
+	return c.capturedLocked(time.Now())/c.step*c.step - c.taken, nil
 }
 
 func (c *Capture) Read() error {
