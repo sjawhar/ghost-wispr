@@ -2834,6 +2834,19 @@ func (s *SQLiteStore) GetSessionsForStartBackfill() ([]string, error) {
 	return s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) ORDER BY started_at ASC`)
 }
 
+// SummaryBackfillable reports whether a backfill makes session id's summary
+// (backfillable): pending, failed, or completed with no text and still owed.
+// The start's deletion recovery makes, for a session the start's backfill
+// leaves to it (GetSessionsForStartBackfill), the summary that backfill would
+// have made.
+func (s *SQLiteStore) SummaryBackfillable(id string) (bool, error) {
+	var owed bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND (`+backfillable+`))`, id).Scan(&owed); err != nil {
+		return false, fmt.Errorf("read whether a backfill makes the summary of session %s: %w", id, err)
+	}
+	return owed, nil
+}
+
 // backfillSessions runs query, which lists session ids.
 func (s *SQLiteStore) backfillSessions(query string) ([]string, error) {
 	rows, err := s.db.Query(query)

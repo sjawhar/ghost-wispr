@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -607,4 +608,170 @@ func TestTheDeletionRecoveryLeavesASummaryTheStartsBackfillRuns(t *testing.T) {
 			t.Errorf("FAULT: while the batch job holds the summary the recovery listed the session (%v), transcribed %v and made %d summaries; want none: the batch job makes it", during, heard.list(), summarizer.calls.Load())
 		}
 	})
+}
+
+// recoveredAfterTheBackfill runs the start's two passes over store as main
+// starts them, the summary backfill first and then the deletion recovery,
+// with a manager whose summarizer is summarizer (nil: summaries off, and no
+// backfill runs) on a unit that refines nothing. It returns the sessions the
+// backfill listed, the summarizer calls of each pass, and the session id as
+// the recovery left it.
+func recoveredAfterTheBackfill(t *testing.T, store *storage.SQLiteStore, dir, id string, summarizer *sessionSummaries) (listed []string, backfillCalls, recoveryCalls int, got storage.Session) {
+	t.Helper()
+	var sum session.Summarizer
+	if summarizer != nil {
+		sum = summarizer
+	}
+	manager := session.NewManager(store, nil, sum, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	runner := deletionRunnerOf(t, store, manager, dir)
+	if summarizer != nil {
+		summarizer.setPhase("backfill")
+		online := newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
+		summaryBackfill{store: store, online: func(ctx context.Context, ids []string) {
+			listed = append(listed, ids...)
+			online(ctx, ids)
+		}}.run(context.Background())
+		summarizer.setPhase("recovery")
+	}
+	runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+	got, _ = summaryMade(t, store, id, 0)
+	if summarizer != nil {
+		backfillCalls, recoveryCalls = summarizer.count("backfill", id), summarizer.count("recovery", id)
+	}
+	return listed, backfillCalls, recoveryCalls, got
+}
+
+// TestTheStartsDeletionRecoveryMakesTheSummaryOfACutItCannotFinish fails if
+// the start makes no summary for a deletion's session whose pending or lost
+// cut the start's deletion recovery cannot finish (review finding B). The
+// start's backfill leaves the session to the recovery
+// (GetSessionsForStartBackfill), and the recovery, which refines nothing
+// then, must make the summary itself; Drive's replacement still waits for the
+// open splice. The controls: a cut the recovery finishes, or finds finished,
+// makes the summary through its refinement's route.
+func TestTheStartsDeletionRecoveryMakesTheSummaryOfACutItCannotFinish(t *testing.T) {
+	const id = "20261120080125"
+	exec := func(t *testing.T, store *storage.SQLiteStore, q string, args ...any) {
+		t.Helper()
+		if _, err := store.DB().Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, store *storage.SQLiteStore, recording string)
+	}{
+		{"control: the splice done, the recording present", func(*testing.T, *storage.SQLiteStore, string) {}},
+		{"control: the splice pending, the recording already cut", func(t *testing.T, store *storage.SQLiteStore, recording string) {
+			hash, err := recordingname.SHA256(recording)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec(t, store, `UPDATE deleted_segments SET splice_complete = 0, sha256_after = ? WHERE session_id = ?`, hash, id)
+		}},
+		{"the splice pending, the recording neither before nor after the cut", func(t *testing.T, store *storage.SQLiteStore, _ string) {
+			exec(t, store, `UPDATE deleted_segments SET splice_complete = 0 WHERE session_id = ?`, id)
+		}},
+		{"the splice pending, the recording missing, no Drive to restore it from", func(t *testing.T, store *storage.SQLiteStore, recording string) {
+			exec(t, store, `UPDATE deleted_segments SET splice_complete = 0 WHERE session_id = ?`, id)
+			if err := os.Remove(recording); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"the splice done, the recording lost, no Drive to restore it from", func(t *testing.T, _ *storage.SQLiteStore, recording string) {
+			if err := os.Remove(recording); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			tc.setup(t, store, filepath.Join(dir, id+".mp3"))
+			person, err := store.GetSessionsForBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			atStart, err := store.GetSessionsForStartBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(person, id) || slices.Contains(atStart, id) {
+				t.Fatalf("UNKNOWN: a person's backfill %v, the start's %v; the case needs the session the recovery's", person, atStart)
+			}
+			listed, backfill, recovery, got := recoveredAfterTheBackfill(t, store, dir, id, &sessionSummaries{})
+			t.Logf("the start's backfill listed %v; summary %q after %d backfill and %d recovery summarizer calls; drive_replace_pending %v",
+				listed, got.SummaryStatus, backfill, recovery, got.DriveReplacePending)
+			if slices.Contains(listed, id) || backfill != 0 {
+				t.Errorf("control: the start's backfill listed %v and called the summarizer %d times for the recovery's session; want none", listed, backfill)
+			}
+			if got.SummaryStatus != storage.SummaryCompleted || recovery != 1 {
+				t.Errorf("FAULT: after the start the summary is %q after %d recovery summarizer calls; want it made by one", got.SummaryStatus, recovery)
+			}
+		})
+	}
+}
+
+// TestTheStartsDeletionRecoveryMakesEverySummaryTheBackfillLeavesToIt fails
+// if a summary the start's backfill would have made, and leaves to the
+// start's deletion recovery, is not made by the recovery (review finding C):
+// a failed summary, or an empty one still owed, of a session whose
+// refinement is pending with no mark (a kept recording's write, where this
+// unit refines nothing) on a unit that refines nothing. The backfill's rule
+// (storage's SummaryBackfillable) decides it, not the pending status alone.
+// The control: with summaries off the start runs no backfill, and the
+// recovery leaves a failed summary failed.
+func TestTheStartsDeletionRecoveryMakesEverySummaryTheBackfillLeavesToIt(t *testing.T) {
+	const id = "20261120080125"
+	for _, tc := range []struct {
+		name, set string
+		on        bool
+	}{
+		{"a failed summary", `summary_status = 'failed', summary_error = 'an earlier failure'`, true},
+		{"an empty summary still owed", `summary_status = 'completed', summary = '', summarized_revision = refined_revision + 1`, true},
+		{"control: summaries off, a failed summary", `summary_status = 'failed', summary_error = 'an earlier failure'`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			// The refinement is pending with no mark, as a kept recording's
+			// write leaves it where this unit refines nothing.
+			if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = 'pending', refinement_resume = '', `+tc.set+` WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+			person, err := store.GetSessionsForBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			atStart, err := store.GetSessionsForStartBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			refine, err := store.DeletionsToRefine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(person, id) || slices.Contains(atStart, id) || !slices.Contains(refine, id) {
+				t.Fatalf("UNKNOWN: a person's backfill %v, the start's %v, DeletionsToRefine %v; the case needs the session the recovery's", person, atStart, refine)
+			}
+			var summarizer *sessionSummaries
+			if tc.on {
+				summarizer = &sessionSummaries{}
+			}
+			listed, backfill, recovery, got := recoveredAfterTheBackfill(t, store, dir, id, summarizer)
+			t.Logf("the start's backfill listed %v; summary %q %q after %d backfill and %d recovery summarizer calls",
+				listed, got.SummaryStatus, got.Summary, backfill, recovery)
+			if !tc.on {
+				if got.SummaryStatus != storage.SummaryFailed {
+					t.Errorf("FAULT: with summaries off the recovery left the failed summary %q; want it failed, as no backfill runs", got.SummaryStatus)
+				}
+				return
+			}
+			if slices.Contains(listed, id) || backfill != 0 {
+				t.Errorf("control: the start's backfill listed %v and called the summarizer %d times for the recovery's session; want none", listed, backfill)
+			}
+			if got.SummaryStatus != storage.SummaryCompleted || got.Summary != "summary of "+id || recovery != 1 {
+				t.Errorf("FAULT: after the start the summary is %q %q after %d recovery summarizer calls; want it made by one", got.SummaryStatus, got.Summary, recovery)
+			}
+		})
+	}
 }

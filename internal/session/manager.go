@@ -1683,6 +1683,14 @@ func (m *Manager) SetSummarizer(s Summarizer) {
 	m.summarizer = s
 }
 
+// Summarizes reports whether the manager has a summarizer now: summaries
+// are on (SetSummarizer).
+func (m *Manager) Summarizes() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.summarizer != nil
+}
+
 func (m *Manager) SetSyncer(s SessionSyncer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

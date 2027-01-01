@@ -43,6 +43,10 @@ type segmentDeleteRunner struct {
 	// refines none the row is left as the restore found it.
 	refines   func() bool
 	summarize func(context.Context, string, time.Time) error
+	// summarizes reports whether summaries are on (session.Manager's
+	// Summarizes): the start's deletion recovery then also makes a summary
+	// that failed, or an empty one still owed (summarizeOwedAfterDeletion).
+	summarizes func() bool
 	// transcribeCut transcribes a cut copy of a recording with the model the
 	// session was refined with, for the check after each cut of "Delete text
 	// and audio" (cutAndCheck).
@@ -79,6 +83,7 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 		"refine":           r.refine == nil,
 		"refines":          r.refines == nil,
 		"summarize":        r.summarize == nil,
+		"summarizes":       r.summarizes == nil,
 		"transcribeCut":    r.transcribeCut == nil,
 		"refused":          r.refused == nil,
 		"warnings":         r.warnings == nil,
@@ -120,11 +125,12 @@ func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, mana
 				return syncer, nil
 			})
 		},
-		duration:  audio.Duration,
-		splice:    audio.Splice,
-		refine:    manager.RefineSession,
-		refines:   manager.RefinesRecordings,
-		summarize: manager.SummarizeSession,
+		duration:   audio.Duration,
+		splice:     audio.Splice,
+		refine:     manager.RefineSession,
+		refines:    manager.RefinesRecordings,
+		summarize:  manager.SummarizeSession,
+		summarizes: manager.Summarizes,
 		transcribeCut: func(ctx context.Context, model, path string) ([]transcribe.TimestampedWord, error) {
 			cfg := cfgStore.Get()
 			transcriber, err := makeBatchTranscriber(&cfg)
