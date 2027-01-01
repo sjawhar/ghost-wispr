@@ -1000,7 +1000,14 @@ func TestAWritePanicOnWordsLeftBehindFailsOnlyThoseWords(t *testing.T) {
 				if _, err := manager.MessageKept(timedResult(t, true, false, time.Duration(1+i)*time.Second, word)); err != nil {
 					t.Fatal(err)
 				}
-				if err := manager.flushBuffer(gaveUp); err != nil {
+				p, err := func() (p any, err error) {
+					defer func() { p = recover() }()
+					return nil, manager.flushBuffer(gaveUp)
+				}()
+				if p != nil {
+					t.Fatalf("the flush of %q, whose caller gave up, panicked (%v): it must leave its words to the flush at the head of the queue, and store none itself", word, p)
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
