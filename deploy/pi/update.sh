@@ -1246,7 +1246,9 @@ started_by_timer() {
 mark_night_done() {
   local tmp="$DEPLOY_DIR/.update.night-done.tmp"
   if printf '%s\n' "$1" >"$tmp" && durable_rename "$tmp" "$NIGHT_DONE"; then return 0; fi
-  rm -f -- "$tmp"
+  # The run goes on if the temporary file cannot be removed (it can be a directory): a mark is
+  # not worth a failed run, which the launcher follows with a run of the earlier update.sh.
+  rm -f -- "$tmp" || :
   printf 'ghost-wispr update: could not write %s, so the next run of the timer tonight reads the release again\n' "$NIGHT_DONE"
 }
 

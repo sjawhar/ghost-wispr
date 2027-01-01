@@ -3963,6 +3963,15 @@ expect_run 'a mark that cannot be written' 0 \
 expect_once 'a mark that cannot be written: the update never renamed a file onto update.night-done' test ! -e "$state/fail-rename"
 expect_once 'a mark that cannot be written: wrote update.night-done' test ! -e "$opt/update.night-done"
 expect_once 'a mark that cannot be written: left .update.night-done.tmp' test ! -e "$opt/.update.night-done.tmp"
+# A temporary file that cannot be written or removed, such as a directory, fails no run either.
+new_pi
+install_set b
+mkdir -- "$opt/.update.night-done.tmp"
+timer_start
+release=b run_update
+expect_run 'a mark whose temporary file is a directory' 0 \
+  "ghost-wispr update: could not write $opt/update.night-done, so the next run of the timer tonight reads the release again"
+expect_once 'a mark whose temporary file is a directory: wrote update.night-done' test ! -e "$opt/update.night-done"
 # The night is the Pi's local date: where the zone is 8 h west of UTC, the test's clock (1000 s after
 # the epoch) is on 1969-12-31.
 new_pi
