@@ -132,10 +132,15 @@ func (f *fakeSpeak) waitEnded(t *testing.T, n int) {
 
 // speakBack is a Deepgram that, on each Flush, sends the audio of the text
 // spoken since the last one, in two messages split mid-sample, then Flushed.
+// The fake serves each connection on its own goroutine, and a test can open
+// more than one, so its state is behind a lock.
 func speakBack(audioOf map[string][]byte) func(c *speakConn, typ, text string) {
+	var mu sync.Mutex
 	var pending string
 	seq := 0
 	return func(c *speakConn, typ, text string) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch typ {
 		case "Speak":
 			pending = text
@@ -376,4 +381,176 @@ func TestAuraWithoutItsKeyDoesNotDial(t *testing.T) {
 	if n := f.connections(); n != 0 {
 		t.Fatalf("Deepgram had %d connections, want none without a key", n)
 	}
+}
+
+// TestAnOpenAuraSocketSpeaksEachTextOverOneConnection fails if an AuraConn
+// dials more than once for two texts, or does not emit each text's audio,
+// whole and in order, before Speak returns: the phone keeps one socket warm
+// for a call, and plays a proposal as its audio comes (INFRA-10431). The
+// control is Stream, which dials a socket for each text.
+func TestAnOpenAuraSocketSpeaksEachTextOverOneConnection(t *testing.T) {
+	audioOf := map[string][]byte{"Proposal one.": ramp(0, 2001), "Proposal two.": ramp(90, 1501)}
+	f := startSpeak(t, speakBack(audioOf))
+	a, ok := newTestAura(t, f).(*Aura)
+	if !ok {
+		t.Fatal("the Deepgram engine is not an *Aura")
+	}
+	conn, err := a.Open(context.Background())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, text := range []string{"Proposal one.", "Proposal two."} {
+		var got []byte
+		if err := conn.Speak(context.Background(), text, func(pcm []byte) error { got = append(got, pcm...); return nil }); err != nil {
+			t.Fatalf("Speak(%q): %v", text, err)
+		}
+		if !bytes.Equal(got, audioOf[text]) {
+			t.Fatalf("Speak(%q) emitted %d bytes, want its %d", text, len(got), len(audioOf[text]))
+		}
+	}
+	if n := f.connections(); n != 1 {
+		t.Fatalf("two texts took %d connections, want one", n)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f.waitEnded(t, 1)
+	for _, text := range []string{"Proposal one.", "Proposal two."} {
+		if _, err := streamed(context.Background(), a, text); err != nil {
+			t.Fatalf("control: Stream(%q): %v", text, err)
+		}
+	}
+	if n := f.connections(); n != 3 {
+		t.Fatalf("control: two Streams after the socket took %d connections in all, want 3", n)
+	}
+}
+
+// auraEndless streams a text on a fake Deepgram whose answer to the Flush,
+// after one audio message, is send every 200 ms for ever and no Flushed:
+// it returns the Stream's error, or fails the test when the Stream still
+// runs 3 s later, as no Warning or audio may keep it waiting (Sol's tenth
+// review of #361, finding 8).
+func auraEndless(t *testing.T, send func(c *speakConn) error) error {
+	t.Helper()
+	var streaming sync.WaitGroup
+	t.Cleanup(streaming.Wait)
+	f := startSpeak(t, func(c *speakConn, typ, _ string) {
+		if typ != "Flush" {
+			return
+		}
+		streaming.Go(func() {
+			if c.audio(ramp(0, 960)) != nil {
+				return
+			}
+			for {
+				time.Sleep(200 * time.Millisecond)
+				if send(c) != nil {
+					return
+				}
+			}
+		})
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	said := make(chan error, 1)
+	go func() {
+		_, err := streamed(ctx, newTestAura(t, f), "hello")
+		said <- err
+	}()
+	select {
+	case err := <-said:
+		return err
+	case <-time.After(3 * time.Second):
+		// End the Stream, so its socket and the fake's sender end too.
+		cancel()
+		t.Fatalf("Stream still waiting 3 s after its Flush; cancelled, it returned %v", <-said)
+		return nil
+	}
+}
+
+// TestAWarningDoesNotKeepAStreamWaiting fails if a Deepgram that, after the
+// first audio of a text, sends a Warning every 200 ms and never its audio's
+// end keeps the Stream waiting: a Warning must not restart the wait for
+// audio, auraStallTimeout, here 300 ms (Sol's tenth review of #361, finding
+// 8: a Warning every 4 s kept a proposal's clip waiting for good). The
+// error must name the warning's code.
+func TestAWarningDoesNotKeepAStreamWaiting(t *testing.T) {
+	stall := auraStallTimeout
+	auraStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { auraStallTimeout = stall })
+	err := auraEndless(t, func(c *speakConn) error {
+		return c.send(`{"type":"Warning","description":"Slow synthesis for ` + auraPlanted + `","code":"SLOW"}`)
+	})
+	if err == nil || !strings.Contains(err.Error(), "SLOW") {
+		t.Fatalf("Stream = %v; want it to fail, naming Deepgram's warning code", err)
+	}
+}
+
+// TestAudioWithNoEndDoesNotKeepAStreamWaiting fails if a Deepgram that sends
+// audio every 200 ms for ever, and never its Flushed, keeps the Stream
+// waiting past its deadline (auraDeadline: 5 characters at 10 a second and
+// auraStallTimeout, here 300 ms, 0.8 s in all), which no message extends
+// (Sol's tenth review of #361, finding 8).
+func TestAudioWithNoEndDoesNotKeepAStreamWaiting(t *testing.T) {
+	stall := auraStallTimeout
+	auraStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { auraStallTimeout = stall })
+	if err := auraEndless(t, func(c *speakConn) error { return c.audio(ramp(0, 960)) }); err == nil {
+		t.Fatal("Stream of audio that never ended returned no error")
+	}
+}
+
+// TestAStreamWithAWarningAndASlowOutputEnds fails if a normal text's
+// Stream fails: the controls of the deadlines above. Deepgram sends audio,
+// a Warning, more audio and its Flushed; with an emit of 400 ms a message
+// (a slow Output, whose pace is not Deepgram's and does not count against
+// auraDeadline, here 0.8 s), it sends three audio messages 200 ms apart.
+func TestAStreamWithAWarningAndASlowOutputEnds(t *testing.T) {
+	stall := auraStallTimeout
+	auraStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { auraStallTimeout = stall })
+	t.Run("control: a Warning inside the audio", func(t *testing.T) {
+		f := startSpeak(t, func(c *speakConn, typ, _ string) {
+			if typ != "Flush" {
+				return
+			}
+			_ = c.audio(ramp(0, 960))
+			_ = c.send(`{"type":"Warning","description":"Slow synthesis","code":"SLOW"}`)
+			_ = c.audio(ramp(64, 960))
+			_ = c.send(`{"type":"Flushed","sequence_id":0}`)
+		})
+		got, err := streamed(context.Background(), newTestAura(t, f), "hello")
+		if err != nil || len(got) != 2*960 {
+			t.Fatalf("Stream = %d bytes, %v; want both audio messages and no error", len(got), err)
+		}
+	})
+	t.Run("control: a slow Output", func(t *testing.T) {
+		var streaming sync.WaitGroup
+		t.Cleanup(streaming.Wait)
+		f := startSpeak(t, func(c *speakConn, typ, _ string) {
+			if typ != "Flush" {
+				return
+			}
+			streaming.Go(func() {
+				for i := range 3 {
+					if i > 0 {
+						time.Sleep(200 * time.Millisecond)
+					}
+					if c.audio(ramp(0, 960)) != nil {
+						return
+					}
+				}
+				_ = c.send(`{"type":"Flushed","sequence_id":0}`)
+			})
+		})
+		n := 0
+		err := newTestAura(t, f).Stream(context.Background(), "hello", func([]byte) error {
+			time.Sleep(400 * time.Millisecond)
+			n++
+			return nil
+		})
+		if err != nil || n != 3 {
+			t.Fatalf("Stream emitted %d audio messages, %v; want 3 and no error", n, err)
+		}
+	})
 }
