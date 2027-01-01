@@ -437,9 +437,8 @@ func startJoinedUnit(t *testing.T, cfg joinedUnitConfig) *joinedUnit {
 	})
 	if err := startVoice(&voiceDeps{
 		output: out, link: u.link, recorder: store, notice: agents.notice, joined: joined,
-		enabled: func() bool { return true }, session: u.manager.SettledSession,
-		mark: u.manager.SessionMark, ofStart: u.manager.SessionOfStart,
-	}); err != nil {
+		enabled: func() bool { return true },
+	}, u.manager); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(u.link.Close)

@@ -32,11 +32,7 @@ func noSession(r *loopRig) { r.session, r.seq, r.starts = "", 0, map[uint64]stri
 
 // startSettles is the manager settling the start that r's exchanges wait for,
 // before the loop is told of it (SessionStarted).
-func startSettles(r *loopRig) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.session, r.seq, r.starts[1] = "sess-1", 1, "sess-1"
-}
+func startSettles(r *loopRig) { r.setSession("sess-1") }
 
 // movedPiece says where the fragment key of c is now: whether it belongs to the
 // open exchange, whether that one has its session, and the fragment's row.
@@ -283,17 +279,28 @@ func TestALateAnswerWaitsForASessionThatStartsAfterItsExchange(t *testing.T) {
 }
 
 // Words that come once the session has started, in an exchange that ended before
-// it, are recorded as they settle, without a wake. What the room heard in that
-// exchange is not: no session recorded it.
+// it, are recorded as they settle, or as their conversation ends first, without a
+// wake. What the room heard in that exchange is not: no session recorded it.
 func TestALateAnswerAfterTheStartIsRecordedAsItSettles(t *testing.T) {
 	runParallel(t)
-	r, rec, c := sayBeforeTheSession(t)
-	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
-	decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 2801, "It ships on Friday.")...)
-	rows := rec.rows("said")
-	if len(rows) != 1 || rows[0].Text != "It ships on Friday." || !rows[0].Held {
-		t.Fatalf("the record holds %+v, want the late answer alone, held", rows)
+	for _, ends := range []bool{false, true} {
+		t.Run(fmt.Sprintf("its conversation ends first %v", ends), func(t *testing.T) {
+			r, rec, c := sayBeforeTheSession(t)
+			startSettles(r)
+			r.l.SessionStarted("sess-1", 1)
+			keys := sayUndecided(t, c, 2801, "It ships on Friday.")
+			if ends {
+				c.endEvents()
+				eventually(t, "the conversation gone", r.noTalks)
+				drainRecord(t, r)
+			} else {
+				decide(t, r, c, OutcomeHeld, keys...)
+			}
+			rows := rec.rows("said")
+			if len(rows) != 1 || rows[0].Text != "It ships on Friday." || !rows[0].Held {
+				t.Fatalf("the record holds %+v, want the late answer alone, held", rows)
+			}
+		})
 	}
 }
 
@@ -427,7 +434,8 @@ func TestAnEndedExchangeWithNothingThatWaitsTakesNoSession(t *testing.T) {
 // What the room heard before the session started ends an answer that waits, as it
 // does in a session, also when the exchange in which the voice said it ended
 // first, with late words of its own or none, or the answer is decided only after
-// the start. Its controls: a session throughout, and other words said.
+// the start, or its conversation, which heard it too, is gone before the start.
+// Its controls: a session throughout, and other words said.
 func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 	runParallel(t)
 	const late = "The late words after it."
@@ -437,6 +445,7 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 		session bool // there is one throughout
 		ends    bool // the exchange that hears it ends before the start
 		late    bool // and the voice says late words in it
+		gone    bool // and the conversation is gone, which decides what was not
 		want    []string
 	}{
 		{name: "control: a session throughout", says: unboundAnswer, session: true},
@@ -444,6 +453,9 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 		{name: "the exchange is open", says: unboundAnswer},
 		{name: "the exchange ended", says: unboundAnswer, ends: true},
 		{name: "the exchange ended with late words", says: unboundAnswer, ends: true, late: true, want: []string{late}},
+		{name: "control: other words, and the conversation is gone", says: "Something else entirely.", ends: true, gone: true, want: []string{unboundAnswer}},
+		{name: "the conversation is gone", says: unboundAnswer, ends: true, gone: true},
+		{name: "the conversation with late words is gone", says: unboundAnswer, ends: true, late: true, gone: true, want: []string{late}},
 	} {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/decided after the start %v", tc.name, after), func(t *testing.T) {
@@ -466,6 +478,10 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 				if tc.late {
 					decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3102, late)...)
 				}
+				if tc.gone {
+					c.endEvents()
+					eventually(t, "the conversation gone", r.noTalks)
+				}
 				if !tc.session {
 					if rows := rec.all(); len(rows) != 0 {
 						t.Fatalf("control: the record holds %+v before any session", rows)
@@ -473,7 +489,7 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 					startSettles(r)
 					r.l.SessionStarted("sess-1", 1)
 				}
-				if after {
+				if after && !tc.gone {
 					decide(t, r, c, OutcomeHeld, keys...)
 				}
 				c.setPending(0)
@@ -487,8 +503,8 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 	}
 }
 
-// A start that settles while a conversation that ended still closes gives its
-// answer the session too. The conversation's delivery_settled line came before
+// A start that settles while a conversation that ended still closes, or once it
+// is gone, gives its answer the session too. The conversation's delivery_settled line came before
 // the answer's row, so one more line, after the row, names its exchange. Its
 // control: a start that settles while the conversation is open adds no line, as
 // a reader of the record judges the conversation's words at the first that names
@@ -498,10 +514,12 @@ func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		open bool
+		gone bool
 		want []string
 	}{
 		{name: "control: it is open", open: true, want: []string{"sess-1 [exchanges 1 complete true] rows 1"}},
 		{name: "it closes", want: []string{" [exchanges  complete true] rows 0", "sess-1 [exchanges 1 complete true] rows 1"}},
+		{name: "it is gone", gone: true, want: []string{" [exchanges  complete true] rows 0", "sess-1 [exchanges 1 complete true] rows 1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -536,11 +554,14 @@ func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 			}
 			c.endEvents()
 			eventually(t, "the delivery_settled line", func() bool { return len(settled()) > 0 })
-			if !tc.open {
+			if !tc.open && !tc.gone {
 				starts()
 			}
 			close(gate)
 			eventually(t, "the conversation gone", r.noTalks)
+			if tc.gone {
+				starts()
+			}
 			drainRecord(t, r)
 			if !slices.Equal(settled(), tc.want) {
 				t.Errorf("the delivery_settled lines are %q, want %q", settled(), tc.want)

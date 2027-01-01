@@ -39,12 +39,21 @@ type rosterManager struct {
 	asked   atomic.Int64
 }
 
-// SettledSession is the session the voice's own deps read; it names the
-// session in every phase but none and a start, as the manager's does.
+// SettledSession is the session the voice's own reads of the recorder
+// (recordingSessions) name; it names the session in every phase but none and
+// a start, as the manager's does.
 func (m *rosterManager) SettledSession() string {
 	id, _, _ := m.MeetingPhase()
 	return id
 }
+
+// SessionMark counts one start: no exchange in this test opens before a start.
+func (m *rosterManager) SessionMark() (string, uint64) { return m.SettledSession(), 1 }
+
+// SessionOfStart names no start, and StartSettledAt no time: no exchange in
+// this test waits for a start to bind to.
+func (*rosterManager) SessionOfStart(uint64) string    { return "" }
+func (*rosterManager) StartSettledAt(uint64) time.Time { return time.Time{} }
 
 // MeetingPhase names no time for an end under way: no JOIN through this
 // manager comes from an agent whose join waits through an end, which is the
@@ -312,11 +321,9 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return nil, errors.New("no voice in this test") },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: manager.SettledSession,
-		mark:    func() (string, uint64) { return manager.SettledSession(), 1 },
-		red:     func() bool { return true }, notify: func(string, string) {},
+		red: func() bool { return true }, notify: func(string, string) {},
 		joined: joined,
-	}); err != nil {
+	}, manager); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)

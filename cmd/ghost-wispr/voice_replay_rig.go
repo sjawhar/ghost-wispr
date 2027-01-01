@@ -147,6 +147,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Session:        r.sessions.settled,
 		SessionMark:    r.sessions.mark,
 		SessionOfStart: r.sessions.ofStart,
+		StartSettledAt: r.sessions.settledAt,
 		Red:            r.sessions.recording,
 		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
@@ -434,6 +435,7 @@ type replaySessions struct {
 	last    string
 	starts  uint64
 	ids     map[uint64]string
+	at      map[uint64]time.Time // when each of starts settled
 	started func(sessionID string, seq uint64)
 	ended   func(sessionID string)
 }
@@ -444,9 +446,9 @@ func (s *replaySessions) begin(id string) {
 	s.current, s.last = id, id
 	s.starts++
 	if s.ids == nil {
-		s.ids = map[uint64]string{}
+		s.ids, s.at = map[uint64]string{}, map[uint64]time.Time{}
 	}
-	s.ids[s.starts] = id
+	s.ids[s.starts], s.at[s.starts] = id, time.Now()
 	seq := s.starts
 	started := s.started
 	s.mu.Unlock()
@@ -492,6 +494,12 @@ func (s *replaySessions) ofStart(seq uint64) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ids[seq]
+}
+
+func (s *replaySessions) settledAt(seq uint64) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.at[seq]
 }
 
 func (s *replaySessions) recording() bool { return s.settled() != "" }
