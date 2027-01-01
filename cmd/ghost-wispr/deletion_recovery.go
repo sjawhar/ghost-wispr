@@ -202,12 +202,16 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 // (refinementAfterSegmentDeletionError), or nil. A start refused because
 // another attempt's refinement runs gives way: that attempt's commit makes
 // the refinement and the summary. On a unit that refines no recording, or
-// for a session it owes none, no refinement is owed, and nothing warns.
+// for a session it owes none, no refinement is owed, and nothing warns; the
+// summary the deletion still owes is made then (summarizeOwedAfterDeletion).
 func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	ctx, err := d.startRefinement(ctx, sessionID)
 	switch {
 	case errors.Is(err, storage.ErrRefinementNotOwed):
 		slog.Info("no refinement is owed after the segment deletion: this unit refines no recording, or the session cannot be refined", "session_id", sessionID)
+		if err := d.summarizeOwedAfterDeletion(ctx, sessionID); err != nil {
+			return refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
+		}
 		return nil
 	case refinementGaveWay(err):
 		slog.Info("the refinement after the segment deletion was not started: another attempt's refinement runs, and its outcome stands", "session_id", sessionID, "error", err)
@@ -217,6 +221,29 @@ func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID
 	}
 	if err := d.refine(ctx, sessionID, audioPath, startedAt); err != nil {
 		return refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
+	}
+	return nil
+}
+
+// summarizeOwedAfterDeletion makes session sessionID's summary when its
+// segment deletion left it owed (pending) and no refinement will make it
+// (the start was refused: ErrRefinementNotOwed). It is the summary the
+// deletion makes after its splice (DeleteRefinedSegmentAudio), which a stop
+// cut off. Without it the summary stays pending for good on a unit with
+// summaries off, whose start runs no summary backfill, and the Drive
+// replacement the deletion owes waits for it (gdrive's replacementReady), so
+// Drive keeps the deleted words. The start's summary backfill runs after the
+// start's deletion recovery (main), so it does not make this summary again.
+func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, sessionID string) error {
+	session, err := d.store.GetSession(sessionID)
+	if err != nil {
+		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)
+	}
+	if session.SummaryStatus != storage.SummaryPending {
+		return nil
+	}
+	if err := d.summarize(ctx, sessionID, session.StartedAt); err != nil {
+		return fmt.Errorf("summarize session %s after its segment deletion: %w", sessionID, err)
 	}
 	return nil
 }
@@ -246,6 +273,9 @@ func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, sour
 	switch {
 	case errors.Is(startErr, storage.ErrRefinementNotOwed):
 		slog.Info("no refinement is owed after the segment deletion: this unit refines no recording, or the session cannot be refined", "session_id", sessionID)
+		if err := d.summarizeOwedAfterDeletion(ctx, sessionID); err != nil {
+			outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
+		}
 		return outcome
 	case refinementGaveWay(startErr):
 		slog.Info("the refinement after the segment deletion was not started: another attempt's refinement runs, and its outcome stands", "session_id", sessionID, "error", startErr)
