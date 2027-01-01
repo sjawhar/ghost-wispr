@@ -1017,3 +1017,85 @@ func TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails(t *testin
 		})
 	}
 }
+
+// TestARefusedFailureWriteLeavesTheOwedSummaryToTheNextStartsRetry fails if
+// the start's deletion recovery makes the summary a session still owes after
+// the store refused to record its refinement's failure: the attempt failed
+// (refinementAttemptFailed), but its mark stays, and the next start's
+// recovery owes the session's refinement its automatic retry, whose end makes
+// that summary. It is made once across the two starts: none at the first,
+// one at the next. The store refuses the failure's write by a trigger. The
+// control: the failure recorded, the first start makes the summary, and the
+// next none (TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails).
+func TestARefusedFailureWriteLeavesTheOwedSummaryToTheNextStartsRetry(t *testing.T) {
+	const id = "20261120080125"
+	for _, refused := range []bool{true, false} {
+		t.Run(map[bool]string{true: "the failure's write refused", false: "control: the failure recorded"}[refused], func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			// The deletion left the refinement pending, and the summary is
+			// completed empty and still owed; the recording is gone, and no
+			// Drive restores it.
+			if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = 'pending', refinement_resume = '', summary_status = 'completed', summary = '',
+				summarized_revision = refined_revision + 1, drive_replace_pending = 0 WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, id+".mp3")); err != nil {
+				t.Fatal(err)
+			}
+			if refused {
+				if _, err := store.DB().Exec(`CREATE TRIGGER refuse_the_failure BEFORE UPDATE OF refinement_status ON sessions
+					WHEN NEW.refinement_status = 'failed' AND OLD.refinement_status != 'failed'
+					BEGIN SELECT RAISE(ABORT, 'the failure write is refused'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// start runs one start of the app over store, as main runs it,
+			// summaries on, on a unit that refines: the store's recovery,
+			// the summary backfill, the automatic retries and the deletion
+			// recovery. It returns the session and the summaries it made.
+			start := func() (storage.Session, string, int) {
+				t.Helper()
+				recovery := recoverAtStart(store)
+				if _, err := store.RecoverInterruptedSummaries(); err != nil {
+					t.Fatal(err)
+				}
+				summarizer := &sessionSummaries{}
+				manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0)
+				manager.SetBatchTranscriber(&transcriptions{})
+				runner := deletionRunnerOf(t, store, manager, dir)
+				recovery.retryRefused = runner.automaticRetryRefused
+				recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+				summaryBackfill{store: store, online: newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})}.run(context.Background())
+				recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+				recovery.retries.Wait()
+				runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+				joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := manager.StopBackground(joinCtx); err != nil {
+					t.Fatal(err)
+				}
+				row, err := store.GetSession(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return row, resumeOf(t, store, id), summarizer.total(id)
+			}
+			first, firstResume, firstMade := start()
+			if refused {
+				if _, err := store.DB().Exec(`DROP TRIGGER refuse_the_failure`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second, secondResume, secondMade := start()
+			t.Logf("start 1: refinement %q, resume %q, summary %q %q, %d summarizer calls; start 2: refinement %q, resume %q, summary %q %q, %d summarizer calls",
+				first.RefinementStatus, firstResume, first.SummaryStatus, first.Summary, firstMade, second.RefinementStatus, secondResume, second.SummaryStatus, second.Summary, secondMade)
+			want := map[bool][2]int{true: {0, 1}, false: {1, 0}}[refused]
+			if firstMade != want[0] || secondMade != want[1] {
+				t.Errorf("FAULT: the summary took %d summarizer calls at the first start and %d at the next; want %d and %d", firstMade, secondMade, want[0], want[1])
+			}
+			if second.SummaryStatus != storage.SummaryCompleted || second.Summary != "summary of "+id {
+				t.Errorf("FAULT: after the two starts the summary is %q %q; want it made", second.SummaryStatus, second.Summary)
+			}
+		})
+	}
+}

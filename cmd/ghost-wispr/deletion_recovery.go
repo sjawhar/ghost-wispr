@@ -308,9 +308,9 @@ func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, se
 // (merged or discarded since) or a test session; none while another
 // attempt's refinement is pending or running, unless the retry's wait for
 // the sealed lines ended: that attempt's commit makes it; and none after a
-// recorded failure that left the summary other than completed: the
-// failure's write started that summary (storage's FailRefinement), which
-// its commit made.
+// failure (refinementAttemptFailed) that left the summary other than
+// completed: the failure's write started that summary (storage's
+// FailRefinement), which its commit made.
 func (d *segmentDeleteRunner) summarizeOwedAfterRetry(ctx context.Context, sessionID string, end retryEnd) error {
 	session, err := d.store.GetSession(sessionID)
 	if err != nil {
@@ -362,8 +362,14 @@ func (d *segmentDeleteRunner) summarizeOwed(ctx context.Context, session *storag
 // session's summary was completed (storage's FailRefinement): an empty one
 // still owed then is made here (summarizeOwedAfterDeletion), since the
 // start's backfill did not list a session this recovery owns, and the
-// failure leaves it to no later pass of this start. A failed read of the
-// session is not an outcome: it records nothing (decision D10), the
+// failure leaves it to no later pass of this start. A failure whose write
+// the store refused is a failure too (refinementAttemptFailed), but it
+// records nothing: the attempt's mark stays, and the next start's recovery
+// owes the session its automatic retry, which makes the summary. The
+// summary is not made here then: it is not pending, and storage's
+// backfillable, which SummaryBackfillable reads, leaves out a session whose
+// refinement_resume is seal_wait, restoring or attempted. A failed read of
+// the session is not an outcome: it records nothing (decision D10), the
 // attempt's mark stays, and the next start's recovery owes the session its
 // automatic retry. A start refused because another attempt's refinement
 // runs gives way to it.
@@ -398,7 +404,7 @@ func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, sour
 			// The session as the restore read it, before the failure's commit.
 			summaryCompleted := session.SummaryStatus == storage.SummaryCompleted
 			err = d.failRefinement(ctx, sessionID, session.StartedAt, err.Error(), fmt.Errorf("restore session %s to refine it: %w", sessionID, err))
-			if summaryCompleted && refinementFailureRecorded(err) {
+			if summaryCompleted && refinementAttemptFailed(err) {
 				if summaryErr := d.summarizeOwedAfterDeletion(ctx, sessionID); summaryErr != nil {
 					err = errors.Join(err, summaryErr)
 				}

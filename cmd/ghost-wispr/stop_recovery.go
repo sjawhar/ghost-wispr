@@ -184,8 +184,10 @@ const (
 	// retryWaitEnded: its wait for the session's sealed lines ended
 	// (session.ErrRefinementWaitEnded).
 	retryWaitEnded
-	// retryFailed: it recorded the refinement's failure, whose write makes
-	// no summary in place of a completed one (storage's FailRefinement).
+	// retryFailed: the refinement failed (refinementAttemptFailed). A
+	// recorded failure's write makes no summary in place of a completed one
+	// (storage's FailRefinement); the store may also have refused that
+	// write.
 	retryFailed
 )
 
@@ -330,7 +332,7 @@ func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStor
 		if err := store.FinishRefinementResume(claim); err != nil {
 			slog.Warn("the end of an automatic refinement retry is not recorded", "session_id", id, "error", err)
 		}
-		if refinementFailureRecorded(err) {
+		if refinementAttemptFailed(err) {
 			owed(id, retryFailed)
 		}
 	}
