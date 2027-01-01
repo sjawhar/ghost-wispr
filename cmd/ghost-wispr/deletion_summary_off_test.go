@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -10,17 +11,31 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // deletionOwingItsSummary leaves session id as a stop leaves "Delete text and
-// audio" after its splice and before its summary: the refinement completed,
-// the splice done, the Drive replacement owed and the summary pending. It
-// returns the store and the audio directory.
+// audio" after its splice and before its summary: the words the deletion
+// left, the refinement completed, the splice done, the Drive replacement owed
+// and the summary pending. It returns the store and the audio directory.
 func deletionOwingItsSummary(t *testing.T, id string) (*storage.SQLiteStore, string) {
 	t.Helper()
 	dir := t.TempDir()
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "deletion-summary.db"))
-	recording := endedResumeSession(t, store, dir, id)
+	at := time.Date(2026, 11, 20, 8, 1, 25, 0, time.UTC)
+	recording := filepath.Join(dir, id+".mp3")
+	if err := os.WriteFile(recording, []byte("synthetic fixture; no room audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(id, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment(id, transcribe.Segment{Text: "the words the deletion left", StartTime: 0, EndTime: 1, Timestamp: at}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession(id, at.Add(21*time.Second), recording, ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ?, summary_status = ?, refinement_resume = '',
 		drive_replace_pending = 1, drive_replace_since = '2026-11-20T09:00:00Z', sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder-1' WHERE id = ?`,
 		storage.RefinementCompleted, storage.SummaryPending, storage.SyncSynced, storage.SyncStateSynced, id); err != nil {
@@ -86,19 +101,19 @@ func summaryMade(t *testing.T, store *storage.SQLiteStore, id string, wait time.
 // replacementReady): a summary pending for good keeps the deleted words and
 // the unspliced recording on Drive. The app starts again with batch
 // transcription and summaries off, so the start runs no summary backfill
-// (main), and its deletion recovery, which lists the session
-// (DeletionsToRefine), starts no refinement (ErrRefinementNotOwed). That
-// recovery must make the summary, on both of its paths: a deletion whose
-// splice was done (refineUnfinishedDeletion) and one whose splice the start
-// finished (refineAfterDeletion). On a unit that refines, the recovery
-// refines the session again, and the refinement's commit makes the summary.
-// With summaries on, the start's summary backfill lists its sessions after
-// that recovery has returned, so the summary is made once.
+// (main, startBackfillSummarizes false), and its deletion recovery, which
+// lists the session (DeletionsToRefine), starts no refinement
+// (ErrRefinementNotOwed). That recovery must make the summary, on both of
+// its paths: a deletion whose splice was done (refineUnfinishedDeletion) and
+// one whose splice the start finished (refineAfterDeletion); and with one
+// summarizer call when summaries are turned on after that start. On a unit
+// that refines, the recovery refines the session again, and the
+// refinement's commit makes the summary.
 func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testing.T) {
 	const id = "20261120080125"
-	noBatch := func(t *testing.T, store *storage.SQLiteStore) *session.Manager {
+	noBatch := func(t *testing.T, store *storage.SQLiteStore, summarizer session.Summarizer) *session.Manager {
 		t.Helper()
-		manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0) // no batch transcriber, no summarizer
+		manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0) // no batch transcriber
 		t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 		if manager.RefinesRecordings() {
 			t.Fatal("UNKNOWN: the unit refines recordings; the case needs one that refines none")
@@ -108,7 +123,7 @@ func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testin
 
 	t.Run("splice done before the stop", func(t *testing.T) {
 		store, dir := deletionOwingItsSummary(t, id)
-		runner := deletionRunnerOf(t, store, noBatch(t, store), dir)
+		runner := deletionRunnerOf(t, store, noBatch(t, store, nil), dir)
 		runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
 		got, made := summaryMade(t, store, id, 0)
 		t.Logf("after the start: refinement %q, summary %q, drive_replace_pending %v", got.RefinementStatus, got.SummaryStatus, got.DriveReplacePending)
@@ -120,39 +135,26 @@ func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testin
 		}
 	})
 
-	t.Run("summaries on: the backfill after the recovery does not summarize it again", func(t *testing.T) {
-		store, dir := deletionOwingItsSummary(t, id)
-		summarizer := &countingSummarizer{}
-		manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0) // no batch transcriber
-		t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
-		runner := deletionRunnerOf(t, store, manager, dir)
-		runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
-		got, made := summaryMade(t, store, id, 0)
-		t.Logf("after the start's deletion recovery: summary %q %q, %d summarizer calls", got.SummaryStatus, got.Summary, summarizer.calls.Load())
-		if !made || summarizer.calls.Load() != 1 {
-			t.Fatalf("FAULT: the recovery left the summary %q after %d summarizer calls; want it made by one", got.SummaryStatus, summarizer.calls.Load())
-		}
-
-		// The start's summary backfill lists its sessions after this
-		// recovery returned (main, summaryBackfill.after), and finds the
-		// summary made: it does not make it again.
-		var backfilled []string
-		recovered := make(chan struct{})
-		close(recovered)
-		summaryBackfill{after: recovered, store: store, online: func(_ context.Context, ids []string) { backfilled = append(backfilled, ids...) }}.run(context.Background())
-		if slices.Contains(backfilled, id) {
-			t.Errorf("FAULT: the backfill after the recovery summarizes session %s again (it lists %v)", id, backfilled)
-		}
-	})
-
 	t.Run("splice finished by the start", func(t *testing.T) {
 		store, dir := deletionOwingItsSummary(t, id)
-		runner := deletionRunnerOf(t, store, noBatch(t, store), dir)
+		runner := deletionRunnerOf(t, store, noBatch(t, store, nil), dir)
 		if err := runner.refineAfterDeletion(context.Background(), id, "", time.Time{}); err != nil {
 			t.Fatalf("refineAfterDeletion: %v", err)
 		}
 		if got, made := summaryMade(t, store, id, 0); !made {
 			t.Errorf("FAULT: after the start finished the splice the summary is %q, so the Drive replacement waits for good", got.SummaryStatus)
+		}
+	})
+
+	t.Run("summaries turned on after a start that ran no backfill", func(t *testing.T) {
+		store, dir := deletionOwingItsSummary(t, id)
+		summarizer := &countingSummarizer{}
+		runner := deletionRunnerOf(t, store, noBatch(t, store, summarizer), dir)
+		runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+		got, made := summaryMade(t, store, id, 0)
+		t.Logf("after the start's deletion recovery: summary %q %q, %d summarizer calls", got.SummaryStatus, got.Summary, summarizer.calls.Load())
+		if !made || summarizer.calls.Load() != 1 {
+			t.Errorf("FAULT: the recovery left the summary %q after %d summarizer calls; want it made by one", got.SummaryStatus, summarizer.calls.Load())
 		}
 	})
 
@@ -175,34 +177,48 @@ func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testin
 	})
 }
 
-// TestTheStartsSummaryBackfillWaitsForTheDeletionRecovery: the start's
-// summary backfill lists its sessions only once the start's deletion
-// recovery has returned (summaryBackfill.after), so a deletion's owed
-// summary, which that recovery makes, is made once.
-func TestTheStartsSummaryBackfillWaitsForTheDeletionRecovery(t *testing.T) {
-	store := openResumeStore(t, filepath.Join(t.TempDir(), "backfill-after.db"))
-	const id = "20261120080126"
-	endedResumeSession(t, store, t.TempDir(), id)
-	after := make(chan struct{})
-	listed := make(chan []string, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		summaryBackfill{after: after, store: store, online: func(_ context.Context, ids []string) { listed <- ids }}.run(context.Background())
-	}()
-	select {
-	case ids := <-listed:
-		t.Fatalf("FAULT: the backfill listed %v before the deletion recovery returned", ids)
-	case <-time.After(300 * time.Millisecond):
+// TestTheStartsBackfillAloneMakesADeletionsOwedSummary: the same session,
+// on a unit that refines nothing, starts with summaries on. The start's
+// summary backfill owns every summary pending then (main,
+// startBackfillSummarizes), so the start's deletion recovery makes no
+// summarizer call and leaves the summary pending, and the backfill makes it
+// with exactly one call. Neither waits for the other: in main they run at
+// once; here the recovery runs first, the order in which a recovery that
+// also summarized would be seen.
+func TestTheStartsBackfillAloneMakesADeletionsOwedSummary(t *testing.T) {
+	const id = "20261120080125"
+	store, dir := deletionOwingItsSummary(t, id)
+	summarizer := &countingSummarizer{}
+	manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0) // no batch transcriber
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	if manager.RefinesRecordings() {
+		t.Fatal("UNKNOWN: the unit refines recordings; the case needs one that refines none")
 	}
-	close(after)
-	select {
-	case ids := <-listed:
-		if !slices.Contains(ids, id) {
-			t.Errorf("control: the backfill listed %v, not the pending session %s", ids, id)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the backfill did not run once the deletion recovery returned")
+	runner := deletionRunnerOf(t, store, manager, dir)
+	runner.startBackfillSummarizes = true // as main sets it when it starts the backfill
+
+	runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+	got, _ := summaryMade(t, store, id, 0)
+	t.Logf("after the start's deletion recovery: summary %q, %d summarizer calls", got.SummaryStatus, summarizer.calls.Load())
+	if calls := summarizer.calls.Load(); calls != 0 {
+		t.Errorf("FAULT: the start's deletion recovery made %d summarizer calls; the backfill owns the summary", calls)
 	}
-	<-done
+	if got.SummaryStatus != storage.SummaryPending {
+		t.Errorf("FAULT: the start's deletion recovery left the summary %q; want it pending, for the backfill", got.SummaryStatus)
+	}
+
+	var listed []string
+	online := newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
+	summaryBackfill{store: store, online: func(ctx context.Context, ids []string) {
+		listed = append(listed, ids...)
+		online(ctx, ids)
+	}}.run(context.Background())
+	got, made := summaryMade(t, store, id, 0)
+	t.Logf("after the start's backfill (listed %v): summary %q %q, %d summarizer calls", listed, got.SummaryStatus, got.Summary, summarizer.calls.Load())
+	if !slices.Contains(listed, id) {
+		t.Errorf("control: the backfill did not list session %s (it listed %v)", id, listed)
+	}
+	if calls := summarizer.calls.Load(); !made || calls != 1 {
+		t.Errorf("FAULT: after the recovery and the backfill the summary is %q after %d summarizer calls; want it made by exactly one", got.SummaryStatus, calls)
+	}
 }

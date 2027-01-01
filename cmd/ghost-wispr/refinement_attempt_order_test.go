@@ -1868,10 +1868,11 @@ func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 }
 
 // restart is the next start on the run's file: its recoveries (open), the
-// start's passes to their end with labels of their own, in main's order (the
-// automatic retries, the deletions' recovery, then the backlog, which lists
-// its sessions once that recovery has returned: summaryBackfill.after), and,
-// after a batch job of the exited process, that job's late poll.
+// start's passes to their end with labels of their own (the automatic
+// retries, the deletions' recovery, then the backlog; main runs the backlog
+// and the deletions' recovery at once, and the backlog owns every summary
+// pending at the start: startBackfillSummarizes), and, after a batch job of
+// the exited process, that job's late poll.
 func (r *orderRun) restart() *orderUnit {
 	r.setPhase(labelRestart)
 	u := r.open(labelRestart)
@@ -3620,8 +3621,16 @@ func orderRefineOutcome(err error) string {
 
 // orderDeleteRunner is the app's delete runner (newAppDeleteRunner), which also
 // runs the person's Retry refinement and the start's recovery of a deletion.
+// The harness's start runs the summary backfill (restart), as main does with
+// summaries on, so the runner's recovery leaves the summaries to it
+// (startBackfillSummarizes).
 func orderDeleteRunner(db *storage.SQLiteStore, cfgStore *config.Store, manager *session.Manager, refused *refusedCuts, warnings *warningsRegistry) (*segmentDeleteRunner, error) {
-	return newAppDeleteRunner(db, cfgStore, manager, refused, warnings, discardLogger)
+	runner, err := newAppDeleteRunner(db, cfgStore, manager, refused, warnings, discardLogger)
+	if err != nil {
+		return nil, err
+	}
+	runner.startBackfillSummarizes = true
+	return runner, nil
 }
 
 // orderWireStoreWork gives hooks the API requests' work on the store, as main

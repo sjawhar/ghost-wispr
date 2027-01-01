@@ -1556,14 +1556,14 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 
 	// Summarize recovered sessions (and any with pending/empty summaries), as
 	// work the stop cuts off and waits for, each with the summarizer of the
-	// settings saved last. The backfill lists its sessions once the start's
-	// deletion recovery (deletion.recoverAtStart, below) has returned: that
-	// recovery makes the summary a segment deletion still owes, so the
-	// backfill does not make it a second time.
-	deletionRecovered := make(chan struct{})
-	if summaries.get() != nil {
+	// settings saved last. The backfill owns every summary pending now, the
+	// one a segment deletion still owes included; the start's deletion
+	// recovery (deletion.recoverAtStart, below) makes that summary only when
+	// no backfill runs. Neither waits for the other.
+	startBackfill := summaries.get() != nil
+	deletion.startBackfillSummarizes = startBackfill
+	if startBackfill {
 		startSummaryBackfill(ctx, manager, summaryBackfill{
-			after:     deletionRecovered,
 			store:     store,
 			batchJobs: cfg.Summarization.BatchJobs,
 			submit:    submitSummaryBatch,
@@ -2038,10 +2038,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	sig := make(chan os.Signal, 1)
 	served := serveHTTP(httpServer, sig, syscall.SIGINT, syscall.SIGTERM)
 
-	go func() {
-		defer close(deletionRecovered)
-		deletion.recoverAtStart(ctx, deletionDrive, warningRegistry)
-	}()
+	go deletion.recoverAtStart(ctx, deletionDrive, warningRegistry)
 
 	// Log structured startup banner.
 	config.LogStartupBanner(appLogger, &startupStatus, Version, Commit, BuildTime)

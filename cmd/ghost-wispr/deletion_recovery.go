@@ -232,9 +232,13 @@ func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID
 // cut off. Without it the summary stays pending for good on a unit with
 // summaries off, whose start runs no summary backfill, and the Drive
 // replacement the deletion owes waits for it (gdrive's replacementReady), so
-// Drive keeps the deleted words. The start's summary backfill runs after the
-// start's deletion recovery (main), so it does not make this summary again.
+// Drive keeps the deleted words. When the start's summary backfill runs
+// (startBackfillSummarizes), that backfill owns the summary, as it owns every
+// summary pending at the start, and this makes none.
 func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, sessionID string) error {
+	if d.startBackfillSummarizes {
+		return nil
+	}
 	session, err := d.store.GetSession(sessionID)
 	if err != nil {
 		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)
