@@ -86,7 +86,7 @@ func TestSol2SupersededSummaryDoesNotReleaseNewOwnersStatus(t *testing.T) {
 	}
 	t.Logf("older error=%v; newer owns and waits: summary before=%s after=%s; backfill candidates=%v", oldErr, before.SummaryStatus, after.SummaryStatus, backlog)
 	cancel()
-	<-newer
+	t.Logf("the newer attempt, cancelled in its wait, returned %v", <-newer)
 	// Control: the older attempt reached its summary and was overtaken there.
 	// It committed its refinement before the newer press, so it may return
 	// nil for its completed refinement (I7) or report that it was

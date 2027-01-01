@@ -209,7 +209,7 @@ func TestSol2MergedSummaryReleaseAfterNewerAttempt(t *testing.T) {
 	}
 	t.Logf("merge lost to newer sealed wait: summary before=%s after=%s", before.SummaryStatus, after.SummaryStatus)
 	cancel()
-	<-newer
+	t.Logf("the newer attempt, cancelled in its wait, returned %v", <-newer)
 	if before.SummaryStatus != storage.SummaryRunning {
 		t.Fatal("control: merge summary not running")
 	}
