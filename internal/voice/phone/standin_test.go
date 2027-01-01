@@ -167,6 +167,7 @@ func testFunctions(t *testing.T, s *standIn) *Functions {
 	}
 	f := NewFunctions(&FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf})
 	t.Cleanup(f.Close)
+	f.begin("", false) // the calls of call(t, f, …) have no session
 	return f
 }
 

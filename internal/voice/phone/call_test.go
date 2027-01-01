@@ -239,27 +239,38 @@ func TestAReadNotGivenDoesNotCount(t *testing.T) {
 }
 
 // TestSentIsOfThisConversation fails if sent lists what an earlier call
-// sent, or leaves out what the call that this one resumes sent.
+// sent, also when that call's last write is asked for only as the next call
+// is on, or leaves out what the call that this one resumes sent.
 func TestSentIsOfThisConversation(t *testing.T) {
 	f := testFunctions(t, newStandIn())
-	start := func(seed voice.Seed) *Call {
+	start := func(session string, seed voice.Seed) *Call {
 		conv := &fakeConv{events: make(chan voice.TalkEvent, 16), answers: map[string]tools.Result{}}
 		c, err := StartCall(t.Context(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: f.cfg.Audit, Seed: seed,
-			Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
+			Send: func(bool, []byte) error { return nil }, SessionID: session, Logf: t.Logf})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return c
 	}
-	first := start(voice.Seed{})
-	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	comment := func(session string) {
+		t.Helper()
+		if r := f.Run(t.Context(), &tools.Call{Name: "comment", Args: json.RawMessage(`{"issue":"ISSUE-1","body":"No."}`), SessionID: session}); r.Status != tools.StatusOK {
+			t.Fatalf("comment = %+v", r)
+		}
+	}
+	// sentStates' own call has no session: what it reads does not hang on it.
+	first := start("one", voice.Seed{})
+	comment("one")
 	first.Close()
-	resumed := start(voice.Seed{Turns: []voice.SeedTurn{{Role: "user", Text: "Say no."}}})
-	if got, want := sentStates(t, f), []string{"comment done"}; !slices.Equal(got, want) {
+	resumed := start("two", voice.Seed{Turns: []voice.SeedTurn{{Role: "user", Text: "Say no."}}})
+	comment("two")
+	comment("one")
+	if got, want := sentStates(t, f), []string{"comment done", "comment done", "comment done"}; !slices.Equal(got, want) {
 		t.Errorf("after a reconnect: sent = %q, want %q", got, want)
 	}
 	resumed.Close()
-	t.Cleanup(start(voice.Seed{}).Close)
+	t.Cleanup(start("three", voice.Seed{}).Close)
+	comment("two")
 	if got := sentStates(t, f); len(got) != 0 {
 		t.Errorf("in a new call: sent = %q, want nothing", got)
 	}

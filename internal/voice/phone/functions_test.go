@@ -165,6 +165,38 @@ func TestSentListsEveryWrite(t *testing.T) {
 	}
 }
 
+// TestSentTellsWhatAnAgentHas fails if sent gives a message, or the word that
+// takes it back, as one the agent has while Dispatch still keeps it.
+func TestSentTellsWhatAnAgentHas(t *testing.T) {
+	const not = ", but the agent did not have "
+	for _, tc := range []struct {
+		message, undo string
+		want          []string
+	}{
+		{"sent", "sent", []string{"tell_agent taken back", "undo done"}},
+		{"sent", "queued", []string{"tell_agent taken back" + not + "the word of it", "undo done" + not + "it"}},
+		{"queued", "", []string{"tell_agent done" + not + "it"}},
+	} {
+		s := newStandIn()
+		f := testFunctions(t, s)
+		s.delivery = tc.message
+		call(t, f, "tell_agent", tellWatch)
+		if tc.undo != "" {
+			s.delivery = tc.undo
+			if r := call(t, f, "undo", `{}`); strings.Contains(r.Output, "not_delivered_yet") != (tc.undo == "queued") {
+				t.Errorf("%+v: undo = %+v", tc, r)
+			}
+		}
+		got := sentStates(t, f)
+		for i := range got {
+			got[i], _, _ = strings.Cut(got[i], " when it was sent")
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%+v: sent = %q", tc, got)
+		}
+	}
+}
+
 // sentStates is each write that sent lists: its function and its state.
 func sentStates(t *testing.T, f *Functions) []string {
 	t.Helper()

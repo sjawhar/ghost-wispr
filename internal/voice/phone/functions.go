@@ -87,7 +87,7 @@ type Functions struct {
 	titles  map[string]string      // agents' titles, by session
 	written []*written             // every write asked for, in the order asked
 	orders  int                    // how many were
-	from    int                    // the first of written that is of this conversation
+	talk    []string               // the calls (tools.Call.SessionID) of this conversation
 	routes  []route                // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted

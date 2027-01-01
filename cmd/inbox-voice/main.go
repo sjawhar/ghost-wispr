@@ -131,7 +131,7 @@ func run() error {
 				return nil, err
 			}
 			c, err := phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
-				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405Z"), Logf: logf})
+				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405.000000Z"), Logf: logf})
 			if err == nil {
 				mu.Lock()
 				current = c

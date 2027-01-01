@@ -34,9 +34,13 @@ type written struct {
 	// state is "" while the write is under way, and its fields above are
 	// then its own goroutine's; after that it is how the write ended.
 	state writeState
+	// waits says why the agent a message went to did not have it when it
+	// was sent.
+	waits string
 	// undone is set as an undo of it begins, and unset if that undo fails;
-	// takenBack is set once it is done.
-	undone, takenBack bool
+	// undo is that undo, once it is done.
+	undone bool
+	undo   *written
 	// deletes says that the write deletes: Dispatch makes no second answer
 	// for it from the Idempotency-Key.
 	deletes bool
@@ -114,10 +118,12 @@ func (f *Functions) write(call *tools.Call, w *written, out map[string]any, send
 	f.mu.Lock()
 	w.state = state
 	f.mu.Unlock()
-	n := Note{Kind: "sent", Title: w.Title, Text: w.Text}
+	n := Note{Kind: "sent", Title: w.Title, Text: w.Text, Waits: w.waits}
 	if err == nil {
 		out["done"], out["act"] = true, w.ID
-		n.Waits, _ = out["not_delivered_yet"].(string)
+		if w.waits != "" {
+			out["not_delivered_yet"] = w.waits
+		}
 		f.note(&n)
 		return jsonOut(tools.StatusOK, out)
 	}
@@ -308,12 +314,15 @@ func (w *written) out() map[string]string {
 	return map[string]string{"act": w.ID, "function": w.Kind, "on": w.Title, "what": cut(w.Text, 200)}
 }
 
-// begin starts a new conversation: sent leaves out the writes before it. A
-// call that resumes one does not.
-func (f *Functions) begin() {
+// begin says that the call session starts: it is the next of the
+// conversation before it, which it resumes, or the first of a new one.
+func (f *Functions) begin(session string, resumes bool) {
 	f.mu.Lock()
-	f.from = len(f.written)
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	if !resumes {
+		f.talk = nil
+	}
+	f.talk = append(f.talk, session)
 }
 
 // sent is the program's own record of the conversation's writes: the engine
@@ -322,7 +331,11 @@ func (f *Functions) sent(_ context.Context, _ *tools.Call) tools.Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	writes := []map[string]string{}
-	for _, w := range f.written[f.from:] {
+	for _, w := range f.written {
+		// A call's last writes may be asked for as the next call is on.
+		if !slices.Contains(f.talk, w.call.SessionID) {
+			continue
+		}
 		if w.state == "" {
 			writes = append(writes, map[string]string{"act": w.ID, "function": w.Kind, "state": "still being made"})
 			continue
@@ -330,10 +343,14 @@ func (f *Functions) sent(_ context.Context, _ *tools.Call) tools.Result {
 		out := w.out()
 		out["state"] = string(w.state)
 		switch {
-		case w.takenBack:
+		case w.undo != nil && w.undo.waits != "":
+			out["state"] = "taken back, but the agent did not have the word of it when it was sent: " + w.undo.waits
+		case w.undo != nil:
 			out["state"] = "taken back"
 		case w.undone:
 			out["state"] = "being taken back"
+		case w.waits != "":
+			out["state"] += ", but the agent did not have it when it was sent: " + w.waits
 		}
 		writes = append(writes, out)
 	}
@@ -400,19 +417,22 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 	}
 	f.mu.Unlock()
 	d := f.cfg.Dispatch
-	r := f.write(call, &written{Title: w.Title, Text: "took back: " + w.Text, deletes: w.comment != ""}, map[string]any{"took_back": w.Text, "on": w.Title}, func(ctx context.Context) error {
+	back := &written{Title: w.Title, Text: "took back: " + w.Text, deletes: w.comment != ""}
+	r := f.write(call, back, map[string]any{"took_back": w.Text, "on": w.Title}, func(ctx context.Context) error {
 		if w.comment != "" {
 			return d.DeleteComment(ctx, w.comment)
 		}
 		sent, err := d.SendToAgent(ctx, w.session, signed(withdrawText), "steer", w.message)
-		if err == nil && sent.State == "failed" {
-			return &undelivered{cut(Plain(sent.Error), 200)}
+		if err != nil {
+			return err
 		}
+		back.waits, err = reached(sent)
 		return err
 	})
 	f.mu.Lock()
-	w.takenBack = r.Status == tools.StatusOK
-	w.undone = w.takenBack
+	if w.undone = r.Status == tools.StatusOK; w.undone {
+		w.undo = back
+	}
 	f.mu.Unlock()
 	return r
 }
