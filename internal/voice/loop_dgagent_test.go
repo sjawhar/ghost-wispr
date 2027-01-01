@@ -324,7 +324,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		Red:            func() bool { return true },
 		Session:        func() string { return sessionID },
 		SessionMark:    func() (string, uint64) { return sessionID, 1 },
-		SessionOfStart: func(uint64) (string, bool) { return sessionID, false },
+		SessionOfStart: func(uint64) string { return sessionID },
 		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()

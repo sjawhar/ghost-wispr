@@ -968,7 +968,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 			defer r.mu.Unlock()
 			return r.session, r.seq
 		},
-		SessionOfStart: func(seq uint64) (string, bool) { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq], false },
+		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
 		Timing:         r.timing,
 		Notify: func(kind, sessionID string) {
 			r.mu.Lock()

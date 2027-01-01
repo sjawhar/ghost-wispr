@@ -469,14 +469,9 @@ type voiceListener interface {
 // keptMessager is a session manager that takes each result with the stream
 // of the socket that heard it and reports what of it its transcript keeps
 // (session.Manager.MessageKeptOn): words from before the latest pause are
-// dropped, and the voice reads exactly what is left. For a final it also
-// reports where the words it keeps are filed, decided in the step that keeps
-// them, so the voice keeps the room's recent words under that session: the
-// words that open the next meeting while the old one ends are the next
-// meeting's, and an end and a start that come before the voice hears the
-// final do not move the old meeting's words to the next.
+// dropped, and the voice reads exactly what is left.
 type keptMessager interface {
-	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filed session.Filing, err error)
+	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error)
 }
 
 // The build fails if the session manager stops reporting what its transcript
@@ -489,10 +484,8 @@ var _ keptMessager = (*session.Manager)(nil)
 // the voice, with the capture gate's stamp and the time this callback began
 // handing it on, before the manager's work: the SDK runs the callbacks in
 // turn off the socket's one receive loop, so this is callback time, not
-// Deepgram's transport time. A final goes with the session its words are
-// filed in, as the manager reported it when it kept them (keptMessager). On
-// the first words of a recording session the manager's work starts the
-// session.
+// Deepgram's transport time. On the first words of a recording session the
+// manager's work starts the session.
 func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if !c.admit("result", mr.Start) {
 		return nil
@@ -505,17 +498,14 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	}
 	kept := mr
 	var err error
-	var stream session.LiveStream // nil: the live stream's current socket
-	if c.stream != nil {
-		stream = c.stream
-	}
-	var filed session.Filing
-	var reported bool
 	switch manager := c.manager.(type) {
 	case nil:
 	case keptMessager:
-		kept, filed, err = manager.MessageKeptOn(stream, mr)
-		reported = true
+		var stream session.LiveStream // nil: the live stream's current socket
+		if c.stream != nil {
+			stream = c.stream
+		}
+		kept, err = manager.MessageKeptOn(stream, mr)
 	default:
 		err = manager.Message(mr)
 	}
@@ -525,9 +515,6 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
-			if reported && t.IsFinal {
-				t.Filed, t.FiledIn, t.FiledAfter = true, filed.Session, filed.After
-			}
 			c.voice.OnTranscript(t)
 		}
 	}
@@ -2003,7 +1990,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			session:     manager.SettledSession,
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
-			ofFiling:    manager.SessionOfFiling,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,

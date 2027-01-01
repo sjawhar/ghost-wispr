@@ -39,8 +39,8 @@ type placingManager struct {
 	words chan placedWord
 }
 
-func (m *placingManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Filing, error) {
-	kept, filed, err := m.Manager.MessageKeptOn(stream, mr)
+func (m *placingManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+	kept, err := m.Manager.MessageKeptOn(stream, mr)
 	if stream == nil {
 		stream = m.rc
 	}
@@ -49,7 +49,7 @@ func (m *placingManager) MessageKeptOn(stream session.LiveStream, mr *api.Messag
 			m.words <- placedWord{w.Word, stream.CapturedBefore(time.Duration(w.Start * float64(time.Second)))}
 		}
 	}
-	return kept, filed, err
+	return kept, err
 }
 
 // heldAfterWrite is a socket whose first write reaches the peer, then waits

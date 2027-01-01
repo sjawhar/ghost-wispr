@@ -488,10 +488,10 @@ func (s *replaySessions) mark() (string, uint64) {
 	return s.current, s.starts
 }
 
-func (s *replaySessions) ofStart(seq uint64) (string, bool) {
+func (s *replaySessions) ofStart(seq uint64) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ids[seq], false
+	return s.ids[seq]
 }
 
 func (s *replaySessions) recording() bool { return s.settled() != "" }

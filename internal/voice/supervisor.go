@@ -38,14 +38,8 @@ type LoopConfig struct {
 	// SessionMark and SessionOfStart bind an exchange that opened with no
 	// settled session: the session a start's sequence settles on.
 	SessionMark    func() (string, uint64)
-	SessionOfStart func(uint64) (id string, forgotten bool)
-	// SessionOfFiling is the session that takes the words the session
-	// manager filed for the next session, by the count of its filing events
-	// then (Transcript.FiledAfter): "" with forgotten false while that
-	// session is not known yet, and "" with forgotten true once the record
-	// has dropped that event and no session can be named for the words.
-	SessionOfFiling func(uint64) (id string, forgotten bool)
-	Waiting         WaitingLight
+	SessionOfStart func(uint64) string
+	Waiting        WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.
 	Red func() bool
@@ -240,7 +234,7 @@ type Loop struct {
 	floor    chan struct{} // closed once no exchange is open
 	talks    []*talk       // the voice's conversations, open or closing
 	numbers  map[string]int
-	recent   []roomTurn // the room's finals of the last recentKept (keepRecentLocked)
+	recent   []TurnText
 	saved    []SeedTurn // the saved conversation of savedFor
 	savedFor string
 	nextOwn  uint64
@@ -498,18 +492,8 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
-	// The room's finals heard with no recorder session current opened this
-	// one, or came after the last one ended: they are this meeting's. A
-	// final the session manager filed for the next session goes where its
-	// filing event says, which this start may not be.
-	l.fileWaitingLocked()
-	for i := range l.recent {
-		if l.recent[i].session == "" && !l.recent[i].waiting {
-			l.recent[i].session = sessionID
-		}
-	}
 	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
-		if id, _ := l.sessionOfStart(seq); id != "" {
+		if id := l.sessionOfStart(seq); id != "" {
 			sessionID = id
 		}
 		if sessionID != "" {
@@ -527,15 +511,13 @@ func (l *Loop) MidAnswerGaps() int64 {
 }
 
 // SessionEnded drops what the loop holds of the meeting that ended: its
-// saved conversation and the room's words heard in it, so the next meeting
-// gets none of this one's words. It leaves the next meeting's, as its end
-// can come after the next meeting started. Its kept session closes with its
-// conversation discarded; a session an exchange of it runs on until its work
-// is done and joins nothing. The end's write queued a notice for each held
-// message the room never heard (storage.SQLiteStore.EndSession), and the
-// senders get them once the loop has let go of the meeting. It runs as work
-// the stop waits for (session.Manager.SetSessionEndedHook), so a send may
-// hold it.
+// saved conversation and the recent text, so the next meeting gets none of
+// this one's words. Its kept session closes with its conversation
+// discarded; a session an exchange of it runs on until its work is done and
+// joins nothing. The end's write queued a notice for each held message the
+// room never heard (storage.SQLiteStore.EndSession), and the senders get
+// them once the loop has let go of the meeting. It runs as work the stop
+// waits for (session.Manager.SetSessionEndedHook), so a send may hold it.
 // It calls Send with a context the loop's own close does not cancel, since
 // a caller whose context is done runs no round (Outbox.Send): at shutdown
 // the recorder session ends after the voice has closed, while the unit's
@@ -584,13 +566,7 @@ func (l *Loop) dropEndedSession(sessionID string) {
 			}
 		})
 	}
-	// Only the ended meeting's: the session manager runs its end hook after it
-	// let go of its lock, so the next meeting can have started and been heard.
-	l.fileWaitingLocked()
-	l.recent = slices.DeleteFunc(l.recent, func(t roomTurn) bool { return t.session == sessionID })
-	if l.savedFor == sessionID {
-		l.saved, l.savedFor = nil, ""
-	}
+	l.recent, l.saved, l.savedFor = nil, nil, ""
 	for _, tk := range slices.Clone(l.talks) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
@@ -1138,38 +1114,13 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 }
 
 // seedLocked is a new conversation's seed in sessionID: its saved
-// conversation and the last two minutes of the room (NewSeed). Of the room's
-// words it takes those filed in session in, the meeting the conversation is
-// in, and those not filed in any session yet. It leaves out the words filed
-// in any other session: the session manager moves off a session before it
-// runs the session's end hook (dropEndedSession), so a seed read between the
-// two would carry the ended meeting's words into the voice of whatever comes
-// next, and a conversation of the ended meeting must not take the next
-// meeting's words.
-func (l *Loop) seedLocked(sessionID, in string) Seed {
+// conversation and the last two minutes of the room (NewSeed).
+func (l *Loop) seedLocked(sessionID string) Seed {
 	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	l.fileWaitingLocked()
-	var recent []TurnText
-	for _, t := range l.recent {
-		if t.session != "" && t.session != in && l.cfg.Session != nil {
-			continue
-		}
-		recent = append(recent, t.TurnText)
-	}
-	return NewSeed(saved, recent, l.now())
-}
-
-// seedSessionLocked is the meeting whose room words tk's seed takes: tk's
-// recorder session, or the one its open waits for (sessionOfTalkLocked), else
-// the settled one now.
-func (l *Loop) seedSessionLocked(tk *talk) string {
-	if id := l.sessionOfTalkLocked(tk); id != "" {
-		return id
-	}
-	return l.sessionNow()
+	return NewSeed(saved, l.recent, l.now())
 }
 
 // NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
@@ -1204,7 +1155,7 @@ wait:
 		l.unlock()
 		return
 	}
-	start.Seed = l.seedLocked(start.SessionID, l.seedSessionLocked(tk))
+	start.Seed = l.seedLocked(start.SessionID)
 	l.mu.Unlock()
 	var seedErr error
 	if l.cfg.Recorder != nil && start.SessionID != "" {
@@ -2617,14 +2568,12 @@ func Refusal(why string) tools.Result {
 // bindLocked gives ex its recorder session once that session's start has
 // settled: the start after the count ex read at its open (openSeq+1), looked
 // up by that sequence, never the session current now, which may be a later
-// one. Once the record has forgotten that start, ex settles on no session:
-// a later start's session is some other meeting's.
+// one.
 func (l *Loop) bindLocked(ex *loopExchange) {
 	if ex.bound {
 		return
 	}
-	id, forgotten := l.sessionOfStart(ex.openSeq + 1)
-	if id != "" || forgotten {
+	if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
 		l.settleLocked(ex, id)
 	}
 }
@@ -2677,13 +2626,12 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 }
 
 // sessionOfTalkLocked is tk's recorder session, or the one its open waits
-// for; none once the record has forgotten the start it waits for.
+// for.
 func (l *Loop) sessionOfTalkLocked(tk *talk) string {
 	if tk.sessionID != "" {
 		return tk.sessionID
 	}
-	id, _ := l.sessionOfStart(tk.openSeq + 1)
-	return id
+	return l.sessionOfStart(tk.openSeq + 1)
 }
 
 func (l *Loop) sessionMark() (string, uint64) {
@@ -2693,9 +2641,9 @@ func (l *Loop) sessionMark() (string, uint64) {
 	return l.cfg.SessionMark()
 }
 
-func (l *Loop) sessionOfStart(seq uint64) (id string, forgotten bool) {
+func (l *Loop) sessionOfStart(seq uint64) string {
 	if l.cfg.SessionOfStart == nil {
-		return "", false
+		return ""
 	}
 	return l.cfg.SessionOfStart(seq)
 }
@@ -2939,96 +2887,17 @@ func (ex *loopExchange) dropHeard() {
 	ex.said = nil
 }
 
-// roomTurn is a final of the room the loop keeps, with the recorder session
-// its words are filed in (Transcript.FiledIn), else the one current then: ""
-// when they go to the next session, which takes them as it starts
-// (SessionStarted). A meeting's end drops only its own (dropEndedSession).
-// waiting: the session manager filed the words for the next session, and
-// its filing event after the count after names their session once it comes
-// (fileWaitingLocked), whatever order the session hooks run in.
-type roomTurn struct {
-	TurnText
-	session string
-	waiting bool
-	after   uint64
-}
-
-// keepRecentLocked keeps final t among the room's recent words, under the
-// session its words are filed in. A final filed in a session that is no
-// longer the settled one came after that session's end, whose hook may have
-// dropped the session's words already (dropEndedSession): it is not kept, so
-// no later meeting's seed gets it. The session manager moves off a session
-// only once its end is written, and runs the end's hook after that, so a
-// final kept here under its session is one that hook drops. Without a
-// session source (LoopConfig.Session), every final is kept.
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	speaker := -1
 	if len(t.Words) > 0 {
 		speaker = t.Words[0].Speaker
 	}
-	turn := roomTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}}
-	turn.session = l.sessionNow()
-	if t.Filed {
-		turn.session = t.FiledIn
-		if t.FiledIn == "" && l.cfg.SessionOfFiling != nil {
-			// The start that takes these words can settle, and its hook
-			// run, before the transcript callback hands this final on: the
-			// record of filing events, not the hook, names their session.
-			turn.waiting, turn.after = true, t.FiledAfter
-			if l.fileTurnLocked(&turn) {
-				// The record no longer names where these words went: they
-				// belong to a meeting this loop cannot name, so no meeting
-				// keeps them and no meeting's voice hears them.
-				return
-			}
-		}
-		// Read after the record: a session it names has settled by then.
-		if turn.session != "" && turn.session != l.sessionNow() && l.cfg.Session != nil {
-			return
-		}
-	}
-	l.recent = append(l.recentLocked(now), turn)
-}
-
-// fileTurnLocked gives waiting turn t the session its filing event names,
-// once that event has come (LoopConfig.SessionOfFiling), and reports whether
-// the record has forgotten that event instead. A record that has not come
-// yet leaves t waiting; a record that is forgotten never names a session, so
-// the caller drops t rather than leave it to a later meeting.
-func (l *Loop) fileTurnLocked(t *roomTurn) (forgotten bool) {
-	id, forgotten := l.cfg.SessionOfFiling(t.after)
-	if id != "" {
-		t.session, t.waiting = id, false
-	}
-	return forgotten
-}
-
-// fileWaitingLocked gives each waiting room turn the session its filing
-// event names, once that event has come, and drops the turns whose filing
-// event the record has forgotten: their words belong to a meeting this loop
-// cannot name, so they reach no meeting's voice. Each reader of the turns'
-// sessions calls it first, so the order in which the session hooks run does
-// not change where the words go.
-func (l *Loop) fileWaitingLocked() {
-	kept := l.recent[:0]
-	for i := range l.recent {
-		if l.recent[i].waiting && l.fileTurnLocked(&l.recent[i]) {
-			continue
-		}
-		kept = append(kept, l.recent[i])
-	}
-	l.recent = kept
+	l.recent = append(l.recentLocked(now), TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now})
 }
 
 // recentLocked is the room's finals of the last recentKept.
-func (l *Loop) recentLocked(now time.Time) []roomTurn {
-	var kept []roomTurn
-	for _, t := range l.recent {
-		if now.Sub(t.At) < recentKept {
-			kept = append(kept, t)
-		}
-	}
-	return kept
+func (l *Loop) recentLocked(now time.Time) []TurnText {
+	return recentWithin(l.recent, now)
 }
 
 // recentWithin is the finals of recent that came within recentKept before now.

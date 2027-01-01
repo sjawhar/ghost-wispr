@@ -68,7 +68,7 @@ func (h *sessionHookHolder) SetSessionEndedHook(hook func(string)) { h.ended = h
 func (h *sessionHookHolder) SetBeforeSessionEndHook(hook func(string)) { h.beforeEnd = hook }
 
 // TestSessionAndSegmentChangesReachTheVoice fails if a session start, the
-// wait before a session end's clearing write, a session end, a session delete
+// call before a session end's clearing write, a session end, a session delete
 // (the API's and the GC's) or a segment delete, wired as main wires them,
 // does not reach the voice.
 func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
