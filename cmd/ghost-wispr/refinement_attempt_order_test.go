@@ -364,6 +364,121 @@ func orderCases() []orderCase {
 	return kept
 }
 
+// orderAllEnv, set to 1, runs the full product of orders.
+const orderAllEnv = "GHOST_WISPR_ORDER_ALL"
+
+// orderDefaultCases is the default run's subset of the full product all, in
+// all's order: the cases orderNamedCase names, then, in each group, as few
+// more as cover every 2-way combination of the factors that some case of
+// the group has: the place (local or removed), the older kind, its held step
+// with its ending, the newer kind and the newer's result. Each pick is the
+// case, first in all's order, that covers the most combinations not yet
+// covered, so the subset is the same on every run. The full product
+// (orderAllEnv) also holds every combination of three and more factors; it
+// is run locally, and its results are the evidence the pull request's body
+// gives: under -race on a 4-CPU runner it runs far past the 10 minutes go
+// test gives the package.
+func orderDefaultCases(all []orderCase) []orderCase {
+	factors := []func(orderCase) string{
+		func(c orderCase) string { return strconv.FormatBool(c.removed) },
+		func(c orderCase) string { return string(c.older) },
+		func(c orderCase) string { return string(c.at) + "-" + string(c.ending) },
+		func(c orderCase) string { return string(c.newer) },
+		func(c orderCase) string { return strconv.FormatBool(c.newerFails) },
+	}
+	index := map[string]int{}
+	combos := make([][]int, len(all))
+	for i, c := range all {
+		for a := range factors {
+			for b := a + 1; b < len(factors); b++ {
+				key := fmt.Sprintf("%s|%d=%s|%d=%s", c.group, a, factors[a](c), b, factors[b](c))
+				k, ok := index[key]
+				if !ok {
+					k = len(index)
+					index[key] = k
+				}
+				combos[i] = append(combos[i], k)
+			}
+		}
+	}
+	covered := make([]bool, len(index))
+	left := len(index)
+	picked := make([]bool, len(all))
+	pick := func(i int) {
+		picked[i] = true
+		for _, k := range combos[i] {
+			if !covered[k] {
+				covered[k] = true
+				left--
+			}
+		}
+	}
+	for i, c := range all {
+		if orderNamedCase(c) {
+			pick(i)
+		}
+	}
+	for left > 0 {
+		best, most := -1, 0
+		for i := range all {
+			if picked[i] {
+				continue
+			}
+			n := 0
+			for _, k := range combos[i] {
+				if !covered[k] {
+					n++
+				}
+			}
+			if n > most {
+				best, most = i, n
+			}
+		}
+		pick(best)
+	}
+	var out []orderCase
+	for i, c := range all {
+		if picked[i] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// orderNamedCase says whether the default run keeps c whatever the 2-way
+// cover picks:
+//   - tests 3.10's D2 classes: an older held at the transcriber against a
+//     newer refinement start (retry, merge, recovery), local kept, retry,
+//     merge, recovery and sweep, removed retry, merge and sweep, at succeeds,
+//     fails and is-cancelled;
+//   - its 18 R8 pairs: a removed kept recording held at the summarizer
+//     against a newer refinement start;
+//   - group B: an older whose claim fails with a store error against a
+//     delete;
+//   - the disk cleanup against an older held at its start, claim or sealed
+//     wait (the gc-no-hold control's cases).
+//
+// The M1, R4, I8 and R8 controls each fail in cases the cover holds, and the
+// entry checks and the batch fence have tests of their own.
+func orderNamedCase(c orderCase) bool {
+	refineNewer := c.newer == orderRetry || c.newer == orderMerge || c.newer == orderRecovery
+	endings := c.ending == orderSucceeds || c.ending == orderFails || c.ending == orderCancelled
+	switch {
+	case c.group == "refine-refine" && c.at == orderAtTranscriber && refineNewer && endings:
+		if c.removed {
+			return slices.Contains([]orderKind{orderRetry, orderMerge, orderSweep}, c.older)
+		}
+		return slices.Contains([]orderKind{orderKept, orderRetry, orderMerge, orderRecovery, orderSweep}, c.older)
+	case c.group == "refine-refine" && c.removed && c.older == orderKept && c.at == orderAtSummarizer && refineNewer && endings:
+		return true
+	case c.group == "other" && c.at == orderAtClaim && c.ending == orderStoreError && c.newer == orderDelete:
+		return true
+	case c.group == "other" && c.newer == orderGC && !c.removed && (c.at == orderAtStart || c.at == orderAtClaim || c.at == orderAtSealed):
+		return true
+	}
+	return false
+}
+
 // ---- labels, the gate and store errors
 
 // The labels of the attempts of a run. The restart's passes each have their
@@ -1003,12 +1118,17 @@ func (r *orderRun) deliver(u *orderUnit, id string) {
 	if u.closed.Load() {
 		return
 	}
-	label := "?"
-	var text string
-	if err := u.db.DB().QueryRow(`SELECT COALESCE(summary, '') FROM sessions WHERE id = ?`, id).Scan(&text); err == nil {
+	label, sent := "?", true
+	var text, status string
+	if err := u.db.DB().QueryRow(`SELECT COALESCE(summary, ''), summary_status FROM sessions WHERE id = ?`, id).Scan(&text, &status); err == nil {
 		label = summaryLabel(text)
+		// Envoy's publisher sends nothing for a summary that is not
+		// completed, or is empty (PublishSummaryReady).
+		sent = status == storage.SummaryCompleted && strings.TrimSpace(text) != ""
 	}
-	r.count(r.delivered, label)
+	if sent {
+		r.count(r.delivered, label)
+	}
 	if r.alone == nil && r.c.older.repairs() && r.c.at == orderAtRelease && r.phaseLabel() == labelOlder {
 		if ending, held := r.gate.hold(holdRelease, labelOlder); held {
 			r.note("the older repair's publish went on (%s)", ending)
@@ -1250,7 +1370,7 @@ func (u *orderUnit) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = u.manager.StopBackground(ctx)
-	_ = u.db.Close()
+	closeOrderStore(u.db)
 }
 
 // crash is a process exit while the older attempt is held: the store closes
@@ -1261,7 +1381,7 @@ func (u *orderUnit) close() {
 func (r *orderRun) crash(u *orderUnit, newerRan bool) {
 	r.stopped = true
 	u.closed.Store(true)
-	_ = u.db.Close()
+	closeOrderStore(u.db)
 	r.stop[labelOlder](stopping.ErrStopped)
 	if newerRan {
 		r.stop[labelNewer](stopping.ErrStopped)
@@ -1309,7 +1429,7 @@ func (r *orderRun) stopGracefully(u *orderUnit) {
 	}
 	r.waitNewer()
 	u.closed.Store(true)
-	_ = u.db.Close()
+	closeOrderStore(u.db)
 }
 
 // request is an HTTP request to the process's API.
@@ -1596,7 +1716,7 @@ func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1656,7 +1776,7 @@ func (r *orderRun) quiet(label string) {
 		if time.Since(since) > 20*time.Millisecond {
 			return
 		}
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1891,7 +2011,7 @@ func (r *orderRun) runNewer(u *orderUnit) {
 		default:
 		}
 		polls++
-		if polls > 20 && polls%5 == 0 && r.blockedOnTheDeletionLock() {
+		if polls > 100 && polls%25 == 0 && r.blockedOnTheDeletionLock() {
 			r.newerBlocked = true
 			r.note("the newer writer waits for the deletion lock the held older one holds")
 			r.newerDone = done
@@ -1903,7 +2023,7 @@ func (r *orderRun) runNewer(u *orderUnit) {
 			r.newerDone = done
 			return
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -1943,13 +2063,47 @@ type orderRow struct {
 	TestSession                                                          bool
 }
 
-func readOrderRow(db *storage.SQLiteStore, id string) (orderRow, error) {
-	var row orderRow
-	err := db.DB().QueryRow(`SELECT status, refinement_status, refinement_resume, refinement_error, refined_transcript,
+const orderRowQuery = `SELECT status, refinement_status, refinement_resume, refinement_error, refined_transcript,
 		summary_status, COALESCE(summary, ''), title, envoy_publish_status,
 		audio_path, audio_removed_at, gdrive_folder_id, sync_status, sync_state,
 		refinement_attempt, summary_attempt, deletion_generation, summary_version, summarized_revision, refined_revision, test_session
-		FROM sessions WHERE id = ?`, id).Scan(&row.Status, &row.RefinementStatus, &row.Resume, &row.RefinementError, &row.RefinedTranscript,
+		FROM sessions WHERE id = ?`
+
+// orderRowStmts holds each open store's prepared orderRowQuery: a run reads
+// the row every few milliseconds while it waits, and SQLite parsed the
+// query again for each read. closeOrderStore drops it with its store.
+var orderRowStmts sync.Map // *sql.DB -> *sql.Stmt
+
+func orderRowStmt(db *storage.SQLiteStore) (*sql.Stmt, error) {
+	if st, ok := orderRowStmts.Load(db.DB()); ok {
+		return st.(*sql.Stmt), nil
+	}
+	st, err := db.DB().Prepare(orderRowQuery)
+	if err != nil {
+		return nil, err
+	}
+	if prev, loaded := orderRowStmts.LoadOrStore(db.DB(), st); loaded {
+		_ = st.Close()
+		return prev.(*sql.Stmt), nil
+	}
+	return st, nil
+}
+
+// closeOrderStore closes a unit's store and its prepared statement.
+func closeOrderStore(db *storage.SQLiteStore) {
+	if st, ok := orderRowStmts.LoadAndDelete(db.DB()); ok {
+		_ = st.(*sql.Stmt).Close()
+	}
+	_ = db.Close()
+}
+
+func readOrderRow(db *storage.SQLiteStore, id string) (orderRow, error) {
+	var row orderRow
+	st, err := orderRowStmt(db)
+	if err != nil {
+		return row, err
+	}
+	err = st.QueryRow(id).Scan(&row.Status, &row.RefinementStatus, &row.Resume, &row.RefinementError, &row.RefinedTranscript,
 		&row.SummaryStatus, &row.Summary, &row.Title, &row.EnvoyPublishStatus,
 		&row.AudioPath, &row.AudioRemovedAt, &row.GDriveFolderID, &row.SyncStatus, &row.SyncState,
 		&row.RefinementAttempt, &row.SummaryAttempt, &row.DeletionGeneration, &row.SummaryVersion, &row.SummarizedRevision, &row.RefinedRevision, &row.TestSession)
@@ -2323,10 +2477,21 @@ func (r *orderRun) checkAtRest() {
 			}
 		}
 	}
+	// A summary that a later write replaced or cleared before its delivery
+	// read the session is not sent: the delivery sends what the session
+	// holds, and nothing for an empty or unfinished summary.
+	replacedAfter := map[string]bool{}
+	for i, l := range lines {
+		old := summaryLabel(l.OldSummary)
+		if last, ok := lastStore[old]; ok && i > last && l.NewSummary != l.OldSummary {
+			replacedAfter[old] = true
+		}
+	}
 	for label, n := range stores {
 		d := delivered[label]
 		switch {
 		case deficit[label] == 0 && excess[label] == 0:
+		case deficit[label] > 0 && excess[label] == 0 && replacedAfter[label]:
 		case r.stopped && deficit[label] > 0 && excess[label] == 0 && summaryLabel(row.Summary) == label && row.EnvoyPublishStatus == "pending":
 		default:
 			t.Errorf("I4: %d summary_ready deliveries of the %s summary, and %d stored (%d not delivered, %d delivered more than stored, after a replaced summary's)", d, label, n, deficit[label], excess[label])
@@ -2538,15 +2703,21 @@ func orderFinishSync(db *storage.SQLiteStore, id string) (bool, error) {
 
 // ---- the test
 
-// TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome: for every order of
-// two outcome writers, the session is left with one owner's outcome, by the
-// fixed invariants. Filter one group with its name: /refine-refine/,
-// /refine-summary/, /summary-refine/, /summary-summary/, /other/; the entry
-// checks are TestTheOrderEntryChecks.
+// TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome: for each order of two
+// outcome writers, the session is left with one owner's outcome, by the fixed
+// invariants. By default it runs orderDefaultCases, a subset of the full
+// product that holds every check; GHOST_WISPR_ORDER_ALL=1 runs the full
+// product (orderCases), the evidence the pull request's body gives. Filter
+// one group with its name: /refine-refine/, /refine-summary/,
+// /summary-refine/, /summary-summary/, /other/; the entry checks are
+// TestTheOrderEntryChecks.
 func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 	runParallel(t)
 	root := t.TempDir()
 	cases := orderCases()
+	if os.Getenv(orderAllEnv) != "1" {
+		cases = orderDefaultCases(cases)
+	}
 	seen := map[string]bool{}
 	for _, c := range cases {
 		if seen[c.name()] {
@@ -2565,31 +2736,97 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 			t.Errorf("UNKNOWN: no attempt order ran: the filter selected none")
 		}
 	})
-	for i := range cases {
-		c := cases[i]
-		t.Run(c.name(), func(t *testing.T) {
-			t.Parallel()
-			ran.Add(1)
-			r := runOrderCase(t, root, &c)
-			defer func() {
-				for _, n := range r.notes {
-					t.Log(n)
-				}
-			}()
-			if r.unreached {
-				unreached.Add(1)
-				r.mu.Lock()
-				codes := slices.Clone(r.codes)
-				r.mu.Unlock()
-				t.Errorf("UNKNOWN: the older %s attempt never reached its %s step (%s): the order was not run (answers %+v)", c.older, c.at, c.hold(), codes)
-				return
+	// The cases run from the test's own workers, not as parallel subtests:
+	// go test's -parallel (cap(parallelSlots) in this package) bounds the
+	// tests that mostly wait, and a case here is mostly CPU, all the more
+	// under -race, whose instrumented SQLite left most of a 4-CPU runner idle
+	// at 6 cases at once.
+	jobs := make(chan orderCase)
+	var workers sync.WaitGroup
+	for range orderWorkers() {
+		workers.Go(func() {
+			for c := range jobs {
+				runOrderSubtest(t, root, c, oracle, &ran, &unreached)
 			}
-			r.checkAtRest()
-			r.checkGC()
-			r.checkD2()
-			r.logWinner()
-			oracle.check(r)
 		})
+	}
+	for _, c := range cases {
+		jobs <- c
+	}
+	close(jobs)
+	workers.Wait()
+}
+
+// orderWorkers is how many order cases run at once: three per CPU Go uses,
+// at least as many as the package's parallel slots and at most 24.
+func orderWorkers() int {
+	return max(cap(parallelSlots), min(3*runtime.GOMAXPROCS(0), 24))
+}
+
+// runOrderSubtest runs case c as a subtest of t.
+func runOrderSubtest(t *testing.T, root string, c orderCase, oracle *orderOracle, ran, unreached *atomic.Int64) {
+	t.Run(c.name(), func(t *testing.T) {
+		ran.Add(1)
+		r := runOrderCase(t, root, &c)
+		defer func() {
+			for _, n := range r.notes {
+				t.Log(n)
+			}
+		}()
+		if r.unreached {
+			unreached.Add(1)
+			r.mu.Lock()
+			codes := slices.Clone(r.codes)
+			r.mu.Unlock()
+			t.Errorf("UNKNOWN: the older %s attempt never reached its %s step (%s): the order was not run (answers %+v)", c.older, c.at, c.hold(), codes)
+			return
+		}
+		r.checkAtRest()
+		r.checkGC()
+		r.checkD2()
+		r.logWinner()
+		oracle.check(r)
+	})
+}
+
+// TestTheOrderBatchFenceSeesAStaleBatchWrite is the control of I2's batch
+// fence (checkBatchFence, JoinRoster's I2 ruling): a batch job's result
+// applied after a newer start took the summary must land nowhere, and the
+// fence check must see it if it lands. In the matrix a newer writer runs to
+// its end before the held older is released, so a newer claim is never still
+// running when the batch writes; this order is written out here. Control:
+// the batch write without `summary_attempt = ?` (the i2fence mutant of
+// storage's UpdateSummary) makes this test fail.
+func TestTheOrderBatchFenceSeesAStaleBatchWrite(t *testing.T) {
+	runParallel(t)
+	r := newOrderRun(t, t.TempDir(), &orderCase{group: "summary-summary", older: orderBatch, newer: orderResummary})
+	u := r.open(labelOlder)
+	r.fixture(u)
+	seq := lastLogSeq(u.db)
+	const name = "batches/order-fence"
+	took, err := orderSubmitBatch(u.db, name, r.id)
+	if err != nil || !took {
+		t.Fatalf("harness: the batch job took the session: %t (%v)", took, err)
+	}
+	row := r.mustRow(u)
+	r.batchClaims = map[string]orderBatchClaim{labelOlder: {attempt: row.SummaryAttempt, generation: row.DeletionGeneration}}
+	// A newer start takes the summary (StartSummary's write) and is still
+	// running when the batch's result is applied.
+	if _, err := u.db.DB().Exec(`UPDATE sessions SET summary_status = 'running', summary_generation = deletion_generation,
+		summary_attempt = summary_attempt + 1 WHERE id = ?`, r.id); err != nil {
+		t.Fatal(err)
+	}
+	result := summary.BatchResult{SessionID: r.id, Title: "older's title", Summary: "older's summary 1", PresetName: "order-preset", SpeakerNames: "{}", Model: "order-model"}
+	if _, _, err := applySummaryBatchResults(u.db, nil, nil, name, []summary.BatchResult{result}); err != nil {
+		t.Logf("the batch apply: %v", err)
+	}
+	lines, err := readOrderLog(u.db, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.checkBatchFence(lines)
+	if final := r.mustRow(u); summaryLabel(final.Summary) == labelOlder {
+		t.Errorf("I2: the batch job's result landed over the newer start's claim (summary_attempt %d, its claim %d)", final.SummaryAttempt, row.SummaryAttempt)
 	}
 }
 
@@ -2949,8 +3186,9 @@ func (o *orderOracle) compare(r *orderRun, owner, part string) {
 		run = func() orderOutcome { return runOrderAloneFrom(r.t, o.root, alone, r.found) }
 	case owner == labelOlder && (c.ending == orderSucceeds || c.ending == orderFails) && c.at != orderAtRelease:
 		alone = orderCase{group: c.group, removed: c.removed, older: c.older, at: c.at, ending: c.ending}
-		key = fmt.Sprintf("older|%t|%s|%s|%s|%s", c.removed, c.older, c.at, c.ending, c.newer)
-		run = func() orderOutcome { return runOrderAlone(r.t, o.root, alone, c.older, c.newer) }
+		fixtureNewer := orderFixtureNewer(c.newer)
+		key = fmt.Sprintf("older|%t|%s|%s|%s|%s", c.removed, c.older, c.at, c.ending, fixtureNewer)
+		run = func() orderOutcome { return runOrderAlone(r.t, o.root, alone, c.older, fixtureNewer) }
 	default:
 		return
 	}
@@ -3066,6 +3304,21 @@ func (r *orderRun) takeFound(u *orderUnit) {
 
 // runOrderAlone runs one attempt alone, labelled older, on the fixture of a
 // case of fixtureOlder and fixtureNewer, and returns the session at rest.
+// orderFixtureNewer is the newer kind of newer's fixture class: the fixture
+// depends on the newer writer only through a delete (an untimed segment), a
+// repair (a raw summary), the empty path (no text) and the owed summary of a
+// backfill or a batch job (fixture). The older's alone run builds the
+// fixture of the class, so one run serves every newer of it.
+func orderFixtureNewer(k orderKind) orderKind {
+	switch k {
+	case orderDelete, orderRepair, orderEmpty:
+		return k
+	case orderBackfill, orderBatch:
+		return orderBackfill
+	}
+	return orderRetry
+}
+
 func runOrderAlone(t *testing.T, root string, alone orderCase, fixtureOlder, fixtureNewer orderKind) orderOutcome {
 	t.Helper()
 	r := newOrderRun(t, root, &orderCase{group: alone.group, removed: alone.removed, older: fixtureOlder, newer: fixtureNewer})
