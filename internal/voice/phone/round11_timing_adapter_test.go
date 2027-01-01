@@ -42,6 +42,14 @@ func r11HeardFirst(c *Call, id string, e pageEnd) (start, resume func()) {
 	return func() {}, func() { c.judgeHeld(id, prompt, held) }
 }
 
+// r11AgainHeard takes the line that asks again about proposal id as heard
+// to its end, with audible end e, and returns once its hand-over of what
+// was held is done: here that is in the clip's own step, under the lock
+// that marks it heard (Call.clipHeard).
+func r11AgainHeard(c *Call, id string, e pageEnd) {
+	c.clipHeard(id, clipAgain, e)
+}
+
 // r11Changing has the page of call c say that its audio route is changing
 // (Call.RouteChanging).
 func r11Changing(c *Call) { c.RouteChanging() }
