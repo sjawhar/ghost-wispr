@@ -248,7 +248,7 @@ func (s *Speaker) Report(gen, frames int64, at, now *float64) {
 	if madeOK && gen == s.gen && (!s.madeOK || made > s.made) {
 		s.made, s.madeOK = made, true
 	}
-	s.markReportLocked(speakerMark{at: s.reportAt, pos: s.voicedBase + s.order.through(s.played), page: page, paged: paged,
+	s.markReportLocked(&speakerMark{at: s.reportAt, pos: s.voicedBase + s.order.through(s.played), page: page, paged: paged,
 		made: made, madeOK: madeOK, gen: gen, drops: s.drops})
 	s.signal()
 }
@@ -435,7 +435,7 @@ func (s *Speaker) Drop() (int, error) {
 	s.voicedBase += more
 	// The flush's answer has no stamp: it places nothing on the page's
 	// clock.
-	s.markReportLocked(speakerMark{at: s.now(), pos: s.voicedBase, gen: s.gen, drops: s.drops})
+	s.markReportLocked(&speakerMark{at: s.now(), pos: s.voicedBase, gen: s.gen, drops: s.drops})
 	s.dropMarksLocked()
 	s.mu.Unlock()
 	return int(max(0, written-played) + discarded), nil
@@ -498,7 +498,7 @@ func trimMarks(marks []speakerMark) ([]speakerMark, int64) {
 
 // markReportLocked records m, a play report: the page played to m.pos in
 // the play order. Only a report past the one before counts. s.mu is held.
-func (s *Speaker) markReportLocked(m speakerMark) {
+func (s *Speaker) markReportLocked(m *speakerMark) {
 	last := int64(0)
 	if n := len(s.reports); n > 0 {
 		last = s.reports[n-1].pos
@@ -507,7 +507,7 @@ func (s *Speaker) markReportLocked(m speakerMark) {
 		return
 	}
 	var cut int64
-	s.reports, cut = trimMarks(append(s.reports, m))
+	s.reports, cut = trimMarks(append(s.reports, *m))
 	if cut >= 0 {
 		s.reportsCut = cut
 	}
