@@ -935,7 +935,11 @@ func TestARestoredBackupKeepsTheAudioRecordedSinceIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = first.Close()
-	store, err := storage.NewSQLiteStore(dbPath) // takes the backup
+	// The package's stores take no pre-migration backup
+	// (storage.SkipPreMigrationBackupsForTests): this is the copy of the
+	// database the next start's backup would be.
+	copyFile(t, dbPath, dbPath+".pre-migrate.bak")
+	store, err := storage.NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

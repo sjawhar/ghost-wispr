@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	storage.SkipFlushesForTests()
+	storage.SkipPreMigrationBackupsForTests()
 	os.Exit(audio.RunWithoutRealDevices(tempdirtest.InMemory(m)))
 }
 

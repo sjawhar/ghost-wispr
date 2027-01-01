@@ -225,6 +225,25 @@ func SkipFlushesForTests() {
 	skipFlushes.Store(true)
 }
 
+// skipBackups is set in a test binary (SkipPreMigrationBackupsForTests).
+var skipBackups atomic.Bool
+
+// SkipPreMigrationBackupsForTests makes the stores opened after it take no
+// pre-migration backup (createPreMigrationBackup): a test's store is a new
+// file that keeps nothing past the test, and the backup's VACUUM INTO and
+// the erase of the backup it replaces were the largest part of each open
+// (a fifth of the CPU of cmd/ghost-wispr's order test, whose SQLite -race
+// instruments). Only a test binary calls it, in its TestMain before its
+// tests open any store, and a test of the backup itself opens its stores in
+// a binary that does not. Anywhere else it panics (testing.Testing): a
+// program's start takes the backup a person can put back.
+func SkipPreMigrationBackupsForTests() {
+	if !testing.Testing() {
+		panic("storage.SkipPreMigrationBackupsForTests called outside a test binary: a program's start must take the pre-migration backup")
+	}
+	skipBackups.Store(true)
+}
+
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	return openSQLiteStore(dbPath, skipFlushes.Load())
 }
@@ -521,10 +540,13 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 
 	// Create pre-migration backup after pragmas are set (which creates the DB file)
-	backupTaken := true
-	if err := s.createPreMigrationBackup(); err != nil {
-		backupTaken = false
-		slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
+	backupTaken := false
+	if !skipBackups.Load() {
+		backupTaken = true
+		if err := s.createPreMigrationBackup(); err != nil {
+			backupTaken = false
+			slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
+		}
 	}
 
 	if _, err := s.db.Exec("CREATE TABLE IF NOT EXISTS sessions (\n\t" + strings.Join(sessionColumns, ",\n\t") + "\n)"); err != nil {
