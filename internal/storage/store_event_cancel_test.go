@@ -21,7 +21,7 @@ import (
 // Close relies on that bound for a status store still running when it
 // returns. It also fails if a store whose context lives does not fail with
 // SQLite's busy error once busy_timeout runs out, or does not wait for the
-// lock to be released.
+// lock to be released, though the lock was held for less than busy_timeout.
 //
 // busy_timeout is a sum of sleeps, not a time on the clock. SQLite's busy
 // handler (sqliteDefaultBusyCallback) adds up the sleeps it asks for, reads
@@ -31,10 +31,10 @@ import (
 // wait outlasts busy_timeout on the clock by what the sleeps lost. So the
 // test cancels the store once it is in the busy handler, and checks that,
 // with the lock held throughout, the store ends by itself, fails, and made
-// one wait of busy_timeout (requireOneBusyWait): the driver reports a store
-// that ended after its cancel as cancelled, whatever ended it. It reads
-// busy_timeout from the store's connection. storeWaitLimit ends a wait that
-// never would.
+// one wait of busy_timeout (requireOneBusyWait), measured from when the test
+// saw it in the busy handler: the driver reports a store that ended after
+// its cancel as cancelled, whatever ended it. It reads busy_timeout from the
+// store's connection. storeWaitLimit ends a wait that never would.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
@@ -69,7 +69,7 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancelled := startStore(ctx, writer, "connected")
-	sqlitetest.WaitInBusyHandler(t, cancelled.goroutine, cancelled.returned, storeWaitLimit)
+	seen := sqlitetest.WaitInBusyHandler(t, cancelled.goroutine, cancelled.returned, storeWaitLimit)
 	cancel()
 	select {
 	case <-cancelled.returned:
@@ -80,7 +80,7 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	if cancelled.err == nil {
 		t.Fatal("the store stored while the other connection held the write lock")
 	}
-	requireOneBusyWait(t, "the cancelled store", cancelled, busyTimeout)
+	requireOneBusyWait(t, "the cancelled store", cancelled, seen, busyTimeout)
 	var timeout int
 	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
 		t.Fatal(err)
@@ -94,6 +94,7 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	// SQLite's busy error.
 	release = hold()
 	held := startStore(t.Context(), writer, "reconnecting")
+	seen = sqlitetest.WaitInBusyHandler(t, held.goroutine, held.returned, storeWaitLimit)
 	select {
 	case <-held.returned:
 	case <-time.After(storeWaitLimit):
@@ -104,46 +105,61 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	if !errors.As(held.err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY {
 		t.Fatalf("a store that waited out busy_timeout under the lock returned %v, want SQLite's busy error", held.err)
 	}
-	requireOneBusyWait(t, "the store that waited out busy_timeout", held, busyTimeout)
+	requireOneBusyWait(t, "the store that waited out busy_timeout", held, seen, busyTimeout)
 
-	// Not cancelled: it waits for the lock and then stores.
+	// Not cancelled: it waits for the lock and then stores. The lock stays
+	// held for drainingLockHold once the store is in the busy handler, so a
+	// store that gives up after a short wait of its own fails: it ends under
+	// the lock, or it fails once the lock is released.
 	release = hold()
 	waiting := startStore(t.Context(), writer, "draining")
 	sqlitetest.WaitInBusyHandler(t, waiting.goroutine, waiting.returned, storeWaitLimit)
+	select {
+	case <-waiting.returned:
+		t.Fatalf("a store ended %v after it started, with %v, while the other connection held the write lock for less than busy_timeout (%v): it gave up before the lock was released", waiting.took, waiting.err, busyTimeout)
+	case <-time.After(drainingLockHold):
+	}
 	release()
 	select {
 	case <-waiting.returned:
 		if waiting.err != nil {
 			t.Fatalf("a store that waited for the lock failed once it was released: %v", waiting.err)
 		}
+		t.Logf("the store that waited for the lock ended %v after it started", waiting.took)
 	case <-time.After(3 * time.Second):
 		t.Fatal("a store that waited for the lock did not finish within 3 s of its release")
 	}
 }
 
-// requireOneBusyWait fails t unless run took at least four fifths of
-// busyTimeout and less than twice it: one wait in SQLite's busy handler, whose
-// sleeps add up to busy_timeout, and nothing else. A cancel that ended the
-// wait ends it sooner. A second wait after the first (a retry) takes at least
-// twice busy_timeout, as a sleep never ends early; one wait takes that long
-// only on a machine that doubles every sleep.
-func requireOneBusyWait(t *testing.T, what string, run *storeRun, busyTimeout time.Duration) {
+// requireOneBusyWait fails t unless run waited in SQLite's busy handler for
+// at least four fifths of busyTimeout, from seen (when WaitInBusyHandler saw
+// it there) to its end, and took less than twice busyTimeout in all: one wait
+// in the busy handler, whose sleeps add up to busy_timeout, and nothing
+// else. A cancel that ended the wait, or a shorter busy_timeout, ends it
+// sooner. The store can have been in the busy handler for
+// sqlitetest.PollInterval before seen, so that much counts toward the four
+// fifths. A second wait after the first (a retry) takes at least twice
+// busy_timeout, as a sleep never ends early; one wait takes that long only on
+// a machine that doubles every sleep.
+func requireOneBusyWait(t *testing.T, what string, run *storeRun, seen time.Time, busyTimeout time.Duration) {
 	t.Helper()
-	if run.took < busyTimeout*4/5 {
-		t.Fatalf("%s ended %v after it started, with %v: something other than the busy handler ended its wait", what, run.took, run.err)
+	waited := run.end.Sub(seen)
+	if waited+sqlitetest.PollInterval < busyTimeout*4/5 {
+		t.Fatalf("%s ended %v after the test saw it in SQLite's busy handler (%v after it started), with %v: it waited there less than four fifths of busy_timeout (%v), so something other than the busy handler ended its wait", what, waited, run.took, run.err, busyTimeout)
 	}
 	if run.took >= 2*busyTimeout {
 		t.Fatalf("%s ended %v after it started, with %v: longer than one wait of busy_timeout (%v)", what, run.took, run.err, busyTimeout)
 	}
-	t.Logf("%s ended %v after it started, with %v", what, run.took, run.err)
+	t.Logf("%s ended %v after it started and %v after the test saw it in SQLite's busy handler, with %v", what, run.took, waited, run.err)
 }
 
 // storeRun is a StoreEvent of a component status on a goroutine of its own.
 type storeRun struct {
 	goroutine string        // set before startStore returns
-	returned  chan struct{} // closed once err and took are set
+	returned  chan struct{} // closed once err, took and end are set
 	err       error
 	took      time.Duration
+	end       time.Time // when StoreEvent returned
 }
 
 func startStore(ctx context.Context, store *SQLiteStore, status string) *storeRun {
@@ -155,7 +171,8 @@ func startStore(ctx context.Context, store *SQLiteStore, status string) *storeRu
 		close(started)
 		start := time.Now()
 		run.err = store.StoreEvent(ctx, "component_status", `{"component":"deepgram","status":"`+status+`"}`)
-		run.took = time.Since(start)
+		run.end = time.Now()
+		run.took = run.end.Sub(start)
 	}()
 	<-started
 	return run
@@ -166,3 +183,10 @@ func startStore(ctx context.Context, store *SQLiteStore, status string) *storeRu
 // The busy handler ends it after busy_timeout of sleep, which a busy machine
 // stretches on the clock by what each sleep loses.
 const storeWaitLimit = 60 * time.Second
+
+// drainingLockHold is how long the test holds the write lock once the store
+// is in the busy handler, before it releases the lock for the store. A store
+// that gives up after a wait shorter than this, before busy_timeout, fails.
+// It is well under busy_timeout: the busy handler's sleeps cannot add up to
+// busy_timeout in less time on the clock, as a sleep never ends early.
+const drainingLockHold = time.Second

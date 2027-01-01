@@ -452,6 +452,7 @@ type firstStore struct {
 	goroutine         string        // set before entered closes
 	err               error         // set before returned closes
 	took              time.Duration // set before returned closes
+	end               time.Time     // when StoreEvent returned; set before returned closes
 }
 
 func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload string) error {
@@ -464,7 +465,8 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 	start := time.Now()
 	err := s.SQLiteStore.StoreEvent(ctx, eventType, payload)
 	if first {
-		s.first.err, s.first.took = err, time.Since(start)
+		s.first.end = time.Now()
+		s.first.err, s.first.took = err, s.first.end.Sub(start)
 		close(s.first.returned)
 	}
 	return err
@@ -480,13 +482,14 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // the busy handler asks for, not a time on the clock, and on a busy machine
 // each sleep ends late (TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout in
 // internal/storage). So the test calls Close once the store is in the busy
-// handler, and checks that the store ends by itself, fails, and took at least
-// four fifths of busy_timeout, which only the busy handler giving up does
+// handler, and checks that the store ends by itself and fails; that it waited
+// in the busy handler for at least four fifths of busy_timeout, from when the
+// test saw it there to its end, which only the busy handler giving up does
 // (the driver reports a store that ended after its cancel as cancelled,
-// whatever ended it), and less than twice busy_timeout, which a second wait
-// after the first would take, as a sleep never ends early. It reads
-// busy_timeout from the store's connection. storeWaitLimit ends a wait that
-// never would.
+// whatever ended it); and that it took less than twice busy_timeout in all,
+// which a second wait after the first would take, as a sleep never ends
+// early. It reads busy_timeout from the store's connection. storeWaitLimit
+// ends a wait that never would.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
 	runParallel(t)
 	const busyTimeout = 5 * time.Second
@@ -525,7 +528,7 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	case <-time.After(3 * time.Second):
 		t.Fatal("the status callback never reached the store")
 	}
-	sqlitetest.WaitInBusyHandler(t, first.goroutine, first.returned, storeWaitLimit)
+	seen := sqlitetest.WaitInBusyHandler(t, first.goroutine, first.returned, storeWaitLimit)
 	start := time.Now()
 	_ = rc.Close()
 	if took := time.Since(start); took > 1500*time.Millisecond {
@@ -539,13 +542,16 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	if first.err == nil {
 		t.Fatal("the store stored while the other connection held the write lock")
 	}
-	if first.took < busyTimeout*4/5 {
-		t.Fatalf("the store ended %v after it started, with %v: something other than the busy handler ended its wait", first.took, first.err)
+	// The store can have been in the busy handler for
+	// sqlitetest.PollInterval before the test saw it there.
+	waited := first.end.Sub(seen)
+	if waited+sqlitetest.PollInterval < busyTimeout*4/5 {
+		t.Fatalf("the store ended %v after the test saw it in SQLite's busy handler (%v after it started), with %v: it waited there less than four fifths of busy_timeout (%v), so something other than the busy handler ended its wait", waited, first.took, first.err, busyTimeout)
 	}
 	if first.took >= 2*busyTimeout {
 		t.Fatalf("the store ended %v after it started, with %v: longer than one wait of busy_timeout (%v)", first.took, first.err, busyTimeout)
 	}
-	t.Logf("the store ended %v after it started, with %v", first.took, first.err)
+	t.Logf("the store ended %v after it started and %v after the test saw it in SQLite's busy handler, with %v", first.took, waited, first.err)
 	var timeout int
 	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
 		t.Fatal(err)

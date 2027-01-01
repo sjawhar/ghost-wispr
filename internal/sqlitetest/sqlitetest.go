@@ -25,13 +25,20 @@ func GoroutineID() string {
 	return fields[1]
 }
 
-// WaitInBusyHandler returns once goroutine id is in SQLite's busy handler.
-// It fails t if returned closes first (the store ended before it waited on
-// the lock) or if limit passes.
-func WaitInBusyHandler(t testing.TB, id string, returned <-chan struct{}, limit time.Duration) {
+// PollInterval is how often WaitInBusyHandler looks at the goroutine's stack.
+// The goroutine can be in the busy handler for this long, and for the time
+// the test waits for a processor, before WaitInBusyHandler sees it there.
+const PollInterval = 10 * time.Millisecond
+
+// WaitInBusyHandler returns once goroutine id is in SQLite's busy handler,
+// with the time just after the stack that showed it there was read: the
+// goroutine was in the busy handler at that time or later. It fails t if
+// returned closes first (the store ended before it waited on the lock) or if
+// limit passes.
+func WaitInBusyHandler(t testing.TB, id string, returned <-chan struct{}, limit time.Duration) time.Time {
 	t.Helper()
 	deadline := time.After(limit)
-	tick := time.NewTicker(10 * time.Millisecond)
+	tick := time.NewTicker(PollInterval)
 	defer tick.Stop()
 	for !inBusyHandler(id) {
 		select {
@@ -42,6 +49,7 @@ func WaitInBusyHandler(t testing.TB, id string, returned <-chan struct{}, limit 
 		case <-tick.C:
 		}
 	}
+	return time.Now()
 }
 
 func inBusyHandler(id string) bool {
