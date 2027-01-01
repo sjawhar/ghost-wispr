@@ -94,3 +94,12 @@ func withClaimOf(ctx, from context.Context, sessionID string) context.Context {
 func refinementGaveWay(err error) bool {
 	return errors.Is(err, session.ErrRefinementSuperseded) || errors.Is(err, session.ErrRefinementWaitEnded) || errors.Is(err, storage.ErrRefinementRunning)
 }
+
+// refinementFailureRecorded reports whether err, from failRefinement, is the
+// attempt's own failure (session.ErrRefinementFailed), which the session
+// manager recorded or tried to record: not an attempt that gave way, whose
+// outcome is another attempt's, nor one the stop cut off, which the next
+// start retries.
+func refinementFailureRecorded(err error) bool {
+	return errors.Is(err, session.ErrRefinementFailed)
+}

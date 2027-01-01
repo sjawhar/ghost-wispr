@@ -321,10 +321,15 @@ func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, se
 // attempt first (startRefinement), so the restore and the refinement write
 // under its claim. A restore that fails is the attempt's outcome, recorded
 // with its reason on the session's row (failRefinement), which also makes
-// the summary the session is owed. A failed read of the session is not: it
-// records nothing (decision D10), the attempt's mark stays, and the next
-// start's recovery owes the session its automatic retry. A start refused
-// because another attempt's refinement runs gives way to it.
+// the summary the session is owed. Its commit starts no summary when the
+// session's summary was completed (storage's FailRefinement): an empty one
+// still owed then is made here (summarizeOwedAfterDeletion), since the
+// start's backfill did not list a session this recovery owns, and the
+// failure leaves it to no later pass of this start. A failed read of the
+// session is not an outcome: it records nothing (decision D10), the
+// attempt's mark stays, and the next start's recovery owes the session its
+// automatic retry. A start refused because another attempt's refinement
+// runs gives way to it.
 func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, source deletionRecordingSource, audioDir, sessionID string) pendingSpliceOutcome {
 	ctx, startErr := d.startRefinement(ctx, sessionID)
 	unlock, done := d.locks.lockForRecovery(sessionID)
@@ -353,7 +358,14 @@ func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, sour
 		return restoreDeletionRecordings(ctx, d.store, &current, audioDir, source, "")
 	}); err != nil {
 		if !refinementGaveWay(err) {
+			// The session as the restore read it, before the failure's commit.
+			summaryCompleted := session.SummaryStatus == storage.SummaryCompleted
 			err = d.failRefinement(ctx, sessionID, session.StartedAt, err.Error(), fmt.Errorf("restore session %s to refine it: %w", sessionID, err))
+			if summaryCompleted && refinementFailureRecorded(err) {
+				if summaryErr := d.summarizeOwedAfterDeletion(ctx, sessionID); summaryErr != nil {
+					err = errors.Join(err, summaryErr)
+				}
+			}
 		}
 		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
 		return outcome

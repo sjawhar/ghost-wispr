@@ -920,3 +920,100 @@ func TestTheStartsDeletionRecoveryMakesEverySummaryTheBackfillLeavesToIt(t *test
 		})
 	}
 }
+
+// TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails fails if
+// the start's deletion recovery, on a unit that refines, leaves unmade the
+// empty summary a session still owes when the restore of the session's
+// recording fails. The session is the recovery's (the deletion left its
+// refinement pending), so the start's backfill does not list it
+// (GetSessionsForStartBackfill), and the failure's commit starts no summary
+// in place of a completed one (storage's FailRefinement): without the
+// recovery's own summary it waited for the next start's backfill. The
+// summary is made at the first start, by one summarizer call, and the second
+// start makes none. The control: with summaries off the recovery leaves the
+// empty summary as it is.
+func TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails(t *testing.T) {
+	const id = "20261120080125"
+	for _, on := range []bool{true, false} {
+		t.Run(map[bool]string{true: "summaries on", false: "control: summaries off"}[on], func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			// The deletion left the refinement pending, and the summary is
+			// completed empty and still owed. No Drive replacement is owed, so
+			// the missing recording is no lost cut, and no Drive restores it.
+			if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = 'pending', refinement_resume = '', summary_status = 'completed', summary = '',
+				summarized_revision = refined_revision + 1, drive_replace_pending = 0 WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, id+".mp3")); err != nil {
+				t.Fatal(err)
+			}
+			person, err := store.GetSessionsForBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			atStart, err := store.GetSessionsForStartBackfill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			refine, err := store.DeletionsToRefine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(person, id) || slices.Contains(atStart, id) || !slices.Contains(refine, id) {
+				t.Fatalf("UNKNOWN: a person's backfill %v, the start's %v, DeletionsToRefine %v; the case needs the session the recovery's", person, atStart, refine)
+			}
+
+			summarizer := &sessionSummaries{}
+			var sum session.Summarizer
+			if on {
+				sum = summarizer
+			}
+			// start runs one start of the app over store, as main runs it:
+			// the store's recovery, the summary backfill (summaries on), then
+			// the deletion recovery, on a unit that refines.
+			start := func(phase string) ([]string, storage.Session) {
+				t.Helper()
+				var listed []string
+				_ = recoverAtStart(store)
+				manager := session.NewManager(store, nil, sum, nil, session.NewDetector(time.Hour), 0)
+				t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+				manager.SetBatchTranscriber(&transcriptions{})
+				runner := deletionRunnerOf(t, store, manager, dir)
+				summarizer.setPhase(phase)
+				if on {
+					online := newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
+					summaryBackfill{store: store, online: func(ctx context.Context, ids []string) {
+						listed = append(listed, ids...)
+						online(ctx, ids)
+					}}.run(context.Background())
+				}
+				runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+				row, err := store.GetSession(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return listed, row
+			}
+			listed1, first := start("start 1")
+			listed2, second := start("start 2")
+			t.Logf("start 1: backfill listed %v; refinement %q %q, summary %q %q after %d summarizer calls; start 2: backfill listed %v; summary %q %q after %d summarizer calls",
+				listed1, first.RefinementStatus, first.RefinementError, first.SummaryStatus, first.Summary, summarizer.count("start 1", id),
+				listed2, second.SummaryStatus, second.Summary, summarizer.count("start 2", id))
+			if first.RefinementStatus != storage.RefinementFailed {
+				t.Errorf("control: after start 1 the refinement is %q; want the restore's failure recorded", first.RefinementStatus)
+			}
+			if !on {
+				if first.SummaryStatus != storage.SummaryCompleted || first.Summary != "" || summarizer.total(id) != 0 {
+					t.Errorf("FAULT: with summaries off start 1 left the summary %q %q after %d summarizer calls; want it completed empty, as it was", first.SummaryStatus, first.Summary, summarizer.total(id))
+				}
+				return
+			}
+			if first.SummaryStatus != storage.SummaryCompleted || first.Summary != "summary of "+id || summarizer.count("start 1", id) != 1 {
+				t.Errorf("FAULT: after start 1 the summary is %q %q after %d summarizer calls; want it made by one", first.SummaryStatus, first.Summary, summarizer.count("start 1", id))
+			}
+			if n := summarizer.count("start 2", id); n != 0 {
+				t.Errorf("FAULT: start 2 made %d more summaries of the session; want none", n)
+			}
+		})
+	}
+}
