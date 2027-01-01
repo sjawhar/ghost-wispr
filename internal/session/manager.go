@@ -888,12 +888,25 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.mu.Unlock()
 	// The session's lines are final here: its end is in the store, and the
 	// flushes that took words for it stored them before that write (the
-	// sealed wait above). Nothing that replaces them has begun: the hook runs
-	// before the session-ended hook, before a short session is discarded and
-	// before the refinement this end starts, which waits for the hook to
-	// report the lines sealed (awaitSessionSealed). The roster of joined
-	// agents fixes each join's last range in it, over the lines the unit
-	// stored.
+	// sealed wait above). The end then runs in this order: it reads the
+	// segment count (for the minimum-segments check) and tells the page the
+	// session ended, neither of which replaces a line; then the sealed hook
+	// runs; then the end decides on that count whether the session is too
+	// short; then it runs the session-ended hook and the Envoy publish
+	// (publishSessionEnded); then the discard, or the refinement and the
+	// summary. The hook must see the final lines before anything counts them
+	// for the decision, drops results it holds, or replaces them: the
+	// refinement this end starts waits for the hook to report the lines
+	// sealed (awaitSessionSealed). The roster of joined agents fixes each
+	// join's last range in it, over the lines the unit stored.
+	var count int
+	var countErr error
+	if minSegs > 0 {
+		count, countErr = m.store.CountSegments(sessionID)
+	}
+	if m.hub != nil {
+		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
+	}
 	sealErr := m.runSessionSealedHook(sessionID)
 	// warnUnsealed logs, when the hook reported the lines unsealed, what
 	// follows on this end's path: only a refinement that waits calls the
@@ -907,27 +920,19 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession()
 
-	// Check if session meets minimum segment threshold.
-	if minSegs > 0 {
-		count, err := m.store.CountSegments(sessionID)
-		if err == nil && count < minSegs {
-			warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
-			if m.hub != nil {
-				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-			}
-			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
-				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
-			} else {
-				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
-			}
-			return nil
+	// Check if session meets minimum segment threshold, on the count read
+	// before the hook.
+	if minSegs > 0 && countErr == nil && count < minSegs {
+		warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
+		m.publishSessionEnded(sessionID, test)
+		if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+			m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
+		} else {
+			m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
 		}
+		return nil
 	}
 
-	if m.hub != nil {
-		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-	}
 	m.publishSessionEnded(sessionID, test)
 	if test {
 		// A test session's words never leave the unit (ArmTestSessions): no
