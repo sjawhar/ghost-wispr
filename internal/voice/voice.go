@@ -187,15 +187,6 @@ type Voice interface {
 	Open(context.Context, *Start) (Conversation, error)
 }
 
-// WholeTurns is a Voice that can say when the person's turn ends. A voice
-// that implements it, and returns true, emits one Heard for each whole turn
-// of the person's speech, and emits UserSpeechStarted when the person begins
-// to speak, before that turn's Heard. A voice that gives the person's words
-// in pieces, with no end of the turn, does not implement it.
-type WholeTurns interface {
-	WholeTurns() bool
-}
-
 // Start supplies a conversation's meeting context.
 type Start struct {
 	SessionID string
@@ -235,6 +226,19 @@ type Conversation interface {
 	Close() error
 }
 
+// ProgramNote begins each message the program, not the person, gives the
+// conversation of a voice on a call (Prompter), so that the voice's
+// instructions can tell it from the person's words.
+const ProgramNote = "Program note: "
+
+// Prompter is a Conversation that the program can have act and speak with
+// no word from the room: on a phone call, when an agent's reply comes.
+type Prompter interface {
+	// Prompt gives the voice ProgramNote and text as a turn to answer now.
+	// It is not given back as Heard.
+	Prompt(ctx context.Context, text string) error
+}
+
 // TalkEventKind identifies one event emitted by a Conversation.
 type TalkEventKind int
 
@@ -255,12 +259,10 @@ const (
 	// Speech the speech that resumed, Fragment the answer's last text
 	// fragment. A count of these, not a fault: GPT-Live reports it.
 	MidAnswerGap
-	// UserSpeechStarted says that the person began to speak. A voice that
-	// implements WholeTurns emits it before the Heard of the turn. At is
-	// when the voice's engine reported it, on the program's clock. It comes
-	// after the Delivered of each fragment that had played to its end when
-	// the person began, so the order of the events tells whether the turn
-	// began after the voice finished.
+	// UserSpeechStarted says that the person began to speak, before the
+	// Heard of the turn. At is when the voice's engine reported it, on the
+	// program's clock. It comes after the Delivered of each fragment that
+	// had played to its end when the person began. GPT-Live has none.
 	UserSpeechStarted
 )
 

@@ -8,16 +8,10 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// The phone judges Sami's yes, his refusal and his undo only on a whole
-// turn of his, begun after the proposal played to its end (round 6 of
-// sjawhar/ghost-wispr #361, INFRA-10431). These tests pin what the Deepgram
-// voice gives it.
-
 // TestEachUserTurnIsOneWholeHeard fails if one turn of the room's words
 // (Deepgram's ConversationText with role "user", one for each finished
-// turn) is given as more than one Heard, or as less than its whole text, or
-// if the voice does not say it gives whole turns (voice.WholeTurns). The
-// control: the next turn is a Heard of its own.
+// turn) is given as more than one Heard, or as less than its whole text.
+// The control: the next turn is a Heard of its own.
 func TestEachUserTurnIsOneWholeHeard(t *testing.T) {
 	o := open(t, s1Set...)
 	l := newTalkLog(t, o)
@@ -33,16 +27,12 @@ func TestEachUserTurnIsOneWholeHeard(t *testing.T) {
 	if !slices.Equal(heard, []string{turn, "Barrier."}) {
 		t.Fatalf("the voice gave the turns %q as the Heard events %q; want each whole, once", []string{turn, "Barrier."}, heard)
 	}
-	if w, ok := any(&Agent{}).(voice.WholeTurns); !ok || !w.WholeTurns() {
-		t.Error("the Deepgram voice does not say it gives whole turns (voice.WholeTurns): the phone offers it no write")
-	}
 }
 
 // TestUserStartedSpeakingIsReportedBeforeTheTurn fails unless Deepgram's
 // UserStartedSpeaking is given once as a UserSpeechStarted, with its time,
 // after the Delivered of a reply that played to its end before it and
-// before the Heard of the turn: the phone takes a yes only from a turn that
-// began after its proposal played to its end. The control: the reply's
+// before the Heard of the turn. The control: the reply's
 // Delivered and the turn's Heard come.
 func TestUserStartedSpeakingIsReportedBeforeTheTurn(t *testing.T) {
 	o := open(t, s1Set...)

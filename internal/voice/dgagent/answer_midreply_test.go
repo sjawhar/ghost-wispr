@@ -17,8 +17,8 @@ const midReplySettle = 5 * time.Second
 // began its audio, called a function in the middle of it, and after the
 // answer Deepgram sent the rest of the reply's words and audio, then one
 // AgentAudioDone for all of it. The page played it all, yet the reply's
-// words stayed undecided until Sami's next turn made them unknown, and his
-// "Yes." to the proposal in them was not taken: the AgentAudioDone sealed
+// words stayed undecided until the next turn made them unknown: the
+// AgentAudioDone sealed
 // only the reply the answer began, never the one under way.
 //
 // It fails if the words before and after the answer are not confirmed,
