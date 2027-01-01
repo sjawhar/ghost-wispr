@@ -158,46 +158,74 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 
 // The words of a conversation that is gone are written loopSaidSettle after the
 // last of them was decided, as those of an open one are, when the write at its
-// close failed. Only the loop's settling holds them until then, since a timer holds
-// what it runs on weakly.
+// close failed. Only the loop's settling keeps them until then, also while the timer
+// waits again for a later decision: a timer holds what it runs on weakly, and writes
+// nothing for an exchange that is not in settling. The control takes the exchange out
+// of it: the collector frees the conversation, and the words stay unwritten.
 func TestTheWordsOfAGoneConversationAreStillWritten(t *testing.T) {
 	runParallel(t)
-	rec := &writeFailRecorder{}
-	r, _, c := lateAnswerRigOver(t, true, func(h *heldRecorder) Recorder {
-		rec.heldRecorder = h
-		return rec
-	})
-	said := func() string {
-		rows := rec.all()
-		return rows[len(rows)-1].Text
-	}
-	keys := sayUndecided(t, c, 741, "Posted", " ", "XYZ")
-	decide(t, r, c, OutcomeHeld, keys[2])
-	if got := said(); got != "XYZ" {
-		t.Fatalf("control: the last row holds %q, want the decided word", got)
-	}
-	// The space before the word gets no row of its own, so it goes to the word's.
-	rec.failText.Store(true)
-	for i, outcome := range []Outcome{OutcomeConfirmed, OutcomeUnknown} {
-		if !c.send(TalkEvent{Kind: Delivered, Fragments: keys[i : i+1], Outcome: outcome}) {
-			t.Fatal("the loop did not take the decision")
-		}
-	}
-	c.endEvents()
-	eventually(t, "the conversation gone", r.noTalks)
-	drainRecord(t, r)
-	if got, failed := said(), rec.failed.Load(); got != "XYZ" || failed != 2 {
-		t.Fatalf("control: after the close the last row holds %q and %d writes failed, want %q and both tries", got, failed, "XYZ")
-	}
-	rec.failText.Store(false)
-	for range 20 { // the collector's chance to free the conversation, if the loop does not hold it
-		reachable(r, func() int { return 0 })
-		time.Sleep(10 * time.Millisecond)
-	}
-	r.clock.Advance(loopSaidSettle)
-	drainRecord(t, r)
-	if got := said(); got != " XYZ" {
-		t.Errorf("the last row holds %q, want the space before the word too", got)
+	for _, tc := range []struct {
+		name   string
+		again  bool // a decision comes while the timer waits
+		letGo  bool
+		stored string
+	}{
+		{"the timer waits once", false, false, " XYZ"},
+		{"the timer waits again", true, false, " XYZ"},
+		{"control: settling lets go of them", false, true, "XYZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &writeFailRecorder{}
+			r, _, c := lateAnswerRigOver(t, true, func(h *heldRecorder) Recorder {
+				rec.heldRecorder = h
+				return rec
+			})
+			said := func() string {
+				rows := rec.all()
+				return rows[len(rows)-1].Text
+			}
+			keys := sayUndecided(t, c, 741, "Posted", " ", "XYZ")
+			decide(t, r, c, OutcomeHeld, keys[2])
+			if got := said(); got != "XYZ" {
+				t.Fatalf("with its conversation open, the last row holds %q, want the decided word", got)
+			}
+			// The space before the word gets no row of its own, so it goes to the word's.
+			rec.failText.Store(true)
+			for i, outcome := range []Outcome{OutcomeConfirmed, OutcomeUnknown} {
+				if i == 1 && tc.again {
+					r.clock.Advance(loopSaidSettle / 2)
+				}
+				if !c.send(TalkEvent{Kind: Delivered, Fragments: keys[i : i+1], Outcome: outcome}) {
+					t.Fatal("the loop did not take the decision")
+				}
+			}
+			w, _ := weakTalk(r.talkOf(t, c))
+			c.endEvents()
+			eventually(t, "the conversation gone", r.noTalks)
+			drainRecord(t, r)
+			if got, failed := said(), rec.failed.Load(); got != "XYZ" || failed != 2 {
+				t.Fatalf("control: after the close the last row holds %q and %d writes failed, want %q and both tries", got, failed, "XYZ")
+			}
+			rec.failText.Store(false)
+			if tc.letGo {
+				r.l.mu.Lock()
+				clear(r.l.settling)
+				r.l.mu.Unlock()
+				if reachable(r, func() int {
+					if w.Value() != nil {
+						return 1
+					}
+					return 0
+				}) != 0 {
+					t.Errorf("control: the conversation is still reachable %v after settling let go of it", testWait)
+				}
+			}
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
+			if got := said(); got != tc.stored {
+				t.Errorf("the last row holds %q, want %q", got, tc.stored)
+			}
+		})
 	}
 }
 
