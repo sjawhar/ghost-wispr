@@ -46,7 +46,7 @@ type Call struct {
 	Record func(context.Context) ([]storage.VoiceItem, error)
 
 	// Begun, when set, takes the word that the function has begun. Run calls it
-	// before it does anything else. The voice loop then lets a delete of the
+	// before any of the function's work. The voice loop then lets a delete of the
 	// recorder session go on, which waits for that word (voice.Loop.HoldCalls).
 	Begun func()
 }

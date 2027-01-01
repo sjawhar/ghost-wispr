@@ -76,8 +76,8 @@ func (WallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
 	return time.AfterFunc(d, f)
 }
 
-// Tools is the function-set surface the loop uses. Run first says that the function
-// has begun (tools.Call.Begun).
+// Tools is the function-set surface the loop uses. Run says that the function has
+// begun (tools.Call.Begun) before it does any of the function's work.
 type Tools interface {
 	Functions() []tools.Function
 	Run(context.Context, tools.Call) tools.Result
@@ -749,7 +749,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 
 // HoldCalls is the word that a delete of sessionIDs begins. Once it returns, no
 // function starts for a call of those sessions, and each one that the loop started
-// before, of any session, is in Tools.Run, so none begins after the delete commits. The
+// before, of any session, has entered Tools.Run, so none begins after the delete commits. The
 // delete calls release as it ends. A call that came meanwhile waits: if the sessions
 // are deleted, SessionsDeleted, which comes before release, refuses it. If not,
 // release starts it. If its conversation closes first, it does not run, and its row

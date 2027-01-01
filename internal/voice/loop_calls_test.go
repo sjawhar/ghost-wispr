@@ -773,9 +773,9 @@ func TestADeleteWaitsForAFunctionThatTheLoopStarts(t *testing.T) {
 }
 
 // TestNoFunctionBeginsAfterTheStoreDeletedItsRecording fails if a function that the
-// loop started begins after the store committed the delete of its recording, with the
-// deleted words: the goroutine of the function can get no CPU before it enters
-// Tools.Run. Control: a function that began before the delete does not hold it up.
+// loop started begins after the store committed the delete of its recording: the
+// goroutine of the function can get no CPU before it enters Tools.Run. Control: a
+// function that ended before the delete does not hold it up.
 func TestNoFunctionBeginsAfterTheStoreDeletedItsRecording(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
