@@ -59,15 +59,60 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeWhileADeleteHoldsACall(t *test
 								t.Errorf("after the delete the functions %+v had run, want %d", runs, want)
 							}
 							drainRecord(t, r)
+							var heard []string // what the exchange of the held call heard: it ended at the wake
 							for _, row := range r.rec.rows("heard") {
-								if strings.Contains(row.Text, "and so on") {
-									t.Errorf("the record has the row %+v, with words that no exchange heard", row)
+								if row.SessionID == "sess-1" {
+									heard = append(heard, row.Text)
 								}
+							}
+							if !slices.Equal(heard, []string{"Wispr, what is happening?"}) {
+								t.Errorf("the record of the held call's exchange heard %q, want its own question", heard)
 							}
 						})
 					})
 				}
 			}
+		}
+	}
+}
+
+// TestTheQuietCountsFromTheEndOfAHold fails if an exchange that a held call kept open
+// ends before the voice had the quiet to speak the call's answer, once the delete
+// failed and the function ran, or if it stays open much longer than that: also when
+// the voice spoke during the hold.
+func TestTheQuietCountsFromTheEndOfAHold(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, speaks := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/the voice speaks during the hold %v", lc.name, speaks), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					release := r.l.HoldCalls([]string{"sess-1"})
+					c.call(t, "c1", time.Time{})
+					passSeconds(r, 11)
+					if speaks {
+						speech := c.nextSpeech()
+						c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+						c.send(TalkEvent{Kind: Said, Text: "One moment.", Speech: speech})
+						c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+					}
+					passSeconds(r, 1)
+					if runs := r.tools.runsNow(); len(runs) != 0 || !r.exchangeOpen() {
+						t.Fatalf("control: during the hold the functions %+v ran, and the exchange is open: %v", runs, r.exchangeOpen())
+					}
+					release()
+					passSeconds(r, 8)
+					if runs := r.tools.runsNow(); len(runs) != 1 || !r.exchangeOpen() {
+						t.Errorf("8 s after the hold the functions %+v had run, and the exchange is open: %v; want the held call's, and true", runs, r.exchangeOpen())
+					}
+					passSeconds(r, 4)
+					if r.exchangeOpen() {
+						t.Error("12 s after the hold the exchange is still open")
+					}
+				})
+			})
 		}
 	}
 }

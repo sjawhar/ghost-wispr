@@ -382,7 +382,7 @@ type loopExchange struct {
 	workedAt time.Time
 	// held says its quiet last found a call that waits for a delete. outlived
 	// says its quiet has run out, and only such calls kept it open: from then on
-	// it takes no words of another recording (OnTranscript).
+	// it takes no more words of the room (OnTranscript).
 	held     bool
 	outlived bool
 	timer    loopTimer
@@ -1108,8 +1108,9 @@ func (l *Loop) cutAnswerSoundsLocked() {
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
 // result while one is open is its heard text and keeps its input open. An exchange
-// that only calls held by a delete keep open (outlived) takes none from another
-// recording: a wake there ends it and opens its own, as if it had ended in time.
+// that only calls held by a delete keep open (outlived) takes none: a wake ends it
+// and opens its own, as if it had ended in time. That wake can be one in the next
+// recording, and its question must not be refused with the held call.
 func (l *Loop) OnTranscript(t *Transcript) {
 	// A Finalize reply, or a result that arrived while the gate was closed,
 	// is about audio from before a stop.
@@ -1129,9 +1130,9 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	if !own {
 		m, wake := l.wakeOf(t)
 		ex := l.ex
-		if ex != nil && ex.outlived && ex.sessionID != l.sessionNow() && (!wake || !ex.isOwnWake(t, m)) {
+		if ex != nil && ex.outlived {
 			if wake {
-				l.endExchangeLocked(ex, "a wake in another recording")
+				l.endExchangeLocked(ex, "a wake after its quiet")
 			}
 			ex = nil
 		}
