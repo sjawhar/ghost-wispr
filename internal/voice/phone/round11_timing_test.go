@@ -505,7 +505,7 @@ type r11Step byte
 const (
 	r11Hold   r11Step = 'H' // Sami's timely yes to the line that asks again comes while that line waits, and is held
 	r11Start  r11Step = 'S' // the first prompt's hand-over of what was held for it starts
-	r11Again  r11Step = 'R' // the line that asks again is heard to its end
+	r11Again  r11Step = 'R' // the line that asks again is heard to its end, and its own hand-over of what was held is done
 	r11Resume r11Step = 'E' // the first prompt's hand-over goes on
 )
 
@@ -562,7 +562,7 @@ func TestAHeldYesIsJudgedOnceInEveryOrder(t *testing.T) {
 				case r11Start:
 					start()
 				case r11Again:
-					c.clipHeard(id, clipAgain, judgeE)
+					r11AgainHeard(c, id, judgeE)
 				case r11Resume:
 					resume()
 				}

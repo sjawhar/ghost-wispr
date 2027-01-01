@@ -80,6 +80,20 @@ func r11HeardFirst(c *Call, id string, e pageEnd) (start, resume func()) {
 	return start, resume
 }
 
+// r11AgainHeard takes the line that asks again about proposal id as heard
+// to its end, with audible end e, and returns once its hand-over of what
+// was held is done: Call.clipHeard, with the judgeHeld it starts in a
+// goroutine run to its end before it returns.
+func r11AgainHeard(c *Call, id string, e pageEnd) {
+	prompt := c.cfg.Functions.clipHeard(c.fc.key, id, clipAgain, e)
+	c.sendQueue()
+	if prompt == 0 {
+		return
+	}
+	c.armAnswer(id, prompt)
+	c.judgeHeld(id)
+}
+
 // r11Changing has the page of call c say that its audio route is changing:
 // this code has no such word, and takes none.
 func r11Changing(*Call) {}
