@@ -114,6 +114,20 @@ type PlaybackDelayStream interface {
 	Delay() (time.Duration, error)
 }
 
+// InterruptiblePlaybackStream is a stream that hears when a Cancel or
+// CancelPlaybacks asks the mixer to take back what the device holds
+// (PlaybackStream.Drop). After Interrupt, a Write that waits on a full
+// device returns nil at once without taking its frame, and so does each
+// such Write until the Drop, which gives those frames back with the rest;
+// meanwhile Delay counts them unplayed. A device that stops playing (a
+// page paused for its listener) then holds the mixer from no take-back.
+// Interrupt runs under the Output's lock: it must not call the Output, and
+// must not wait.
+type InterruptiblePlaybackStream interface {
+	PlaybackStream
+	Interrupt()
+}
+
 type playPositionStream interface {
 	playPosition() (playPosition, bool)
 }
@@ -273,8 +287,12 @@ type Output struct {
 	// again without the inputs Cancel silenced, or the playbacks
 	// CancelPlaybacks ended.
 	dropNow bool
+	// interrupt tells the open stream that dropNow was set, when it is an
+	// InterruptiblePlaybackStream (mix); nil otherwise.
+	interrupt func()
 	// waiting holds the wake channel of each Write and Drain that waits for
-	// the stream to take audio or a playback to end.
+	// the stream to take audio or a playback to end. It keeps its room
+	// (changed, waitRoom), so a Write that waits allocates nothing.
 	waiting []chan struct{}
 	// mixed counts the frames mixed, and written the last of them the
 	// stream has taken: a Drain waits for its playback's last frame.
@@ -316,6 +334,13 @@ type Output struct {
 	// fns is its listeners' list, kept between deliveries.
 	deliverMu sync.Mutex
 	fns       []func(SpeechEvent)
+	// eventsSpare, audiblesSpare and joinsSpare are the queues the last
+	// delivery gave its listeners, emptied: the next delivery puts each in
+	// its queue's place, so that the Output queues events in steady state
+	// without allocating (queuedEvents). Only deliver uses them (deliverMu).
+	eventsSpare   []SpeechEvent
+	audiblesSpare []AudibleEvent
+	joinsSpare    []JoinEvent
 	// nowMono is CLOCK_MONOTONIC, read right after the time.Now of the step
 	// under way (next, endAll, retake, closeIdle), for the SpeechEvents it
 	// reports with that time.
@@ -368,7 +393,9 @@ type outputInput struct {
 	gen  *playGen // the end every playback begun since the last one shares
 
 	// ring holds the queued audio, mono at rate, from head on; segments says
-	// which playback each run of it belongs to, oldest first.
+	// which playback each run of it belongs to, oldest first. segments has
+	// room for queuedEvents (Begin) and keeps its room (pull, dropCut, end),
+	// so playbacks whose audio takes turns in the queue allocate nothing.
 	ring     []int16
 	head, n  int
 	rate     int
@@ -425,7 +452,9 @@ type outputInput struct {
 	// did not start it, in the order it first took each (JoinEvent). The
 	// playback that started it is marked as in it from its start (mixFrame),
 	// and so joins nothing; no pointer to it is kept, so that the Output
-	// holds no playback that played all its audio.
+	// holds no playback that played all its audio. joins and endJoins trade
+	// arrays at each speech's end and are emptied, not dropped, so that a
+	// join allocates nothing (Begin gives each room for queuedEvents).
 	joins []pendingJoin
 
 	// takenFrame is the newest frame with its speech's audio that the
@@ -797,6 +826,17 @@ func NewOutput(cfg OutputConfig) *Output {
 		hear:      map[int]func(AudibleEvent){},
 		joining:   map[int]func(JoinEvent){},
 		eventWake: make(chan struct{}, 1),
+		// the event queues, their spares (deliver), the audible events that
+		// wait for their time (timed) and the Writes that wait for room
+		// (waiting)
+		events:        make([]SpeechEvent, 0, queuedEvents),
+		eventsSpare:   make([]SpeechEvent, 0, queuedEvents),
+		audibles:      make([]AudibleEvent, 0, queuedEvents),
+		audiblesSpare: make([]AudibleEvent, 0, queuedEvents),
+		joins:         make([]JoinEvent, 0, queuedEvents),
+		joinsSpare:    make([]JoinEvent, 0, queuedEvents),
+		timed:         make([]timedAudible, 0, queuedEvents),
+		waiting:       make([]chan struct{}, 0, queuedEvents),
 	}
 	go o.run()
 	go o.dispatch()
@@ -821,7 +861,9 @@ func (o *Output) Begin(input string, owner any) *Playback {
 	defer o.mu.Unlock()
 	in := o.inputs[input]
 	if in == nil {
-		in = &outputInput{name: input, gen: &playGen{}, tails: make([]tail, 0, 4)}
+		in = &outputInput{name: input, gen: &playGen{}, tails: make([]tail, 0, 4),
+			segments: make([]segment, 0, queuedEvents),
+			joins:    make([]pendingJoin, 0, queuedEvents), endJoins: make([]pendingJoin, 0, queuedEvents)}
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
@@ -1193,6 +1235,7 @@ func (o *Output) Cancel(input string) {
 		}
 		in.cancelled, in.cut = true, in.cut || cut
 		o.dropNow = true
+		o.interruptStream()
 	}
 	o.changed()
 }
@@ -1254,6 +1297,9 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) (ended []*Playback) {
 			now, o.nowMono = stamp.Wall, stamp.Mono
 		}
 		o.endSpeech(in, now, in.cut)
+	}
+	if o.dropNow {
+		o.interruptStream()
 	}
 	o.changed()
 	return ended
@@ -1906,6 +1952,12 @@ func (in *outputInput) land(j int, pb *Playback) {
 // would otherwise open the device again at once, again and again.
 func (o *Output) run() {
 	defer close(o.done)
+	// The runtime gives a goroutine a timer at its first sleep and keeps it
+	// until the goroutine exits (runtime.timeSleep). The mixer sleeps in its
+	// pacer only once it is ahead of the stream, which a busy host can put
+	// off until after the first speeches: it takes its timer now, so that no
+	// speech's pacing allocates it.
+	time.Sleep(time.Nanosecond)
 	failing := false
 	for {
 		o.mu.Lock()
@@ -2093,6 +2145,12 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		delay, _ = stream.(PlaybackDelayStream)
 	}
 	o.startStream(hist, n)
+	// A stream that waits on its device in Write hears of each take-back
+	// as it is asked for, so that wait holds the mixer from none.
+	if s, ok := stream.(InterruptiblePlaybackStream); ok {
+		o.setInterrupt(s.Interrupt)
+		defer o.setInterrupt(nil)
+	}
 	var idleSince time.Time
 	var p pacer
 	// quiet is how many frames of silence the stream has been given since
@@ -2444,6 +2502,23 @@ func (o *Output) takeDrop() bool {
 	return drop
 }
 
+// setInterrupt sets what tells the open stream of a take-back, or clears
+// it (nil).
+func (o *Output) setInterrupt(fn func()) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.interrupt = fn
+}
+
+// interruptStream tells the open stream, when it listens, that the mixer is
+// asked to take back what the device holds (InterruptiblePlaybackStream).
+// The caller holds mu.
+func (o *Output) interruptStream() {
+	if o.interrupt != nil {
+		o.interrupt()
+	}
+}
+
 // wrote records that the stream has taken frame seq, at at (atMono on
 // CLOCK_MONOTONIC), and wakes every Write and Drain that waits. It reports
 // whether a speech that has started waits to be timed (timeAudible). What of
@@ -2577,7 +2652,8 @@ func (o *Output) emitEndLocked(in *outputInput, at time.Time, atMono int64) {
 			o.joins = append(o.joins, JoinEvent{Input: e.Input, Speech: e.Speech, Owner: j.owner})
 		}
 	}
-	in.endJoins = nil
+	clear(in.endJoins)
+	in.endJoins = in.endJoins[:0]
 }
 
 // mixFrame mixes the inputs' next frame into frame, the call inputs' with
@@ -2632,7 +2708,8 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 				pb := in.segments[0].pb
 				started = pb.owner
 				o.speeches++
-				in.speech, in.joins = o.speeches, nil
+				clear(in.joins)
+				in.speech, in.joins = o.speeches, in.joins[:0]
 				pb.speech = in.speech
 			}
 			in.seq = o.mixed
@@ -2862,7 +2939,10 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// end either.
 	if !in.startPending {
 		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
-		in.endJoins = in.joins
+		// The joins become the end's, and the end's emptied array, which
+		// emitEndLocked has reported or a newer end drops, the next speech's.
+		clear(in.endJoins)
+		in.endJoins, in.joins = in.joins, in.endJoins[:0]
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
 			in.endEvent.AudibleEndMono = in.endClock.mono
@@ -2879,7 +2959,8 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
 	in.cutSpeech = false
-	in.joins = nil
+	clear(in.joins)
+	in.joins = in.joins[:0]
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
@@ -2901,6 +2982,22 @@ func clip(s float32) int16 {
 		return int16(math.Round(float64(s)))
 	}
 }
+
+// queuedEvents is the room that each of the Output's event lists starts
+// with: its event queues, each one's spare and its timed audible events
+// (NewOutput), and each input's joins (Begin). Its list of Writes and Drains
+// that wait for room (waiting), and each input's runs of queued audio
+// (segments), start with the same room. A speech's start, end and audible
+// event come once a speech, a join once for each playback that joins it, and
+// a delivery or a settle soon follows each, so a list seldom holds more than
+// a few. A list grows only when it must hold more than its array ever has,
+// and it keeps the room it grows to (deliver, settleAudibles, endSpeech,
+// changed, pull). A queue and its spare, and joins and endJoins, trade
+// arrays, so each array of a pair grows once for the same size. timed, for
+// one, holds an event for each input whose speech waits to be timed: it
+// grows only when more than 16 inputs wait together, and not again when as
+// many wait later.
+const queuedEvents = 16
 
 // emit queues a copy of e for the listeners. The caller holds mu.
 func (o *Output) emit(e *SpeechEvent) {
@@ -2933,21 +3030,21 @@ func (o *Output) deliver() (closed bool) {
 	defer o.deliverMu.Unlock()
 	o.mu.Lock()
 	events := o.events
-	o.events = nil
+	o.events, o.eventsSpare = o.eventsSpare, nil
 	o.fns = o.fns[:0]
 	for _, fn := range o.listeners {
 		o.fns = append(o.fns, fn)
 	}
 	fns := o.fns
 	audibles := o.audibles
-	o.audibles = nil
+	o.audibles, o.audiblesSpare = o.audiblesSpare, nil
 	o.hearFns = o.hearFns[:0]
 	for _, fn := range o.hear {
 		o.hearFns = append(o.hearFns, fn)
 	}
 	hearFns := o.hearFns
 	joins := o.joins
-	o.joins = nil
+	o.joins, o.joinsSpare = o.joinsSpare, nil
 	o.joinFns = o.joinFns[:0]
 	for _, fn := range o.joining {
 		o.joinFns = append(o.joinFns, fn)
@@ -2970,6 +3067,12 @@ func (o *Output) deliver() (closed bool) {
 			fn(e)
 		}
 	}
+	// The queues delivered are the next delivery's spares, emptied, with the
+	// room they grew to; they hold no listener's event once cleared.
+	clear(events)
+	clear(joins)
+	clear(audibles)
+	o.eventsSpare, o.joinsSpare, o.audiblesSpare = events[:0], joins[:0], audibles[:0]
 	return closed
 }
 

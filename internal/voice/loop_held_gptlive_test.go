@@ -65,6 +65,7 @@ func (r *liveHeldRecord) VoiceItems(session string) ([]storage.VoiceItem, error)
 			rows = append(rows, r.rows[i])
 		}
 	}
+	voice.SortVoiceItems(rows)
 	return rows, nil
 }
 func (r *liveHeldRecord) ClearHeld(session string) error {

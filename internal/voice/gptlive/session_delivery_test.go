@@ -308,7 +308,7 @@ func TestATextInAHoldWithoutTimestampIsUnknown(t *testing.T) {
 	})
 	said, delivered, failures := ofKind(events, voice.Said), ofKind(events, voice.Delivered), ofKind(events, voice.Err)
 	if len(said) != 1 || said[0].Speech == 0 || !strings.HasPrefix(said[0].Fragment, "noid-") ||
-		len(delivered) != 1 || delivered[0].Outcome != voice.OutcomeUnknown || len(failures) != 1 {
+		len(delivered) != 1 || delivered[0].Outcome != voice.OutcomeUnknown || delivered[0].AtClose || len(failures) != 1 {
 		t.Fatalf("unanchored held text: said=%+v delivered=%+v errors=%+v", said, delivered, failures)
 	}
 	for _, turn := range s.Saved() {
