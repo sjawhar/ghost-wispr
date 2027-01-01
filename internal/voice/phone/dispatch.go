@@ -563,6 +563,19 @@ func (d *Dispatch) CreateIssue(ctx context.Context, n *NewIssue) (string, error)
 	return answer.Key, nil
 }
 
+// Person is a person in Dispatch.
+type Person struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+// People lists the people in Dispatch.
+func (d *Dispatch) People(ctx context.Context) ([]Person, error) {
+	var people []Person
+	err := d.call(ctx, http.MethodGet, "people", "/api/v1/people", nil, &people)
+	return people, err
+}
+
 // Agent is an agent session Dispatch lists.
 type Agent struct {
 	SessionID    string `json:"session_id"`

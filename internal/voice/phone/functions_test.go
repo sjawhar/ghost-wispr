@@ -112,12 +112,13 @@ func TestAnAgentIsFoundByName(t *testing.T) {
 	}
 }
 
-// TestTheAgentsNamesAreListenedFor fails if the name a live session's title
-// begins with is left out of the words the speech-to-text listens for, or
-// is there twice, or if a session with no such name adds one.
-func TestTheAgentsNamesAreListenedFor(t *testing.T) {
-	if got := testFunctions(t, newStandIn()).AgentNames(t.Context()); !slices.Equal(got, []string{"Build", "Watch"}) {
-		t.Fatalf("names = %q, want Build and Watch", got)
+// TestTheNamesAreListenedFor fails if a person's first name, or the name a
+// live session's title begins with, is left out of the words the
+// speech-to-text listens for, or is there twice; or if a session with no
+// such name adds one.
+func TestTheNamesAreListenedFor(t *testing.T) {
+	if got := testFunctions(t, newStandIn()).Names(t.Context()); !slices.Equal(got, []string{"Kim", "Lee", "Build", "Watch"}) {
+		t.Fatalf("names = %q, want Kim, Lee, Build and Watch", got)
 	}
 }
 

@@ -73,30 +73,45 @@ func sameWord(w, t string) bool {
 	return w == t || len(w) >= 4 && len(t) >= 4 && (strings.HasPrefix(w, t) || strings.HasPrefix(t, w))
 }
 
-// maxNames is the most agent names a call's speech-to-text is given to
-// listen for: Deepgram takes 100 key terms, and reads each call's.
-const maxNames = 60
+// maxNames is the most names a call's speech-to-text is given to listen
+// for: Deepgram takes 100 key terms, and reads each call's.
+const maxNames = 75
 
-// AgentNames are the names the live sessions' titles begin with, such as
-// Watch of "WATCH: oversee the fleet", the most recently active first, so
-// that the voice's speech-to-text knows them when Sami says one.
-func (f *Functions) AgentNames(ctx context.Context) []string {
-	all, err := f.cfg.Dispatch.Agents(ctx)
-	if err != nil {
-		f.logf("phone: no agent names to listen for: %v", err)
-		return nil
-	}
-	named, _ := findAgents(all, "")
+// Names are the words the voice's speech-to-text is to know when Sami says
+// one: the first names of the people in Dispatch, then the names the live
+// sessions' titles begin with, such as Watch of "WATCH: oversee the fleet",
+// the most recently active first.
+func (f *Functions) Names(ctx context.Context) []string {
 	var names []string
-	for i := range named {
-		before, _, ok := strings.Cut(named[i].Title, ":")
-		name := norm(before)
-		if !ok || len(name) < 3 || strings.ContainsAny(name, " 0123456789") {
-			continue
+	add := func(name string) {
+		name = norm(name)
+		if len(name) < 3 || strings.ContainsAny(name, " 0123456789") {
+			return
 		}
 		name = strings.ToUpper(name[:1]) + name[1:]
 		if !slices.Contains(names, name) {
 			names = append(names, name)
+		}
+	}
+	people, err := f.cfg.Dispatch.People(ctx)
+	if err != nil {
+		f.logf("phone: no people's names to listen for: %v", err)
+	}
+	for _, p := range people {
+		first, _, _ := strings.Cut(strings.TrimSpace(p.Name), " ")
+		if first == "" {
+			first, _, _ = strings.Cut(p.Email, "@")
+		}
+		add(first)
+	}
+	all, err := f.cfg.Dispatch.Agents(ctx)
+	if err != nil {
+		f.logf("phone: no agents' names to listen for: %v", err)
+	}
+	named, _ := findAgents(all, "")
+	for i := range named {
+		if before, _, ok := strings.Cut(named[i].Title, ":"); ok {
+			add(before)
 		}
 	}
 	return names[:min(len(names), maxNames)]

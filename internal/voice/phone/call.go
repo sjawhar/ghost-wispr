@@ -300,7 +300,8 @@ func (c *Call) nextPrompt() string {
 		}
 		text := c.due
 		if c.asked {
-			c.due, c.telling = "", nil
+			c.due = ""
+			c.againLocked()
 			go c.page(&pageMessage{Type: "warning", Text: "The voice did not answer. Say it again."})
 			c.cfg.Audit.Write("", "no_answer", map[string]any{"to": text})
 			return ""

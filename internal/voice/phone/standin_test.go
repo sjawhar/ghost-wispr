@@ -65,6 +65,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case path == "/inbox" || path == "/asks":
 			out(s.asks)
+		case path == "/people":
+			out([]Person{{Name: "Kim Example", Email: "kim@example.test"}, {Email: "lee@example.test"}})
 		case path == "/agents":
 			out([]Agent{
 				{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WATCH: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},

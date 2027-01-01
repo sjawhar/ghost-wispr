@@ -123,7 +123,7 @@ func run() error {
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
 			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			names := functions.AgentNames(nctx)
+			names := functions.Names(nctx)
 			cancel()
 			v, err := newVoice(names)
 			if err != nil {
