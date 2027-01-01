@@ -3421,12 +3421,6 @@ func (l *Loop) anotherMeetingLocked(ex *loopExchange, t *Transcript) bool {
 	return !slices.ContainsFunc(l.runsLocked(t), func(run wordRun) bool { return own.is(l.runMeetingLocked(run)) })
 }
 
-// ofExchangeLocked reports whether the words of run are stored in ex's
-// meeting: its session, or while ex waits for its start, that start.
-func (l *Loop) ofExchangeLocked(ex *loopExchange, run wordRun) bool {
-	return l.meetingOfExchangeLocked(ex).is(l.runMeetingLocked(run))
-}
-
 // startsAfter reports whether start count a comes after b, in the start
 // counter's own wrapping arithmetic (the session manager's startIDs).
 func startsAfter(a, b uint64) bool {
