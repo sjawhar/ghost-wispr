@@ -388,7 +388,11 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 // and the ring's newest buffer seems to hold the time asked.
 func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 	runParallel(t)
-	for _, late := range []time.Duration{50 * time.Millisecond, 200 * time.Millisecond} {
+	for _, c := range []struct {
+		late  time.Duration
+		first int // the next buffer's first sample at or after the time asked
+	}{{50 * time.Millisecond, 401}, {200 * time.Millisecond, 1601}} {
+		late := c.late
 		t.Run(late.String(), func(t *testing.T) {
 			clock := fakeclock.New(t, loopBase)
 			tap := NewTapOn(clock)
@@ -403,7 +407,8 @@ func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 			tap.MarkCaptured(loopBase.Add(750 * time.Millisecond)) // the next, read on time, on its way
 			clock.Advance(time.Second)
 			// In the next buffer, before the late read: half of late into it,
-			// between two of its samples.
+			// between two of its samples (400.48 and 1600.48 samples in, so
+			// the first at or after it is c.first).
 			into := late/2 + 30*time.Microsecond
 			frames := tap.OpenFrom(loopBase.Add(500*time.Millisecond + into))
 			if _, err := tap.Write(pcmBytes(4000, 3000)); err != nil {
@@ -419,7 +424,7 @@ func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 			}
 			// The next buffer from its first sample at or after the time
 			// asked, in whole 20 ms frames.
-			want := samplesOf(pcmBytes(4000, 3000))[samplesIn(into):]
+			want := samplesOf(pcmBytes(4000, 3000))[c.first:]
 			want = want[:len(want)/TapFrame*TapFrame]
 			if !slices.Equal(got, want) {
 				t.Errorf("the stream holds %d samples, from %v, not the %d from the time asked, from %v", len(got), got[:min(3, len(got))], len(want), want[:3])
@@ -663,5 +668,36 @@ func TestSolTapCloseOutConcurrentReader(t *testing.T) {
 		stack := make([]byte, 1<<20)
 		n := runtime.Stack(stack, true)
 		t.Fatalf("only %d closes completed; goroutine stacks:\n%s", completed.Load(), stack[:n])
+	}
+}
+
+// TestTapOpenFromStartsAtTheBufferAfterAGap fails if a stream opened at a
+// time in a gap in the audio (the ring holds nothing since that time, as
+// after the microphone lost audio, or opened again) does not start at the
+// first sample of the next buffer, which begins after that time: the part of
+// that buffer before the time asked is none of it (simplifier, NOTE-2).
+func TestTapOpenFromStartsAtTheBufferAfterAGap(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	tap.MarkCaptured(loopBase.Add(250 * time.Millisecond))
+	if _, err := tap.Write(pcmBytes(4000, 1000)); err != nil { // 0 to 250 ms
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	frames := tap.OpenFrom(loopBase.Add(400 * time.Millisecond)) // in the gap
+	tap.MarkCaptured(loopBase.Add(time.Second))
+	if _, err := tap.Write(pcmBytes(4000, 3000)); err != nil { // 750 ms to 1 s
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	var got []int16
+	for len(frames) > 0 {
+		got = append(got, (<-frames).PCM...)
+	}
+	want := samplesOf(pcmBytes(4000, 3000))
+	want = want[:len(want)/TapFrame*TapFrame]
+	if !slices.Equal(got, want) {
+		t.Errorf("the stream holds %d samples, from %v, not the %d of the buffer after the gap, from %v", len(got), got[:min(3, len(got))], len(want), want[:3])
 	}
 }

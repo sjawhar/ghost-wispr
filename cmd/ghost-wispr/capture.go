@@ -208,7 +208,26 @@ type captureGate struct {
 	// closing has come since. Guarded by mu.
 	openMark   int
 	openMarked bool
+	// sampleRate is the rate, in frames a second, of the microphone whose
+	// audio passes the gate (SetSampleRate); 0 before it is set.
+	sampleRate atomic.Int64
+	// now is the clock the gate times audio by (gatedWriter.WriteCaptured):
+	// time.Now when nil, a test's clock otherwise. Set before the gate is
+	// shared.
+	now func() time.Time
 }
+
+// markTime is the time now by the clock the gate times audio by.
+func (g *captureGate) markTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+// SetSampleRate tells the gate the rate of the microphone whose audio it
+// passes, which gives each buffer's length in time (gatedWriter.captureTime).
+func (g *captureGate) SetSampleRate(rate int) { g.sampleRate.Store(int64(rate)) }
 
 // audioStallAfter is how long the microphone may deliver nothing to the
 // recording, with the gate and the device open, before the unit counts as not
@@ -1295,7 +1314,7 @@ func (w *gatedWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, t
 // now, when the microphone read p: no buffer is timed after its read.
 func (w *gatedWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
 	if m, ok := w.dst.(captureMarker); ok {
-		if now := time.Now(); captured.IsZero() || captured.After(now) {
+		if now := w.gate.markTime(); captured.IsZero() || captured.After(now) {
 			captured = now
 		}
 		m.markCaptured(captured)

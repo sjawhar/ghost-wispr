@@ -20,4 +20,8 @@ func OpenALSACapture(string, int) (*ALSACapture, error) { return nil, errNoALSA 
 
 func (*ALSACapture) Read([]int16) (int, error) { return 0, errNoALSA }
 
+func (*ALSACapture) Available() (int, error) { return 0, errNoALSA }
+
+func (*ALSACapture) Restarted() bool { return false }
+
 func (*ALSACapture) Close() error { return nil }

@@ -49,7 +49,7 @@ func (alsaLoopback) Playback(card string) (audio.PlaybackStream, int, error) {
 // names (audio.CaptureDevice): the loopback's device 0, through ALSA's plug
 // layer, which converts to rate.
 func (alsaLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
-	mic := &loopbackMic{device: audio.CaptureDevice(card), rate: rate, frames: frames, lock: make(chan struct{}, 1)}
+	mic := &loopbackMic{device: audio.CaptureDevice(card), rate: rate, frames: frames, lock: make(chan struct{}, 1), open: openALSALoopback, now: time.Now}
 	if err := mic.Open(); err != nil {
 		return nil, err
 	}
@@ -80,13 +80,18 @@ var errLoopbackClosed = errors.New("the loopback's capture is closed")
 type loopbackMic struct {
 	device       string
 	rate, frames int
+	// open opens the capture PCM (openALSALoopback), and now reads the clock
+	// the PCM captures by: a test's fakes, or ALSA's PCM and the system's
+	// clock.
+	open func(device string, rate int) (capturePCM, error)
+	now  func() time.Time
 
 	// lock is held through each read of pcm, and while pcm opens or
 	// closes, so a read and a close never run at the same time
 	// (audio.ALSACapture). It is a one-slot channel, so a Close can stop
 	// waiting for it.
 	lock chan struct{}
-	pcm  *audio.ALSACapture
+	pcm  capturePCM
 	// closes counts the Close calls; a Stream ends once it moves.
 	closes atomic.Uint64
 }
@@ -99,12 +104,30 @@ func (m *loopbackMic) Open() error {
 	}
 	m.lock <- struct{}{}
 	defer func() { <-m.lock }()
-	pcm, err := audio.OpenALSACapture(m.device, m.rate)
+	pcm, err := m.open(m.device, m.rate)
 	if err != nil {
 		return err
 	}
 	m.pcm = pcm
 	return nil
+}
+
+// capturePCM is the part of an ALSA capture PCM the loopback reads
+// (audio.ALSACapture).
+type capturePCM interface {
+	Read(pcm []int16) (int, error)
+	Available() (int, error)
+	Close() error
+}
+
+// openALSALoopback opens device's capture PCM through ALSA alone
+// (audio.OpenALSACapture).
+func openALSALoopback(device string, rate int) (capturePCM, error) {
+	pcm, err := audio.OpenALSACapture(device, rate)
+	if err != nil {
+		return nil, err
+	}
+	return pcm, nil
 }
 
 // Reopen is Open: ALSA opens the PCM by its name, so a card plugged in again
@@ -221,6 +244,7 @@ func startReplayCapture(ctx context.Context, store interface{ Get() config.Confi
 		return nil, fmt.Errorf("open the loopback %s's capture: %w", card, openErr)
 	}
 	tap.SetRate(rate)
+	gate.SetSampleRate(rate)
 	recorder := audio.NewRecorder(scratch)
 	if err := recorder.SetSampleRate(rate); err != nil {
 		_ = mic.Close()

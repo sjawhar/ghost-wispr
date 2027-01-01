@@ -11,7 +11,9 @@ import (
 // Capture is a capture stream for the Mics a test opens (Use), in place of a
 // microphone. From its Start it captures one frame each 1/rate s, in real
 // time, up to a set number of frames; frame k is sample k+1, so a test can
-// tell which audio a listener got. It counts the frames it holds
+// tell which audio a listener got. Samples are int16, so the values wrap
+// after 32767 frames (about 2 s at 16 kHz): a test that tells frames apart
+// by value reads fewer. It counts the frames it holds
 // (AvailableToRead) only in whole steps of step frames: step 1 is a stream
 // that counts each frame as it comes, a period's frames one that counts only
 // whole periods, as ALSA's rate converter does. Its clock starts so that the

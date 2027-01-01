@@ -1756,6 +1756,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		if voiceTap != nil {
 			voiceTap.SetRate(sampleRate)
 		}
+		capture.SetSampleRate(sampleRate)
 		// micRef is published before the start so the controller, woken when
 		// the start clears the forced-red hold, already sees the open mic.
 		micRef.Store(mic)

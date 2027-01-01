@@ -72,11 +72,51 @@ var openInputStreamFn = openInputStream
 // it returns runs, read from the capture stream open gives it, in place of a
 // device: for a test that runs a Mic, and what reads it, on a capture stream
 // of its own (audiotest.Capture). Each Read reads len(*window) frames into
-// *window. No other test may open a Mic meanwhile.
+// *window. PortAudio's re-initialization (Reopen) does nothing meanwhile:
+// such streams need no PortAudio. No other test may open a Mic meanwhile.
 func UseInputStreams(open func(window *[]int16) InputStream) (restore func()) {
-	original := openInputStreamFn
+	original, initialize, terminate := openInputStreamFn, paInitialize, paTerminate
 	openInputStreamFn = func(_ string, _, _ int, window *[]int16) (InputStream, error) { return open(window), nil }
-	return func() { openInputStreamFn = original }
+	paInitialize = func() error { return nil }
+	paTerminate = func() error { return nil }
+	return func() { openInputStreamFn, paInitialize, paTerminate = original, initialize, terminate }
+}
+
+// Clock is the clock a Mic takes its times from and waits on: the system's,
+// or a test's (UseClock).
+type Clock interface {
+	Now() time.Time
+	// Wait waits d, or until stop is closed, and reports whether d passed.
+	Wait(d time.Duration, stop <-chan struct{}) bool
+}
+
+// systemClock is the system's clock.
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+func (systemClock) Wait(d time.Duration, stop <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-stop:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// micClock is the clock each Mic takes its times from and waits on.
+var micClock Clock = systemClock{}
+
+// UseClock makes each Mic take its times from c, and wait on it, until the
+// function it returns runs: for a test that runs a Mic on a capture stream
+// and a clock of its own (audiotest.VirtualCapture). No other test may run a
+// Mic meanwhile.
+func UseClock(c Clock) (restore func()) {
+	original := micClock
+	micClock = c
+	return func() { micClock = original }
 }
 
 // Mic is a PortAudio capture stream that delivers buffers of framesPerBuffer
@@ -326,7 +366,7 @@ func (m *Mic) Stream(w io.Writer) error {
 		if err != nil || available == 0 {
 			return 0, true, err
 		}
-		asked := time.Now()
+		asked := micClock.Now()
 		n := min(available, len(m.buf)-filled)
 		m.window = m.buf[filled : filled+n]
 		captured = asked.Add(-m.framesDuration(available - n))
@@ -334,8 +374,6 @@ func (m *Mic) Stream(w io.Writer) error {
 	}
 
 	out := make([]byte, 2*len(m.buf))
-	poll := time.NewTimer(micReadPoll)
-	defer poll.Stop()
 	filled := 0
 	for {
 		n, open, err := read(filled)
@@ -345,11 +383,8 @@ func (m *Mic) Stream(w io.Writer) error {
 		case err != nil:
 			return err
 		case n == 0:
-			poll.Reset(micReadPoll)
-			select {
-			case <-stopping:
+			if !micClock.Wait(micReadPoll, stopping) {
 				return errMicClosed
-			case <-poll.C:
 			}
 			continue
 		}
