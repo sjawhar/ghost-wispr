@@ -78,11 +78,8 @@ func (t *timer) Stop() bool {
 	defer t.c.mu.Unlock()
 	active := !t.done
 	t.done = true
-	if active {
-		t.c.timers = slices.DeleteFunc(t.c.timers, func(other *timer) bool { return other == t })
-		if t.c.keeps {
-			t.c.kept = append(t.c.kept, t)
-		}
+	if active && t.c.keeps {
+		t.c.kept = append(t.c.kept, t)
 	}
 	return active
 }

@@ -260,6 +260,10 @@ type Loop struct {
 	// undecided, which its next wake has to know and the record cannot tell.
 	// That wake forgets the other sessions' (wakeCutsLocked).
 	cutNotes map[loopSession]map[*loopFragment]*cutNote
+	// settling are the exchanges whose late transcript is still to be written,
+	// each with the timer that writes it (settleSaidLocked). It can be all that
+	// holds one whose conversation is gone.
+	settling map[*loopExchange]loopTimer
 
 	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
 
@@ -275,8 +279,8 @@ type talk struct {
 	keeps     bool
 	openSeq   uint64 // SessionMark's count at its open
 	sessionID string // its recorder session, "" until one binds
-	// startBy is when a start must have settled to take the words that wait in
-	// tk, once tk is gone (awaitStartLocked); zero while it is not.
+	// startBy is the time before which a start must settle to take the words that
+	// wait in tk, once tk is gone (awaitStartLocked); zero while it is not.
 	startBy   time.Time
 	ops       *loopQueue
 	exchanges []*loopExchange
@@ -350,9 +354,8 @@ type loopExchange struct {
 	heardFrom, heardTo time.Time
 	said               []*loopSaid // transcript fragments, grouped by speech owner
 	// Once it ended: when its late transcript will have had no fragment for
-	// loopSaidSettle, and the timer that writes it then.
+	// loopSaidSettle (Loop.settling).
 	saidQuiet time.Time
-	saidTimer loopTimer
 
 	// The quiet that ends it.
 	wordAfterWake bool
@@ -598,7 +601,8 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
-		consent: &consentEvent{},
+		settling: map[*loopExchange]loopTimer{},
+		consent:  &consentEvent{},
 	}
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
@@ -1975,9 +1979,9 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 		})
 	}
 	ex.said = nil
-	if ex.saidTimer != nil { // it holds ex, with nothing left to write (settleSaidLocked)
-		ex.saidTimer.Stop()
-		ex.saidTimer = nil
+	if timer := l.settling[ex]; timer != nil { // nothing is left to write
+		timer.Stop()
+		delete(l.settling, ex)
 	}
 }
 
@@ -1998,13 +2002,11 @@ func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
 
 // settleSaidLocked writes ex's late transcript once loopSaidSettle passed with
 // no fragment and no decision on one, so the record holds the burst's last
-// fragment. Its timer holds ex, unlike the loop's others (weakly): saidSettled
-// writes the transcript of an exchange that may have ended, its talk gone, when
-// nothing else holds it.
+// fragment. Until then the loop holds ex (settling), whose talk may be gone.
 func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
 	ex.saidQuiet = now.Add(loopSaidSettle)
-	if ex.saidTimer == nil {
-		ex.saidTimer = l.after(loopSaidSettle, func() { l.saidSettled(ex) })
+	if l.settling[ex] == nil {
+		l.settling[ex] = l.after(loopSaidSettle, weakly(ex, l.saidSettled))
 	}
 }
 
@@ -2013,12 +2015,12 @@ func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
 func (l *Loop) saidSettled(ex *loopExchange) {
 	l.mu.Lock()
 	defer l.unlock()
-	ex.saidTimer = nil
+	delete(l.settling, ex)
 	if l.closed {
 		return // Close wrote it as each conversation closed
 	}
 	if d := ex.saidQuiet.Sub(l.now()); d > 0 {
-		ex.saidTimer = l.after(d, func() { l.saidSettled(ex) })
+		l.settling[ex] = l.after(d, weakly(ex, l.saidSettled))
 		return
 	}
 	l.takeStartsLocked()
@@ -2353,7 +2355,7 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 			continue
 		}
 		for _, ex := range t.exchanges {
-			if ex.ended || ex.saidTimer != nil {
+			if ex.ended || l.settling[ex] != nil {
 				l.flushSaidLocked(ex)
 			}
 			for _, said := range ex.said {
@@ -2593,8 +2595,8 @@ func (ex *loopExchange) calling() bool {
 // enough timers beside it were stopped: a function that held p kept an
 // ended exchange reachable for up to its wait after it ended.
 // A timer uses weakly only where f acts on p only while the loop still holds
-// p, as the current exchange (l.ex) or a talk in l.talks or l.unstarted: f has
-// nothing to do once nothing else holds p.
+// p, as the current exchange (l.ex), one in l.settling, or a talk in l.talks or
+// l.unstarted: f has nothing to do once nothing else holds p.
 func weakly[T any](p *T, f func(*T)) func() {
 	w := weak.Make(p)
 	return func() {
@@ -2965,7 +2967,7 @@ func (l *Loop) awaitStartLocked(tk *talk) {
 	l.after(loopIdleClose, weakly(tk, func(tk *talk) {
 		l.mu.Lock()
 		defer l.unlock()
-		l.takeStartsLocked() // the loop may not know of a start that settled by startBy
+		l.takeStartsLocked() // the loop may not know of a start that settled before startBy
 		if slices.Contains(l.unstarted, tk) {
 			l.dropAnswerLocked(tk, "none started within "+loopIdleClose.String()+" of the end of the voice's session")
 			l.letGoStartedLocked()
@@ -3362,10 +3364,12 @@ func (l *Loop) takeStartsLocked() {
 	l.letGoStartedLocked()
 }
 
-// tooLateFor reports whether start seq, which settled, did so after tk, which is
-// gone, stopped waiting for one.
+// tooLateFor reports whether start seq, which settled, did so once tk, which is
+// gone, waited for none any more. A start that the limit's timer did not find is
+// late by this too: the session manager reads the time of a start under the lock
+// under which it answers SessionOfStart.
 func (l *Loop) tooLateFor(tk *talk, seq uint64) bool {
-	return !tk.startBy.IsZero() && l.cfg.StartSettledAt != nil && l.cfg.StartSettledAt(seq).After(tk.startBy)
+	return !tk.startBy.IsZero() && l.cfg.StartSettledAt != nil && !l.cfg.StartSettledAt(seq).Before(tk.startBy)
 }
 
 // waits says whether words said in ex wait (loopFragment.waits).

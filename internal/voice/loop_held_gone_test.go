@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -283,7 +284,7 @@ func heldTimers(r *loopRig, d time.Duration) (run func()) {
 }
 
 // An answer whose conversation is gone waits for a start as long as an idle
-// voice's session stays open. A start that settled by then takes it, also when
+// voice's session stays open. A start that settled before then takes it, also when
 // the loop is told of it later. After that the answer is dropped, and the log
 // says so without its words. When the limit's timer runs changes none of this.
 func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
@@ -299,7 +300,7 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 		{name: "1 ms before the limit", at: -time.Millisecond, told: true},
 		{name: "1 ms before it, and the hook 1 ms after", at: -time.Millisecond, hook: 2 * time.Millisecond, told: true},
 		{name: "1 ms before it, and the hook 1 ms after, before the timer", at: -time.Millisecond, hook: 2 * time.Millisecond, late: true, told: true},
-		{name: "at it, before the timer", late: true, told: true},
+		{name: "at it, before the timer", late: true},
 		{name: "1 ms after it", at: time.Millisecond},
 		{name: "1 ms after it, before the timer", at: time.Millisecond, late: true},
 		{name: "1 ms after it, and deleted before the timer", at: time.Millisecond, late: true, del: true},
@@ -340,6 +341,56 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 	}
 }
 
+// A start that settles exactly at the limit is too late, whichever comes first: the
+// start, the limit's timer, or the timer's look for a start, which the start follows.
+func TestAStartAtTheLimitIsLateInEveryOrder(t *testing.T) {
+	runParallel(t)
+	for _, order := range []string{"the start first", "the timer first", "the start after the timer's look"} {
+		t.Run(order, func(t *testing.T) {
+			looked := func() {} // under the loop's lock, after each look for a start
+			r, rec, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, r *loopRig, _ *heldRecorder) {
+				noSession(r)
+				look := cfg.SessionOfStart
+				cfg.SessionOfStart = func(seq uint64) string {
+					defer func() { looked() }()
+					return look(seq)
+				}
+			})
+			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			timer := heldTimers(r, loopIdleClose)
+			c.endEvents()
+			eventually(t, "the conversation gone", r.noTalks)
+			r.clock.Advance(loopIdleClose)
+			switch order {
+			case "the start first":
+				r.startSession("sess-1")
+				timer()
+			case "the timer first":
+				timer()
+				r.startSession("sess-1")
+			default:
+				r.l.mu.Lock()
+				looked = sync.OnceFunc(func() { startSettles(r) })
+				r.l.mu.Unlock()
+				timer()
+				r.l.mu.Lock()
+				looked = func() {}
+				r.l.mu.Unlock()
+				if r.l.sessionNow() == "" {
+					t.Fatal("control: the timer did not look for a start")
+				}
+				r.l.SessionStarted("sess-1", 1)
+			}
+			openAnother(t, r, true).is(t, nil, false)
+			drainRecord(t, r)
+			if held := heldTexts(rec); len(held) != 0 {
+				t.Errorf("the record holds %q, want nothing", held)
+			}
+			wantLost(t, r, 1)
+		})
+	}
+}
+
 // Two conversations wait for one start, and the room heard the second say the
 // first one's answer again. A start within the second's limit takes what the room
 // heard too, and that ends the first one's answer. After that limit only the first
@@ -355,7 +406,8 @@ func TestWhatTheRoomHeardEndsNoAnswerPastItsLimit(t *testing.T) {
 		told []string
 		lost int
 	}{
-		{name: "at it, before the timer", late: true, told: []string{second}},
+		{name: "1 ms before it", at: -time.Millisecond, told: []string{second}},
+		{name: "at it, before the timer", late: true, told: []string{unboundAnswer}, lost: 1},
 		{name: "1 ms after it", at: time.Millisecond, told: []string{unboundAnswer}, lost: 1},
 		{name: "1 ms after it, before the timer", at: time.Millisecond, late: true, told: []string{unboundAnswer}, lost: 1},
 	} {

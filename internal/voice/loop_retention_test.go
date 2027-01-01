@@ -78,37 +78,41 @@ func reachable(r *loopRig, alive func() int) int {
 
 // A gone conversation that the loop keeps for an answer that waits for a start is
 // let go with that answer, and not only when its limit's timer runs. One that a
-// pause or the shutdown closes is not kept at all. Nor is it kept by the loop's
-// notes for the next wake (cutNotes), when the answer was not decided yet: those
-// of an answer that is recorded go at that wake.
+// pause or the shutdown closes is not kept at all. No timer keeps it, one that was
+// stopped included: the test clock keeps each of those. An answer that is recorded
+// before its delivery was decided is the exception: the loop holds it until its
+// late words settled (settling) and the next wake, which its notes are for
+// (cutNotes).
 func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		open bool // the conversation is still open then
 		do   func(*loopRig)
+		// undecided ends what else holds an answer that was not decided.
+		undecided func(*loopRig)
 	}{
-		{"it is recorded", false, func(r *loopRig) {
-			r.startSession("sess-1")
-			r.clock.Advance(loopSaidSettle) // the timer that writes its late words
+		{name: "it is recorded", do: func(r *loopRig) { r.startSession("sess-1") }, undecided: func(r *loopRig) {
+			r.clock.Advance(loopSaidSettle)
 			r.startSession("sess-2")
 			r.wake("is anyone there?")
 		}},
-		{"its limit passes", false, func(r *loopRig) { r.clock.Advance(loopIdleClose) }},
-		{"a pause drops it", false, (*loopRig).closeGate},
-		{"a pause drops it as it closes the conversation", true, (*loopRig).closeGate},
-		{"the mute button drops it", false, func(r *loopRig) { r.l.Stop("Jabra button") }},
-		{"its session is deleted", false, func(r *loopRig) {
+		{name: "its limit passes", do: func(r *loopRig) { r.clock.Advance(loopIdleClose) }},
+		{name: "a pause drops it", do: (*loopRig).closeGate},
+		{name: "a pause drops it as it closes the conversation", open: true, do: (*loopRig).closeGate},
+		{name: "the mute button drops it", do: func(r *loopRig) { r.l.Stop("Jabra button") }},
+		{name: "its session is deleted", do: func(r *loopRig) {
 			r.setSession("sess-1")
 			r.setSession("")
 			r.l.SessionsDeleted([]string{"sess-1"})
 		}},
-		{"the shutdown drops it", false, func(r *loopRig) { r.l.Close() }},
-		{"the shutdown drops it as it closes the conversation", true, func(r *loopRig) { r.l.Close() }},
+		{name: "the shutdown drops it", do: func(r *loopRig) { r.l.Close() }},
+		{name: "the shutdown drops it as it closes the conversation", open: true, do: func(r *loopRig) { r.l.Close() }},
 	} {
 		for _, decided := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/decided %v", tc.name, decided), func(t *testing.T) {
 				r, _, c := waitingRig(t, true, decided)
+				r.clock.KeepStopped()
 				w, gone := weakTalk(r.talkOf(t, c))
 				if !tc.open {
 					c.endEvents()
@@ -122,6 +126,15 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 				}
 				tc.do(r)
 				<-gone
+				r.l.mu.Lock()
+				closed := r.l.closed
+				r.l.mu.Unlock()
+				if !closed { // the shutdown ends the record's queue itself
+					drainRecord(t, r)
+				}
+				if tc.undecided != nil && !decided {
+					tc.undecided(r)
+				}
 				if reachable(r, func() int {
 					if w.Value() != nil {
 						return 1
@@ -132,6 +145,51 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The words of a conversation that is gone are written loopSaidSettle after the
+// last of them was decided, as those of an open one are, when the write at its
+// close failed. Only the loop's settling holds them until then, since a timer holds
+// what it runs on weakly.
+func TestTheWordsOfAGoneConversationAreStillWritten(t *testing.T) {
+	runParallel(t)
+	rec := &writeFailRecorder{}
+	r, _, c := lateAnswerRigOver(t, true, func(h *heldRecorder) Recorder {
+		rec.heldRecorder = h
+		return rec
+	})
+	said := func() string {
+		rows := rec.all()
+		return rows[len(rows)-1].Text
+	}
+	keys := sayUndecided(t, c, 741, "Posted", " ", "XYZ")
+	decide(t, r, c, OutcomeHeld, keys[2])
+	if got := said(); got != "XYZ" {
+		t.Fatalf("control: the last row holds %q, want the decided word", got)
+	}
+	// The space before the word gets no row of its own, so it goes to the word's.
+	rec.failText.Store(true)
+	for i, outcome := range []Outcome{OutcomeConfirmed, OutcomeUnknown} {
+		if !c.send(TalkEvent{Kind: Delivered, Fragments: keys[i : i+1], Outcome: outcome}) {
+			t.Fatal("the loop did not take the decision")
+		}
+	}
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	drainRecord(t, r)
+	if got, failed := said(), rec.failed.Load(); got != "XYZ" || failed != 2 {
+		t.Fatalf("control: after the close the last row holds %q and %d writes failed, want %q and both tries", got, failed, "XYZ")
+	}
+	rec.failText.Store(false)
+	for range 20 { // the collector's chance to free the conversation, if the loop does not hold it
+		reachable(r, func() int { return 0 })
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.clock.Advance(loopSaidSettle)
+	drainRecord(t, r)
+	if got := said(); got != " XYZ" {
+		t.Errorf("the last row holds %q, want the space before the word too", got)
 	}
 }
 
@@ -185,7 +243,7 @@ func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
 				for _, said := range ex.said {
 					left = append(left, "said: "+said.joined())
 				}
-				if ex.saidTimer != nil {
+				if r.l.settling[ex] != nil {
 					left = append(left, "a timer that writes it")
 				}
 			}

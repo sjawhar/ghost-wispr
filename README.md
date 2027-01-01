@@ -792,13 +792,13 @@ that line.
 
 An answer can also come while no recording session has started. It becomes a held result when one
 starts. A wake before the start tells the voice nothing of it. When the voice's own session closes
-before the start, the answer waits 2 minutes more for one. After that it is dropped: it is on no page,
-and the journal says that an answer was dropped, without its words. A pause, a light hold, the Jabra's
-Mute button or a stop of the unit before the start drops it at once, in the same way. A full journal
-queue can lose that line, as it can any other, and then only counts it in the line
-`voice: journal dropped N lines`. What the room heard before the start ends the answer only while the
-voice session that said it is open, or has an answer that waits for the start itself. After that, a
-wake can tell the answer again.
+before the start, the answer waits on, for a recording that starts before 2 minutes have passed. Else
+it is dropped: it is on no page, and the journal says that an answer was dropped, without its words. A
+pause, a light hold, the Jabra's Mute button or a stop of the unit before the start drops it at once,
+in the same way. A full journal queue can lose that line, as it can any other, and then only counts it
+in the line `voice: journal dropped N lines`. What the room heard before the start ends the answer only
+while the voice session that said it is open, or has an answer that waits for the start itself. After
+that, a wake can tell the answer again.
 
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)

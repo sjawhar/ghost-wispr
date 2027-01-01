@@ -14,6 +14,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -207,6 +208,43 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 	}
 	if start.SessionID != "meeting" || start.Out != output || len(start.Functions) != len(functions.Functions()) {
 		t.Errorf("the voice's session started with %+v, want the meeting, the speaker and the function set's %d functions", start, len(functions.Functions()))
+	}
+}
+
+// TestTheLoopReadsTheManagersRecordingSessions fails if the loop's
+// configuration, as main and startVoice build it, lacks one of its reads of the
+// recording sessions. The loop runs without one and says nothing: an answer said
+// before a start is then lost (SessionOfStart), or waits for one without a limit
+// (StartSettledAt).
+func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
+	runParallel(t)
+	manager := session.NewManager(voiceStore(t), nil, nil, nil, session.NewDetector(time.Hour), 0)
+	before := time.Now()
+	id, err := manager.ManualStartSession(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now()
+	cfg := voiceLoopConfig(withRecording(&voiceDeps{wakePhrases: []string{"Wispr"}}, manager))
+	if cfg.Session == nil {
+		t.Error("the loop cannot read the session that records")
+	} else if got := cfg.Session(); got != id {
+		t.Errorf("Session() = %q, want %q", got, id)
+	}
+	if cfg.SessionMark == nil {
+		t.Error("the loop cannot read the count of starts")
+	} else if got, starts := cfg.SessionMark(); got != id || starts != 1 {
+		t.Errorf("SessionMark() = (%q, %d), want (%q, 1)", got, starts, id)
+	}
+	if cfg.SessionOfStart == nil {
+		t.Error("the loop cannot read the session of a start")
+	} else if got := cfg.SessionOfStart(1); got != id {
+		t.Errorf("SessionOfStart(1) = %q, want %q", got, id)
+	}
+	if cfg.StartSettledAt == nil {
+		t.Error("the loop cannot read when a start settled")
+	} else if at := cfg.StartSettledAt(1); at.Before(before) || at.After(after) {
+		t.Errorf("StartSettledAt(1) = %v, want a time from %v to %v", at, before, after)
 	}
 }
 

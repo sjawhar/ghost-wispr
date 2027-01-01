@@ -18,6 +18,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -254,6 +255,15 @@ type voiceDeps struct {
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
+// withRecording is deps with what the voice reads of manager's recording sessions.
+func withRecording(deps *voiceDeps, manager *session.Manager) *voiceDeps {
+	deps.session = manager.SettledSession
+	deps.mark = manager.SessionMark
+	deps.ofStart = manager.SessionOfStart
+	deps.settledAt = manager.StartSettledAt
+	return deps
+}
+
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
 // flashes green while something waits for a person and the unit records.
 type waitingLED struct{ hardware *hardwareControl }
@@ -268,7 +278,14 @@ func startVoice(deps *voiceDeps) error {
 	if deps.output == nil {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
-	deps.link.set(voice.NewLoop(&voice.LoopConfig{
+	deps.link.set(voice.NewLoop(voiceLoopConfig(deps)))
+	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
+	return nil
+}
+
+// voiceLoopConfig is the exchange loop's configuration from deps.
+func voiceLoopConfig(deps *voiceDeps) *voice.LoopConfig {
+	return &voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
 		Tools:          deps.functions,
@@ -285,9 +302,7 @@ func startVoice(deps *voiceDeps) error {
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
-	}))
-	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
-	return nil
+	}
 }
 
 // unitDispatch is the Dispatch client of voice.dispatch_url with the unit's
