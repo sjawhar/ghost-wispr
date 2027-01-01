@@ -255,7 +255,8 @@ func (c *CaptureClock) Start(at time.Time) {
 	c.stamped, c.stampedAt = time.Time{}, 0
 	c.lateRun = 0 // the times start again from the start
 	c.closeRun()  // a catch-up's report ends at the start
-	c.running, c.jumpUntil = false, 0
+	// The report's window is in frames read, which start again from zero.
+	c.running, c.catchUpTo, c.jumpUntil = false, 0, 0
 	c.base = at
 	c.startRate()
 	c.lows.add(0, 0) // no frame was captured before the start
