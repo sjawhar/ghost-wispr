@@ -75,8 +75,10 @@ func list(name string) []string {
 
 // loadSetUp is the configuration at path, with its local settings. One that
 // would give another voice than its author meant is refused. The loader reads
-// past a missing file and a key it does not know, so both are found here.
+// past a missing file and a key it does not know, and gives a voice that is
+// told nothing the meeting's words and tools, so these are found here.
 func loadSetUp(path string) (*config.Config, error) {
+	var own config.Config
 	for _, file := range []string{path, config.LocalSettingsPath(path)} {
 		data, err := os.ReadFile(file)
 		if errors.Is(err, fs.ErrNotExist) && file != path {
@@ -87,7 +89,7 @@ func loadSetUp(path string) (*config.Config, error) {
 		}
 		keys := yaml.NewDecoder(bytes.NewReader(data))
 		keys.KnownFields(true)
-		if err := keys.Decode(&config.Config{}); err != nil && !errors.Is(err, io.EOF) {
+		if err := keys.Decode(&own); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 	}
@@ -99,7 +101,7 @@ func loadSetUp(path string) (*config.Config, error) {
 	for _, s := range []struct {
 		key string
 		set bool
-	}{{"instructions", strings.TrimSpace(cfg.Voice.Instructions) != ""}, {"tools", len(cfg.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
+	}{{"instructions", strings.TrimSpace(own.Voice.Instructions) != ""}, {"tools", len(own.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
 		if !s.set {
 			unset = append(unset, "voice."+s.key)
 		}
