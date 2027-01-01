@@ -314,8 +314,9 @@ type outcomeSay struct {
 // linePlay is the line playing now (Call.playing): cut cuts it, for why.
 // lead is the frames of silence before its audio. loud is where in its
 // audio, in frames, its first loud window begins (-1 until one came;
-// sawAudio), and start its audible start on the page's clock, once placed
-// (Call.lineStartOf).
+// sawAudio), start its audible start on the page's clock, once placed
+// (Call.lineStartOf), and end a prompt clip's audible end, once its heard
+// check placed it (Call.promptCheck).
 type linePlay struct {
 	say    *outcomeSay
 	pb     *audio.Playback
@@ -327,6 +328,7 @@ type linePlay struct {
 	loud    int
 	scanned int // the frames of its audio sawAudio judged, in whole windows
 	start   pageEnd
+	end     pageEnd
 }
 
 // cut ends the line before its end, for why: its writes and its wait stop,

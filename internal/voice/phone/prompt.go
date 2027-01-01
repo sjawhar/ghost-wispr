@@ -625,6 +625,9 @@ func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (pag
 	if !e.ok {
 		return e, "its audible end cannot be placed on the page's clock"
 	}
+	play.mu.Lock()
+	play.end = e
+	play.mu.Unlock()
 	play.sawAudio(pcm, true)
 	start := c.lineStartOf(play)
 	if !start.ok {
@@ -657,12 +660,16 @@ func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (pag
 
 // overPrompt cuts the prompt clip playing now when the microphone shows
 // Sami speaking over it: a speech run, on the page's clock, at or after
-// the clip's audible start (Sol's ninth review, finding 2). The engine's
-// event that he began to speak, or its transcript of words of his (echo
-// or not), only asks for the check, by: either can come late, or for
-// speech before the clip. The cut flushes the page, and the proposal drops
-// ("Not sent."); when no run shows yet, promptCheck decides once the clip
-// ends.
+// the clip's audible start (Sol's ninth review, finding 2), and before its
+// audible end once the heard check placed that end. The check waits for
+// the clip's echo, until about a second past the end, while the clip is
+// still the one playing: a run after the end is for the check (in at-once
+// mode) and the judge of his answer (in confirm mode) to decide, as a
+// timely yes is one. The engine's event that he began to speak, or its
+// transcript of words of his (echo or not), only asks for the check, by:
+// either can come late, or for speech before the clip. The cut flushes the
+// page, and the proposal drops ("Not sent."); when no run shows yet,
+// promptCheck decides once the clip ends.
 func (c *Call) overPrompt(by string) {
 	c.lineMu.Lock()
 	play := c.playing
@@ -671,7 +678,14 @@ func (c *Call) overPrompt(by string) {
 		return
 	}
 	start := c.lineStartOf(play)
-	if !start.ok || c.micRuns.speechIn(start.lo, pageTime(pageClockMax)) == 0 {
+	play.mu.Lock()
+	end := play.end
+	play.mu.Unlock()
+	to := pageTime(pageClockMax)
+	if end.ok {
+		to = end.hi
+	}
+	if !start.ok || c.micRuns.speechIn(start.lo, to) == 0 {
 		return
 	}
 	c.cfg.Audit.Write("", "prompt_barge_in", map[string]any{"act": play.say.act, "kind": play.say.kind, "by": by})
