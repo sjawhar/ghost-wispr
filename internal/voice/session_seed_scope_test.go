@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // newSeed closes B's kept conversation, which saves no turn of its own, and
@@ -445,4 +448,183 @@ func TestATurnSavedAroundAnEventNamingOnlyAMergeIsNotKeptAtAnOlderEnd(t *testing
 			t.Errorf("after a line delete of a merge and A's end a new conversation of B holds a turn with a word its talk heard before the delete: %+v", seed.Turns)
 		}
 	})
+}
+
+// seedReadGate holds the first record read of a conversation's open until
+// released, so an event reaches the loop after the open built the seed and
+// before the voice opens with it.
+type seedReadGate struct {
+	Recorder
+	read, release chan struct{}
+	once          sync.Once
+}
+
+func (g *seedReadGate) VoiceItems(id string) ([]storage.VoiceItem, error) {
+	g.once.Do(func() { close(g.read); <-g.release })
+	return g.Recorder.VoiceItems(id)
+}
+
+// TestAKeptItemDeletedWhileItsConversationOpensIsNotInItsSeed fails if B's
+// room final or saved turn, which the loop kept across A's late end, is in
+// the seed the voice opens B's next conversation with when an event naming
+// only a merge reached the loop while that open read the record. The open
+// took the kept items into the seed before the event, which may have deleted
+// them. The control, with no event, finds each in the seed.
+func TestAKeptItemDeletedWhileItsConversationOpensIsNotInItsSeed(t *testing.T) {
+	runParallel(t)
+	for _, form := range []string{"a kept room final", "a kept saved turn"} {
+		for _, event := range []string{"a line delete of the merge", "control: no event"} {
+			t.Run(form+"/"+event, func(t *testing.T) {
+				r := newLoopRig(t, true, nil)
+				r.startSession(meetingA)
+				r.clock.Advance(time.Millisecond)
+				r.startSession(meetingB)
+				r.clock.Advance(time.Millisecond)
+				if form == "a kept room final" {
+					r.hear("ROOM-B the launch is on Friday.", true)
+				} else {
+					saveTurns(t, r, r.wake("when is the launch?"), 2, turn("user", "SAVED-B-USER an earlier question."), turn("assistant", "SAVED-B-REPLY an earlier answer."))
+				}
+				r.l.SessionEnded(meetingA)
+				r.clock.Advance(time.Millisecond)
+				g := &seedReadGate{Recorder: r.rec, read: make(chan struct{}), release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(g.release) })
+				t.Cleanup(release)
+				r.l.mu.Lock()
+				r.l.cfg.Recorder = g
+				r.l.mu.Unlock()
+				r.hear("Wispr, what comes next?", true)
+				waitFor(t, g.read, "the open's record read")
+				select {
+				case c := <-r.voice.opened:
+					t.Fatalf("setup: the voice opened before the open's record read returned: %+v", c.start.Seed)
+				default:
+				}
+				if event != "control: no event" {
+					r.l.SegmentsDeleted(meetingA + "-merged")
+				}
+				release()
+				seed := r.waitOpen().start.Seed
+				want := event == "control: no event"
+				if form == "a kept room final" {
+					if got := seedRecentHas(seed, "ROOM-B "); got != want {
+						t.Errorf("after %s during the open's record read the seed of B's conversation holds B's kept room final: %v, want %v: %+v", event, got, want, seed.Recent)
+					}
+				} else if got, wantTurns := seedTurnsOf(seed, meetingB), fmt.Sprintf("user=%v reply=%v", want, want); got != wantTurns {
+					t.Errorf("after %s during the open's record read the seed of B's conversation holds B's kept saved turns %s, want %s: %+v", event, got, wantTurns, seed.Turns)
+				}
+			})
+		}
+	}
+}
+
+// mergedLineDeleteNotices is the notices a line delete in a merged session
+// sends the voice, in the store's order: the merged session first, then the
+// source that held the line.
+func mergedLineDeleteNotices(source string) []string {
+	return []string{meetingA + "-merged", source}
+}
+
+// openSettleWait bounds how long TestAMergedLineDeleteClosesTheOpeningConversationOfItsSource
+// waits for B's conversation to close or its open to end: the loop does
+// either at the notices, on its own goroutines, in far less.
+const openSettleWait = 5 * time.Second
+
+// TestAMergedLineDeleteClosesTheOpeningConversationOfItsSource fails if B's
+// next conversation, opening with B's room final that the loop kept across
+// A's late end, stays open after a line delete in a merged session reaches
+// the loop as the store sends it: a notice for the merged session, then one
+// for the source, B, or if B's talk is not closed with the erased refusal.
+// B's own notice closes B's talk and cancels its open, whether the notices
+// land while the open reads the record or while the voice opens the
+// conversation with the seed the loop fixed. Each form checks the state
+// after both notices; neither covers the interval between them, in which a
+// conversation already opening may hold the kept word until B's notice.
+func TestAMergedLineDeleteClosesTheOpeningConversationOfItsSource(t *testing.T) {
+	runParallel(t)
+	for _, when := range []string{"during the open's record read", "during the voice's open"} {
+		t.Run(when, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.startSession(meetingA)
+			r.clock.Advance(time.Millisecond)
+			r.startSession(meetingB)
+			r.clock.Advance(time.Millisecond)
+			r.hear("ROOM-B the launch is on Friday.", true)
+			r.l.SessionEnded(meetingA)
+			r.clock.Advance(time.Millisecond)
+			notices := func() {
+				r.l.mu.Lock()
+				talks := slices.Clone(r.l.talks)
+				r.l.mu.Unlock()
+				if len(talks) != 1 {
+					t.Fatalf("setup: the loop holds %d conversations before the notices, want B's opening one", len(talks))
+				}
+				for _, id := range mergedLineDeleteNotices(meetingB) {
+					r.l.SegmentsDeleted(id)
+				}
+				r.l.mu.Lock()
+				refusal := talks[0].refusal
+				r.l.mu.Unlock()
+				if refusal != refusedErased {
+					t.Errorf("after the merged line delete's notices %s B's opening conversation was closed with the refusal %q, want %q", when, refusal, refusedErased)
+				}
+			}
+			if when == "during the open's record read" {
+				g := &seedReadGate{Recorder: r.rec, read: make(chan struct{}), release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(g.release) })
+				t.Cleanup(release)
+				r.l.mu.Lock()
+				r.l.cfg.Recorder = g
+				r.l.mu.Unlock()
+				r.hear("Wispr, what comes next?", true)
+				waitFor(t, g.read, "the open's record read")
+				notices()
+				release()
+			} else {
+				gate := make(chan struct{})
+				release := sync.OnceFunc(func() { close(gate) })
+				t.Cleanup(release)
+				r.voice.mu.Lock()
+				r.voice.openGate = gate
+				r.voice.mu.Unlock()
+				calls := r.voice.calls()
+				r.hear("Wispr, what comes next?", true)
+				eventually(t, "the voice's open of B's conversation", func() bool { return r.voice.calls() > calls })
+				notices()
+				select {
+				case end := <-r.voice.openEnded:
+					if end.err == nil {
+						t.Error("after the merged line delete's notices the voice's open of B's conversation ended without an error, so the conversation is kept")
+					}
+				case <-time.After(openSettleWait):
+					release()
+					c := r.waitOpen()
+					t.Fatalf("after the merged line delete's notices the voice's open of B's conversation went on; it opened a conversation whose seed holds B's kept room final: %v", seedRecentHas(c.start.Seed, "ROOM-B "))
+				}
+				release()
+			}
+			var c *fakeTalk
+			talks := 0
+			for deadline := time.Now().Add(openSettleWait); ; time.Sleep(time.Millisecond) {
+				if c == nil {
+					select {
+					case c = <-r.voice.opened:
+					default:
+					}
+				}
+				r.l.mu.Lock()
+				talks = len(r.l.talks)
+				r.l.mu.Unlock()
+				if c != nil && c.isClosed() || c == nil && talks == 0 || time.Now().After(deadline) {
+					break
+				}
+			}
+			if c != nil && !c.isClosed() {
+				t.Errorf("after the merged line delete's notices %s B's conversation stays open, its seed holding B's kept room final: %v", when, seedRecentHas(c.start.Seed, "ROOM-B "))
+			}
+			if c == nil && talks != 0 {
+				t.Errorf("after the merged line delete's notices %s the loop still holds %d conversations, none opened", when, talks)
+			}
+		})
+	}
 }
