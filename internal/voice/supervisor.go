@@ -2728,8 +2728,8 @@ type closeHow struct {
 	// session goes on and it holds no deleted words.
 	keep bool
 	// pending is the row status of calls stopped without a deletion refusal;
-	// a normal drain preserves accepted answers and their result statuses. A
-	// row of an answer in flight that the voice got then reads its result,
+	// a normal drain preserves accepted answers and their result statuses. The
+	// row of an answer in flight that went then keeps its result's status,
 	// except at shutdown (answerLocked).
 	pending string
 	// refusal replaces every undelivered function result, including queued
@@ -3092,11 +3092,7 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 		return
 	}
 	c.result = r
-	status := string(r.Status)
-	if status == "" {
-		status = string(tools.StatusOK)
-	}
-	l.setRowLocked(c, status)
+	l.setRowLocked(c, rowStatus(r))
 	tk := c.talk
 	if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
 		tk.keptBack = append(tk.keptBack, c)
@@ -3104,6 +3100,10 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 	}
 	l.answerLocked(c)
 }
+
+// rowStatus is what a call's row reads for its result r: r's status, ok when
+// it has none.
+func rowStatus(r tools.Result) string { return string(cmp.Or(r.Status, tools.StatusOK)) }
 
 // answerLocked queues c's result, keeping it cancellable through delivery.
 func (l *Loop) answerLocked(c *loopCall) {
@@ -3136,11 +3136,11 @@ func (l *Loop) answerLocked(c *loopCall) {
 			c.settled = true
 			delete(tk.calls, c.call.ID)
 		} else if err == nil && !c.cancelled {
-			// A close settled it meanwhile, but the voice has the result: the
-			// row reads it, not refused or dropped. A call the voice withdrew
-			// stays cancelled, and after the loop's Close, which takes no more
-			// writes, the row stays as the close left it.
-			l.setRowLocked(c, string(cmp.Or(c.result.Status, tools.StatusOK)))
+			// A close settled it meanwhile, but the answer went: the row keeps
+			// the function's outcome, not refused or dropped. A call the voice
+			// withdrew stays cancelled, and after the loop's Close, which takes
+			// no more writes, the row stays as the close left it.
+			l.setRowLocked(c, rowStatus(c.result))
 		}
 		if err != nil {
 			l.logf("voice: answer a function call: %v", err)
