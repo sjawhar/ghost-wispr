@@ -14,7 +14,8 @@
 //	GPTLIVE_URL           gptlive's socket, such as a gateway's /v1/live/sessions
 //	GPTLIVE_TOKEN_CMD     a shell command that prints gptlive's bearer token
 //	GPTLIVE_MODEL, GPTLIVE_BACKEND_MODEL  (defaults gpt-live-1.1 and gpt-6-luna)
-//	GITHUB_TOKEN          GitHub reads (else `gh auth token`; none: no GitHub functions)
+//	GITHUB_TOKEN_FILE     a JSON file of account to token for GitHub reads, read for each request
+//	GITHUB_TOKEN          one token for every account (else `gh auth token`; none: no GitHub functions)
 //	GITHUB_OWNERS         comma-separated owners GitHub reads may name (none: any)
 //	GITHUB_API_URL        GitHub's API (default https://api.github.com)
 //	ALLOWED_LOGINS        comma-separated logins tailscale serve may pass in
@@ -91,7 +92,7 @@ func run() error {
 	set := tools.New(&tools.Config{Records: records})
 
 	var gh *phone.GitHub
-	if ghToken := githubToken(); ghToken != "" {
+	if ghToken := githubToken(); ghToken != nil {
 		gh = phone.NewGitHub(os.Getenv("GITHUB_API_URL"), ghToken, list("GITHUB_OWNERS"), nil)
 	} else {
 		logf("inbox-voice: no GitHub token; the GitHub functions are not declared")
@@ -130,7 +131,7 @@ func run() error {
 				return nil, err
 			}
 			c, err := phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
-				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405Z"), Logf: logf})
+				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405.000000Z"), Logf: logf})
 			if err == nil {
 				mu.Lock()
 				current = c
@@ -215,15 +216,20 @@ func commandToken(cmd string) func(context.Context) (string, error) {
 	}
 }
 
-func githubToken() string {
+// githubToken is what gives the GitHub token for an account, nil with none.
+func githubToken() func(string) (string, error) {
+	if path := strings.TrimSpace(os.Getenv("GITHUB_TOKEN_FILE")); path != "" {
+		return phone.TokenFile(path)
+	}
+	fixed := func(t string) func(string) (string, error) { return func(string) (string, error) { return t, nil } }
 	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
-		return t
+		return fixed(t)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
-	if err != nil {
-		return ""
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		return nil
 	}
-	return strings.TrimSpace(string(out))
+	return fixed(string(out))
 }
