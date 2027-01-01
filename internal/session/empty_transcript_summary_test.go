@@ -15,9 +15,11 @@ import (
 // an empty completed summary with no summarizer call, as a backlog does: no
 // model is sent an empty transcript, and no summary is made up for one. The
 // empty summary is the summary of the text read, so the start's backlog does
-// not make it again (owedEmptySummary). The session here ended with a
-// recording and no words (endedWithRecording). A refinement that hears no
-// words fails (refineRecordings), so its summary is the failure's.
+// not make it again (owedEmptySummary). It is announced as a completed
+// summary is, so an open page shows it with no reload, and handed to Envoy's
+// publisher (PublishSummaryReady). The session here ended with a recording
+// and no words (endedWithRecording). A refinement that hears no words fails
+// (refineRecordings), so its summary is the failure's.
 func TestASessionWithNoWordsIsSummarizedEmptyWithNoModelCall(t *testing.T) {
 	const id = "20261120080131"
 	routes := []struct {
@@ -52,7 +54,10 @@ func TestASessionWithNoWordsIsSummarizedEmptyWithNoModelCall(t *testing.T) {
 			db := openStore(t, "empty-summary.db")
 			audio := endedWithRecording(t, db, id)
 			summaries := &countingSummaries{}
-			manager := NewManager(db, nil, summaries, nil, NewDetector(time.Hour), 0)
+			hub := &hubMock{}
+			published := publisherMock{called: make(chan string, 8)}
+			manager := NewManager(db, nil, summaries, hub, NewDetector(time.Hour), 0)
+			manager.SetEventPublisher(published)
 			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 
 			route.run(t, db, manager, audio)
@@ -76,6 +81,17 @@ func TestASessionWithNoWordsIsSummarizedEmptyWithNoModelCall(t *testing.T) {
 			if summarized != refined || slices.Contains(backlog, id) {
 				t.Errorf("FAULT: the empty summary is owed again (summarized revision %d, refined revision %d; backlog %v); want it the summary of the text read", summarized, refined, backlog)
 			}
+			if announced := lastSummaryAnnounced(hub, id); announced != storage.SummaryCompleted {
+				t.Errorf("FAULT: the empty summary was announced %q; want %q, as a completed summary is, so an open page shows it", announced, storage.SummaryCompleted)
+			}
+			select {
+			case got := <-published.called:
+				if got != id {
+					t.Errorf("FAULT: Envoy's publisher was handed session %s; want %s", got, id)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("FAULT: the empty summary was not handed to Envoy's publisher (PublishSummaryReady)")
+			}
 		})
 	}
 }
@@ -94,5 +110,24 @@ func summaryEnded(t *testing.T, db *storage.SQLiteStore, id string) storage.Sess
 			return sess
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// lastSummaryAnnounced waits up to 5 s for hub to announce session id's
+// summary completed, and returns the status it last announced of it ("" for
+// none).
+func lastSummaryAnnounced(hub *hubMock, id string) string {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		hub.mu.Lock()
+		status := ""
+		if hub.latestSession == id {
+			status = hub.latestStatus
+		}
+		hub.mu.Unlock()
+		if status == storage.SummaryCompleted || time.Now().After(deadline) {
+			return status
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
