@@ -75,9 +75,14 @@ func (d *segmentDeleteRunner) recoverAtStart(ctx context.Context, source deletio
 // deletion owes (summarizeOwedAfterDeletion): the start's summary backfill
 // leaves every session this recovery owns to it (storage's
 // GetSessionsForStartBackfill), and makes the summary of every other, such
-// as one whose summary failed. Drive's replacement still waits for the open
-// splice. It returns one outcome per pending span and per session it
-// refines only, so the caller owns the lifetime of each status warning.
+// as one whose summary failed, but one the start's automatic retry owns.
+// When this start runs no backfill (summaries off as main decided it:
+// backfillAtStart), this recovery makes the pending summary of such a
+// session too, but one the retry owns. Ownership is read as the start
+// decided it (storage's StartRetryOwns), not after a retry's end. Drive's
+// replacement still waits for the open splice. It returns one outcome per
+// pending span and per session it refines only, so the caller owns the
+// lifetime of each status warning.
 func (d *segmentDeleteRunner) recoverPendingSplices(ctx context.Context, source deletionRecordingSource) (outcomes []pendingSpliceOutcome, err error) {
 	audioDir := d.audioDir()
 	pending, err := d.store.PendingSplices(audioDir)
@@ -136,14 +141,20 @@ func (d *segmentDeleteRunner) recoverPendingSplices(ctx context.Context, source 
 		if cutFinished[sessionID] {
 			continue
 		}
-		// A session this recovery does not own is the start's backfill's to
-		// summarize: a summary made here too would be its second.
+		// A session this recovery does not own has its summary made by
+		// another pass of this start, and a summary made here too would be
+		// its second: the automatic retry's, for a session it owns
+		// (storage's StartRetryOwns, as the start's recovery read it),
+		// whatever the summaries setting (summarizeOwedAfterRetry); else
+		// the backfill's, when this start runs it (backfillAtStart, as main
+		// decided it). When it does not, the pending summary of such a
+		// session is made here, as for one this recovery owns.
 		owns, err := d.store.DeletionRecoveryOwns(sessionID)
 		if err != nil {
 			slog.Warn("the summary a segment deletion owes was not made after its cut could not be recovered: whether the start's recovery owns it could not be read", "session_id", sessionID, "error", err)
 			continue
 		}
-		if !owns {
+		if !owns && (d.backfillAtStart || d.store.StartRetryOwns(sessionID)) {
 			continue
 		}
 		if err := d.summarizeOwedAfterDeletion(ctx, sessionID); err != nil {
@@ -289,7 +300,9 @@ func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID
 // backfill makes is made too: failed, or completed empty and still owed
 // (storage's SummaryBackfillable). While they are off the start runs no
 // backfill, and such a summary is left as it is: the summary path with no
-// summarizer would complete a failed one with the text it kept.
+// summarizer would complete a failed one with the text it kept. The
+// setting read here is the current one (summarizes): whether a summarizer
+// makes the summary now.
 func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, sessionID string) error {
 	session, err := d.store.GetSession(sessionID)
 	if err != nil {

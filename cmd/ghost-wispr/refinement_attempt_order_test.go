@@ -2001,6 +2001,12 @@ func (r *orderRun) fixture(u *orderUnit) {
 		if _, err := db.DB().Exec(`UPDATE sessions SET refinement_resume = 'pending', refinement_resume_generation = deletion_generation WHERE id = ?`, r.id); err != nil {
 			t.Fatal(err)
 		}
+		// The start's recovery reads the retries the start owes (storage's
+		// StartRetries), as main runs it before any pass; it leaves this
+		// failed row's mark as it is.
+		if err := db.RecoverStaleRefinements(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if c.removed && c.older != orderKept && c.older != orderEnd {
 		r.removeRecording(db)

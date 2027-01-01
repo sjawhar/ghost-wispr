@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -404,4 +405,193 @@ func resumeOf(t *testing.T, store *storage.SQLiteStore, id string) string {
 		t.Fatal(err)
 	}
 	return resume
+}
+
+// phaseFailing is sessionSummaries whose calls in phase fail fail, as a model
+// that refuses them.
+type phaseFailing struct {
+	*sessionSummaries
+	fail string
+}
+
+func (s phaseFailing) failing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.phase == s.fail
+}
+
+func (s phaseFailing) Summarize(ctx context.Context, sessionID, transcript string) (string, string, string, string, error) {
+	title, summary, kind, data, err := s.sessionSummaries.Summarize(ctx, sessionID, transcript)
+	if s.failing() {
+		return "", "", "", "", errors.New("the model refused the summary")
+	}
+	return title, summary, kind, data, err
+}
+
+func (s phaseFailing) SummarizeWithPreset(ctx context.Context, sessionID, transcript, preset string) (string, string, string, error) {
+	title, summary, data, err := s.sessionSummaries.SummarizeWithPreset(ctx, sessionID, transcript, preset)
+	if s.failing() {
+		return "", "", "", errors.New("the model refused the summary")
+	}
+	return title, summary, data, err
+}
+
+func (s phaseFailing) SummarizeReported(ctx context.Context, sessionID, transcript string) (string, string, string, string, string, error) {
+	title, summary, kind, data, model, err := s.sessionSummaries.SummarizeReported(ctx, sessionID, transcript)
+	if s.failing() {
+		return "", "", "", "", "", errors.New("the model refused the summary")
+	}
+	return title, summary, kind, data, model, err
+}
+
+// TestAPassReadsTheStartsOwnersNotARowARetryChanged fails if a pass of the
+// start reads which pass owns a session's outcome from the row after the
+// start's automatic retry of that session ended, and not as the start's
+// recovery read it, before any pass ran (storage's StartRetryOwns). The
+// retry's end takes its mark off the row. The session had a segment
+// deletion, and a stop cut off its refinement; the retry's entry check
+// refuses it, and the summary it then owes fails at the model. The start's
+// backfill and deletion recovery, reading after that end, must still leave
+// the session to the retry: the failed summary waits for the next start,
+// and this start calls the summarizer once. The order is fixed: the retry
+// ends first, then the other passes read.
+func TestAPassReadsTheStartsOwnersNotARowARetryChanged(t *testing.T) {
+	const id = "20261120080125"
+	store, dir := deletionOwingItsSummary(t, id)
+	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementRunning, id); err != nil {
+		t.Fatal(err)
+	}
+	recovery := recoverAtStart(store) // the stop cut the refinement off
+	if _, err := store.RecoverInterruptedSummaries(); err != nil {
+		t.Fatal(err)
+	}
+	if !store.StartRetryOwns(id) {
+		t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", store.StartRetries())
+	}
+	summaries := phaseFailing{sessionSummaries: &sessionSummaries{}, fail: "retry"}
+	manager := session.NewManager(store, nil, summaries, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	manager.SetBatchTranscriber(&transcriptions{})
+	runner := deletionRunnerOf(t, store, manager, dir)
+	recovery.retryRefused = func(context.Context, string) error {
+		return errors.New("no recording is available on this unit or Drive")
+	}
+	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+	summaries.setPhase("retry")
+	recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+	recovery.retries.Wait()
+	afterRetry, made := summaryMade(t, store, id, 10*time.Second)
+	if !made || afterRetry.SummaryStatus != storage.SummaryFailed || resumeOf(t, store, id) != "" {
+		t.Fatalf("UNKNOWN: after the retry the summary is %q and the mark %q; the case needs the summary failed and the mark gone", afterRetry.SummaryStatus, resumeOf(t, store, id))
+	}
+
+	owns, err := store.DeletionRecoveryOwns(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refine, err := store.DeletionsToRefine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaries.setPhase("backfill")
+	var listed []string
+	online := newOnlineSummaries(store, fixedSummarizerOf(summaries), &recordingBroadcaster{}, func(string) {})
+	summaryBackfill{store: store, online: func(ctx context.Context, ids []string) {
+		listed = append(listed, ids...)
+		online(ctx, ids)
+	}}.run(context.Background())
+	summaries.setPhase("recovery")
+	runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+	joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := manager.StopBackground(joinCtx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("after the retry's end: the retry owns it %t, the recovery %t, the recovery refines %v, the backfill listed %v; summary %q; calls: retry %d, backfill %d, recovery %d",
+		store.StartRetryOwns(id), owns, refine, listed, got.SummaryStatus, summaries.count("retry", id), summaries.count("backfill", id), summaries.count("recovery", id))
+	if !store.StartRetryOwns(id) || owns || slices.Contains(refine, id) || slices.Contains(listed, id) {
+		t.Errorf("FAULT: after the retry's end another pass took the session: the retry owns it %t, the recovery %t, the recovery refines %v, the backfill listed %v", store.StartRetryOwns(id), owns, refine, listed)
+	}
+	if n := summaries.total(id); n != 1 {
+		t.Errorf("FAULT: the start called the summarizer %d times for the session; want the retry's one", n)
+	}
+}
+
+// TestTheDeletionRecoveryReadsWhetherTheStartRanTheBackfillNotTheSettingNow
+// fails if the start's deletion recovery decides whether the start's
+// backfill makes the summary of a session it does not own from the
+// summaries setting as it reads it, and not from whether the start ran the
+// backfill (backfillAtStart, as main decided it). The session has a lost
+// cut, no audio to refine and a pending summary. Summaries turned on after
+// a start that ran no backfill: the recovery makes the summary, once.
+// Turned off after a start that ran it: the recovery makes none, and the
+// backfill makes it, once. The recovery runs before the backfill reaches
+// the session, as the two run beside each other.
+func TestTheDeletionRecoveryReadsWhetherTheStartRanTheBackfillNotTheSettingNow(t *testing.T) {
+	const id = "20261120080125"
+	for _, onAtStart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "summaries turned on after a start that ran no backfill", true: "summaries turned off after a start that ran it"}[onAtStart], func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = 'no_audio', audio_path = '' WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, id+".mp3")); err != nil {
+				t.Fatal(err)
+			}
+			_ = recoverAtStart(store)
+			if owns, err := store.DeletionRecoveryOwns(id); err != nil || owns || store.StartRetryOwns(id) {
+				t.Fatalf("UNKNOWN: the recovery owns it %t (%v), the retry %t; the case needs neither", owns, err, store.StartRetryOwns(id))
+			}
+			summarizer := &sessionSummaries{}
+			var atStart session.Summarizer
+			if onAtStart {
+				atStart = summarizer
+			}
+			manager := session.NewManager(store, nil, atStart, nil, session.NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			runner := deletionRunnerOf(t, store, manager, dir) // the start decides whether it runs the backfill
+			if runner.backfillAtStart != onAtStart {
+				t.Fatalf("UNKNOWN: the start runs the backfill %t; the case needs %t", runner.backfillAtStart, onAtStart)
+			}
+			if onAtStart {
+				manager.SetSummarizer(nil)
+			} else {
+				manager.SetSummarizer(summarizer)
+			}
+			var recoveryMade atomic.Int32
+			summarize := runner.summarize
+			runner.summarize = func(ctx context.Context, sessionID string, startedAt time.Time) error {
+				if sessionID == id {
+					recoveryMade.Add(1)
+				}
+				return summarize(ctx, sessionID, startedAt)
+			}
+			summarizer.setPhase("recovery")
+			runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+			afterRecovery, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if onAtStart {
+				// The backfill this start ran, with the summarizer it began
+				// with.
+				summarizer.setPhase("backfill")
+				summaryBackfill{store: store, online: newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})}.run(context.Background())
+			}
+			got, _ := summaryMade(t, store, id, 5*time.Second)
+			t.Logf("after the recovery: summary %q, made by it %d times; after the start: summary %q; summarizer calls: recovery %d, backfill %d",
+				afterRecovery.SummaryStatus, recoveryMade.Load(), got.SummaryStatus, summarizer.count("recovery", id), summarizer.count("backfill", id))
+			if got.SummaryStatus != storage.SummaryCompleted {
+				t.Errorf("FAULT: after the start the summary is %q; want it made", got.SummaryStatus)
+			}
+			want := map[bool][2]int{false: {1, 0}, true: {0, 1}}[onAtStart]
+			if int(recoveryMade.Load()) != want[0] || summarizer.count("backfill", id) != want[1] {
+				t.Errorf("FAULT: the recovery made the summary %d times and the backfill called the summarizer %d times; want %d and %d", recoveryMade.Load(), summarizer.count("backfill", id), want[0], want[1])
+			}
+		})
+	}
 }

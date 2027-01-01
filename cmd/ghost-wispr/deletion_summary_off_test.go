@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,6 +86,9 @@ func deletionRunnerOf(t *testing.T, store *storage.SQLiteStore, manager *session
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Whether the start runs the summary backfill, as main decides it: the
+	// setting as the start begins.
+	runner.backfillAtStart = manager.Summarizes()
 	return runner
 }
 
@@ -852,6 +856,130 @@ func TestTheDeletionRecoveryLeavesTheSummaryOfACutItDoesNotOwnToTheBackfill(t *t
 			}
 			if slices.Contains(listed, id) || backfillCalls != 0 || recoveryCalls != 1 {
 				t.Errorf("control: the start's backfill listed %v; %d backfill and %d recovery summarizer calls; want the recovery's one", listed, backfillCalls, recoveryCalls)
+			}
+		})
+	}
+}
+
+// TestWithSummariesOffTheDeletionRecoveryMakesThePendingSummaryOfACutItDoesNotOwn
+// fails if, with summaries off, the start leaves pending the summary of a
+// session whose cut the start's deletion recovery cannot finish and does
+// not own (storage's DeletionRecoveryOwns), such as one with no audio to
+// refine. The start runs no backfill with summaries off (main), so the
+// recovery makes that summary, once. A session the start's automatic retry
+// owes (storage's StartRetryOwns) is that retry's whatever the setting: the
+// recovery leaves it, and the retry's end makes it
+// (summarizeOwedAfterRetry). With summaries on the backfill makes such a
+// summary (TestTheDeletionRecoveryLeavesTheSummaryOfACutItDoesNotOwnToTheBackfill).
+// The control: with summaries off a failed summary is left as it is, as for
+// a session the recovery owns.
+func TestWithSummariesOffTheDeletionRecoveryMakesThePendingSummaryOfACutItDoesNotOwn(t *testing.T) {
+	const id = "20261120080125"
+	lostCut := func(t *testing.T, _ *storage.SQLiteStore, dir string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, id+".mp3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pendingSplice := func(t *testing.T, store *storage.SQLiteStore, _ string) {
+		t.Helper()
+		if _, err := store.DB().Exec(`UPDATE deleted_segments SET splice_complete = 0 WHERE session_id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		row       string // the session's change from deletionOwingItsSummary, of id
+		cut       func(t *testing.T, store *storage.SQLiteStore, dir string)
+		retryOwes bool   // the start's automatic retry owes the refinement
+		want      string // the summary's status after the start
+		recovery  int32  // the summaries the deletion recovery makes
+	}{
+		{"a lost cut of a session with no audio to refine", `UPDATE sessions SET refinement_status = 'no_audio', audio_path = '' WHERE id = ?`, lostCut, false, storage.SummaryCompleted, 1},
+		{"a lost cut of a session whose refinement the start's retry owes", `UPDATE sessions SET refinement_status = 'failed', refinement_resume = 'pending', refinement_resume_generation = deletion_generation WHERE id = ?`, lostCut, true, storage.SummaryCompleted, 0},
+		{"control: a pending splice and the summary failed", `UPDATE sessions SET summary_status = 'failed', summary_error = 'an earlier failure' WHERE id = ?`, pendingSplice, false, storage.SummaryFailed, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := deletionOwingItsSummary(t, id)
+			if _, err := store.DB().Exec(tc.row, id); err != nil {
+				t.Fatal(err)
+			}
+			tc.cut(t, store, dir)
+			// The start's recovery, which reads the sessions its retry owns.
+			recovery := recoverAtStart(store)
+			owns, err := store.DeletionRecoveryOwns(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retryOwns := store.StartRetryOwns(id)
+			pending, err := store.PendingSplices(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lost, err := store.MissingCompletedSplices(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cuts []string
+			for _, span := range slices.Concat(pending, lost) {
+				cuts = append(cuts, span.SessionID)
+			}
+			if owns || retryOwns != tc.retryOwes || !slices.Contains(cuts, id) {
+				t.Fatalf("UNKNOWN: the recovery owns it %t, the retry %t, the recovery's cuts %v; the case needs an unfinished cut the recovery does not own, and the retry's ownership %t", owns, retryOwns, cuts, tc.retryOwes)
+			}
+
+			manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0) // summaries off
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			runner := deletionRunnerOf(t, store, manager, dir)
+			if runner.summarizes() {
+				t.Fatal("UNKNOWN: summaries are on; the case needs them off")
+			}
+			var retrying atomic.Bool
+			var recoveryMade, retryMade atomic.Int32
+			summarize := runner.summarize
+			runner.summarize = func(ctx context.Context, sessionID string, startedAt time.Time) error {
+				if sessionID == id {
+					if retrying.Load() {
+						retryMade.Add(1)
+					} else {
+						recoveryMade.Add(1)
+					}
+				}
+				return summarize(ctx, sessionID, startedAt)
+			}
+			runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+			afterRecovery, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.retryOwes {
+				// The retry's entry check refuses it, an end that makes no
+				// summary: its summarizeOwed makes the pending one.
+				retrying.Store(true)
+				if owed := store.StartRetries(); !slices.Contains(owed, id) {
+					t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", owed)
+				}
+				recovery.retryRefused = func(context.Context, string) error {
+					return errors.New("no recording is available on this unit or Drive")
+				}
+				recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+				recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+				recovery.retries.Wait()
+			}
+			got, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("after the deletion recovery: summary %q; after the start: summary %q; summaries made by the recovery %d, by the retry %d",
+				afterRecovery.SummaryStatus, got.SummaryStatus, recoveryMade.Load(), retryMade.Load())
+			if got.SummaryStatus != tc.want {
+				t.Errorf("FAULT: with summaries off the start left the summary %q; want %q", got.SummaryStatus, tc.want)
+			}
+			if recoveryMade.Load() != tc.recovery {
+				t.Errorf("FAULT: the deletion recovery made %d summaries of the session; want %d", recoveryMade.Load(), tc.recovery)
+			}
+			if tc.retryOwes && retryMade.Load() != 1 {
+				t.Errorf("FAULT: the retry the session is owed made %d summaries of it; want the one", retryMade.Load())
 			}
 		})
 	}

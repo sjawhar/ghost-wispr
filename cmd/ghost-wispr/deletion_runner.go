@@ -43,10 +43,18 @@ type segmentDeleteRunner struct {
 	// refines none the row is left as the restore found it.
 	refines   func() bool
 	summarize func(context.Context, string, time.Time) error
-	// summarizes reports whether summaries are on (session.Manager's
+	// summarizes reports whether summaries are on now (session.Manager's
 	// Summarizes): the start's deletion recovery then also makes a summary
-	// that failed, or an empty one still owed (summarizeOwedAfterDeletion).
+	// that failed, or an empty one still owed (summarizeOwedAfterDeletion),
+	// which needs a summarizer when it is made.
 	summarizes func() bool
+	// backfillAtStart says whether this start runs the summary backfill,
+	// as main decided it before any of the start's passes ran (summaries
+	// on then): the start's deletion recovery leaves the summary of a
+	// session it does not own to that backfill only then
+	// (recoverPendingSplices). The setting may change after; the backfill
+	// ran or did not.
+	backfillAtStart bool
 	// transcribeCut transcribes a cut copy of a recording with the model the
 	// session was refined with, for the check after each cut of "Delete text
 	// and audio" (cutAndCheck).

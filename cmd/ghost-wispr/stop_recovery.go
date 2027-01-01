@@ -136,7 +136,7 @@ func runPasses(ctx context.Context, background backgroundWork, interval time.Dur
 // refinements a stop cuts off (storage.RecoverStaleRefinements).
 type stopRecoveryStore interface {
 	RecoverStaleRefinements() error
-	RefinementResumes() (pending, exhausted []string, err error)
+	StartRetries() []string
 	ClaimRefinementResume(id string) (storage.RefinementClaim, bool, error)
 	FinishRefinementResume(claim storage.RefinementClaim) error
 	DropRefinementResume(id, reason string) error
@@ -262,7 +262,10 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, _ *w
 	resumeStoppedRefinementsChecked(ctx, store, retryRefinement, nil, nil)
 }
 
-// resumeStoppedRefinementsChecked is the retries' loop (stopRecovery.retry).
+// resumeStoppedRefinementsChecked is the retries' loop (stopRecovery.retry),
+// over the sessions the start's recovery read as the retry's (storage's
+// StartRetries): the start's one answer to which sessions the retry owns,
+// which its other passes read too.
 // Each retry first asks refused, the entry check, when it is set: a session that fails it owes
 // the retry no more, and its row keeps why (DropRefinementResume), so it
 // warns instead of staying owed and silent at every start. Otherwise the
@@ -287,12 +290,7 @@ func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStor
 			slog.Warn("the summary the automatic refinement retry owes was not made", "session_id", id, "error", err)
 		}
 	}
-	pending, _, err := store.RefinementResumes()
-	if err != nil {
-		slog.Warn("the refinements a stop cut off are not retried", "error", err)
-		return
-	}
-	for _, id := range pending {
+	for _, id := range store.StartRetries() {
 		if ctx.Err() != nil {
 			return
 		}

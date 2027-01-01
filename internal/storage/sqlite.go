@@ -194,6 +194,16 @@ type SQLiteStore struct {
 	eraseMu       sync.Mutex
 	voiceErasedMu sync.RWMutex
 	voiceErased   func(string)
+	// startRetries is the start's one answer to which sessions its automatic
+	// retry owns, oldest first (startRetryOwns). The start's recovery
+	// (RecoverStaleRefinements) reads it in the transaction that marks them,
+	// before any of the start's passes runs, and each pass reads it, not
+	// the rows, which a retry's end changes: the retries (StartRetries),
+	// the summary backfill (GetSessionsForStartBackfill) and the deletion
+	// recovery (DeletionRecoveryOwns, DeletionsToRefine, StartRetryOwns).
+	// It holds no session until that recovery runs.
+	startRetriesMu sync.Mutex
+	startRetries   []string
 }
 
 func syncStatusFromState(syncState string) string {
@@ -2593,10 +2603,36 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 			return fmt.Errorf("recover stale refinements: %w", err)
 		}
 	}
+	// The start's one answer to which sessions its automatic retry owns
+	// (startRetries), read with the marks above.
+	retries, err := scanIDs(tx.Query(`SELECT id FROM sessions WHERE ` + startRetryOwns + ` ORDER BY id`))
+	if err != nil {
+		return fmt.Errorf("recover stale refinements: read the automatic retries the start owes: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("recover stale refinements: %w", err)
 	}
+	s.startRetriesMu.Lock()
+	s.startRetries = retries
+	s.startRetriesMu.Unlock()
 	return nil
+}
+
+// scanIDs reads the one id column of rows, from a query that returned err.
+func scanIDs(rows *sql.Rows, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // RefinementResumes returns, oldest first, the sessions whose refinement a
@@ -2830,19 +2866,49 @@ func (s *SQLiteStore) GetSessionsForBackfill() ([]string, error) {
 // cut off and the start owes one automatic retry (RefinementResumes,
 // pending). That retry makes the session's summary: its refinement's
 // commit does, and after an end that makes none the retry makes it
-// (cmd/ghost-wispr, resumeStoppedRefinementsChecked). So the start's
-// backfill leaves the session to it (GetSessionsForStartBackfill), and the
-// start's deletion recovery does not own it (deletionRecoveryOwns).
+// (cmd/ghost-wispr, resumeStoppedRefinementsChecked). The start's recovery
+// reads it once (startRetries): the start's backfill leaves those sessions
+// to the retry (GetSessionsForStartBackfill), and its deletion recovery
+// does not own them (DeletionRecoveryOwns, DeletionsToRefine), also after
+// a retry's end has changed the row.
 const startRetryOwns = `refinement_resume = '` + refinementResumePending + `' AND status != '` + SessionMerged + `'`
+
+// StartRetries returns, oldest first, the sessions the start's automatic
+// retry owns, as the start's recovery read them (startRetries): the
+// retries the start runs.
+func (s *SQLiteStore) StartRetries() []string {
+	s.startRetriesMu.Lock()
+	defer s.startRetriesMu.Unlock()
+	return slices.Clone(s.startRetries)
+}
+
+// StartRetryOwns reports whether the start's automatic retry owns session
+// id, as the start's recovery read it (startRetries): whether the retry
+// makes its summary, whatever the summaries setting.
+func (s *SQLiteStore) StartRetryOwns(id string) bool {
+	s.startRetriesMu.Lock()
+	defer s.startRetriesMu.Unlock()
+	return slices.Contains(s.startRetries, id)
+}
+
+// withoutStartRetries is ids but the sessions the start's automatic retry
+// owns (StartRetryOwns).
+func (s *SQLiteStore) withoutStartRetries(ids []string) []string {
+	return slices.DeleteFunc(ids, s.StartRetryOwns)
+}
 
 // GetSessionsForStartBackfill returns the sessions the start's summary
 // backfill makes: those of GetSessionsForBackfill but the ones the start's
 // deletion recovery owns (deletionRecoveryOwns), which that recovery
 // summarizes, whatever the summaries setting, online and once, and the ones
-// the start's automatic retry owes (startRetryOwns), whose summary that
-// retry makes.
+// the start's automatic retry owns (StartRetryOwns, read at the start),
+// whose summary that retry makes.
 func (s *SQLiteStore) GetSessionsForStartBackfill() ([]string, error) {
-	return s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) AND NOT (` + startRetryOwns + `) ORDER BY started_at ASC`)
+	ids, err := s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) ORDER BY started_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	return s.withoutStartRetries(ids), nil
 }
 
 // SummaryBackfillable reports whether a backfill makes session id's summary

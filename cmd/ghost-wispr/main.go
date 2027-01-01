@@ -1566,8 +1566,13 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// recovery (deletion.recoverAtStart, below) owns to that recovery, and
 	// those the start's automatic retries (recovery.retry, below) owe to
 	// them, which make their summaries (storage's
-	// GetSessionsForStartBackfill). None waits for another.
-	if summaries.get() != nil {
+	// GetSessionsForStartBackfill). None waits for another. Whether this
+	// start runs it is decided here, once: the deletion recovery leaves a
+	// summary to the backfill only if it runs (backfillAtStart), whatever
+	// the setting later.
+	backfillAtStart := summaries.get() != nil
+	deletion.backfillAtStart = backfillAtStart
+	if backfillAtStart {
 		startSummaryBackfill(ctx, manager, summaryBackfill{
 			store:     store,
 			batchJobs: cfg.Summarization.BatchJobs,

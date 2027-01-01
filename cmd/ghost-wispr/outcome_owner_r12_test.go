@@ -37,18 +37,19 @@ func warningsNaming(warnings []string, id string) []string {
 	return naming
 }
 
-// sol2HeldResumes is a store whose read of the automatic retries the start
-// owes (RefinementResumes) closes read, then waits until release is closed.
+// sol2HeldResumes is a store whose retries' read of the automatic retries
+// the start owes (StartRetries) closes read, then waits until release is
+// closed.
 type sol2HeldResumes struct {
 	*storage.SQLiteStore
 	read, release chan struct{}
 }
 
-func (s *sol2HeldResumes) RefinementResumes() (pending, exhausted []string, err error) {
-	pending, exhausted, err = s.SQLiteStore.RefinementResumes()
+func (s *sol2HeldResumes) StartRetries() []string {
+	retries := s.SQLiteStore.StartRetries()
 	close(s.read)
 	<-s.release
-	return pending, exhausted, err
+	return retries
 }
 
 // R2. A refinement whose automatic retry a stop cut off is exhausted, and
