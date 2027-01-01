@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -354,6 +355,115 @@ func lastWordsOfADeletedMeeting(t *testing.T, first bool, order string, deleted 
 	}
 	if seedHas(c.start.Seed, "A-LATE") {
 		t.Errorf("the next meeting's conversation was seeded with A's words: %+v", c.start.Seed.Recent)
+	}
+}
+
+// TestAFinalReadAfterItsMeetingStoppedIsKeptInNoMeeting fails if the loop
+// keeps the words of a final that the session manager stored in meeting A
+// and that the loop reads once A stopped, before A's end reaches the loop:
+// the end may come before the final, and nothing would drop those words
+// then. The final is A's last, or A's first, which the manager took before it
+// started A for it. The control is the same final read before A stopped,
+// which the loop keeps until A's end.
+func TestAFinalReadAfterItsMeetingStoppedIsKeptInNoMeeting(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, control := range []bool{false, true} {
+			name := fmt.Sprintf("A's first final=%v/", first)
+			if control {
+				name += "control: read before the stop"
+			} else {
+				name += "read once A stopped"
+			}
+			t.Run(name, func(t *testing.T) {
+				runParallel(t)
+				f := newManagerRig(t)
+				l := f.l
+				var late *Transcript
+				if first {
+					late = f.placed(t, "A-LATE the room's first words.")
+				} else {
+					l.OnTranscript(f.placed(t, "A-FIRST words."))
+				}
+				a := f.started(t)
+				l.SessionStarted(a.id, a.seq)
+				if late == nil {
+					late = f.placed(t, "A-LATE the room's last words.")
+				}
+				if control {
+					l.OnTranscript(late)
+				}
+				f.stop(t, a.id)
+				if !control {
+					l.OnTranscript(late)
+				}
+				l.mu.Lock()
+				kept := slices.ContainsFunc(l.recent, func(r recentTurn) bool { return strings.Contains(r.Text, "A-LATE") })
+				l.mu.Unlock()
+				if control && !kept {
+					t.Fatal("control: the loop kept nothing of A's final read before A stopped")
+				}
+				if !control && kept {
+					t.Errorf("the loop keeps the words of %s's final read once %s stopped", a.id, a.id)
+				}
+			})
+		}
+	}
+}
+
+// placedMidSpeech is placed for a final that does not end its speech: the
+// session manager settles no start on it.
+func (f *managerRig) placedMidSpeech(t *testing.T, text string) *Transcript {
+	t.Helper()
+	kept, p, err := f.m.MessagePlacedOn(nil, f.message(text, false))
+	if err != nil || kept == nil {
+		t.Fatalf("the manager kept %v of %q: %v", kept, text, err)
+	}
+	tr := f.result(kept.Channel.Alternatives[0].Transcript, true)
+	tr.SpeechFinal = false
+	placement := Placement(p)
+	tr.Placement = &placement
+	return tr
+}
+
+// TestWordsPlacedBeforeTheirStartSettledAreHeardByItsExchange fails if an
+// exchange whose wake came before its meeting's start settled misses the
+// words of a later final that the session manager placed in that start
+// before it settled, when the loop reads the final once the start settled on
+// the meeting, before or after SessionStarted reaches the loop: those words
+// are that meeting's. The control is the wake's own words.
+func TestWordsPlacedBeforeTheirStartSettledAreHeardByItsExchange(t *testing.T) {
+	for _, startedFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SessionStarted first=%v", startedFirst), func(t *testing.T) {
+			runParallel(t)
+			f := newManagerRig(t)
+			l := f.l
+			l.OnTranscript(f.placedMidSpeech(t, "Wispr, HEAR-ONE what was decided"))
+			f.waitOpen().toldAtOpen(t)
+			more := f.placed(t, "HEAR-TWO about the budget?")
+			a := f.started(t)
+			if p := more.Placement; p.Session != "" || p.Gone != 0 {
+				t.Fatalf("control: the second final is placed %+v; want every word in the start still to settle", *p)
+			}
+			if startedFirst {
+				l.SessionStarted(a.id, a.seq)
+			}
+			l.OnTranscript(more)
+			if !startedFirst {
+				l.SessionStarted(a.id, a.seq)
+			}
+			l.mu.Lock()
+			ex, heard := l.ex, ""
+			if ex != nil {
+				heard, _, _ = ex.heardText()
+			}
+			l.mu.Unlock()
+			if !strings.Contains(heard, "HEAR-ONE") {
+				t.Fatalf("control: the exchange is open %t, hearing %q; want its wake", ex != nil, heard)
+			}
+			if !strings.Contains(heard, "HEAR-TWO") {
+				t.Errorf("the exchange of %s heard %q; want the words placed in its start", a.id, heard)
+			}
+		})
 	}
 }
 
