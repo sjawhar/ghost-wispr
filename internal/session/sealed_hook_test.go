@@ -138,7 +138,8 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 // meeting with too few lines to keep reaches no sealed hook, or reaches one
 // after it was discarded: each join of it is still owed its last pointer,
 // and the hook is where the unit fixes it. It breaks if the hook moves below
-// the minimum-segments check.
+// the discard, or out of the too-short path; the segment count may be read
+// before the hook, since reading it changes no line.
 func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 	store := newStoreMock()
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 2)
