@@ -597,11 +597,20 @@ func (b *lockedBuffer) String() string {
 // shutdown's start keeps the words and ends the session with its recording,
 // as main's late end did; one past 60 s loses the words, with an error and
 // the loss logged, so the shutdown ends within 60 s plus its fixed waits,
-// under systemd's 90 s stop timeout.
+// under systemd's 90 s stop timeout. In one case the write ends while the
+// shutdown's steps before StopBackground still run, so nothing is left to
+// store when it begins, and the end that failed must still be finished.
 func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
-	for _, write := range []time.Duration{40 * time.Second, 59 * time.Second, 61 * time.Second, 70 * time.Second} {
+	for _, c := range []struct {
+		write, before time.Duration // before: from the forced end's return to StopBackground
+	}{{40 * time.Second, 0}, {59 * time.Second, 0}, {61 * time.Second, 0}, {70 * time.Second, 0}, {32 * time.Second, 5 * time.Second}} {
+		write := c.write
 		lost := write > 60*time.Second
-		t.Run(fmt.Sprintf("a write of %v", write), func(t *testing.T) {
+		name := fmt.Sprintf("a write of %v", write)
+		if c.before > 0 {
+			name += ", stored before the stop begins"
+		}
+		t.Run(name, func(t *testing.T) {
 			within(t, time.Minute, func() {
 				synctest.Test(t, func(t *testing.T) {
 					store := &closingStore{slowStore: &slowStore{storeMock: newStoreMock(), delay: func(text string) time.Duration {
@@ -632,6 +641,7 @@ func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
 					lifecycle, cancelLifecycle := context.WithTimeout(shutdown, 5*time.Second)
 					_ = manager.WaitForLifecyclePublishes(lifecycle)
 					cancelLifecycle()
+					time.Sleep(c.before)
 					waitErr := manager.StopBackground(shutdown)
 					store.close()
 					flushes.Wait()
@@ -675,6 +685,107 @@ func (s *closingStore) AppendSegment(sessionID string, seg transcribe.Segment) e
 		return errors.New("sql: database is closed")
 	}
 	return s.storeMock.AppendSegment(sessionID, seg)
+}
+
+// oneConnStore is closingStore whose writes take turns on one connection,
+// as SQLite's do: a write waits while another is under way.
+type oneConnStore struct {
+	*closingStore
+	conn chan struct{}
+}
+
+// hold takes the connection and returns its release.
+func (s *oneConnStore) hold() func() {
+	s.conn <- struct{}{}
+	return func() { <-s.conn }
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *oneConnStore) AppendSegment(sessionID string, seg transcribe.Segment) error {
+	defer s.hold()()
+	return s.closingStore.AppendSegment(sessionID, seg)
+}
+
+func (s *oneConnStore) RecordSessionClose(id string, at time.Time) error {
+	defer s.hold()()
+	return s.closingStore.RecordSessionClose(id, at)
+}
+
+func (s *oneConnStore) EndSession(id string, at time.Time, audioPath, queue string) error {
+	defer s.hold()()
+	return s.closingStore.EndSession(id, at, audioPath, queue)
+}
+
+// TestAShutdownEndsTheSessionOfAnEndQueuedBehindASlowWrite fails if an end
+// queued behind a slow write, which fails past its deadline only while the
+// shutdown waits, leaves the session active with no recording named once
+// the store closed, though the words were stored within 60 s: the end's
+// close write waits for the slow write on the store's one connection, as on
+// SQLite, and only the shutdown can finish that end once the words are
+// stored, as it finishes the one its own forced end left. The ends queued
+// come over HTTP, each with a word and a 5 s deadline. The control queues
+// none: the shutdown's own end then fails before the shutdown waits.
+func TestAShutdownEndsTheSessionOfAnEndQueuedBehindASlowWrite(t *testing.T) {
+	for _, queued := range []int{0, 1, 4} {
+		name := fmt.Sprintf("%d ends queued behind the write", queued)
+		if queued == 0 {
+			name = "control: " + name
+		}
+		t.Run(name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := &oneConnStore{closingStore: &closingStore{slowStore: &slowStore{storeMock: newStoreMock(), delay: func(text string) time.Duration {
+						if text == "Slow" {
+							return 50 * time.Second
+						}
+						return 100 * time.Millisecond
+					}}}, conn: make(chan struct{}, 1)}
+					manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+					defer manager.detector.OnSpeech()
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := manager.MessageKept(liveResult(t, true, false, "Slow")); err != nil {
+						t.Fatal(err)
+					}
+					var work sync.WaitGroup
+					work.Go(func() { _ = manager.UtteranceEnd(nil) })
+					synctest.Wait()
+					for i := range queued {
+						if _, err := manager.MessageKept(timedResult(t, true, false, time.Duration(i+1)*time.Second, fmt.Sprintf("Queued%d", i))); err != nil {
+							t.Fatal(err)
+						}
+						work.Go(func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							_ = manager.ForceEndSession(ctx)
+						})
+						synctest.Wait()
+					}
+					if _, err := manager.MessageKept(timedResult(t, true, false, 10*time.Second, "Last")); err != nil {
+						t.Fatal(err)
+					}
+					shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					_ = manager.ForceEndSession(shutdown)
+					waitErr := manager.StopBackground(shutdown)
+					store.close()
+					work.Wait()
+					text := segmentText(t, store.storeMock, id)
+					store.mu.Lock()
+					status, audio := store.status[id], store.audio[id]
+					store.mu.Unlock()
+					if !strings.Contains(text, "Last") || waitErr != nil {
+						t.Errorf("the session holds %q once the store closed, the wait = %v; want the shutdown's word %q stored", text, waitErr, "Last")
+					}
+					if status != "ended" || audio == "" {
+						t.Errorf("the session is %q with recording %q once the store closed; want it ended with its recording: its words were stored within 60 s, and the end that saved the recording failed past its deadline", status, audio)
+					}
+				})
+			})
+		})
+	}
 }
 
 // heldPanicStore holds its first AppendSegment until release, then

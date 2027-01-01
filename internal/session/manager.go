@@ -1073,8 +1073,13 @@ func (m *Manager) SetStoredWordsGrace(d time.Duration) {
 // to that limit, so the caller calls cancel as soon as the end has returned.
 func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.endContextLocked(ctx)
+}
+
+// endContextLocked is EndContext with m.mu held.
+func (m *Manager) endContextLocked(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.endsLive++
-	m.mu.Unlock()
 	end, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(m.endsCut, cancel)
 	release := sync.OnceFunc(m.releaseEndContext)
@@ -1100,16 +1105,17 @@ func (m *Manager) releaseEndContext() {
 // waits until the words flushes took, before or while it waits, are stored:
 // an end that passed its deadline left its words to the flush ahead of it,
 // and an end of the current session whose deadline passed while such words
-// were stored is finished once they are, as a session end on EndContext.
-// It waits for the rest of the work until ctx is done, then only while a
-// session end on EndContext is under way, up to the limit. It returns nil
-// once the words are stored and all the work has ended; once ctx is done
-// and no such end is under way, ctx's error, though other work still runs;
-// and once the limit passes, context.DeadlineExceeded, also when the cut at
-// the limit ended the work. The limit, or the return before it, ends every
-// session end's context. Words still waiting at the limit are lost, and
-// logged. With nothing to wait for it returns nil at once, even once ctx is
-// done. No such work starts after it.
+// were stored, before the stop or while it waits, is finished once they
+// are, as a session end on EndContext. It waits for the rest of the work
+// until ctx is done, then only while a session end on EndContext is under
+// way, up to the limit. It returns nil once the words are stored and all
+// the work has ended; once ctx is done and no such end is under way, ctx's
+// error, though other work still runs; and once the limit passes,
+// context.DeadlineExceeded, also when the cut at the limit ended the work.
+// The limit, or the return before it, ends every session end's context.
+// Words still waiting at the limit are lost, and logged. With nothing to
+// wait for it returns nil at once, even once ctx is done. No such work
+// starts after it.
 func (m *Manager) StopBackground(ctx context.Context) error {
 	m.mu.Lock()
 	m.backgroundStopped = true
@@ -1123,8 +1129,8 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
 	context.AfterFunc(limit, m.cutEnds)
-	m.finishEndWordsWaited(limit)
 	m.mu.Lock()
+	m.finishEndWordsWaitedLocked(limit)
 	if len(m.flushQueue) == 0 && m.backgroundRunning == 0 {
 		m.mu.Unlock()
 		return nil
@@ -1146,6 +1152,10 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 				go m.logger.Error("words a flush took were not stored before the shutdown's limit; they are lost", "operation", "stop_background", "flushes", waiting, "error", limit.Err())
 			}
 			return limit.Err()
+		case m.finishEndWordsWaitedLocked(limit):
+			// An end queued behind a slow write fails only once it ends,
+			// which can be after the stop began.
+			continue
 		case len(m.flushQueue) == 0 && m.backgroundRunning == 0:
 			m.mu.Unlock()
 			return nil
@@ -1158,22 +1168,23 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	}
 }
 
-// finishEndWordsWaited finishes an end of the current session whose last
-// attempt passed its deadline while words flushes took were stored, as the
-// shutdown's forced end does behind a slow write: once they are stored, the
-// session ends with the recording that end saved. It runs as a session end
-// on EndContext(limit), in its own goroutine, as work StopBackground waits
-// for up to limit.
-func (m *Manager) finishEndWordsWaited(limit context.Context) {
-	m.mu.Lock()
+// finishEndWordsWaitedLocked finishes an end of the current session whose
+// last attempt passed its deadline while words flushes took were stored, as
+// the shutdown's forced end does behind a slow write: once they are stored,
+// the session ends with the recording that end saved. It runs as a session
+// end on EndContext(limit), in its own goroutine, as work StopBackground
+// waits for up to limit, and reports whether it started one. It must be
+// called with m.mu held.
+func (m *Manager) finishEndWordsWaitedLocked(limit context.Context) bool {
 	sessionID := m.failedEnd.sessionID
 	if !m.failedEnd.wordsWaited || sessionID != m.currentSessionID {
-		m.mu.Unlock()
-		return
+		return false
 	}
+	// One finish per failed attempt: the finish's own end takes the failed
+	// end, and sets the mark again only if it fails so itself.
+	m.failedEnd.wordsWaited = false
 	m.backgroundRunning++
-	m.mu.Unlock()
-	end, release := m.EndContext(limit)
+	end, release := m.endContextLocked(limit)
 	go func() {
 		// The work ends before its end context is released: a stop that
 		// wakes between the two finds no end context and work still running.
@@ -1183,6 +1194,7 @@ func (m *Manager) finishEndWordsWaited(limit context.Context) {
 			m.logger.Warn("could not finish the session's end once its words were stored", "operation", "stop_background", "session_id", sessionID, "error", err)
 		}
 	}()
+	return true
 }
 
 // wakeEndsAtDeadline wakes the waiters on m.endsDone once ctx is done: a
