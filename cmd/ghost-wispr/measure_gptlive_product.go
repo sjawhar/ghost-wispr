@@ -205,22 +205,17 @@ func (p *timelinePlay) tell(text string) {
 	}
 }
 
-// refuse answers GPT-Live's call c refused (voice.Refusal): -product runs no function. It returns
-// when the answer went, or the zero time when Answer failed, which it prints.
-func refuse(ctx context.Context, conv voice.Conversation, c *tools.Call, stderr io.Writer) time.Time {
+// refuse answers GPT-Live's call c refused (voice.Refusal): -product runs no function. It reports
+// whether the answer went, and prints Answer's error when it did not.
+func refuse(ctx context.Context, conv voice.Conversation, c *tools.Call, stderr io.Writer) bool {
 	_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: refused GPT-Live's call of %s\n", c.Name)
 	answerCtx, cancel := context.WithTimeout(ctx, timelineTellWait)
 	defer cancel()
 	if err := conv.Answer(answerCtx, c.ID, voice.Refusal(timelineRefusal)); err != nil {
-		refuseFailed(stderr, c.Name, err)
-		return time.Time{}
+		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: refuse GPT-Live's call of %s: %v\n", c.Name, err)
+		return false
 	}
-	return time.Now()
-}
-
-// refuseFailed prints that the refusal of GPT-Live's call of name failed with err.
-func refuseFailed(stderr io.Writer, name string, err error) {
-	_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: refuse GPT-Live's call of %s: %v\n", name, err)
+	return true
 }
 
 // timelineProductLine is product.json: the functions -product's first session declared, whether

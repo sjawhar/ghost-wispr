@@ -19,14 +19,18 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 					t.Fatal("control: newer exchange did not open")
 				}
 			}
-			release()
-			barrier := make(chan struct{})
-			tk.ops.push(func() { close(barrier) })
-			select {
-			case <-barrier:
-			case <-time.After(testWait):
-				t.Fatal("queue did not drain")
+			drain := func() {
+				t.Helper()
+				barrier := make(chan struct{})
+				tk.ops.push(func() { close(barrier) })
+				select {
+				case <-barrier:
+				case <-time.After(testWait):
+					t.Fatal("queue did not drain")
+				}
 			}
+			release()
+			drain()
 			if newer {
 				if got := c.deliveredAnswersNow(); len(got) != 0 {
 					t.Fatalf("old answer delivered during newer exchange: %+v", got)
@@ -40,6 +44,12 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 				r.quiet()
 			}
 			eventually(t, "old answer delivered after exchange", func() bool { return len(c.deliveredAnswersNow()) == 1 })
+			drain()
+			// The voice turns down a second answer to a call (fakeTalk.Answer),
+			// so count every answer it was asked for.
+			if asked := c.answersNow(); len(asked) != 1 {
+				t.Errorf("the voice was asked to answer %+v, want the old answer once", asked)
+			}
 		})
 	}
 }

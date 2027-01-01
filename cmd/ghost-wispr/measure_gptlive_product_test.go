@@ -235,25 +235,33 @@ func TestPacingSeesAnAnswersAudioPastItsText(t *testing.T) {
 	}
 }
 
-// TestARefusalWhoseContinuationFailedIsPrinted fails if -product does not print that its refusal
-// of a call failed when GPT-Live's Answer gives no error for it: once the output went, a failed
-// response.create after it ends the session with that error, in the Err event before its close,
-// and Answer returns nil. The line must name the call, as the one for an Answer's error does. The
-// call's response is complete before the run takes the call, so the refusal's Answer sends the
-// response.create. A second call, of another response, can wait behind it: its refusal then fails
-// with an error of its own, and the first one's line must still come. Control: a continuation that
-// went, and a connection lost a moment later, print no such line, though the session ends with an
-// error too.
+// TestARefusalWhoseContinuationFailedIsPrinted fails if -product does not print the call it
+// refused before a session that ended with an error, or if it says that the refusal failed. Once
+// the output went, GPT-Live's Answer gives no error: a failed response.create after it only ends
+// the session, in the refusal's Answer when the call's response is complete by then, else once it
+// is. The run cannot tell that from another error right before the end, so the line says what came
+// in which order, the same for each. A second call, of another response, can wait behind the
+// first: its refusal fails with an error of its own, and the first one's line must still come.
+// Control: a session that ended without an error prints no such line.
 func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name   string
-		fail   bool // the write of response.create fails; else the server drops the connection after it
-		second bool // a second call waits behind the first
+		fail   bool                    // the write of response.create fails
+		late   bool                    // the call's response completes only after its refusal's Answer returned
+		second bool                    // a second call waits behind the first
+		end    func(*gptlivetest.Conn) // ends the session when the response.create went
+		want   string                  // the error right before the session's end, "" for none
 	}{
-		{"the continuation's write failed", true, false},
-		{"the continuation's write failed, and a second call waits", true, true},
-		{"control: the continuation went, and the connection was lost after it", false, false},
+		{name: "the continuation's write failed", fail: true, want: errContinuationWrite.Error()},
+		{name: "the continuation's write failed, and a second call waits", fail: true, second: true, want: errContinuationWrite.Error()},
+		{name: "the continuation's write failed after the answer returned", fail: true, late: true, want: errContinuationWrite.Error()},
+		{name: "the continuation went, and the connection was lost after it", end: (*gptlivetest.Conn).Drop, want: gptlive.ErrDisconnected.Error()},
+		{name: "the continuation went, and an error the session lived past came before its close", end: func(c *gptlivetest.Conn) {
+			c.Error("recoverable_notice")
+			c.SessionClosed()
+		}, want: "gptlive: backend recoverable_notice"},
+		{name: "control: the continuation went, and the session closed without an error", end: (*gptlivetest.Conn).SessionClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -296,12 +304,14 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 					t.FailNow()
 				}
 				defer func() { _ = conv.Close() }()
-				// The response is complete once the session has read the event after it, before the run
-				// takes the call: the call's answer is the last one the response waits for.
+				// Unless late, the response is complete once the session has read the event after it,
+				// before the run takes the call: the call's answer is the last one the response waits for.
 				conn.DelegationCreated("delegation-1", "response-1")
 				conn.ResponseCreated("delegation-1", "response-1")
 				conn.FunctionCall("delegation-1", "call-1", "transcript", json.RawMessage(`{}`))
-				conn.ResponseCompleted("delegation-1")
+				if !tc.late {
+					conn.ResponseCompleted("delegation-1")
+				}
 				if tc.second {
 					conn.DelegationCreated("delegation-2", "response-2")
 					conn.ResponseCreated("delegation-2", "response-2")
@@ -328,42 +338,52 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 				if item := conn.Expect(t, gptlivetest.ResponseItemCreate).Item; item.CallID != "call-1" || !strings.Contains(item.Output, timelineRefusal) {
 					t.Fatalf("control: the server got the output %+v, want the refusal of call-1", item)
 				}
+				if tc.late {
+					time.Sleep(time.Millisecond) // the refusal's Answer returned
+					conn.ResponseCompleted("delegation-1")
+				}
 				if !tc.fail {
 					conn.Expect(t, gptlivetest.ResponseCreate)
 					time.Sleep(time.Millisecond)
-					conn.Drop()
+					tc.end(conn)
 				}
 				select {
 				case <-done:
 				case <-time.After(10 * time.Second):
 					t.Fatal("control: the session's events did not end")
 				}
-				var refused, ended, failed, second []string
+				var refused, errs, failed, second, named []string
 				for line := range strings.Lines(stderr.String()) {
+					line = strings.TrimPrefix(strings.TrimSuffix(line, "\n"), "measure gptlive-timeline: ")
 					switch {
-					case strings.HasPrefix(line, "measure gptlive-timeline: refused GPT-Live's call of transcript"):
+					case strings.HasPrefix(line, "refused GPT-Live's call of transcript"):
 						refused = append(refused, line)
-					case strings.HasPrefix(line, "measure gptlive-timeline: GPT-Live: "+gptlive.ErrDisconnected.Error()):
-						ended = append(ended, line)
-					case strings.HasPrefix(line, "measure gptlive-timeline: refuse GPT-Live's call of transcript: "):
+					case strings.HasPrefix(line, "GPT-Live: "):
+						errs = append(errs, line)
+					case strings.HasPrefix(line, "refuse GPT-Live's call of transcript: "):
 						failed = append(failed, line)
-					case strings.HasPrefix(line, "measure gptlive-timeline: refuse GPT-Live's call of dispatch_read: "):
+					case strings.HasPrefix(line, "refuse GPT-Live's call of dispatch_read: "):
 						second = append(second, line)
+					case strings.HasPrefix(line, "the session ended after GPT-Live's call of "):
+						named = append(named, line)
 					}
 				}
 				if tc.second != (len(second) == 1) {
 					t.Fatalf("control: the second call's refusal failed in the lines %q, want one: %v\n%s", second, tc.second, stderr.String())
 				}
-				if len(refused) != 1 || len(ended) != 1 || tc.fail != strings.Contains(ended[0], errContinuationWrite.Error()) {
-					t.Fatalf("control: the refusal was printed %d times, and the session's end %q; want once, and one end, with %q only when that write failed:\n%s",
-						len(refused), ended, errContinuationWrite, stderr.String())
+				lines := 0
+				if tc.want != "" {
+					lines = 1
 				}
-				want := 0
-				if tc.fail {
-					want = 1
+				if len(refused) != 1 || len(errs) != lines || lines == 1 && !strings.Contains(errs[0], tc.want) {
+					t.Fatalf("control: the refusal was printed %d times, and the session's errors %q; want once, and %d error, %q:\n%s",
+						len(refused), errs, lines, tc.want, stderr.String())
 				}
-				if len(failed) != want || want == 1 && !strings.Contains(failed[0], errContinuationWrite.Error()) {
-					t.Fatalf("the refusal's failure was printed as %q; want %d such lines, with %q:\n%s", failed, want, errContinuationWrite, stderr.String())
+				if len(failed) != 0 {
+					t.Errorf("the run says that the refusal failed, %q, but its output went:\n%s", failed, stderr.String())
+				}
+				if len(named) != lines || lines == 1 && (!strings.HasPrefix(named[0], "the session ended after GPT-Live's call of transcript was refused; ") || !strings.Contains(named[0], tc.want)) {
+					t.Errorf("the session's end named the refused call in %q; want %d such lines, with the error %q:\n%s", named, lines, tc.want, stderr.String())
 				}
 			})
 		})

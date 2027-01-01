@@ -39,6 +39,11 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 				if len(answers) != 1 || answers[0].callID != "accepted" || answers[0].result.Status != tools.StatusOK {
 					t.Errorf("completed deliveries = %+v, want accepted success only", answers)
 				}
+				// The voice turns down a second answer to a call (fakeTalk.Answer),
+				// so count every answer it was asked for.
+				if asked := c.answersNow(); len(asked) != 1 {
+					t.Errorf("the voice was asked to answer %+v, want accepted success once", asked)
+				}
 				rows := r.rec.rows("call")
 				if len(rows) != 2 || rows[0].Status != "ok" || rows[1].Status != rowDropped {
 					t.Errorf("close statuses = %+v, want accepted=ok pending=dropped", rows)
