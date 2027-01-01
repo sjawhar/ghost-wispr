@@ -68,11 +68,14 @@ func TestAWrongSetUpIsRefused(t *testing.T) {
 		"voice:\n  dispatch_url: http://dispatch.test\n  dispatch_token_env: TOKEN\n  instructions: Hi.\n  tools: [inbox]\n"
 	for _, tc := range []struct{ name, file, local, want string }{
 		{"the set-up", right, "", ""},
-		{"no file", "", "", "does not set voice.instructions, voice.tools, voice.dispatch_url"},
-		{"misspelled tools", strings.Replace(right, "tools:", "toools:", 1), "", "does not set voice.tools"},
-		{"misspelled instructions", strings.Replace(right, "instructions:", "instruction:", 1), "", "does not set voice.instructions"},
+		{"no file", "", "", "no such file"},
+		{"misspelled key", strings.Replace(right, "tools:", "toools:", 1), "", "field toools not found"},
+		{"misspelled local key", right, "voice: {dispatch_ulr: http://dispatch.test}", "field dispatch_ulr not found"},
+		{"no tools, blank instructions", strings.NewReplacer("Hi.", "' '", "[inbox]", "[]").Replace(right), "", "does not set voice.instructions, voice.tools"},
 		{"no token", strings.Replace(right, "TOKEN", "NO_TOKEN", 1), "", "NO_TOKEN is not set"},
 		{"broken local file", right, "voice: [", "inbox.local.yaml"},
+		{"local value that does not fit", right, "voice: {tools: inbox}", "inbox.local.yaml"},
+		{"engine with no provider", right, "voice: {engine: dgagent}", "Invalid voice.dgagent.provider"},
 	} {
 		dir := t.TempDir()
 		for name, text := range map[string]string{"inbox.yaml": tc.file, "inbox.local.yaml": tc.local} {

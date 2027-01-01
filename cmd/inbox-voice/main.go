@@ -22,9 +22,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -37,6 +41,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
@@ -68,9 +74,23 @@ func list(name string) []string {
 }
 
 // loadSetUp is the configuration at path, with its local settings. One that
-// would give another voice than its author meant is refused: the loader's
-// warnings, a misspelled key and a missing file all leave a default in place.
+// would give another voice than its author meant is refused. The loader reads
+// past a missing file and a key it does not know, so both are found here.
 func loadSetUp(path string) (*config.Config, error) {
+	for _, file := range []string{path, config.LocalSettingsPath(path)} {
+		data, err := os.ReadFile(file)
+		if errors.Is(err, fs.ErrNotExist) && file != path {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys := yaml.NewDecoder(bytes.NewReader(data))
+		keys.KnownFields(true)
+		if err := keys.Decode(&config.Config{}); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+	}
 	cfg, warnings, err := config.Load(path)
 	if err != nil {
 		return nil, err
@@ -79,7 +99,7 @@ func loadSetUp(path string) (*config.Config, error) {
 	for _, s := range []struct {
 		key string
 		set bool
-	}{{"instructions", cfg.Voice.Instructions != ""}, {"tools", len(cfg.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
+	}{{"instructions", strings.TrimSpace(cfg.Voice.Instructions) != ""}, {"tools", len(cfg.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
 		if !s.set {
 			unset = append(unset, "voice."+s.key)
 		}
