@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -79,13 +80,14 @@ type Functions struct {
 	work sync.WaitGroup
 
 	mu      sync.Mutex
-	refs    map[string]string    // ask ref (a1) to ask id
-	ids     map[string]string    // ask id to ref
-	snaps   map[string][]askSnap // by ask id, oldest first
-	titles  map[string]string    // agents' titles, by session
-	written []*written           // every write asked for, in the order asked
-	orders  int                  // how many were
-	routes  []route              // Dispatch's routes, once read (dispatchRoutes)
+	refs    map[string]string      // ask ref (a1) to ask id
+	ids     map[string]string      // ask id to ref
+	snaps   map[string][]askSnap   // by ask id, oldest first
+	reads   map[*tools.Call][]*Ask // the asks a read found, until the voice has its result
+	titles  map[string]string      // agents' titles, by session
+	written []*written             // every write asked for, in the order asked
+	orders  int                    // how many were
+	routes  []route                // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
 	listen  func(*Note) bool // the live call's
@@ -96,7 +98,7 @@ type Functions struct {
 // NewFunctions returns the phone's functions.
 func NewFunctions(cfg *FunctionsConfig) *Functions {
 	f := &Functions{cfg: *cfg, handlers: map[string]handler{}, refs: map[string]string{}, ids: map[string]string{},
-		snaps: map[string][]askSnap{}, titles: map[string]string{}, seen: map[string]bool{}, logf: cfg.Logf}
+		snaps: map[string][]askSnap{}, reads: map[*tools.Call][]*Ask{}, titles: map[string]string{}, seen: map[string]bool{}, logf: cfg.Logf}
 	if f.logf == nil {
 		f.logf = logf
 	}
@@ -184,8 +186,16 @@ func (f *Functions) Functions() []tools.Function {
 	return out
 }
 
-// Writes reports whether the function name writes or sends.
-func (f *Functions) Writes(name string) bool { return f.handlers[name].function.Writes }
+// Writes reports whether call writes or sends.
+func (f *Functions) Writes(call *tools.Call) bool {
+	var args struct {
+		Method string `json:"method"`
+	}
+	if call.Name == "dispatch_api" && decode(call, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Method), http.MethodGet) {
+		return false
+	}
+	return f.handlers[call.Name].function.Writes
+}
 
 // order gives write call its place among the writes, before any of it runs:
 // undo goes by the order they were asked for in, and not by which began or
@@ -215,16 +225,9 @@ func (f *Functions) settle(call *tools.Call) {
 	}
 }
 
-// notAWrite takes call, which only reads, out of the writes.
-func (f *Functions) notAWrite(call *tools.Call) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.written = slices.DeleteFunc(f.written, func(w *written) bool { return w.call == call })
-}
-
 // Run runs one call and audits it with its result.
 func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
-	if f.Writes(call.Name) {
+	if f.Writes(call) {
 		f.order(call)
 		defer f.settle(call)
 	}
@@ -427,12 +430,24 @@ func (f *Functions) toldRevision(id string, at time.Time) (editedAt *string, ok 
 	return nil, false
 }
 
-// saw keeps the revision of ask a that the voice now has (toldRevision). A
-// read calls it when its whole result is ready.
-func (f *Functions) saw(a *Ask) {
+// saw keeps the asks that read call found, for Given.
+func (f *Functions) saw(call *tools.Call, asks ...*Ask) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.snaps[a.ID] = append(f.snaps[a.ID], askSnap{a.EditedAt, time.Now()})
+	f.reads[call] = asks
+}
+
+// Given says whether the voice was given call's result, and when. Only then
+// does it know the asks as the call read them (toldRevision).
+func (f *Functions) Given(call *tools.Call, given bool, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if given {
+		for _, a := range f.reads[call] {
+			f.snaps[a.ID] = append(f.snaps[a.ID], askSnap{a.EditedAt, at})
+		}
+	}
+	delete(f.reads, call)
 }
 
 // brief is ask a as the model reads it, its question cut to questionMax.
@@ -453,7 +468,7 @@ func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 	return b
 }
 
-func (f *Functions) inbox(ctx context.Context, _ *tools.Call) tools.Result {
+func (f *Functions) inbox(ctx context.Context, call *tools.Call) tools.Result {
 	asks, err := f.cfg.Dispatch.Inbox(ctx)
 	if err != nil {
 		return failed(err)
@@ -462,12 +477,12 @@ func (f *Functions) inbox(ctx context.Context, _ *tools.Call) tools.Result {
 		Count int        `json:"count"`
 		Asks  []askBrief `json:"asks"`
 	}{Count: len(asks), Asks: []askBrief{}}
+	var seen []*Ask
 	for i := range asks {
 		out.Asks = append(out.Asks, f.brief(&asks[i], 600))
+		seen = append(seen, &asks[i])
 	}
-	for i := range asks {
-		f.saw(&asks[i])
-	}
+	f.saw(call, seen...)
 	return jsonOut(tools.StatusOK, out)
 }
 
@@ -587,7 +602,7 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 			full.Documents = append(full.Documents, f.docChanges(ctx, &doc, approved))
 		}
 	}
-	f.saw(&a)
+	f.saw(call, &a)
 	return jsonOut(tools.StatusOK, full)
 }
 

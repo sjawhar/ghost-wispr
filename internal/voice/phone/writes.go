@@ -407,7 +407,6 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	if method == http.MethodGet {
-		f.notAWrite(call)
 		answer, err := f.cfg.Dispatch.API(ctx, method, args.Path, nil)
 		if err != nil {
 			return failed(err)

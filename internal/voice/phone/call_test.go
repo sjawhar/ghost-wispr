@@ -197,6 +197,41 @@ func TestAWriteTakenBackAsItWasAnsweredIsTold(t *testing.T) {
 	}
 }
 
+// TestAReadNotGivenDoesNotCount fails if an answer takes the revision of an
+// ask from a read that has ended, and whose result the voice does not have
+// yet. The control: once it has it, a new answer does.
+func TestAReadNotGivenDoesNotCount(t *testing.T) {
+	s := newStandIn()
+	held, release := make(chan struct{}), make(chan struct{})
+	conv, _ := testCallPage(t, testFunctions(t, s), func(text bool, data []byte) error {
+		if text && strings.Contains(string(data), `"type":"result","id":"c2"`) {
+			close(held)
+			<-release
+		}
+		return nil
+	})
+	conv.call("c1", "inbox", `{}`)
+	conv.answer(t, "c1")
+	later := "2026-12-31T10:00:00Z"
+	s.mu.Lock()
+	s.asks[1].EditedAt = &later
+	s.mu.Unlock()
+	conv.call("c2", "read_ask", `{"ask":"a2"}`)
+	<-held
+	const approve = `{"ask":"a2","option":"approve"}`
+	conv.call("c3", "answer_ask", approve)
+	if r := conv.answer(t, "c3"); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
+		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
+	}
+	close(release)
+	conv.answer(t, "c2")
+	time.Sleep(50 * time.Millisecond)
+	conv.call("c4", "answer_ask", approve)
+	if r := conv.answer(t, "c4"); r.Status != tools.StatusOK {
+		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
+	}
+}
+
 // TestUndoWaitsForTheLastWrite fails if "undo that", said while the last
 // write still looks up what it is on, takes back the write before it.
 func TestUndoWaitsForTheLastWrite(t *testing.T) {
@@ -220,6 +255,25 @@ func TestUndoWaitsForTheLastWrite(t *testing.T) {
 	if took := s.took(); len(took) != 2 || took[1].Method == "DELETE" {
 		t.Errorf("Dispatch took %+v, want the comment and the answer", took)
 	}
+}
+
+// TestUndoLeavesOutReads fails if undo takes a read of Dispatch's API for
+// the last write.
+func TestUndoLeavesOutReads(t *testing.T) {
+	s := newStandIn()
+	conv, _ := testCall(t, testFunctions(t, s))
+	conv.call("c1", "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	conv.answer(t, "c1")
+	release := make(chan struct{})
+	s.mu.Lock()
+	s.beforeRead = func(string) { <-release }
+	s.mu.Unlock()
+	conv.call("c2", "dispatch_api", `{"method":"get","path":"/api/v1/people"}`)
+	conv.call("c3", "undo", `{}`)
+	if r := conv.answer(t, "c3"); r.Status != tools.StatusOK {
+		t.Errorf("undo = %+v, want the comment taken back", r)
+	}
+	close(release)
 }
 
 // tellWatchAgain is tellWatch with its arguments in another order.
@@ -385,7 +439,7 @@ func TestOtherWordsDoNotTellAReply(t *testing.T) {
 // goes on, or if the voice is asked without end. The control: one that it
 // said is not asked for again.
 func TestAReplyIsAskedForUntilItIsSaid(t *testing.T) {
-	for said, want := range map[string]int{"Let me check.": saidTries, "Watch says that the build is stopped.": 1} {
+	for said, want := range map[string]int{"Let me check.": maxTries, "Watch says that the build is stopped.": 1} {
 		f := testFunctions(t, newStandIn())
 		conv, _ := testCall(t, f)
 		f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: "The build is stopped."})

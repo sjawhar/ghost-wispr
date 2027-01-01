@@ -172,5 +172,8 @@ func testFunctions(t *testing.T, s *standIn) *Functions {
 
 func call(t *testing.T, f *Functions, name, args string) tools.Result {
 	t.Helper()
-	return f.Run(t.Context(), &tools.Call{ID: "c", Name: name, Args: json.RawMessage(args), At: time.Now()})
+	c := &tools.Call{ID: "c", Name: name, Args: json.RawMessage(args), At: time.Now()}
+	r := f.Run(t.Context(), c)
+	f.Given(c, true, time.Now())
+	return r
 }

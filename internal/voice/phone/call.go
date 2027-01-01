@@ -47,10 +47,8 @@ const (
 	repeatWait = 20 * time.Second
 	// drainWait bounds the wait for an ended conversation's last events.
 	drainWait = 30 * time.Second
-	// maxTries is how often the voice is asked to say one note, and
-	// saidTries how often when it spoke to the end and Sami heard nothing
-	// of the note: it may have said it in other words.
-	maxTries, saidTries = 3, 2
+	// maxTries is how often the voice is asked to say one note.
+	maxTries = 3
 )
 
 // CallConfig is what one call uses.
@@ -266,11 +264,10 @@ func (c *Call) dueLocked(text string) {
 	c.due, c.dueAt, c.asked = text, time.Now(), false
 }
 
-// againLocked has the notes the voice was given and Sami did not hear wait
-// for the next quiet, those it was asked to say fewer than most times. c.mu
-// is held.
-func (c *Call) againLocked(most int) {
-	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= most })
+// againLocked has the notes the voice was asked to say and Sami did not
+// hear wait for the next quiet. c.mu is held.
+func (c *Call) againLocked() {
+	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= maxTries })
 	c.notes, c.telling = append(again, c.notes...), nil
 }
 
@@ -306,7 +303,7 @@ func (c *Call) nextPrompt() string {
 		text := c.due
 		if c.asked {
 			c.due = ""
-			c.againLocked(maxTries)
+			c.againLocked()
 			go c.page(&pageMessage{Type: "warning", Text: "The voice did not answer. Say it again."})
 			c.cfg.Audit.Write("", "no_answer", map[string]any{"to": text})
 			return ""
@@ -365,7 +362,7 @@ func (c *Call) events() {
 			c.mu.Lock()
 			c.speaking = false
 			c.busyLocked(quietWait)
-			c.againLocked(saidTries)
+			c.againLocked()
 			c.mu.Unlock()
 			off := false
 			c.page(&pageMessage{Type: "state", Speaking: &off, Speech: e.Speech})
@@ -419,7 +416,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.heards++
 		// A note given as Sami began to speak may go unsaid: it waits for
 		// the next quiet.
-		c.againLocked(maxTries)
+		c.againLocked()
 		c.dueLocked("Sami said: " + text)
 	}
 	c.mu.Unlock()
@@ -483,7 +480,7 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		}
 		c.telling, c.notes = slices.DeleteFunc(c.telling, told), slices.DeleteFunc(c.notes, told)
 	} else {
-		c.againLocked(maxTries)
+		c.againLocked()
 	}
 	c.mu.Unlock()
 	if text != "" {
@@ -510,7 +507,7 @@ func sameArgs(args json.RawMessage) string {
 // the words that interrupted it, gets the first one's result. The same
 // write on later words is a new order.
 func (c *Call) onCall(call *tools.Call) {
-	r := &callRun{key: call.Name + " " + sameArgs(call.Args), writes: c.cfg.Functions.Writes(call.Name), done: make(chan struct{})}
+	r := &callRun{key: call.Name + " " + sameArgs(call.Args), writes: c.cfg.Functions.Writes(call), done: make(chan struct{})}
 	c.mu.Lock()
 	again := c.runs[call.ID]
 	for _, x := range c.runs {
@@ -558,6 +555,7 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 	withdrawn := r.withdrawn
 	c.mu.Unlock()
 	if !withdrawn {
+		at := time.Now()
 		actx, cancel := context.WithTimeout(c.ctx, answerWait)
 		err := c.conv.Answer(actx, call.ID, result)
 		if err == nil {
@@ -569,6 +567,7 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 			c.logf("phone: answer %s: %v", call.Name, err)
 			withdrawn = true
 		}
+		c.cfg.Functions.Given(call, err == nil, at)
 	}
 	c.mu.Lock()
 	withdrawn = withdrawn || r.withdrawn // as it was answered
@@ -658,7 +657,7 @@ func (c *Call) end() {
 	_ = c.out.Close()
 	c.mu.Lock()
 	c.saved, c.ended = saved, true
-	c.againLocked(maxTries)
+	c.againLocked()
 	unsaid := c.notes
 	c.notes = nil
 	c.mu.Unlock()
@@ -684,7 +683,7 @@ func (c *Call) drain() {
 				c.onHeard(&e)
 			case e.Kind == voice.Cancelled:
 				c.withdraw(e.CallID)
-			case e.Kind == voice.Call && c.cfg.Functions.Writes(e.Call.Name):
+			case e.Kind == voice.Call && c.cfg.Functions.Writes(&e.Call):
 				c.onCall(&e.Call)
 			}
 		case <-late:
