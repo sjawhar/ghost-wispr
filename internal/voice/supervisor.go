@@ -1079,12 +1079,18 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		if ex := l.ex; ex != nil && l.anotherMeetingLocked(ex, t) {
 			l.endExchangeLocked(ex, "its recording session ended")
 		}
-		// A wake said once the exchange's meeting closed its recording, while
-		// that meeting's end is under way, is placed in the next start: the
+		// One rule decides whether a wake is the open exchange's own, the
+		// final of the interim that opened it (wakeOfExchangeLocked). Any
+		// other wake the session manager placed in another live meeting was
+		// said once the exchange's meeting closed its recording, while that
+		// meeting's end is under way, and is placed in the next start: the
 		// exchange hears the words of its own meeting and ends, and the wake
 		// opens an exchange of the meeting that stores it.
-		if ex := l.ex; ex != nil && wake && !ex.isOwnWake(t, m) {
-			if mt := l.wakePlaceLocked(t, wakeIndex(t, m)); mt.live() && !l.meetingOfExchangeLocked(ex).is(mt) {
+		ownWake := false
+		if ex := l.ex; ex != nil && wake {
+			w := l.wakeOfExchangeLocked(ex, t, m)
+			ownWake = w.own
+			if !w.own && !w.inExchange && w.meeting.live() {
 				if heard, text := l.heardOfLocked(ex, t, m, false); heard != nil {
 					ex.hear(heard, text)
 				}
@@ -1094,11 +1100,10 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		switch ex := l.ex; {
 		case ex != nil:
 			l.bindLocked(ex)
-			// The exchange's own wake result (the final of the interim that
-			// opened it) is heard from its wake word on, and with nothing after
-			// the wake it is no word after the wake: the 4 s rule still holds.
-			// Any other result is the room's, words before a wake in it too.
-			ownWake := wake && ex.isOwnWake(t, m)
+			// The exchange's own wake result is heard from its wake word on,
+			// and with nothing after the wake it is no word after the wake:
+			// the 4 s rule still holds. Any other result is the room's, words
+			// before a wake in it too.
 			heard, text := l.heardOfLocked(ex, t, m, ownWake && len(ex.finals) == 0)
 			if heard == nil {
 				break
@@ -1127,11 +1132,33 @@ func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
 	return l.cfg.Detector.Find(t.Text)
 }
 
-// isOwnWake reports whether the wake m in t is the one that opened ex, as the
-// final of its interim is: its wake word was captured when ex's was, within
-// finalMoves, or, untimed, starts where ex's did on the socket. A result with
-// no words cannot be placed, and is not.
-func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
+// wakeOfExchange is a wake read while an exchange is open
+// (wakeOfExchangeLocked): the meeting the session manager placed it in,
+// whether that is the exchange's meeting, and whether the wake is the
+// exchange's own.
+type wakeOfExchange struct {
+	meeting    meeting
+	inExchange bool
+	own        bool
+}
+
+// wakeOfExchangeLocked reads the wake m in t against the open exchange ex. It
+// is the one rule of ex's own wake, the final of the interim that opened ex,
+// and the placement decides it first: a wake placed in another meeting than
+// ex's is that meeting's, however close to ex's wake it was said. In ex's
+// meeting, the wake is ex's own when its wake word is ex's (sameWakeWord).
+func (l *Loop) wakeOfExchangeLocked(ex *loopExchange, t *Transcript, m transcript.Match) wakeOfExchange {
+	w := wakeOfExchange{meeting: l.wakePlaceLocked(t, wakeIndex(t, m))}
+	w.inExchange = l.meetingOfExchangeLocked(ex).is(w.meeting)
+	w.own = w.inExchange && ex.sameWakeWord(t, m)
+	return w
+}
+
+// sameWakeWord reports whether the wake word of m in t is the one that
+// opened ex, by when it was said: captured when ex's was, within finalMoves,
+// or, untimed, starting where ex's did on the socket. A result with no words
+// cannot tell, and is not.
+func (ex *loopExchange) sameWakeWord(t *Transcript, m transcript.Match) bool {
 	if len(t.Words) == 0 || !ex.wakeWords {
 		return false
 	}

@@ -154,6 +154,75 @@ func TestAWakeWhileTheOldMeetingIsSavedOpensAnExchangeOfTheNext(t *testing.T) {
 	}
 }
 
+// TestAWakeOfTheNextStartSaidJustAfterTheOldWakeOpensItsOwnExchange fails if
+// a second wake, said 0.2 s after the wake that opened the old meeting's
+// exchange but after the old meeting's recording closed, is dropped: the
+// session manager places it in the next start, so it ends the old exchange
+// and opens an exchange that takes the next meeting, though its capture time,
+// or its start on the socket, is within the tolerance that finds the final of
+// the old exchange's own wake. The control is the same wake said 0.5 s after
+// the old one, past that tolerance.
+func TestAWakeOfTheNextStartSaidJustAfterTheOldWakeOpensItsOwnExchange(t *testing.T) {
+	for _, gap := range []float64{0.2, 0.5} {
+		for _, timed := range []bool{false, true} {
+			name := fmt.Sprintf("said %.1f s after the old wake/capture times set=%t", gap, timed)
+			if gap > finalMovesDuration.Seconds() {
+				name = "control: " + name
+			}
+			t.Run(name, func(t *testing.T) {
+				runParallel(t)
+				w := newWindowRig(t, whileSaved)
+				a := w.startMeeting()
+				// With capture times, each word was captured when the stream
+				// reached it, the clock being at the stream's 6 s.
+				stamp := func(tr *Transcript) *Transcript {
+					if timed {
+						for i := range tr.Words {
+							tr.Words[i].At = w.clock.Now().Add(time.Duration((tr.Words[i].Start - 6) * float64(time.Second)))
+						}
+					}
+					return tr
+				}
+				w.l.OnTranscript(stamp(w.take(true, true, heardWord{"Wispr,", 3.8, 4.0})))
+				w.waitOpen().toldAtOpen(t)
+				w.l.mu.Lock()
+				old := w.l.ex
+				w.l.mu.Unlock()
+				done := w.endInWindow()
+				at := 3.8 + gap
+				wake := stamp(w.take(true, true, heardWord{"Wispr,", at, at + 0.2}, heardWord{"NEXT-DISTINCT-ASK", at + 0.21, at + 0.45}))
+				if p := wake.Placement; p.Split != 0 || p.Gone != 0 {
+					t.Fatalf("control: the second wake is placed %+v; want every word in the start after %s", *p, a)
+				}
+				w.l.OnTranscript(wake)
+				w.l.mu.Lock()
+				ex, oldEnded := w.l.ex, old.ended
+				heard := ""
+				if ex != nil {
+					heard, _, _ = ex.heardText()
+				}
+				w.l.mu.Unlock()
+				if ex == nil || ex == old || !oldEnded || !strings.Contains(heard, "NEXT-DISTINCT-ASK") {
+					t.Fatalf("the wake of the next start was dropped: the old exchange is still the open one %t, ended %t; the open exchange hears %q", ex == old, oldEnded, heard)
+				}
+				b := w.finishEnd(done, a)
+				drainRecord(t, w.loopRig)
+				w.l.mu.Lock()
+				bound := ex.sessionID
+				w.l.mu.Unlock()
+				if bound != b {
+					t.Errorf("the wake's exchange is bound to %q; want %s, which stores the wake", bound, b)
+				}
+				for _, item := range w.rec.rows("heard") {
+					if item.SessionID == a && strings.Contains(item.Text, "NEXT-") {
+						t.Errorf("%s's voice record holds the next start's words: %q", a, item.Text)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestAWakeWhileTheOldMeetingIsSavedCallsOnceTheNextStarts fails if a call of
 // a wake said after a meeting's recording closed, while its end runs, runs
 // before the next meeting's start settles or in another meeting, does not run
