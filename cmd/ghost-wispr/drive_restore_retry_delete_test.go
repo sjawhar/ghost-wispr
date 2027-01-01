@@ -33,7 +33,7 @@ func restoringRunnerServer(t *testing.T, store *storage.SQLiteStore, audioDir st
 	})
 	hooks := &server.ControlHooks{
 		RefinementRecordingAvailable: runner.checkRefinementRecording,
-		RetryRefinement:              runner.retryRefinement,
+		StartRetryRefinement:         runner.pressRetryRefinement,
 	}
 	wireSegmentDeletion(hooks, newWarningsRegistry(), runner.refused, runner)
 	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil)

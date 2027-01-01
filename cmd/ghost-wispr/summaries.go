@@ -130,21 +130,16 @@ func resummarizeUnder(ctx context.Context, store *storage.SQLiteStore, summarize
 // and writes nothing (decision D5). The summary is then made under its
 // claim (summarizeClaimed).
 func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), sessionID string) {
-	var (
-		claim storage.SummaryClaim
-		err   error
-	)
-	if !session.RefinementAttemptOf(ctx, sessionID).Owns(func() {
-		refinement, ok, claimErr := session.RefinementClaimOf(ctx, sessionID)
-		switch {
-		case claimErr != nil:
-			err = claimErr
-		case ok:
-			claim, err = store.StartSummary(sessionID, &refinement)
-		default:
-			claim, err = store.StartSummary(sessionID, nil)
-		}
-	}) || errors.Is(err, sql.ErrNoRows) {
+	refinement, underClaim, err := session.RefinementClaimOf(ctx, sessionID)
+	var claim storage.SummaryClaim
+	switch {
+	case err != nil:
+	case underClaim:
+		claim, err = store.StartSummary(sessionID, &refinement)
+	default:
+		claim, err = store.StartSummary(sessionID, nil)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		slog.Info("the merged session's summary was not started: another attempt at its refinement began since the merge, and makes the summary", "session_id", sessionID)
 		return
 	}
@@ -290,19 +285,29 @@ func startSummaryBackfill(ctx context.Context, manager *session.Manager, backfil
 // off and waits for (session.Manager.Run). The summary is made with the
 // summarizer current returns then, or, while it returns none (summaries
 // off), with the manager's own (session.Manager.SummarizeSession), which
-// completes it empty. The merge is one attempt at the session's refinement
-// (session.Manager.StartRefinementAttempt), from before its claim: its
-// claim, its restore, its failure and its summary are each made only while
-// that attempt owns the refinement (onSessionMerged), so a person's Retry
-// that began since, or was under way when the merge started, records its
-// own outcome and makes its own summary.
-func mergedSessionHook(manager *session.Manager, store *storage.SQLiteStore, current func() unitSummarizer, hub summaryBroadcaster, publish func(sessionID string), retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error)) func(context.Context, string) {
+// completes it empty. The merge is one attempt at the session's refinement,
+// which the hook starts first (session.Manager.StartRefinement): its
+// restore, its refinement and its failure write under that claim, so a
+// person's Retry that began since records its own outcome and makes its own
+// summary. A start refused because another attempt's refinement runs gives
+// way to it: that attempt's commit makes the summary. A merge that starts
+// no attempt (this unit refines no recording, the merged session has none,
+// or its start failed) makes its summary at once (onSessionMerged).
+func mergedSessionHook(manager *session.Manager, store *storage.SQLiteStore, current func() unitSummarizer, hub summaryBroadcaster, publish func(sessionID string), retryRefinement func(context.Context, string) error) func(context.Context, string) {
 	return func(ctx context.Context, sessionID string) {
 		_ = manager.Run(ctx, func(ctx context.Context) error {
-			ctx, _ = manager.StartRefinementAttempt(ctx, sessionID)
+			ctx, err := manager.StartRefinement(ctx, sessionID)
+			switch {
+			case errors.Is(err, storage.ErrRefinementNotOwed):
+			case refinementGaveWay(err):
+				slog.Info("the merged session's refinement was not started: another attempt's refinement runs, and its commit makes the summary", "session_id", sessionID, "error", err)
+				return nil
+			case err != nil:
+				slog.Warn("start the merged session's refinement", "session_id", sessionID, "error", err)
+			}
 			onSessionMerged(ctx, store, manager.RefineSession, func(ctx context.Context, sessionID string, startedAt time.Time) error {
 				return summarizeMerged(ctx, store, current, hub, publish, sessionID, startedAt, manager.SummarizeSession)
-			}, retryRefinement, recordRefinementFailure, sessionID)
+			}, retryRefinement, sessionID)
 			return nil
 		})
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,9 +21,11 @@ import (
 // GC left when it took the last recording, becomes failed with its
 // recording back, and every other refinement is left as the restore found
 // it (failed, completed, pending), so the page offers the recording, and
-// the same Retry or none as before the restore. With it the row is marked,
-// and a stop before the refinement claims the recording leaves the next
-// start owing one automatic retry.
+// the same Retry or none as before the restore. With it the Retry's start
+// (startRefinement, which owes the refinement only on a unit that refines)
+// marks the row restoring, the restore under its claim makes it seal_wait
+// and pending, and a stop before the refinement claims the recording leaves
+// the next start owing one automatic retry.
 func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -70,8 +73,12 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q, refined revision %d)", session.RefinementStatus, session.AudioRemovedAt, session.RefinedRevision)
 			}
 
-			runner := &segmentDeleteRunner{refines: func() bool { return tc.refines }}
-			if err := runner.restoreRefinementRecording(context.Background(), store, &session, dir, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+			runner := withTestDefaults(&segmentDeleteRunner{store: store, refines: func() bool { return tc.refines }})
+			ctx, err := runner.startRefinement(context.Background(), id)
+			if err != nil && !errors.Is(err, storage.ErrRefinementNotOwed) {
+				t.Fatalf("the Retry's start: %v", err)
+			}
+			if err := runner.restoreRefinementRecording(ctx, store, &session, dir, func(context.Context, storage.Session) (deletionRecordingSet, error) {
 				// Drive's copy comes back on this unit.
 				if err := os.WriteFile(recording, []byte("recorded audio"), 0o600); err != nil {
 					return deletionRecordingSet{}, err

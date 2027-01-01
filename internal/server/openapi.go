@@ -1109,10 +1109,19 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"202": map[string]any{
-							"description": "Retry started in the background",
+							"description": "The retry's attempt started; its restore and refinement run in the background",
+						},
+						"404": map[string]any{
+							"description": "The session is gone",
 						},
 						"409": map[string]any{
-							"description": "No local recording or Drive copy can be restored for this session",
+							"description": "No local recording or Drive copy can be restored for this session, or the session's refinement is running (Retry refinement is offered again when it ends)",
+						},
+						"500": map[string]any{
+							"description": "The store refused the retry's start",
+						},
+						"503": map[string]any{
+							"description": "Refinement is not configured, or the app is stopping",
 						},
 					},
 				},

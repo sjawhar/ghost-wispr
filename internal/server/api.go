@@ -1583,7 +1583,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		if controls.RetryRefinement == nil {
+		if controls.StartRetryRefinement == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "refinement not configured")
 			return
 		}
@@ -1594,9 +1594,27 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				return
 			}
 		}
-		go func() {
-			_ = controls.RetryRefinement(context.Background(), sessionID)
-		}()
+		// The start runs now (decision D2), so a press the store refuses is
+		// told at once; the restore and the refinement run in the background.
+		retry, err := controls.StartRetryRefinement(r.Context(), sessionID)
+		if err != nil {
+			status, text := http.StatusInternalServerError, err.Error()
+			switch {
+			case errors.Is(err, storage.ErrRefinementRunning):
+				status, text = http.StatusConflict, fmt.Sprintf("Session %s's refinement is running. Retry refinement is offered again when it ends.", sessionID)
+			case errors.Is(err, stopping.ErrStopped):
+				status = http.StatusServiceUnavailable
+			case errors.Is(err, sql.ErrNoRows):
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, text)
+			return
+		}
+		if controls.GoStoreWork != nil {
+			controls.GoStoreWork(retry)
+		} else {
+			go retry(context.Background())
+		}
 
 		writeJSON(w, http.StatusAccepted, map[string]bool{"triggered": true})
 	})

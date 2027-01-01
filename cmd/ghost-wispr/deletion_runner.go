@@ -57,9 +57,9 @@ type segmentDeleteRunner struct {
 	// refinement and the start's recovery whoever calls them, as work the
 	// stop cuts off and waits for (the session manager). A Retry, and each
 	// refinement the start's recovery runs, is a caller's attempt at the
-	// session's refinement that the manager starts
-	// (startRefinementAttempt), and its failure is warned of only while
-	// that attempt owns the refinement.
+	// session's refinement that the manager starts (refinementAttempts,
+	// startRefinement), and a failure before its refinement is committed
+	// under that attempt's claim (failRefinement).
 	background backgroundWork
 
 	locks sessionDeletionLocks

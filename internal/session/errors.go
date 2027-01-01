@@ -25,8 +25,8 @@ var ErrCaptureNotPaused = errors.New("capture is not paused")
 // attempt owns the refinement, its outcome stands, and it makes the
 // summary. The manager records, announces and summarizes nothing for the
 // older attempt, and a caller must record no failure for it, and set or
-// clear no warning, either (RefinementAttempt.Owns): what the older one
-// did is not the session's outcome.
+// clear no warning, either: what the older one did is not the session's
+// outcome.
 var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refinement began, and its outcome stands")
 
 // ErrRefinementWaitEnded is in the error RefineSession returns when the

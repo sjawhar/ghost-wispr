@@ -9,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // lifecyclePublishWait bounds the stop's wait for the current session's
@@ -137,8 +139,9 @@ type stopRecoveryStore interface {
 	RecoverStaleRefinements() error
 	RefinementResumes() (pending, exhausted []string, err error)
 	RefinementsToRetry() ([]string, error)
-	ClaimRefinementResumeLegacy(id string) (bool, error)
-	FinishRefinementResumeLegacy(id string) error
+	ClaimRefinementResume(id string) (storage.RefinementClaim, bool, error)
+	FinishRefinementResume(claim storage.RefinementClaim) error
+	DropRefinementResume(id, reason string) error
 }
 
 // shutdownSessionEnder is the part of the session manager the stop drives.
@@ -158,6 +161,12 @@ type stopRecovery struct {
 	// toRetry are the sessions whose refinement had failed by this start,
 	// and that only a person's Retry refines (warnRefinementsToRetry).
 	toRetry []string
+	// retryRefused, when set, is the automatic retry's entry check: why
+	// session sessionID's refinement cannot be retried on this unit now
+	// (it refines no recording, or the recording is on neither the unit
+	// nor Drive), or nil. main sets it
+	// (segmentDeleteRunner.automaticRetryRefused).
+	retryRefused func(ctx context.Context, sessionID string) error
 }
 
 // recoverAtStart marks failed every refinement the last stop cut off and
@@ -210,7 +219,7 @@ func (r *stopRecovery) retry(ctx context.Context, warnings *warningsRegistry, re
 	r.retries.Add(1)
 	go func() {
 		defer r.retries.Done()
-		resumeStoppedRefinements(ctx, r.store, warnings, retryRefinement)
+		resumeStoppedRefinementsChecked(ctx, r.store, warnings, retryRefinement, r.retryRefused)
 	}()
 }
 
@@ -252,8 +261,22 @@ func (r *stopRecovery) stop(shutdownCtx context.Context, manager shutdownSession
 // pending again and nothing claimed it.
 var errRefinementRetryCutOff = errors.New("the automatic retry of its refinement ended without refining it; it is not retried again on its own: press Retry refinement")
 
-// resumeStoppedRefinements is the retries' loop (stopRecovery.retry).
+// resumeStoppedRefinements is the retries' loop with no entry check
+// (resumeStoppedRefinementsChecked).
 func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {
+	resumeStoppedRefinementsChecked(ctx, store, warnings, retryRefinement, nil)
+}
+
+// resumeStoppedRefinementsChecked is the retries' loop (stopRecovery.retry).
+// Each retry first asks refused, the entry check, when it is set: a session that fails it owes
+// the retry no more, and its row keeps why (DropRefinementResume), so it
+// warns instead of staying owed and silent at every start. Otherwise the
+// retry's start (ClaimRefinementResume) returns its claim, and the retry
+// runs under it (retryRefinement, with the claim in ctx), so its mark
+// (attempted) stays until its end is recorded (FinishRefinementResume)
+// after every outcome but a stop's cut-off and a wait for the sealed lines
+// that ended.
+func resumeStoppedRefinementsChecked(ctx context.Context, store stopRecoveryStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error, refused func(context.Context, string) error) {
 	pending, exhausted, err := store.RefinementResumes()
 	if err != nil {
 		slog.Warn("the refinements a stop cut off are not retried", "error", err)
@@ -266,7 +289,17 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warn
 		if ctx.Err() != nil {
 			return
 		}
-		claimed, err := store.ClaimRefinementResumeLegacy(id)
+		if refused != nil {
+			if why := refused(ctx, id); why != nil {
+				slog.Info("the refinement a stop cut off cannot be retried", "session_id", id, "reason", why)
+				if err := store.DropRefinementResume(id, why.Error()); err != nil {
+					slog.Warn("the refinement a stop cut off cannot be retried, and why is not recorded", "session_id", id, "error", err)
+				}
+				recordRefinementRetryFailure(warnings, id, why)
+				continue
+			}
+		}
+		claim, claimed, err := store.ClaimRefinementResume(id)
 		if err != nil {
 			slog.Warn("the refinement a stop cut off is not retried", "session_id", id, "error", err)
 			continue
@@ -275,13 +308,18 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warn
 			continue
 		}
 		slog.Info("retrying the refinement a stop cut off", "session_id", id)
-		_ = retryRefinement(ctx, id)
+		err = retryRefinement(session.WithRefinementClaim(ctx, id, claim), id)
 		if ctx.Err() != nil {
-			// A stop cut this retry off: it stays claimed, so the next start
-			// leaves the refinement failed, with Retry's warning.
+			// A stop cut this retry off: it stays attempted, so the next
+			// start leaves the refinement failed, with Retry's warning.
 			return
 		}
-		if err := store.FinishRefinementResumeLegacy(id); err != nil {
+		if errors.Is(err, session.ErrRefinementWaitEnded) {
+			// Its wait for the sealed lines ended: it stays attempted, as
+			// one a stop cut off.
+			continue
+		}
+		if err := store.FinishRefinementResume(claim); err != nil {
 			slog.Warn("the end of an automatic refinement retry is not recorded", "session_id", id, "error", err)
 		}
 	}

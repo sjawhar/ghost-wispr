@@ -15,23 +15,41 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
-// heldFirstMarkStore is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) waits until release is closed and then
-// fails, as a write that stalls on the database and errors does. It closes
-// entered when that first mark begins; every later mark is the store's own.
+// heldFirstMarkStore is a SQLite store whose first start of an attempt at
+// the refinement (StartRefinement) waits until release is closed and then
+// fails, writing nothing, as a write that stalls on the database and errors
+// does. It closes entered when that first start begins; every later start
+// is the store's own.
 type heldFirstMarkStore struct {
 	*storage.SQLiteStore
 	entered, release chan struct{}
 	calls            atomic.Int32
 }
 
-func (s *heldFirstMarkStore) MarkRefinementSealWait(id string) error {
+func (s *heldFirstMarkStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
 		close(s.entered)
 		<-s.release
-		return errors.New("synthetic failure of the older attempt's mark")
+		return storage.RefinementClaim{}, errors.New("synthetic failure of the older attempt's start")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
+}
+
+// startSignalStore is a SQLite store that calls started with the count of
+// starts of an attempt at the refinement (StartRefinement) it has written,
+// after each one.
+type startSignalStore struct {
+	*storage.SQLiteStore
+	started func(n int32)
+	calls   atomic.Int32
+}
+
+func (s *startSignalStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
+	claim, err := s.SQLiteStore.StartRefinement(id, opts...)
+	if err == nil {
+		s.started(s.calls.Add(1))
+	}
+	return claim, err
 }
 
 // oneLineTranscriber is a batch transcriber that hears one line in every
@@ -44,10 +62,11 @@ func (l oneLineTranscriber) Transcribe(context.Context, string) (transcribe.Batc
 
 // supersededRefinement is an ended session with its recording on this unit,
 // and a manager that refines it. Made by newSupersededRefinement, the
-// manager's store is store, whose first mark of the refinement stalls and
-// then fails (heldFirstMarkStore): a test lets the first attempt's mark fail
-// once a second attempt has returned, or waits to begin
-// (newerAttemptRanOrWaits). Made by newRefinedSession, store is nil.
+// manager's store is store, whose first start of an attempt at the
+// refinement stalls and then fails (heldFirstMarkStore): a test lets the
+// first attempt's start fail once a second attempt has returned, or waits
+// to begin (newerAttemptRanOrWaits). Made by newRefinedSession, store is
+// nil.
 type supersededRefinement struct {
 	db      *storage.SQLiteStore
 	store   *heldFirstMarkStore
@@ -155,58 +174,101 @@ func newerAttemptRanOrWaits(t *testing.T, newer func() error) (bool, <-chan erro
 
 // TestAMergeWhoseRefinementWasSupersededRecordsNoFailure fails if the merge
 // hook records a merged session's refinement failed, or makes its fallback
-// summary, when the merge's attempt at the refinement failed after a newer
-// attempt (a person's Retry) had begun and completed. The merge restores a
-// removed recording through retryRefinement, which ends in RefineSession;
-// its error comes back up, and the failure recorder
-// (newMergedRefinementFailureRecorder) wrote failed over the newer
-// attempt's completed transcript, past the manager's own check. The newer
-// attempt's outcome stands, and it makes the summary itself. The newer
-// attempt cannot begin while the merge's mark is held
-// (newerAttemptRanOrWaits): when it waited, the merge's attempt may fail
-// first, while it still owns the refinement, and record its failure and
-// make its fallback summary, which the newer attempt's completion follows.
+// summary, when the merge's attempt at the refinement gave way to a newer
+// attempt (a person's Retry) that began while the merge waited for the
+// session's sealed lines and then completed. The merge's attempt is the
+// start the hook made (mergedSessionHook); the newer start took the
+// refinement from it, so its wait ends superseded and it writes nothing. The
+// newer attempt's outcome stands, and its commit makes the one summary.
 func TestAMergeWhoseRefinementWasSupersededRecordsNoFailure(t *testing.T) {
 	runParallel(t)
-	s := newSupersededRefinement(t)
-	// A merge that took a recording removed from this unit restores it
-	// first, through retryRefinement (onSessionMerged).
-	if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
-		t.Fatal(err)
+	var sealed atomic.Bool
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store {
+		// The lines are sealed once the newer attempt has started: the
+		// merge's attempt, which started first, waited for them until then.
+		return &startSignalStore{SQLiteStore: db, started: func(n int32) {
+			if n == 2 {
+				sealed.Store(true)
+			}
+		}}
+	})
+	asked := make(chan struct{}, 1)
+	s.manager.SetSessionSealedHook(func(string) error {
+		if sealed.Load() {
+			return nil
+		}
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		return errors.New("the session's lines are not sealed yet")
+	})
+	summaries := &countingUnitSummarizer{}
+	s.manager.SetSummarizer(summaries)
+	retry := func(context.Context, string) error {
+		t.Error("the merge restored a recording this unit still has")
+		return nil
 	}
-	retry := func(ctx context.Context, id string) error {
-		return s.manager.RefineSession(ctx, id, s.audio, s.started)
-	}
-	var summaries atomic.Int32
-	summarize := func(context.Context, string, time.Time) error { summaries.Add(1); return nil }
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, retry)
 	merged := make(chan struct{})
 	go func() {
 		defer close(merged)
-		onSessionMerged(context.Background(), s.db, s.manager.RefineSession, summarize, retry, newMergedRefinementFailureRecorder(s.db), s.id)
+		hook(context.Background(), s.id)
 	}()
-	waitSuperseded(t, s.store.entered, "the merge's refinement did not try to mark itself owed")
-	newerFirst, newer := newerAttemptRanOrWaits(t, func() error { return s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) })
-	if newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("a person's Retry: %v", err)
-		}
-		if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
-			t.Fatalf("control: the person's Retry left the refinement %q with %q; want it completed with its line", status, transcript)
-		}
+	waitSuperseded(t, asked, "the merge's refinement did not wait for the sealed lines")
+	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+		t.Fatalf("a person's Retry: %v", err)
+	}
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Fatalf("control: the person's Retry left the refinement %q with %q; want it completed with its line", status, transcript)
+	}
+	waitSuperseded(t, merged, "the merge hook did not return")
+	t.Logf("summaries: %d", summaries.calls.Load())
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Errorf("the merge's attempt, which gave way to a person's Retry, left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
+	}
+	if got := summaries.calls.Load(); got != 1 {
+		t.Errorf("the merge and a person's Retry made %d summaries; want 1, the Retry's: the merge's attempt gave way and makes none", got)
+	}
+}
+
+// TestAMergeWhoseStartFailsWritesNothing fails if a merge whose start of
+// its attempt at the refinement failed writes an outcome over a person's
+// Retry that began and completed while that start was held. A start that
+// fails wrote no number, so the merge holds nothing; it makes its summary
+// at once, as a merge that starts no attempt does (onSessionMerged), from
+// the text the Retry refined.
+func TestAMergeWhoseStartFailsWritesNothing(t *testing.T) {
+	runParallel(t)
+	s := newSupersededRefinement(t)
+	summaries := &countingUnitSummarizer{}
+	s.manager.SetSummarizer(summaries)
+	retry := func(context.Context, string) error {
+		t.Error("the merge restored a recording this unit still has")
+		return nil
+	}
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, retry)
+	merged := make(chan struct{})
+	go func() {
+		defer close(merged)
+		hook(context.Background(), s.id)
+	}()
+	waitSuperseded(t, s.store.entered, "the merge did not start its attempt")
+	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+		t.Fatalf("a person's Retry: %v", err)
 	}
 	close(s.store.release)
 	waitSuperseded(t, merged, "the merge hook did not return")
-	if !newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("a person's Retry: %v", err)
-		}
+	got, err := s.db.GetSession(s.id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("the person's Retry ran first=%t; the merge's fallback summaries: %d", newerFirst, summaries.Load())
-	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
-		t.Errorf("the merge's attempt, whose mark failed, left the refinement %q with %q once a person's Retry completed; want it completed with %q: the merge's failure recorder wrote over the newer attempt", status, transcript, supersededLine)
+	t.Logf("refinement=%s error=%q summary=%s summaries=%d", got.RefinementStatus, got.RefinementError, got.SummaryStatus, summaries.calls.Load())
+	if got.RefinementStatus != storage.RefinementCompleted || got.RefinedTranscript != supersededLine || got.RefinementError != "" {
+		t.Errorf("the merge, whose start failed, left the refinement %q with %q and error %q; want the Retry's completed refinement", got.RefinementStatus, got.RefinedTranscript, got.RefinementError)
 	}
-	if got := summaries.Load(); (newerFirst && got != 0) || got > 1 {
-		t.Errorf("the merge made %d fallback summary(ies); want none once a newer attempt completed, which summarizes it, and at most its own one when its attempt failed before the newer one began", got)
+	if got.SummaryStatus != storage.SummaryCompleted {
+		t.Errorf("the summary is %q after the merge; want completed", got.SummaryStatus)
 	}
 }
 
@@ -261,19 +323,19 @@ func TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning(t *testing.T) 
 	}
 }
 
-// secondMarkFailsStore is a SQLite store whose second mark of an owed
-// refinement (MarkRefinementSealWait) fails, as a write that errors does.
-// Every other mark is the store's own.
+// secondMarkFailsStore is a SQLite store whose second start of an attempt
+// at the refinement (StartRefinement) fails and writes nothing, as a write
+// that errors does. Every other start is the store's own.
 type secondMarkFailsStore struct {
 	*storage.SQLiteStore
 	calls atomic.Int32
 }
 
-func (s *secondMarkFailsStore) MarkRefinementSealWait(id string) error {
+func (s *secondMarkFailsStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 2 {
-		return errors.New("synthetic failure of the newer press's mark")
+		return storage.RefinementClaim{}, errors.New("synthetic failure of the newer press's start")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
 
 // TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning fails if a
@@ -444,7 +506,8 @@ func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
 				}
 				return deletionRecordingSet{}, errors.New("synthetic failure of the merge's restore")
 			}, s.manager.RefineSession, newWarningsRegistry())
-			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
+			runner.background = s.manager // as the app's runner has it
+			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 			merged := make(chan struct{})
 			go func() {
 				defer close(merged)
@@ -658,7 +721,7 @@ func TestAMergeWhoseRestoreFailsAfterAnotherAttemptCompletedMakesNoSummary(t *te
 		return deletionRecordingSet{}, errors.New("the merge's restore is refused")
 	}, s.manager.RefineSession, newWarningsRegistry())
 	runner.background = s.manager
-	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 	merged := make(chan struct{})
 	go func() {
 		defer close(merged)
@@ -737,19 +800,19 @@ func TestACancelledOlderRetryKeepsTheNewerFailureWarning(t *testing.T) {
 	}
 }
 
-// firstMarkFailsStore is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) fails; every later mark is the
-// store's own.
+// firstMarkFailsStore is a SQLite store whose first start of an attempt at
+// the refinement (StartRefinement) fails and writes nothing; every later
+// start is the store's own.
 type firstMarkFailsStore struct {
 	*storage.SQLiteStore
 	calls atomic.Int32
 }
 
-func (s *firstMarkFailsStore) MarkRefinementSealWait(id string) error {
+func (s *firstMarkFailsStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
-		return errors.New("the first owed mark fails")
+		return storage.RefinementClaim{}, errors.New("the first start fails")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
 
 // TestADelayedDeletionFailureWarnsNothingAfterASuccessfulRetry fails if the

@@ -136,9 +136,8 @@ func TestR4BatchSubmitReadRefusesDeleteBetweenReadAndSubmit(t *testing.T) {
 	if err := deleteRefinedAudioForTest(t, store, "a", segments[0].ID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 0, End: 1, SHA256Before: "before", SHA256After: "after"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartSummary("a", nil); err != nil {
-		t.Fatal(err)
-	}
+	// Only the delete stands between the batch's read and its result: the
+	// result must be refused by the transcript generation it read.
 	if err := store.UpdateSummary(batch.claims[0], storage.SummaryReadAt(generations["a"]), storage.SummaryFields{Title: "stale", Summary: batch.sessions[0].Transcript, Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Fatal("batch submit retained a transcript after its generation changed")
 	}

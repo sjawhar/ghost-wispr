@@ -26,12 +26,20 @@ func (s *refinementRestoreStoreFake) GetSession(string) (storage.Session, error)
 	return s.session, nil
 }
 
-func (s *refinementRestoreStoreFake) RestoreAudioForRefinementLegacy(id, before, restored string, _ ...storage.EndOption) (bool, error) {
+func (s *refinementRestoreStoreFake) RestoreAudioUnrefined(id, before, restored string) (bool, error) {
 	s.called = true
 	s.id = id
 	s.before = before
 	s.restored = restored
 	return s.ok, s.err
+}
+
+func (s *refinementRestoreStoreFake) RestoreAudioForRefinement(claim storage.RefinementClaim, before, restored string) (bool, error) {
+	return s.RestoreAudioUnrefined(claim.SessionID(), before, restored)
+}
+
+func (*refinementRestoreStoreFake) RefinementHeld(storage.RefinementClaim) (bool, error) {
+	return true, nil
 }
 
 func (*refinementRestoreStoreFake) DriveRestoreAllowed(string) (bool, error) { return true, nil }
@@ -169,14 +177,14 @@ func TestRestoreRefinementKeepsDownloadsNamedByTheWinningWrite(t *testing.T) {
 func TestRetryRefinementFailureWarnsBySession(t *testing.T) {
 	registry := newWarningsRegistry()
 	failure := errors.New("Drive listing timed out")
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, "s1", nil, func(context.Context, string) error { return failure }); !errors.Is(err, failure) {
+	if err := retryRefinementWithFailureWarning(context.Background(), registry, &refinementRestoreStoreFake{}, "s1", func(context.Context, string) error { return failure }); !errors.Is(err, failure) {
 		t.Fatalf("retry error = %v, want %v", err, failure)
 	}
 	warnings := strings.Join(statusWarnings(t, registry), "\n")
 	if !strings.Contains(warnings, "s1") || !strings.Contains(warnings, "Drive listing timed out") {
 		t.Fatalf("retry failure warning = %q", warnings)
 	}
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, "s1", nil, func(context.Context, string) error { return nil }); err != nil {
+	if err := retryRefinementWithFailureWarning(context.Background(), registry, &refinementRestoreStoreFake{}, "s1", func(context.Context, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if warnings := statusWarnings(t, registry); len(warnings) != 0 {

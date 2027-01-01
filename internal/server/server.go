@@ -288,9 +288,16 @@ type ControlHooks struct {
 	// start for the session.
 	RetrySync                    func(ctx context.Context, sessionID string) error
 	RefinementRecordingAvailable func(ctx context.Context, sessionID string) error
-	RetryRefinement              func(ctx context.Context, sessionID string) error
-	RepairSummaries              func(ctx context.Context) (int, error)
-	DiagnoseMic                  func(ctx context.Context) (map[string]any, error)
+	// StartRetryRefinement is a person's press of Retry refinement
+	// (decision D2): it starts the attempt at the session's refinement now
+	// and returns the start's error (storage.ErrRefinementRunning while
+	// another attempt's refinement runs, stopping.ErrStopped once the app
+	// stops, sql.ErrNoRows for a session that is gone), or else the rest of
+	// the retry, the restore and the refinement, which the route runs as
+	// store work (GoStoreWork).
+	StartRetryRefinement func(ctx context.Context, sessionID string) (retry func(ctx context.Context), err error)
+	RepairSummaries      func(ctx context.Context) (int, error)
+	DiagnoseMic          func(ctx context.Context) (map[string]any, error)
 	// DeleteSegment is "Delete text and audio" (mode=text_and_audio) for a
 	// specific batch transcript revision.
 	DeleteSegment func(ctx context.Context, sessionID string, segmentID int64, revision int) error

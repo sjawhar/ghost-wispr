@@ -77,12 +77,16 @@ func suiteProvenanceDelete(t *testing.T, refinedFirst bool) string {
 	}
 	source := &r11FolderDrive{files: map[string][]*drive.File{"folder-s": {{Name: recordingname.FileName(sPath), MimeType: "audio/mpeg"}}}, downloads: map[string][]byte{"folder-s/" + recordingname.FileName(sPath): []byte("s")}}
 	refine := suiteTwoWordRefine(store)
-	retry := retryRunner(store, func() string { return dir }, func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &session, dir, source, "")
-	}, refine, newWarningsRegistry()).retryRefinement
+	}, refine, newWarningsRegistry())
 
-	onSessionMerged(context.Background(), store, refine, func(context.Context, string, time.Time) error { return nil }, retry,
-		func(_ context.Context, _ string, cause error) { t.Fatalf("hook failed: %v", cause) }, "merged")
+	// The merge hook starts the merge's attempt first (mergedSessionHook).
+	ctx, err := runner.startRefinement(context.Background(), "merged")
+	if err != nil {
+		t.Fatalf("start the merge's attempt: %v", err)
+	}
+	onSessionMerged(ctx, store, refine, func(context.Context, string, time.Time) error { return nil }, runner.retryRefinement, "merged")
 	merged, err := store.GetSession("merged")
 	if err != nil {
 		t.Fatal(err)

@@ -42,7 +42,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 	}
 	registry := newWarningsRegistry()
 	refined := make(chan struct{}, 1)
-	hook := retryRunner(store, func() string { return dir }, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &current, dir, drive, "")
 	}, func(_ context.Context, id, audioPath string, at time.Time) error {
 		generation, claimed, err := store.ClaimRefinementLegacy(id, audioPath)
@@ -58,7 +58,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 			refined <- struct{}{}
 		}
 		return err
-	}, registry).retryRefinement
+	}, registry)
 
 	deleted := make(chan struct{}, 1)
 	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
@@ -69,7 +69,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 			}
 			return refinementRecordingAvailable(&current, dir)
 		},
-		RetryRefinement: hook,
+		StartRetryRefinement: runner.pressRetryRefinement,
 		DeleteSegmentText: func(context.Context, string, int64, int) error {
 			deleted <- struct{}{}
 			return nil

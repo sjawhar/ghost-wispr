@@ -199,7 +199,7 @@ func TestTheStopWaitsForAMergedSessionsSummary(t *testing.T) {
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	summarizer := &heldSummarizer{entered: make(chan struct{}), stall: 100 * time.Millisecond}
 	hook := mergedSessionHook(manager, store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {},
-		func(context.Context, string) error { return errors.New("no retry") }, newMergedRefinementFailureRecorder(store))
+		func(context.Context, string) error { return errors.New("no retry") })
 	go hook(context.Background(), id) // as the API runs it
 	stopDuringSummary(t, store, manager, summarizer, id, nil)
 }
@@ -236,6 +236,8 @@ func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
 			cutOffRefinement(t, store, "running-control", path)
 			guard := storeguard.New(t, store)
 			manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+			// The unit refines recordings, so the merge owes the refinement.
+			manager.SetBatchTranscriber(oneLineTranscriber("refined words"))
 			appCtx, stopApp := newAppContext()
 			defer stopApp()
 			restoring := make(chan struct{}, 1)
@@ -248,7 +250,7 @@ func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
 				return deletionRecordingSet{}, errors.New("drive refused the restore")
 			}, manager.RefineSession, newWarningsRegistry())
 			runner.background = manager
-			hook := mergedSessionHook(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(store))
+			hook := mergedSessionHook(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 			done := make(chan struct{})
 			go func() {
 				defer close(done)

@@ -4951,10 +4951,10 @@ func TestRetryRefinementWithoutLocalAudioStartsRestore(t *testing.T) {
 	}
 	started := make(chan string, 1)
 	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		RetryRefinement: func(_ context.Context, sessionID string) error {
+		StartRetryRefinement: retryHook(func(_ context.Context, sessionID string) error {
 			started <- sessionID
 			return nil
-		},
+		}),
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)

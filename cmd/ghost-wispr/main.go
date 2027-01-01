@@ -38,7 +38,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
-	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
@@ -68,34 +67,6 @@ func importRestoredDriveSession(store *storage.SQLiteStore, restoredAt func() ti
 	return func(rs gdrive.RestoredSession) error {
 		sess := restoredDriveSession(&rs, restoredAt())
 		return store.ImportSession(&sess, rs.Segments, rs.RecordingPaths)
-	}
-}
-
-// newMergedRefinementFailureRecorder returns the merge hook's failure
-// recorder: a merged session whose refinement could not run reads failed, so
-// the page offers Retry refinement rather than waiting forever. A refinement
-// the stop cut off did not fail: it is left as it is, for the next start
-// (stopping.ErrStopped). The failure is seen outside any attempt at the
-// refinement, so it replaces no refinement an attempt completed
-// (storage.SQLiteStore.FailRefinementUnlessCompleted); the merge hook also
-// writes it only while no attempt is under way (mergedSessionHook).
-func newMergedRefinementFailureRecorder(store *storage.SQLiteStore) func(context.Context, string, error) {
-	return func(ctx context.Context, sessionID string, cause error) {
-		if stopping.CutOff(ctx) {
-			slog.Info("merged refinement cut off by the stop; the next start takes it up", "session_id", sessionID, "cause", cause)
-			return
-		}
-		generation, err := store.DeletionGeneration(sessionID)
-		wrote := false
-		if err == nil {
-			wrote, err = store.FailRefinementUnlessCompleted(sessionID, generation)
-		}
-		switch {
-		case err != nil:
-			slog.Warn("record failed merged refinement", "session_id", sessionID, "cause", cause, "error", err)
-		case !wrote:
-			slog.Info("merged refinement failure not recorded: an attempt completed the refinement meanwhile, or a deletion moved it on", "session_id", sessionID, "cause", cause)
-		}
 	}
 }
 
@@ -868,66 +839,42 @@ func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfa
 
 type mergedSessionHookStore interface {
 	GetSession(string) (storage.Session, error)
-	ClaimRefinementLegacy(id, audioPath string) (generation int, claimed bool, err error)
 }
 
-// onSessionMerged refines the session a merge made, then summarizes it. A
-// merge that took a recording removed from this unit (audio_removed_at)
-// restores it first, through retryRefinement; the refinement is claimed
-// before that, so a stop during the restore leaves it running, which the next
-// start retries once (storage.SQLiteStore.RecoverStaleRefinements). Left
-// pending, nothing would: no recovery lists a pending refinement, and the
-// page offers no Retry for one. A refinement that gave way
-// (refinementGaveWay) is no failure: the hook records nothing and makes no
-// fallback summary, and a newer attempt makes the summary, or the
-// refinement stays owed.
-//
-// When ctx carries the merge's attempt at the session's refinement
-// (session.RefinementAttemptOf, mergedSessionHook), the claim, the failure
-// and the fallback summary are its outcomes: each is made only while it
-// owns the refinement (session.RefinementAttempt.Owns), so a person's
-// Retry that began since, or was under way when the merge started, keeps
-// its outcome and makes its own summary.
-func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error), sessionID string) {
+// onSessionMerged refines the session a merge made, then summarizes it, as
+// the merge's attempt at the session's refinement, whose claim ctx carries
+// (mergedSessionHook starts it first). A merge that took a recording
+// removed from this unit (audio_removed_at) restores it first, through
+// retryRefinement, under that claim: a restore that fails is the attempt's
+// outcome, recorded with its reason, and that commit makes the summary. An
+// attempt that gave way (refinementGaveWay: a newer attempt began, or
+// another attempt's refinement runs) makes no summary, since that attempt's
+// commit makes it, and a failure the attempt recorded
+// (session.ErrRefinementFailed) made the summary already. A merge that
+// started no attempt (ctx carries no claim: this unit refines no recording,
+// or the merged session has none, or its start failed) makes its summary at
+// once, and so does one whose refinement ended in an error before any
+// commit.
+func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, retryRefinement func(context.Context, string) error, sessionID string) {
 	merged, err := store.GetSession(sessionID)
 	if err != nil {
 		slog.Warn("read merged session before refinement", "session_id", sessionID, "error", err)
 		return
 	}
-	attempt := session.RefinementAttemptOf(ctx, sessionID)
-	if merged.AudioRemovedAt != "" {
-		if merged.AudioPath != "" {
-			var claimErr error
-			if !attempt.Owns(func() { _, _, claimErr = store.ClaimRefinementLegacy(sessionID, merged.AudioPath) }) {
-				slog.Info("merged refinement not claimed: another attempt at it is under way or began since the merge, and its outcome stands", "session_id", sessionID)
-				return
-			}
-			if claimErr != nil {
-				slog.Warn("claim merged session's refinement before restoring its recordings", "session_id", sessionID, "error", claimErr)
-			}
+	if _, attempted, _ := session.RefinementClaimOf(ctx, sessionID); attempted {
+		if merged.AudioRemovedAt != "" {
+			err = retryRefinement(ctx, sessionID)
+		} else {
+			err = refine(ctx, sessionID, merged.AudioPath, merged.StartedAt)
 		}
-		if err := retryRefinement(ctx, sessionID); err != nil {
-			if refinementGaveWay(err) {
-				slog.Info("merged refinement gave way: a newer attempt's outcome stands, or the refinement stays owed", "session_id", sessionID, "error", err)
-				return
-			}
-			if !attempt.Owns(func() { recordRefinementFailure(ctx, sessionID, err) }) {
-				slog.Info("merged refinement failure not recorded: another attempt at the refinement began since the merge, and its outcome stands", "session_id", sessionID, "error", err)
-				return
-			}
-			if err := summarize(ctx, sessionID, merged.StartedAt); err != nil {
-				slog.Warn("summarize failed merged session", "session_id", sessionID, "error", err)
-			}
-		}
-		return
-	}
-	if merged.AudioPath != "" {
-		err := refine(ctx, sessionID, merged.AudioPath, merged.StartedAt)
-		if err == nil {
+		switch {
+		case err == nil:
 			return
-		}
-		if refinementGaveWay(err) {
-			slog.Info("merged refinement gave way: a newer attempt's outcome stands, or the refinement stays owed", "session_id", sessionID, "error", err)
+		case refinementGaveWay(err):
+			slog.Info("merged refinement gave way: another attempt's outcome stands, or the refinement stays owed", "session_id", sessionID, "error", err)
+			return
+		case errors.Is(err, session.ErrRefinementFailed):
+			slog.Info("merged refinement failed; its failure and the summary are recorded", "session_id", sessionID, "error", err)
 			return
 		}
 		slog.Warn("refine merged session", "session_id", sessionID, "error", err)
@@ -1492,14 +1439,13 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		},
 	}
 	wireStoreWork(controlHooks, &storeWork{
-		manager:                       manager,
-		store:                         store,
-		drive:                         drive,
-		deletion:                      deletion,
-		summarizer:                    summaries.summarizer,
-		hub:                           hub,
-		publishSummaryReady:           publishSummaryReady,
-		recordMergedRefinementFailure: newMergedRefinementFailureRecorder(store),
+		manager:             manager,
+		store:               store,
+		drive:               drive,
+		deletion:            deletion,
+		summarizer:          summaries.summarizer,
+		hub:                 hub,
+		publishSummaryReady: publishSummaryReady,
 		restoreFromDrive: func(ctx context.Context) (*gdrive.RestoreResult, error) {
 			latestCfg := cfgStore.Get()
 			if latestCfg.GDriveFolderID == "" {
@@ -2058,6 +2004,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	}()
 	// The refinements a stop cut off (recoverAtStart above) are retried, after
 	// the cleanup above, since a retry may restore recordings.
+	recovery.retryRefused = deletion.automaticRetryRefused
 	recovery.retry(ctx, warningRegistry, deletion.retryRefinement)
 	if cfg.GCEnabled {
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)

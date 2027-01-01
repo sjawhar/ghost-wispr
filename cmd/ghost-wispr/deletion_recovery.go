@@ -5,14 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"google.golang.org/api/drive/v3"
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
-	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -23,13 +24,14 @@ type pendingSpliceOutcome struct {
 }
 
 // refinementAfterSegmentDeletionError is why the refinement that the
-// start's recovery of a segment deletion ran failed (err), with the attempt
-// at the session's refinement that ran it, whose ownership the warning of
-// it is made under (applyPendingSpliceRecoveryWarnings).
+// start's recovery of a segment deletion ran failed (err). held, when set,
+// reports whether the attempt at the session's refinement that ran it still
+// holds that refinement: the warning of it is made only then
+// (applyPendingSpliceRecoveryWarnings).
 type refinementAfterSegmentDeletionError struct {
 	sessionID string
 	err       error
-	attempt   *session.RefinementAttempt
+	held      func() bool
 }
 
 func (e refinementAfterSegmentDeletionError) Error() string {
@@ -193,11 +195,32 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 	}
 	keepDownloaded = true
 	unlock()
-	refineCtx, attempt := d.startRefinementAttempt(ctx, first.SessionID)
-	if err := d.refine(refineCtx, first.SessionID, session.AudioPath, session.StartedAt); err != nil {
-		return true, refinementAfterSegmentDeletionError{sessionID: first.SessionID, err: err, attempt: attempt}
+	return true, d.refineAfterDeletion(ctx, first.SessionID, session.AudioPath, session.StartedAt)
+}
+
+// refineAfterDeletion refines session sessionID, whose segment deletion the
+// start's recovery finished, as an attempt at its refinement it starts
+// (startRefinement), and returns why it failed
+// (refinementAfterSegmentDeletionError), or nil. A start refused because
+// another attempt's refinement runs gives way: that attempt's commit makes
+// the refinement and the summary. On a unit that refines no recording, or
+// for a session it owes none, no refinement is owed, and nothing warns.
+func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
+	ctx, err := d.startRefinement(ctx, sessionID)
+	switch {
+	case errors.Is(err, storage.ErrRefinementNotOwed):
+		slog.Info("no refinement is owed after the segment deletion: this unit refines no recording, or the session cannot be refined", "session_id", sessionID)
+		return nil
+	case refinementGaveWay(err):
+		slog.Info("the refinement after the segment deletion was not started: another attempt's refinement runs, and its outcome stands", "session_id", sessionID, "error", err)
+		return nil
+	case err != nil:
+		return refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
 	}
-	return true, nil
+	if err := d.refine(ctx, sessionID, audioPath, startedAt); err != nil {
+		return refinementAfterSegmentDeletionError{sessionID: sessionID, err: err, held: func() bool { return refinementHeld(ctx, d.store, sessionID) }}
+	}
+	return nil
 }
 
 // refineUnfinishedDeletion runs the refinement, and with it the summary, of
@@ -206,30 +229,53 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 // after its splice. A deletion of the session is refused while it runs, as
 // during a splice recovery; one already under way finishes first, and the
 // session is read as it left it.
+//
+// It is one attempt at the refinement, its restore included: it starts the
+// attempt first (startRefinement), so the restore and the refinement write
+// under its claim. A restore that fails is the attempt's outcome, recorded
+// with its reason on the session's row (failRefinement), which also makes
+// the summary the session is owed. A failed read of the session is not: it
+// records nothing (decision D10), the attempt's mark stays, and the next
+// start's recovery owes the session its automatic retry. A start refused
+// because another attempt's refinement runs gives way to it.
 func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, source deletionRecordingSource, audioDir, sessionID string) pendingSpliceOutcome {
-	// One attempt at the refinement, its restore included
-	// (startRefinementAttempt).
-	ctx, attempt := d.startRefinementAttempt(ctx, sessionID)
+	ctx, startErr := d.startRefinement(ctx, sessionID)
 	unlock, done := d.locks.lockForRecovery(sessionID)
 	defer done()
 	session, err := d.store.GetSession(sessionID)
 	unlock()
 	outcome := pendingSpliceOutcome{Span: storage.DeletedSpan{SessionID: sessionID, AudioPath: session.AudioPath}}
-	if err == nil {
-		err = d.restoreRefinementRecording(ctx, d.store, &session, audioDir, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
-			return restoreDeletionRecordings(ctx, d.store, &current, audioDir, source, "")
-		})
+	held := func() bool { return refinementHeld(ctx, d.store, sessionID) }
+	switch {
+	case errors.Is(startErr, storage.ErrRefinementNotOwed):
+		slog.Info("no refinement is owed after the segment deletion: this unit refines no recording, or the session cannot be refined", "session_id", sessionID)
+		return outcome
+	case refinementGaveWay(startErr):
+		slog.Info("the refinement after the segment deletion was not started: another attempt's refinement runs, and its outcome stands", "session_id", sessionID, "error", startErr)
+		return outcome
+	case startErr != nil:
+		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: startErr}
+		return outcome
+	case err != nil:
+		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: fmt.Errorf("get session %s to refine it: %w", sessionID, err), held: held}
+		return outcome
 	}
-	if err == nil {
-		session, err = d.store.GetSession(sessionID)
+	if err := d.restoreRefinementRecording(ctx, d.store, &session, audioDir, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
+		return restoreDeletionRecordings(ctx, d.store, &current, audioDir, source, "")
+	}); err != nil {
+		if !refinementGaveWay(err) {
+			err = d.failRefinement(ctx, sessionID, session.StartedAt, err.Error(), fmt.Errorf("restore session %s to refine it: %w", sessionID, err))
+		}
+		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err, held: held}
+		return outcome
 	}
-	if err == nil {
+	if session, err = d.store.GetSession(sessionID); err == nil {
 		err = d.refine(ctx, sessionID, session.AudioPath, session.StartedAt)
 	} else {
-		err = fmt.Errorf("get or restore session %s to refine it: %w", sessionID, err)
+		err = fmt.Errorf("get session %s to refine it: %w", sessionID, err)
 	}
 	if err != nil {
-		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err, attempt: attempt}
+		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err, held: held}
 	}
 	return outcome
 }
@@ -280,11 +326,7 @@ func (d *segmentDeleteRunner) recoverPendingSplice(ctx context.Context, source d
 		return false, err
 	}
 	unlock()
-	refineCtx, attempt := d.startRefinementAttempt(ctx, span.SessionID)
-	if err := d.refine(refineCtx, span.SessionID, session.AudioPath, session.StartedAt); err != nil {
-		return true, refinementAfterSegmentDeletionError{sessionID: span.SessionID, err: err, attempt: attempt}
-	}
-	return true, nil
+	return true, d.refineAfterDeletion(ctx, span.SessionID, session.AudioPath, session.StartedAt)
 }
 
 // resplice cuts span out of recording again, through a copy, and puts the
