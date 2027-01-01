@@ -518,6 +518,9 @@ func (c *Call) playLine(say *outcomeSay) {
 	case err == nil && say.id != "":
 		err = c.lineReceipt(ctx, play, pcm)
 	}
+	if h := modelHook; h != nil {
+		h("timing.heard")
+	}
 	if err == nil && say.id != "" && !c.cfg.Functions.lineHeard(say.id, c.live) {
 		err = errors.New("the call ended")
 	}
