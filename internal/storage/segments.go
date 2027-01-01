@@ -501,7 +501,10 @@ func (s *SQLiteStore) OldestPendingSplice(sessionID string) (time.Time, bool, er
 // segmentDeleteRunner.recoverPendingSplices): one that a segment deletion or
 // "Delete text" changed, not merged or active, with audio to refine, whose
 // refinement is still pending, as the deletion set it, or whose summary is
-// pending or was cut off running. The deletion runner refines and summarizes
+// pending. A summary running now is not the recovery's: the pass that
+// started it makes it (the start's backfill, online or as a batch job), and
+// one the last run left running is pending again before either pass
+// (RecoverInterruptedSummaries). The deletion runner refines and summarizes
 // the session after its splice, or after "Delete text", so a stop between
 // the two leaves such a session. The recovery finishes a splice still
 // pending first (PendingSplices), then takes the rest (DeletionsToRefine).
@@ -512,7 +515,7 @@ const deletionRecoveryOwns = `status NOT IN ('` + SessionActive + `', '` + Sessi
 	AND (EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id)
 	     OR EXISTS (SELECT 1 FROM deleted_text_spans WHERE deleted_text_spans.session_id = sessions.id))
 	AND audio_path != '' AND refinement_status != '` + RefinementNoAudio + `'
-	AND (refinement_status = '` + RefinementPending + `' OR summary_status IN ('` + SummaryPending + `', '` + SummaryRunning + `'))`
+	AND (refinement_status = '` + RefinementPending + `' OR summary_status = '` + SummaryPending + `')`
 
 // DeletionsToRefine returns the sessions the start's deletion recovery owns
 // (deletionRecoveryOwns) whose recording has no splice pending: their

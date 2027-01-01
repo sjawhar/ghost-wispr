@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -473,4 +474,137 @@ func TestTheStartsBackfillAndTheDeletionRecoveryAgreeOnTheirSessions(t *testing.
 			t.Errorf("FAULT: the start's backfill does not list %s, which no recovery makes", id)
 		}
 	}
+}
+
+// heldFirstSummarizer holds its first call until release is closed; later
+// calls answer at once. It counts every call.
+type heldFirstSummarizer struct {
+	calls            atomic.Int32
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func newHeldFirstSummarizer() *heldFirstSummarizer {
+	return &heldFirstSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (s *heldFirstSummarizer) hold() {
+	if s.calls.Add(1) == 1 {
+		s.once.Do(func() { close(s.entered) })
+		<-s.release
+	}
+}
+
+func (s *heldFirstSummarizer) Summarize(context.Context, string, string) (string, string, string, string, error) {
+	s.hold()
+	return "new title", "new summary", "general", "{}", nil
+}
+
+func (s *heldFirstSummarizer) SummarizeWithPreset(_ context.Context, _, _, _ string) (string, string, string, error) {
+	s.hold()
+	return "new title", "new summary", "{}", nil
+}
+
+func (s *heldFirstSummarizer) SummarizeReported(context.Context, string, string) (string, string, string, string, string, error) {
+	s.hold()
+	return "new title", "new summary", "general", "{}", "model", nil
+}
+
+// TestTheDeletionRecoveryLeavesASummaryTheStartsBackfillRuns fails if the
+// start's deletion recovery takes a session whose summary the start's
+// backfill is making (review finding A). On a unit that refines, a
+// deletion's session whose refinement completed and whose summary failed is
+// the backfill's (storage's deletionRecoveryOwns does not hold it). The
+// backfill's summary start makes it running, and main runs the recovery
+// beside the backfill: a recovery that took a running summary's session
+// refined the completed refinement again, and its commit made a second
+// summary. The control: the recovery after the backfill ended refines
+// nothing.
+func TestTheDeletionRecoveryLeavesASummaryTheStartsBackfillRuns(t *testing.T) {
+	const id = "20261120080125"
+	begin := func(t *testing.T, summarizer session.Summarizer) (*storage.SQLiteStore, *transcriptions, *segmentDeleteRunner) {
+		t.Helper()
+		store, dir := deletionOwingItsSummary(t, id)
+		if _, err := store.DB().Exec(`UPDATE sessions SET summary_status = ? WHERE id = ?`, storage.SummaryFailed, id); err != nil {
+			t.Fatal(err)
+		}
+		refine, err := store.DeletionsToRefine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		atStart, err := store.GetSessionsForStartBackfill()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(refine, id) || !slices.Contains(atStart, id) {
+			t.Fatalf("UNKNOWN: DeletionsToRefine %v, the start's backfill %v; the case needs the session the backfill's alone", refine, atStart)
+		}
+		manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0)
+		t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+		heard := &transcriptions{}
+		manager.SetBatchTranscriber(heard)
+		return store, heard, deletionRunnerOf(t, store, manager, dir)
+	}
+
+	for _, overlap := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control: the recovery after the backfill ended", true: "the recovery while the backfill's summary runs"}[overlap], func(t *testing.T) {
+			summarizer := newHeldFirstSummarizer()
+			store, heard, runner := begin(t, summarizer)
+			backfilled := make(chan struct{})
+			go func() {
+				defer close(backfilled)
+				summaryBackfill{store: store, online: newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})}.run(context.Background())
+			}()
+			select {
+			case <-summarizer.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("control: the start's backfill made no summarizer call")
+			}
+			if !overlap {
+				close(summarizer.release)
+				<-backfilled
+			}
+			during, err := store.DeletionsToRefine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+			if overlap {
+				close(summarizer.release)
+				<-backfilled
+			}
+			final, _ := summaryMade(t, store, id, 5*time.Second)
+			t.Logf("DeletionsToRefine when the recovery ran %v; transcribed %v; refinement %q, summary %q %q; %d summarizer calls",
+				during, heard.list(), final.RefinementStatus, final.SummaryStatus, final.Summary, summarizer.calls.Load())
+			if final.SummaryStatus != storage.SummaryCompleted {
+				t.Errorf("control: the summary is %q; want the backfill's, completed", final.SummaryStatus)
+			}
+			if len(heard.list()) != 0 || summarizer.calls.Load() != 1 {
+				t.Errorf("FAULT: the recovery refined the session (transcribed %v) and it took %d summarizer calls; want no refinement and the backfill's one call", heard.list(), summarizer.calls.Load())
+			}
+		})
+	}
+
+	t.Run("the recovery while the start's batch job holds the summary", func(t *testing.T) {
+		summarizer := &countingSummarizer{}
+		store, heard, runner := begin(t, summarizer)
+		batch, err := startBatchSummaries(store, []string{id})
+		if err != nil || len(batch.claims) != 1 {
+			t.Fatalf("control: the batch job's start took %d summaries (%v); want the session's", len(batch.claims), err)
+		}
+		during, err := store.DeletionsToRefine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+		final, err := store.GetSession(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("DeletionsToRefine with the batch job's summary running %v; transcribed %v; refinement %q, summary %q; %d online summarizer calls",
+			during, heard.list(), final.RefinementStatus, final.SummaryStatus, summarizer.calls.Load())
+		if slices.Contains(during, id) || len(heard.list()) != 0 || summarizer.calls.Load() != 0 {
+			t.Errorf("FAULT: while the batch job holds the summary the recovery listed the session (%v), transcribed %v and made %d summaries; want none: the batch job makes it", during, heard.list(), summarizer.calls.Load())
+		}
+	})
 }
