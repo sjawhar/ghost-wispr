@@ -53,7 +53,7 @@ type Manager struct {
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
-	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush's words are stored
+	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, and when a session start finishes
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
 	flushQueue                     []*takenWords     // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
@@ -753,17 +753,21 @@ func (m *Manager) endCurrentSession(ctx context.Context) error {
 }
 
 // endSession ends the current session, or, with want set, only session want:
-// if another session is current once any end under way is done, it ends
-// nothing and returns ErrNoActiveSession.
+// if another session is current once any end or start under way is done, it
+// ends nothing and returns ErrNoActiveSession.
 func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.mu.Lock()
-	// Another end of the session (silence timer, pause, stop) is under way: wait
-	// for it, up to ctx's deadline, instead of reporting no session while one
-	// still holds the recorder. Then this end finds the session gone, or
-	// retries one that failed.
-	if m.endingSession {
+	// Another end of the session (silence timer, pause, stop) is under way:
+	// wait for it, up to ctx's deadline, instead of reporting no session while
+	// one still holds the recorder. Then this end finds the session gone, or
+	// retries one that failed. A session start under way names its candidate
+	// id before the store holds it, and may move to the next id
+	// (startSession): the end waits for it too, as an end of a session the
+	// store does not hold yet fails and leaves a failed end that names no
+	// recording. Either can begin while the end waits for the other.
+	if m.endingSession || m.sessionStarts > 0 {
 		defer m.wakeEndsAtDeadline(ctx)()
-		for m.endingSession {
+		for m.endingSession || m.sessionStarts > 0 {
 			if err := ctx.Err(); err != nil {
 				m.mu.Unlock()
 				return err
@@ -1810,6 +1814,7 @@ func (m *Manager) finishSessionStart() {
 	m.mu.Lock()
 	m.sessionStarts--
 	m.startsDone.Broadcast()
+	m.endsDone.Broadcast() // an end waits for the start (endSession)
 	id, hook := m.currentSessionID, m.sessionStarted
 	var seq uint64
 	if id != "" {

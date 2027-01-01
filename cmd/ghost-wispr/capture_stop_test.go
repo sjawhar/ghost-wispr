@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
@@ -127,6 +129,60 @@ func bufferedFinal(t *testing.T, text string) *api.MessageResponse {
 	return &msg
 }
 
+// heldCreateStore holds the first CreateSession, a session start's write,
+// until release closes.
+type heldCreateStore struct {
+	*storage.SQLiteStore
+	entered, release chan struct{}
+	held             atomic.Bool
+}
+
+func (s *heldCreateStore) CreateSession(id string, startedAt time.Time) error {
+	if s.held.CompareAndSwap(false, true) {
+		close(s.entered)
+		<-s.release
+	}
+	return s.SQLiteStore.CreateSession(id, startedAt)
+}
+
+// failEndStore refuses the first session end it is asked for.
+type failEndStore struct {
+	*storage.SQLiteStore
+	refused atomic.Bool
+}
+
+func (s *failEndStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+	if s.refused.CompareAndSwap(false, true) {
+		return errors.New("the store refused the end")
+	}
+	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent)
+}
+
+// heldFinalizer is a Deepgram client whose Finalize returns only once
+// release closes; entered closes at the first call.
+type heldFinalizer struct {
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (f *heldFinalizer) Finalize() error {
+	f.once.Do(func() { close(f.entered) })
+	<-f.release
+	return nil
+}
+
+// afterForcedEnd is the session manager as the stop sees it, which runs then
+// once the stop's own end has returned.
+type afterForcedEnd struct {
+	*session.Manager
+	then func()
+}
+
+func (m afterForcedEnd) ForceEndSession(ctx context.Context) error {
+	defer m.then()
+	return m.Manager.ForceEndSession(ctx)
+}
+
 // TestAPausesSettlementIsWorkTheStopWaitsFor fails if the stop, as main runs
 // it, returns while a pause's settlement still runs: its session's end
 // flushes the buffered words to the store (AppendSegment), which must land
@@ -136,6 +192,12 @@ func bufferedFinal(t *testing.T, text string) *api.MessageResponse {
 // own end waits for that flush and so does not end the session before its
 // words are stored: the session stays active, for the next start to end
 // (storage's RecoverStaleSessions). From review 6005005351 of #138.
+//
+// In those two cases the stop's own end also waits for the pause's end. In
+// the third, the stop's own end is refused, and the settlement's wait for
+// Deepgram ends only after it: the settlement then retries the end, with the
+// recording the stop's end saved. Only the join makes the stop wait for that
+// retry, so the session is ended when the store closes.
 func TestAPausesSettlementIsWorkTheStopWaitsFor(t *testing.T) {
 	runParallel(t)
 	for _, withinDeadline := range []bool{true, false} {
@@ -213,6 +275,129 @@ func TestAPausesSettlementIsWorkTheStopWaitsFor(t *testing.T) {
 				t.Errorf("the session is %s after the stop, want %s", sess.Status, want)
 			}
 		})
+	}
+	t.Run("the stop's own end is refused: the pause's end finishes it", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "settle.db")
+		db := openResumeStore(t, path)
+		store := &failEndStore{SQLiteStore: db}
+		recorder := audio.NewRecorder(t.TempDir())
+		manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
+		id, err := manager.ManualStartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recorder.Writer(nopWriter{}).Write(tone(2)); err != nil {
+			t.Fatal(err)
+		}
+		deepgram := &heldFinalizer{entered: make(chan struct{}), release: make(chan struct{})}
+		// main's shutdown order: the gate stops, the app's context ends,
+		// then the stop.
+		app, stopApp := context.WithCancel(context.Background())
+		defer stopApp()
+		capture := newSessionCaptureGate(app, manager, recorder, func() deepgramFinalizer { return deepgram }, time.Minute, testEndRetry, nopLogf)
+		capture.background = manager
+		capture.Pause()
+		awaitClosed(t, deepgram.entered, "the settlement's call to Deepgram")
+		capture.Stop()
+		stopApp()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// Deepgram's reply to the settlement's call comes once the stop's
+		// own end returned: 300 ms later, or, when nothing joins the
+		// settlement and the stop returns first, once the store closed.
+		closed := make(chan struct{})
+		stopper := afterForcedEnd{Manager: manager, then: func() {
+			close(deepgram.release)
+			go func() {
+				select {
+				case <-closed:
+				case <-time.After(300 * time.Millisecond):
+				}
+				_, _ = manager.MessageKept(&api.MessageResponse{IsFinal: true, FromFinalize: true})
+			}()
+		}}
+		recoverAtStart(db).stop(ctx, stopper, lifecyclePublishWait)
+		if !store.refused.Load() {
+			t.Fatal("control: the stop's own end was not refused")
+		}
+		if !closeStore(ctx, db) {
+			t.Fatal("closeStore left the store open")
+		}
+		close(closed)
+		reopened := openResumeStore(t, path)
+		sess, err := reopened.GetSession(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.Status != storage.SessionEnded || sess.AudioPath == "" {
+			t.Errorf("the session is %s, its recording named: %t, once the store closed; want it ended with its recording", sess.Status, sess.AudioPath != "")
+		}
+	})
+}
+
+// TestAStopDuringASessionStartEndsThatSessionWithItsRecording fails if the
+// stop's end, while a session start is under way, ends the start's candidate
+// before the store holds it: that end fails, and the failed end it leaves
+// names no recording, so a later end of the session ends it without one and
+// leaves its raw recording open in the recorder. The end waits for the start
+// and ends the session it opened, with its recording.
+func TestAStopDuringASessionStartEndsThatSessionWithItsRecording(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "start.db")
+	db := openResumeStore(t, path)
+	store := &heldCreateStore{SQLiteStore: db, entered: make(chan struct{}), release: make(chan struct{})}
+	audioDir := t.TempDir()
+	recorder := audio.NewRecorder(audioDir)
+	if _, err := recorder.Writer(nopWriter{}).Write(tone(2)); err != nil {
+		t.Fatal(err)
+	}
+	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
+	type started struct {
+		id  string
+		err error
+	}
+	starter := make(chan started, 1)
+	go func() {
+		id, err := manager.ManualStartSession(context.Background(), "")
+		starter <- started{id, err}
+	}()
+	awaitClosed(t, store.entered, "the session start's write")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		recoverAtStart(db).stop(ctx, manager, lifecyclePublishWait)
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("the stop returned while the session start was still under way")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(store.release)
+	awaitClosed(t, stopped, "the stop")
+	var s started
+	select {
+	case s = <-starter:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session start did not return")
+	}
+	if s.err != nil {
+		t.Fatalf("control: the session start = %v", s.err)
+	}
+	if !closeStore(ctx, db) {
+		t.Fatal("closeStore left the store open")
+	}
+	reopened := openResumeStore(t, path)
+	sess, err := reopened.GetSession(s.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Status != storage.SessionEnded || sess.AudioPath == "" {
+		t.Errorf("the session whose start was under way at the stop is %s, its recording named: %t; want it ended with its recording", sess.Status, sess.AudioPath != "")
+	}
+	if _, err := os.Stat(recording.RawPath(audioDir, s.id)); err == nil {
+		t.Error("the session's raw recording is still on disk: its recording was never saved")
 	}
 }
 
