@@ -1152,8 +1152,9 @@ def write_act(kind, start, end):
         text = "Straße"
     row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
            "status": "held", "target": target, "link": "", "text": text}
-    emit(kind="write-row", due=end + 100, act=act, row=row)
-    # The write runs at once: its Dispatch call returns 300 ms after its row reads held.
+    # The write runs at once, and its Dispatch call returns after its row reads held. The row settles
+    # only once the driver read it held twice (write_rows), however late a loaded machine reads, so
+    # that a driver that takes a held row for a settled one fails.
     final = {"status": "ok", "link": link}
     if kind == "write-file" and "write-assigned" in SCENARIO:
         # The real client: Dispatch created the issue but did not confirm it unassigned and
@@ -1161,14 +1162,27 @@ def write_act(kind, start, end):
         final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
     elif kind == "write-file" and "write-refused" in SCENARIO:
         final = {"status": "error", "link": "", "reason": "refused"}
-    emit(kind="write-row", due=end + 400, act=act, row=final)
+    emit(kind="write-row", due=end + 100, act=act, row=row, final=final)
 
 
-def write_rows():
-    rows = {}
+def write_rows(by_driver=False):
+    """The voice record's write rows. by_driver is the driver's own read of the record: it reads a row
+    once to find it and again to judge its status, so a row settles 300 ms after the second such read
+    that returns it held."""
+    rows, finals = {}, {}
     for item in sorted(timeline(), key=lambda item: item.get("due", 0)):
-        if item["kind"] == "write-row" and item["due"] <= now_ms():
+        if item["kind"] != "write-row":
+            continue
+        if "final" in item:
+            finals[item["act"]] = item["final"]
+        if item["due"] <= now_ms():
             rows.setdefault(item["act"], {}).update(item["row"])
+    for act, row in rows.items() if by_driver else ():
+        if row["status"] == "held":
+            reads = int(read("held-reads." + act) or 0) + 1
+            write("held-reads." + act, "%d\n" % reads)
+            if reads == 2:
+                emit(kind="write-row", due=now_ms() + 300, act=act, row=finals[act])
     return list(rows.values())
 
 
@@ -1207,35 +1221,39 @@ def react(kind, start, end):
                 # late-ack: an acknowledgement inside the exchange, before the late answer is held.
                 if "late-ack" in SCENARIO:
                     spoken("late-ack-%d" % n, end + 1000, "session-1")
-                # late-overdue: the answer comes 22 s after the question, after the driver's 20 s
-                # answer timeout. late-row-early: its held row comes 19 s after the question, before
-                # that timeout, and its ready 3 s later. late-stale-record: the row 19 s after the
-                # question and its ready 0.5 s later, both before the timeout, while a record read
-                # begun before the row returns empty after the timeout (Sol's fourth review of
-                # #274). late-ready-inside: the answer is announced while its exchange is open.
-                # late-reply: an agent's held reply is announced inside the exchange, before the
-                # late answer.
+                # late-row-early: its held row comes 19 s after the question, before the driver's 20 s
+                # answer timeout, and its ready 30 s after the first read that returned the row (curl),
+                # past that timeout, so only a driver that gives the ready its own time finds it.
+                # late-stale-record and late-overdue: the answer follows a record read, not a time,
+                # however far apart a loaded machine holds the driver's reads (curl). In
+                # late-stale-record it follows the first read that runs 32 s or more after the question,
+                # which returns empty at 41.5 s, after the case's 40 s timeout (Sol's fourth review of
+                # #274). In late-overdue it follows the first begun 22 s or more after the question, so
+                # only a driver that reads on past its timeout finds it. late-ready-inside: the answer is
+                # announced while its exchange is open. late-reply: an agent's held reply is announced
+                # inside the exchange, before the late answer.
                 ready = row_due = finish + 500
-                if "late-overdue" in SCENARIO:
-                    ready = row_due = end + 22000
-                elif "late-row-early" in SCENARIO:
-                    row_due, ready = end + 19000, end + 22000
+                if "late-row-early" in SCENARIO:
+                    row_due, ready = end + 19000, None
                 elif "late-stale-record" in SCENARIO:
-                    row_due, ready = end + 19000, end + 19500
+                    write("late-window", "%d %d %d\n" % (n, end + 32000, end + 41500))
+                    return
+                elif "late-overdue" in SCENARIO:
+                    write("late-window", "%d %d %d\n" % (n, end + 22000, 0))
+                    return
                 elif "late-ready-inside" in SCENARIO:
                     ready = row_due = end + 1500
                 if "late-reply" in SCENARIO:
                     emit(kind="voice-row", due=end + 900, exchange=n, category="reply",
                          row={"id": 70, "at": iso(end + 900), "text": "The fictional bridge is ready.", "held": True})
                     emit(kind="ws", due=end + 1000, event={"type": "voice_answer_ready", "session_id": "session-1"})
-                emit(kind="ws", due=ready, event={"type": "voice_answer_ready", "session_id": "session-1"})
-                emit(kind="voice-row", due=row_due, exchange=n,
-                     row={"id": 50 + n, "at": iso(row_due), "text": "The weather is fine.", "held": True},
-                     category="held")
+                late_answer(n, row_due, ready)
         elif kind == "go-ahead":
             emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
             emit(kind="sound", start=start + 270, end=start + 470, tag="late-wake")
-            speech("speech-late", end + 800, 1000)
+            # The driver takes a sound for the answer only if it began after aplay returned, which a
+            # loaded machine delays.
+            speech("speech-late", end + 3000, 1000)
         return
     if kind in ("question", "second"):
         if read("stop-count"):
@@ -1372,6 +1390,15 @@ def react(kind, start, end):
             emit(kind="log", due=first + 500, level="WARN", msg="speaker underrun", fields={"device": "plughw:CARD=J75,DEV=0", "underruns": 1, "buffer": 40_000_000})
         if "xrun" in SCENARIO:
             emit(kind="xrun", due=first + 500)
+
+
+def late_answer(n, row_due, ready):
+    """The late answer of exchange N: its held row in the record at ROW_DUE, and the voice_answer_ready
+    that announces it at READY, or, with None, 30 s after a read returned the row (curl)."""
+    if ready is not None:
+        emit(kind="ws", due=ready, event={"type": "voice_answer_ready", "session_id": "session-1"})
+    emit(kind="voice-row", due=row_due, exchange=n, category="held",
+         row={"id": 50 + n, "at": iso(row_due), "text": "The weather is fine.", "held": True})
 
 
 # ---- the wake-text step's voice ----
@@ -1784,7 +1811,17 @@ def aplay(args):
         nap(5.0)
     if "aplay-late-" + words[0] in SCENARIO:
         nap(0.7)
+    # clip-at-fork starts the question when aplay itself was started. Without it the clip starts once
+    # Python runs, and the time that took counts in the driver's interval for the speech after the
+    # question, against its 3000 ms. No driver reads those sounds while arecord records them: a sound
+    # dated before this line can be missing from what was recorded so far, and render puts it there as
+    # the recording ends. The control's clip, whose sounds the driver does read as they are recorded,
+    # starts 1 s on, so that they are on the timeline before the recording reaches them.
     start = now_ms()
+    if "clip-at-fork" in SCENARIO and words[0] == "question":
+        start = process_start_ms()
+    elif "clip-at-fork" in SCENARIO and words[0] == "second":
+        start += 1000
     write("aplay-start.%d" % n, "%d\n" % start)
     # The voice's reaction is worked out while the clip plays (for its WAV length, 300 ms), so that
     # aplay ends at the end the reaction counts from whenever that work fits in the clip: the driver
@@ -2912,14 +2949,18 @@ def curl(args):
         # stops the voice's answer that plays (the Output's cancel).
         if level() == "recording":
             t = now_ms()
+            # The delivery control's pause stops the answer from when the driver sent it, curl's own
+            # start: the driver bounds the answer's first audio to its stop by 700 ms, and Python's
+            # start alone can take longer on a loaded machine.
+            asked = process_start_ms() if "delivery" in SCENARIO else t
             if "write-acts" in SCENARIO:
                 log_to("write-pauses.log", str(t))
-            if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
+            if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= asked + 5 < i["end"] for i in timeline()):
                 if "pause-late" in SCENARIO:
                     first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
                     emit(kind="timing", due=first + 900, event="stop", session_id="session-1", reason="capture gate closed")
                 else:
-                    stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
+                    stop_speech(asked + 5, "capture gate closed", "POST /api/pause at %d" % asked)
                 write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
             # The unit logs delivery_settled once its record queue has written and decided every said
             # and heard row of the conversation the pause closed, naming its exchanges and whether
@@ -2952,7 +2993,7 @@ def curl(args):
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
                 return answer(503, {"error": "record temporarily unavailable"})
-            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows(),
+            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows(by_driver=True),
                                  "said": [], "uncertain": [], "held": []}])
         if "wake-text" in SCENARIO:
             # The page's own view of the record (internal/server/voice_record.go): each row the fake
@@ -3024,13 +3065,21 @@ def curl(args):
                                   "said": rows if ended and "late-held-said" in SCENARIO else [],
                                   "held": [] if ended and "late-held-said" in SCENARIO else rows, "uncertain": [],
                                   "replies": replies})
-            # late-stale-record: a read begun in the 2 s before the row, which finds nothing,
-            # returns 1.8 s after the row, after the driver's deadline.
-            if "late-stale-record" in SCENARIO and not items and not read("stale-read"):
-                row_due = max(i["due"] for i in timeline() if i["kind"] == "voice-row")
-                if row_due - 2000 <= now_ms() < row_due:
-                    write("stale-read", "%d\n" % now_ms())
-                    time.sleep(max(0, row_due + 1800 - now_ms()) / 1000)
+            if "late-row-early" in SCENARIO and not read("late-ready") and any(i.get("category") == "held" for i in items):
+                write("late-ready", "%d\n" % now_ms())
+                emit(kind="ws", due=now_ms() + 30000, event={"type": "voice_answer_ready", "session_id": "session-1"})
+            # late-stale-record and late-overdue: the answer follows the first read in the window,
+            # which found nothing and returns no earlier than the window's end. late-stale-record takes
+            # a read by when this fake runs, so that one whose start took long still counts;
+            # late-overdue by when it began, which is what the driver holds against its timeout.
+            window = read("late-window").split()
+            if window and not read("late-read"):
+                n, opens, returns = map(int, window)
+                t = now_ms()
+                if (t if "late-stale-record" in SCENARIO else process_start_ms()) >= opens:
+                    write("late-read", "%d\n" % t)
+                    late_answer(n, t + 100, t + 600)
+                    nap(max(0, returns - now_ms()) / 1000)
             return answer(200, exchanges)
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
@@ -3842,22 +3891,22 @@ driver_env() {
 # - playback-cancel: the capture's 61 ms bound on how long a sample waits unwritten (15 real). At
 #   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
 #   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
+# write-acts runs at the Pi's pace for another reason, a wait and not a gap: the driver gives /ws's
+# first event 60 s, 15 s real at 0.25, and a loaded machine took longer than that to start the fake
+# curl that writes it, so the driver read UNKNOWN.
 # The steps left at 0.25 check states, CPU shares, transcripts, reads and refusals, with no gap of the
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
-# every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
-# fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
-# measure-echo and reach time nothing against the fake's clock. In measure-echo, a session that ends
-# 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
-# ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too, as
-# does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
+# every 0.2 s; listener-cpu compares CPU time with the real time of its window; measure-echo and reach
+# time nothing against the fake's clock. In measure-echo, a session that ends 1.5 s after the pause
+# (slow-session-end, echo-listening) must be read while it still ends, 375 real ms at 0.25, which a
+# slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too. So does a case whose
 # --event-timeout is under 4 s, since each of the driver's waits for the fake has that long:
 # listener-cpu-slow's 3 s is 750 real ms at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
   case " $* " in
-    *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step reach "* | \
-      *" --step write-acts "*) ;;
+    *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step reach "*) ;;
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
@@ -4667,9 +4716,12 @@ check_send_state_cases() {
 
 run_write_acts_cases() {
   local scenario
-  local -a write_args
-# The write driver must exercise its own reads and refuse a blind or early result.
-write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
+  local -a write_args write_wait_out
+# The write driver must exercise its own reads and refuse a blind or early result. Its waits are its
+# own: a shorter one ends before a loaded machine has started the fake the driver waits for. Only the
+# cases that wait --answer-timeout out, since the fake never does what they wait for, shorten it.
+write_args=(--step write-acts --project ABC --script @writes.json)
+write_wait_out=("${write_args[@]}" --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
 launch write-keep write-acts '' -- "${write_args[@]}" --keep
 launch write-keep-fail 'write-acts,write-wrong-title' '' -- "${write_args[@]}" --keep
@@ -4677,19 +4729,20 @@ launch write-case-record 'write-acts,write-case-record' '' -- "${write_args[@]}"
 launch write-case-dispatch 'write-acts,write-case-dispatch' '' -- "${write_args[@]}"
 launch write-case-unicode 'write-acts,write-case-unicode' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
-launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
+launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_wait_out[@]}"
 launch write-foreign-before-resume 'write-acts,write-foreign-before-resume' '' -- "${write_args[@]}"
 launch write-foreign-partial 'write-acts,write-foreign-before-resume,write-partial-foreign' '' -- "${write_args[@]}"
 launch write-foreign-unreadable 'write-acts,write-foreign-before-resume,write-partial-foreign,write-inventory-unreadable' '' -- "${write_args[@]}"
 launch write-foreign-before-accept 'write-acts,write-foreign-before-accept' '' -- "${write_args[@]}"
 launch audit-omit 'write-acts,audit-omit-owned' '' -- "${write_args[@]}"
 launch audit-null 'write-acts,audit-null-owned' '' -- "${write_args[@]}"
-launch audit-ended 'write-acts,write-no-exchange,audit-no-active' '' -- "${write_args[@]}"
-launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign-active' '' -- "${write_args[@]}"
+launch audit-ended 'write-acts,write-no-exchange,audit-no-active' '' -- "${write_wait_out[@]}"
+launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign-active' '' -- "${write_wait_out[@]}"
 launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
 launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
 launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
-for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused; do
+launch write-confirmation-question 'write-acts,write-confirmation-question' '' -- "${write_wait_out[@]}"
+for scenario in refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 }
@@ -5246,15 +5299,19 @@ check_early_ack_cases() {
 }
 
 run_delivery_cases() {
+# The driver's waits for an event are its own 60 s, as in the write-acts cases.
+local scenario
 for scenario in record-uncertain record-pending record-empty pause-said pause-late pause-split-later pause-pending no-settled settled-incomplete; do
-  launch "delivery-$scenario" "delivery,live-render,$scenario" '' -- --question @question.wav --second-question @second.wav --event-timeout 10
+  launch "delivery-$scenario" "delivery,live-render,clip-at-fork,$scenario" '' -- --question @question.wav --second-question @second.wav
 done
-launch delivery-pass 'delivery,live-render' '' -- --question @question.wav --second-question @second.wav --event-timeout 10
-launch delivery-pause-foreign-settled 'delivery,live-render,pause-foreign-settled' '' -- --question @question.wav --second-question @second.wav --event-timeout 10
-for scenario in pass no-ready held-said inside ack row-early stale-record ready-inside reply; do
-  launch "late-$scenario" "late-answer,live-render,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+launch delivery-pass 'delivery,live-render,clip-at-fork' '' -- --question @question.wav --second-question @second.wav
+launch delivery-pause-foreign-settled 'delivery,live-render,clip-at-fork,pause-foreign-settled' '' -- --question @question.wav --second-question @second.wav
+for scenario in pass no-ready held-said inside ack row-early ready-inside reply; do
+  launch "late-$scenario" "late-answer,live-render,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
 done
-launch late-overdue 'late-answer,live-render,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+# 40 s, so that the driver's first read begins before its timeout also where each command starts slowly.
+launch late-stale-record 'late-answer,live-render,late-stale-record' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 40
+launch late-overdue 'late-answer,live-render,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
 run_wake_text_cases
 }
 
@@ -5309,18 +5366,21 @@ expect_line late-inside 'UNKNOWN: late-answer: the backend answered inside the e
 expect_rc late-ack 0
 expect_line late-ack 'PASS: late-answer: the answer was held'
 expect_no_line late-ack 'answered inside the exchange'
-# The answer comes after the 20 s deadline, after an acknowledgement inside the exchange: one
-# question per run, so no later question can take its ready.
+# No answer comes by the 20 s deadline, after an acknowledgement inside the exchange; one follows a
+# read begun 2 s or more past it, for a step that reads on. One question per run, so no later question
+# can take its ready.
 expect_rc late-overdue 2
 expect_line late-overdue 'UNKNOWN: late-answer: the backend answered inside the exchange and held no answer within 20 s'
-# The held row comes before the deadline and its ready 3 s later, after it: the ready is the answer's.
+[[ -s $root/late-overdue/state/late-window ]] || check_failed 'late-overdue: no answer waited for a read past the deadline'
+# The held row comes before the deadline and its ready after it, 30 s after a read returned the row:
+# the ready is the answer's.
 expect_rc late-row-early 0
 expect_line late-row-early 'PASS: late-answer: the answer was held'
 # A record read begun before the row returns empty after the deadline; the row and its ready came
 # before it: the step reads again and passes.
 expect_rc late-stale-record 0
 expect_line late-stale-record 'PASS: late-answer: the answer was held'
-[[ -s $root/late-stale-record/state/stale-read ]] || check_failed 'late-stale-record: no record read returned empty across the deadline'
+[[ -s $root/late-stale-record/state/late-read ]] || check_failed 'late-stale-record: no record read was held while the answer came'
 # An answer announced inside its own exchange fails.
 expect_rc late-ready-inside 1
 expect_line late-ready-inside 'FAIL: late-answer: voice_answer_ready did not follow exchange_end'
@@ -5354,17 +5414,18 @@ readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held fi
   person-session cut-part-decided cut-part-later decided-after-wake)
 run_wake_text_cases() {
 local scenario
-launch wake-text-pass wake-text '' -- --step wake-text \
-  --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+local -a wake_text_args=(--step wake-text --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20) wait_out
+launch wake-text-pass wake-text '' -- "${wake_text_args[@]}"
 for scenario in "${wake_text_scenarios[@]}"; do
-  launch "wake-text-$scenario" "wake-text,wake-text-$scenario" '' -- --step wake-text \
-    --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+  wait_out=()
+  case $scenario in
+    no-line | other-session | no-exchange) wait_out=(--event-timeout 30) ;;
+  esac
+  launch "wake-text-$scenario" "wake-text,wake-text-$scenario" '' -- "${wake_text_args[@]}" "${wait_out[@]}"
 done
 # The journal holds no timing line, and the unit offers no test sessions: the fake's own tokens.
-for scenario in no-timing no-test-sessions; do
-  launch "wake-text-$scenario" "wake-text,$scenario" '' -- --step wake-text \
-    --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
-done
+launch wake-text-no-timing 'wake-text,no-timing' '' -- "${wake_text_args[@]}" --event-timeout 30
+launch wake-text-no-test-sessions 'wake-text,no-test-sessions' '' -- "${wake_text_args[@]}"
 }
 
 # wake_told_count NAME SESSION: how many wake_told lines the fake wrote for SESSION in case NAME. A
@@ -7924,11 +7985,9 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
-# Part 3 holds the write-acts section, at 0.25 but for audit-keep-slow (pi_pace), and the delivery
-# section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
-# (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
-# at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21).
+# Part 3 holds the write-acts section and the delivery section, #274's exchange and late-answer record
+# cases and the wake-text cases, all at the Pi's pace (pi_pace), as the write-acts cases read the same
+# voice record. It runs voice_part_jobs[2] at once.
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state')
