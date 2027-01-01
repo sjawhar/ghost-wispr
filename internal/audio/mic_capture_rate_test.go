@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -129,17 +130,48 @@ const (
 // periods after an odd one, and the rate never learned on a slow clock: the
 // phase ran 50 ms early. It is also condition 4 on (d): no buffer before the
 // buffer before, on case 1's schedule.
+//
+// It also runs on 250 ms periods counted in 1, 2, 4 and 8 ms packets, as a
+// USB card's driver counts them (2 to 8 ms: a packet handed on late), with the
+// looks 10 to 10.3 ms apart, so that they come at other times in the period:
+// the count shows a period's end only once its packet is handed on, so the
+// look before a rise can come after the period ended. The rate learned from
+// such bounds as they came ran past the true rate again and again, and the
+// phase up to 50 ms early and 200 ms late. There the rate learns the count's
+// lag, and allows its bounds that much more, so the rate learned in 5 min can
+// be a ppm off, and a buffer timed at its read may step back onto the one
+// before by more than 1 ms (up to 1.05, 2.01, 4.24 and 6.56 ms on 1, 2, 4 and
+// 8 ms packets): those rows check the steps by the rule for all, a look and
+// 1 ms at a read.
 func TestMicStreamTimesASustainedLateReadByTheRateItLearned(t *testing.T) {
 	if inOwnProcess(t) {
 		return
 	}
 	for _, ppm := range []float64{-100, -50, -20, 20, 50, 100} {
 		for _, c := range []struct {
-			name string
-			step int
-		}{{"250 ms periods", clockFrames}, {"each frame", 1}, {"250 ms periods a frame apart", unevenStep}} {
+			name   string
+			step   int
+			packet time.Duration // VirtualCapture.Packet
+			uneven bool          // looks 10 to 10.3 ms apart, a card that begins up to 10 ms late
+		}{
+			{"250 ms periods", clockFrames, 0, false},
+			{"each frame", 1, 0, false},
+			{"250 ms periods a frame apart", unevenStep, 0, false},
+			{"250 ms periods counted in 1 ms packets, looks 10 to 10.3 ms apart", clockFrames, time.Millisecond, true},
+			{"250 ms periods counted in 2 ms packets, looks 10 to 10.3 ms apart", clockFrames, 2 * time.Millisecond, true},
+			{"250 ms periods counted in 4 ms packets, looks 10 to 10.3 ms apart", clockFrames, 4 * time.Millisecond, true},
+			{"250 ms periods counted in 8 ms packets, looks 10 to 10.3 ms apart", clockFrames, 8 * time.Millisecond, true},
+		} {
 			t.Run(fmt.Sprintf("%+.0f ppm, %s", ppm, c.name), func(t *testing.T) {
 				capture := stepCapture(clockRate*(1+ppm/1e6), c.step)
+				capture.Packet = c.packet
+				if c.uneven {
+					r := rand.New(rand.NewPCG(0, 16))
+					capture.Delay = time.Duration(r.IntN(10000)) * time.Microsecond
+					capture.Waits = func(int) time.Duration {
+						return 10*time.Millisecond + time.Duration(r.IntN(300))*time.Microsecond
+					}
+				}
 				mic := stepMic(t, capture, c.step)
 				learn, span := clockLearned, clockPhaseSpan
 				if math.Abs(ppm) >= 50 {
@@ -150,7 +182,9 @@ func TestMicStreamTimesASustainedLateReadByTheRateItLearned(t *testing.T) {
 				}
 				w, from, _ := phase(t, mic, capture, learn, span)
 				w.check(0)
-				w.checkNoStepBack(from)
+				if c.packet == 0 {
+					w.checkNoStepBack(from)
+				}
 			})
 		}
 	}
@@ -420,6 +454,38 @@ func TestMicStreamKeepsTheRateAcrossAnOpen(t *testing.T) {
 		relearned.checkNoStepBack(from)
 		t.Logf("rate %.3f frames a second, want %.3f", audio.MicCaptureRate(mic), capture.Rate)
 	})
+}
+
+// TestMicStreamKeepsTheCountsLagAcrossAnOpen fails if, after a reopen of the
+// same card (Open), the Mic does not time a 10 min phase of reads 200 ms late
+// within 11 ms, when 30 s of prompt reads come before it, on 250 ms periods
+// counted in 2 ms packets with the looks 10 to 10.3 ms apart, on capture
+// clocks 100 ppm slow and fast, after 20 min of prompt reads before the Open.
+// The rate learned the count's lag then (see
+// TestMicStreamTimesASustainedLateReadByTheRateItLearned); with the lag
+// learned again from none after the Open, the bounds of the first seconds
+// narrowed the range past the true rate, and the phase ran 43.5 ms early
+// (-100 ppm) and 39.4 ms late (+100 ppm).
+func TestMicStreamKeepsTheCountsLagAcrossAnOpen(t *testing.T) {
+	for _, ppm := range []float64{-100, 100} {
+		t.Run(fmt.Sprintf("%+.0f ppm", ppm), func(t *testing.T) {
+			capture := stepCapture(clockRate*(1+ppm/1e6), clockFrames)
+			capture.Packet = 2 * time.Millisecond
+			r := rand.New(rand.NewPCG(0, 16))
+			capture.Delay = time.Duration(r.IntN(10000)) * time.Microsecond
+			capture.Waits = func(int) time.Duration {
+				return 10*time.Millisecond + time.Duration(r.IntN(300))*time.Microsecond
+			}
+			mic := stepMic(t, capture, clockFrames)
+			learn := &clockWriter{t: t, capture: capture, n: buffersIn(clockLearned), hold: noHold}
+			runClock(t, mic, learn)
+			if err := mic.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			w, _, _ := phase(t, mic, capture, 30*time.Second, 10*time.Minute)
+			w.check(0)
+		})
+	}
 }
 
 // TestMicStreamKeepsTheRateThroughGapsAndLateCounts fails if gaps of 300 ms
