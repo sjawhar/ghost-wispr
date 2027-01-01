@@ -11,7 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -340,21 +339,14 @@ func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
 }
 
 // cancelHeldSessionLocked cuts queued answer sounds and the waiting light
-// belonging to this session, without waiting for the recorder.
+// belonging to this session, without waiting for the recorder, and no other
+// session's sound.
 func (l *Loop) cancelHeldSessionLocked(sessionID string) {
 	if l.heldFor == sessionID {
 		l.clearHeldLightLocked()
 	}
-	cancelled := false
-	for sound := range l.sounds {
-		if sound.sessionID == sessionID && sessionID != "" {
-			sound.cancel()
-			delete(l.sounds, sound)
-			cancelled = true
-		}
-	}
-	if cancelled && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if sessionID != "" {
+		l.cutSoundsLocked(func(s *loopSound) bool { return s.sessionID == sessionID })
 	}
 }
 
