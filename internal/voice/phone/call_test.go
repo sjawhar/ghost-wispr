@@ -205,7 +205,7 @@ func TestAProposedWriteIsNeverSaidToBeSent(t *testing.T) {
 	f.mu.Lock()
 	key := f.proposed.Conv
 	f.mu.Unlock()
-	f.clipHeard(key, actOf(r), clipProposal, pageEnd{ok: true})
+	f.clipHeard(key, actOf(r), clipProposal, pageEnd{ok: true}, nil)
 	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 3}
 	waitFor(t, "the proposal to be dropped: the voice spoke after its clip, and Sami said no yes", func() bool { return f.ActState(actOf(r)) == StateDropped })
 }

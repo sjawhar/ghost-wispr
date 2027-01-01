@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -410,10 +411,15 @@ func (c *Call) playLines() {
 
 // playLine plays one line through the call's Output, on the chime input,
 // and audits it: outcome_played when it starts, then outcome_heard, heard
-// once the page reported its last frame played, or not, with why. A line
-// heard to its end settles its note (Heard) before outcome_heard is written;
-// a line cut, by the call's end or the stream's, leaves it for the next
-// call.
+// once the page's clock showed its last frame audible (a prompt clip:
+// promptCheck; a note's line: lineReceipt), or not, with why. A note's
+// line heard to its end settles its note (Functions.lineHeard) before
+// outcome_heard is written; a line cut, by the call's end or the stream's,
+// or whose receipt did not come, leaves it for the next call. A prompt
+// clip has an absolute deadline from its start to heard or lost
+// (promptMost), which no message of the speech provider or the page can
+// extend: past it, the clip is cut, and its proposal drops (Sol's tenth
+// review, finding 8).
 //
 // The chime input is the line's: its sound never waits behind the
 // voice's, and while it plays the Output ducks the voice input 15 dB
@@ -450,6 +456,22 @@ func (c *Call) playLine(say *outcomeSay) {
 			return
 		}
 	}
+	// A line whose hearing counts waits for the page's clock receipt of
+	// its last frame, which only reports of the same stream generation
+	// give: the Output must not close the stream while it waits, as its
+	// idle close would (Speaker.heardThrough; Sol's tenth review, finding
+	// 3). A silent call input holds the stream open until the line ends.
+	if say.heard != nil || say.id != "" {
+		hold := c.out.CallInput(audio.CallInputConfig{})
+		defer hold.Close()
+	}
+	if say.heard != nil {
+		most := promptMost(say.line)
+		deadline := time.AfterFunc(most, func() {
+			play.cut(fmt.Sprintf("it was not heard to its end within %.1f s of its start", most.Seconds()))
+		})
+		defer deadline.Stop()
+	}
 	defer c.watchStall(play)()
 	start := time.Now()
 	// A line of the program's answers Sami's last turn: the watch on it
@@ -482,13 +504,20 @@ func (c *Call) playLine(say *outcomeSay) {
 		err = pb.WaitSettled(ctx, int64(lead+len(pcm)/2))
 	}
 	// A prompt clip is heard only once the page reported its last frame
-	// audible, with no speech of Sami's over it (promptCheck).
+	// audible, with no speech of Sami's over it (promptCheck); a note's
+	// line once the page reported it audible (lineReceipt).
 	var e pageEnd
-	if err == nil && say.heard != nil {
+	switch {
+	case err == nil && say.heard != nil:
 		var why string
 		if e, why = c.promptCheck(ctx, play, pcm); why != "" {
 			err = errors.New(why)
 		}
+	case err == nil && say.id != "":
+		err = c.lineReceipt(ctx, play, pcm)
+	}
+	if err == nil && say.id != "" && !c.cfg.Functions.lineHeard(say.id, c.live) {
+		err = errors.New("the call ended")
 	}
 	unplay()
 	end := time.Now()
@@ -499,8 +528,6 @@ func (c *Call) playLine(say *outcomeSay) {
 	if err != nil {
 		why = c.unheard(ctx, err)
 		fields["why"] = why
-	} else if say.id != "" {
-		c.cfg.Functions.Heard(say.id)
 	}
 	if err == nil && say.heard != nil {
 		fields["end_ok"], fields["end_lo"], fields["end_hi"] = e.ok, e.lo.sec(), e.hi.sec()
@@ -512,6 +539,39 @@ func (c *Call) playLine(say *outcomeSay) {
 	case err != nil && say.failed != nil && c.ctx.Err() == nil:
 		say.failed(why)
 	}
+}
+
+// promptMost is a prompt clip's deadline, from its start to heard or lost
+// (playLine): the chime's lead, the text's spoken length at a slow rate
+// (100 ms a character), and 5 s for the page's receipt and the microphone
+// checks (promptCheck), at most promptMostCap.
+func promptMost(text string) time.Duration {
+	return min(lineLead+time.Duration(utf8.RuneCountInString(text))*100*time.Millisecond+5*time.Second, promptMostCap)
+}
+
+// promptMostCap bounds a prompt clip's deadline: a proposal's sentence
+// holds free text of up to maxFreeText characters, about 70 s at the slow
+// rate.
+const promptMostCap = 90 * time.Second
+
+// lineReceipt waits for the page's clock receipt of line play's last
+// frame, pcm its audio (Speaker.heardThrough): a report of the same stream
+// generation made at or past the time that frame is audible, with
+// receiptMore more when the page reported no output latency, while the
+// call is up and with no flush or close since. The Output's settlement of
+// the line is no receipt: rendered frames wait in the output's buffer,
+// where a hang-up loses them (Sol's tenth review, finding 16). It returns
+// why the line was not heard, or nil.
+func (c *Call) lineReceipt(ctx context.Context, play *linePlay, pcm []byte) error {
+	pos, ok := c.linePos(play.pb, int64(play.lead+len(pcm)/2-1))
+	if !ok {
+		return errors.New("the place of its last frame in the play order is not known")
+	}
+	route, _ := c.routeNow()
+	if _, err := c.speaker.heardThrough(ctx, pos, thresholdOf(route, echoFound{}).m, receiptWait); err != nil {
+		return fmt.Errorf("the page did not report it audible to its end: %w", err)
+	}
+	return nil
 }
 
 // lineMost bounds how long a streamed line is taken to last in the echo
@@ -748,14 +808,36 @@ func (f *Functions) saveNotesLocked() {
 }
 
 // Heard takes the call's word that the line of note id was heard to its
-// end: once the page has it too (Ack), it is done.
+// end: once the page has it too (Ack), it is done. A line the program
+// played is heard only on the page's clock receipt (Call.playLine,
+// lineHeard); this is for a line with no audio.
 func (f *Functions) Heard(id string) { f.doneWith(id, func(n *Note) { n.heard = true }) }
+
+// lineHeard takes the page's clock receipt of the line of note id, heard
+// to its end (Call.lineReceipt), while the call whose page gave it is live
+// (live): the look at the call and the mark are under one hold of f.mu, so
+// a call that ended marks nothing (Sol's tenth review, findings 3 and 16).
+// It reports whether the call was live.
+func (f *Functions) lineHeard(id string, live func() bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !live() {
+		return false
+	}
+	f.doneWithLocked(id, func(n *Note) { n.heard = true })
+	return true
+}
 
 // doneWith marks kept note id with mark, and drops it once the page has
 // it and its line was heard, and writes the notes file.
 func (f *Functions) doneWith(id string, mark func(*Note)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.doneWithLocked(id, mark)
+}
+
+// doneWithLocked is doneWith with f.mu held.
+func (f *Functions) doneWithLocked(id string, mark func(*Note)) {
 	for i := range f.pending {
 		if n := &f.pending[i]; n.ID == id {
 			mark(n)

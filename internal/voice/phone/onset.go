@@ -363,6 +363,66 @@ func (m *micSpeech) gapIn(from, to pageTime) string {
 	return fmt.Sprintf("the microphone audio has no frame from %.3f s to %.3f s", at.sec(), to.sec())
 }
 
+// holeMost is the shortest hole in the microphone frames that fails a
+// prompt clip whatever the frames beside it hold: more than a frame and a
+// half, so it can hold two whole frames, give or take the stamps' jitter.
+// holeFrame is the shortest hole that can hold one frame: a shorter one is
+// the stamps' jitter.
+const (
+	holeMost  = 30 * time.Millisecond
+	holeFrame = 10 * time.Millisecond
+)
+
+// holeIn is why the microphone frames do not cover [from, to] so closely
+// that no speech run can hide in a hole, or "" (Sol's tenth review,
+// finding 2: a 200 ms hole wholly inside a clip hid a whole short
+// interruption, which gapIn, with its micGap, accepts). The detector
+// (onsetRule) finds speech only in rule.startFrames frames in a row above
+// its threshold, which is never under rule.minDB: 2 frames, 40 ms. So:
+//   - a hole of holeMost or more fails, as it can hold a whole run of 2
+//     frames whose frames beside it are quiet;
+//   - a hole of one frame (holeFrame or more) fails when a frame beside it
+//     is above rule.minDB, as it can hold one frame of a run of 2 whose
+//     other frame is then that loud one, alone; a run of 3 frames or more
+//     it splits still has 2 loud frames in a row in the stream (take does
+//     not break the stream on a hole under micGap), which the detector
+//     finds;
+//   - a hole of one frame between frames under rule.minDB cannot hold any
+//     part of a run, and passes, as a shorter one does.
+//
+// A run the detector finds elsewhere cannot hide in the largest hole
+// accepted, one frame between quiet frames: a run needs 2 frames over
+// rule.minDB, and only one fits. A frame with no stamp covers nothing.
+func (m *micSpeech) holeIn(from, to pageTime) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	floor := float32(math.Pow(10, m.rule.minDB/20))
+	at := from
+	var before *micStamp
+	for i := range m.stamps {
+		s := &m.stamps[i]
+		if !s.ok {
+			continue
+		}
+		end := s.at.add(micFrameTime)
+		if end <= at {
+			before = s
+			continue
+		}
+		d := s.at.sub(at)
+		loud := s.amp > floor || before != nil && before.amp > floor
+		if d >= holeMost || d >= holeFrame && loud {
+			return fmt.Sprintf("the microphone audio has a hole of %d ms after %.3f s", d.Milliseconds(), at.sec())
+		}
+		at = max(at, end)
+		before = s
+		if at >= to {
+			return ""
+		}
+	}
+	return fmt.Sprintf("the microphone audio has no frame from %.3f s to %.3f s", at.sec(), to.sec())
+}
+
 // joined reports whether frames k1 to k2 are each kept and stamped, with
 // no break of the stream between them: each stamp at or after the one
 // before it, and at most micGap past its 20 ms (take). A word whose start

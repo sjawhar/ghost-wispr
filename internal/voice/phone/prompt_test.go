@@ -31,10 +31,7 @@ func propHeard(t *testing.T, c *Call) (heldProposal, bool) {
 		t.Fatal("no proposal waits")
 	}
 	if !p.heard {
-		c.mu.Lock()
-		routed := c.routed
-		c.mu.Unlock()
-		if !routed {
+		if _, routed := c.routeNow(); !routed {
 			c.Route(&routeReport{InputID: "mic", Live: true})
 		}
 		if line := c.cfg.Functions.routeStart(c.fc.key, p.id); line != "" {
@@ -180,11 +177,13 @@ func TestJudgeYesCommitsOnlyAPlainYesPlacedPastTheMargin(t *testing.T) {
 // TestTheThresholdTakesEachPartOfTheRule fails if the threshold a plain
 // yes must begin after E is not T = 300 ms + A + W (thresholdOf; Sol's
 // ninth review, finding 4, with the rule the coordinator decided): A the
-// larger of 300 ms, the input latency the page reported (no cap), and the
-// delay the prompt's echo shows past the reported base and output
-// latencies and 20 ms, for an echo found; W the reported output latency
-// for a Bluetooth output or one over 300 ms. The controls: a 100 ms input
-// latency and no report give 600 ms, and an echo not found adds nothing.
+// larger of 300 ms, the input latency the page reported (no cap) and M,
+// and the delay the prompt's echo shows past the reported base and output
+// latencies and 20 ms, for an echo found; M 300 ms when the page reported
+// no output latency (Sol's tenth review, finding 3); W the reported output
+// latency for a Bluetooth output or one over 300 ms. The controls: a 100
+// ms input latency with an output latency reported and no report at all
+// give 600 ms, and an echo not found adds nothing.
 func TestTheThresholdTakesEachPartOfTheRule(t *testing.T) {
 	const ms = time.Millisecond
 	cases := []struct {
@@ -193,9 +192,16 @@ func TestTheThresholdTakesEachPartOfTheRule(t *testing.T) {
 		echo  echoFound
 		want  time.Duration
 	}{
-		{"control: a 100 ms input latency", pageRoute{input: 100 * ms, inputOK: true}, echoFound{}, 600 * ms},
+		{"control: a 100 ms input latency, a 20 ms output latency", pageRoute{input: 100 * ms, inputOK: true, output: 20 * ms, outputOK: true}, echoFound{}, 600 * ms},
 		{"control: no latency reported", pageRoute{}, echoFound{}, 600 * ms},
-		{"a 500 ms input latency, past the old cap", pageRoute{input: 500 * ms, inputOK: true}, echoFound{}, 800 * ms},
+		{"control: a 0 ms input latency, no output latency", pageRoute{input: 0, inputOK: true}, echoFound{}, 600 * ms},
+		{"a 100 ms input latency, no output latency (M)", pageRoute{input: 100 * ms, inputOK: true}, echoFound{}, 700 * ms},
+		{"a 200 ms input latency, 20 ms base, no output latency (Sol's trace)", pageRoute{input: 200 * ms, inputOK: true, base: 20 * ms, baseOK: true}, echoFound{}, 800 * ms},
+		{"control: a 200 ms input latency, 20 ms base, a 240 ms output latency", pageRoute{input: 200 * ms, inputOK: true, base: 20 * ms, baseOK: true,
+			output: 240 * ms, outputOK: true}, echoFound{}, 600 * ms},
+		{"control: a 500 ms input latency, past the old cap, a 20 ms output latency", pageRoute{input: 500 * ms, inputOK: true, output: 20 * ms, outputOK: true},
+			echoFound{}, 800 * ms},
+		{"a 500 ms input latency, no output latency (M)", pageRoute{input: 500 * ms, inputOK: true}, echoFound{}, 1100 * ms},
 		{"a Bluetooth output of 200 ms", pageRoute{output: 200 * ms, outputOK: true, bluetooth: true}, echoFound{}, 800 * ms},
 		{"a 310 ms output", pageRoute{output: 310 * ms, outputOK: true}, echoFound{}, 910 * ms},
 		{"control: a 300 ms output, not Bluetooth", pageRoute{output: 300 * ms, outputOK: true}, echoFound{}, 600 * ms},

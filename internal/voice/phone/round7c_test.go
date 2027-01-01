@@ -143,9 +143,7 @@ func TestThePagesInputLatencyWidensTheYesMargin(t *testing.T) {
 			mu.Lock()
 			c := call
 			mu.Unlock()
-			c.mu.Lock()
-			route := c.route
-			c.mu.Unlock()
+			route, _ := c.routeNow()
 			got := any("none")
 			if route.inputOK {
 				got = route.input.Milliseconds()

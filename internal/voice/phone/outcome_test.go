@@ -135,9 +135,11 @@ func outFunctionsAt(t *testing.T, outcomes *Outcomes, notes string) *Functions {
 }
 
 // outPage is a call's page that plays what it is sent in real time, 10 ms
-// of it every 10 ms, reports what it played as the page does, and answers a
-// flush at once. It keeps every sample it was sent, and the notes. While
-// held (hold), it plays nothing more.
+// of it every 10 ms, reports what it played as the page does, stamped on
+// its clock (seconds since it began to play), the last frame audible out
+// seconds after it rendered it (an output latency it reports in no
+// latency message), and answers a flush at once. It keeps every sample it
+// was sent, and the notes. While held (hold), it plays nothing more.
 type outPage struct {
 	mu      sync.Mutex
 	sp      *Speaker
@@ -146,12 +148,20 @@ type outPage struct {
 	gen     int64 // the generation it plays, as the flushes set it
 	played  int64 // the frames it played of gen
 	held    bool
+	out     float64
 }
 
 // hold stops the page's play (on), or lets it go on.
 func (p *outPage) hold(on bool) {
 	p.mu.Lock()
 	p.held = on
+	p.mu.Unlock()
+}
+
+// slow gives the page's output a latency of out seconds from now on.
+func (p *outPage) slow(out float64) {
+	p.mu.Lock()
+	p.out = out
 	p.mu.Unlock()
 }
 
@@ -200,6 +210,7 @@ func (p *outPage) play(t *testing.T, s *Speaker) {
 		close(stop)
 		<-done
 	})
+	begun := time.Now()
 	go func() {
 		defer close(done)
 		tick := time.NewTicker(10 * time.Millisecond)
@@ -217,9 +228,11 @@ func (p *outPage) play(t *testing.T, s *Speaker) {
 			if p.gen == gen && !p.held {
 				p.played = min(p.played+SpeakerRate/100, written)
 			}
-			gen, played := p.gen, p.played
+			gen, played, out := p.gen, p.played, p.out
 			p.mu.Unlock()
-			s.Played(gen, played)
+			now := time.Since(begun).Seconds()
+			at := now + out
+			s.Report(gen, played, &at, &now)
 		}
 	}()
 }

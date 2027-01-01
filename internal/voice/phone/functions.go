@@ -247,9 +247,9 @@ type Functions struct {
 	acts     []*act
 	nActs    int
 	proposed *act
-	// routes is each conversation's audio route generation, as its page
-	// reported it last (routeMoved); one with no route has no entry.
-	routes map[string]int64
+	// routes is each conversation's audio route, as its page reported it
+	// last (setRoute, routeChanging); one with no report has no entry.
+	routes map[string]*routeState
 	// undos is each utterance of Sami's that made an undo (his spoken undo,
 	// or the voice's undo call), with when and what it did: one utterance
 	// makes one undo.

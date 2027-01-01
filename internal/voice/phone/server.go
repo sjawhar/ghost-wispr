@@ -350,6 +350,8 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 			if m.Route != nil {
 				call.Route(m.Route)
 			}
+		case "route_changing":
+			call.RouteChanging()
 		case "undo":
 			call.Undo(m.Act)
 		case "ack":

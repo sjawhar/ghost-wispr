@@ -82,7 +82,8 @@ const speakerMarks = 4096
 // speaker reached it; a play report's also has the page's stamp of when the
 // audio there is audible, on its AudioContext clock (paged when it has
 // one), the page's stamp of when it made the report (made, when madeOK),
-// and the flushes the speaker had made by then (drops).
+// the generation the report was of (gen), and the flushes and closes the
+// speaker had made by then (drops).
 type speakerMark struct {
 	at     time.Time
 	pos    int64
@@ -90,6 +91,7 @@ type speakerMark struct {
 	paged  bool
 	made   pageTime
 	madeOK bool
+	gen    int64
 	drops  int64
 }
 
@@ -133,9 +135,10 @@ type Speaker struct {
 	reportsCut int64
 	writes     []speakerMark
 	// moved is when the page last played a frame of what it holds, or
-	// began to hold some (stalled). made is the newest stamp of a report's
-	// making, of any generation, when madeOK: the page's clock had reached
-	// it (heardThrough). drops counts the flushes (Drop).
+	// began to hold some (stalled). made is the newest stamp of the making
+	// of a report of this generation, when madeOK: the page's clock had
+	// reached it (heardThrough); a flush or a close forgets it. drops
+	// counts the flushes (Drop) and the closes (Close).
 	moved  time.Time
 	made   pageTime
 	madeOK bool
@@ -239,11 +242,14 @@ func (s *Speaker) Report(gen, frames int64, at, now *float64) {
 		s.order.through(s.played)
 		s.moved = s.reportAt
 	}
-	if madeOK && (!s.madeOK || made > s.made) {
+	// Only a report of this generation shows the clock of the stream that
+	// plays now: one of another came before a flush or close the page had
+	// not taken yet (Sol's tenth review, finding 3).
+	if madeOK && gen == s.gen && (!s.madeOK || made > s.made) {
 		s.made, s.madeOK = made, true
 	}
 	s.markReportLocked(speakerMark{at: s.reportAt, pos: s.voicedBase + s.order.through(s.played), page: page, paged: paged,
-		made: made, madeOK: madeOK, drops: s.drops})
+		made: made, madeOK: madeOK, gen: gen, drops: s.drops})
 	s.signal()
 }
 
@@ -401,6 +407,7 @@ func (s *Speaker) Drop() (int, error) {
 	s.mu.Lock()
 	s.gen++
 	s.drops++
+	s.made, s.madeOK = 0, false
 	gen := s.gen
 	ack := make(chan int64, 1)
 	s.flushAck = ack
@@ -428,13 +435,15 @@ func (s *Speaker) Drop() (int, error) {
 	s.voicedBase += more
 	// The flush's answer has no stamp: it places nothing on the page's
 	// clock.
-	s.markReportLocked(speakerMark{at: s.now(), pos: s.voicedBase, drops: s.drops})
+	s.markReportLocked(speakerMark{at: s.now(), pos: s.voicedBase, gen: s.gen, drops: s.drops})
 	s.dropMarksLocked()
 	s.mu.Unlock()
 	return int(max(0, written-played) + discarded), nil
 }
 
-// Close flushes the page and stops the stream.
+// Close flushes the page and stops the stream. It counts as a flush
+// (drops): what the page held of the stream is gone, and the reports of
+// the next stream's generation are no receipt of it (heardThrough).
 func (s *Speaker) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -443,6 +452,8 @@ func (s *Speaker) Close() error {
 	}
 	s.closed = true
 	s.gen++
+	s.drops++
+	s.made, s.madeOK = 0, false
 	gen := s.gen
 	s.voicedBase += s.order.through(s.played)
 	s.dropMarksLocked()
@@ -634,20 +645,28 @@ func (s *Speaker) reportAtOrPastLocked(pos int64) (int, bool, error) {
 // report that it rendered pos is no receipt: rendered audio waits in the
 // output's buffer for the output latency, and a hang-up then loses it. The
 // first report at or past pos gives the audible time (its stamp, at); it
-// fails when that report has none. A report of any generation shows the
-// clock after it, as the Output's idle close starts a new generation. It
-// fails on a flush (Drop) since that first report, when ctx ends (the call
-// ended), and when the clock is not shown past the time within bound of
-// when it should be.
+// fails when that report has none. Only a report of the same generation
+// as that one shows the clock after it (Sol's tenth review, finding 3: an
+// idle close started a new generation, whose report then passed as the
+// receipt), so the stream must not close while a line waits for its
+// receipt (Call.playLine holds it open). It fails when ctx ends (the call
+// ended or the line was cut), on a flush or a close since that first
+// report (drops), when the generation changed, and when the clock is not
+// shown past the time within bound of when it should be: each is checked
+// before a success is taken.
 func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.Duration) (pageTime, error) {
 	deadline := time.Now().Add(bound)
 	var audible pageTime
-	var drops int64
+	var drops, gen int64
 	placed := false
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return 0, context.Cause(ctx)
+		}
 		if !placed {
 			i, ok, err := s.reportAtOrPastLocked(pos)
 			if err != nil {
@@ -660,7 +679,7 @@ func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.
 					s.mu.Unlock()
 					return 0, errors.New("the page's report of it gave no audible time")
 				}
-				audible, drops, placed = r.page.add(more), r.drops, true
+				audible, drops, gen, placed = r.page.add(more), r.drops, r.gen, true
 				wait := audible.sub(r.page)
 				if s.madeOK {
 					wait = max(0, audible.sub(s.made))
@@ -671,7 +690,11 @@ func (s *Speaker) heardThrough(ctx context.Context, pos int64, more, bound time.
 		if placed {
 			if s.drops != drops {
 				s.mu.Unlock()
-				return 0, errors.New("the page flushed its audio before it was audible")
+				return 0, errors.New("the page flushed its audio, or its stream closed, before it was audible")
+			}
+			if s.gen != gen {
+				s.mu.Unlock()
+				return 0, errors.New("the page's stream started a new generation before it was audible")
 			}
 			if s.madeOK && s.made >= audible {
 				s.mu.Unlock()

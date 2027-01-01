@@ -206,11 +206,11 @@ func propSentence(r tools.Result) string {
 func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
-	f.routeMoved("", 1, true)
+	f.setRoute("", true, func(pageRoute) pageRoute { return pageRoute{live: true} })
 	if line := f.routeStart("", id); line != "" {
 		t.Fatalf("the proposal %q came up to play on no route: %s", id, line)
 	}
-	prompt := f.clipHeard("", id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true})
+	prompt, _ := f.clipHeard("", id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true}, nil)
 	if f.Mode() == PostAtOnce {
 		return
 	}
