@@ -791,7 +791,8 @@ func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (cli
 	}
 	ref, refWhy := c.echoRefOf(play.pb, pcm, play.lead)
 	ce := c.measureEcho(play.say, ref, refWhy, pl.e, readings)
-	return pl, c.checkClip(ctx, &pl, readings, ce)
+	why = c.checkClip(ctx, &pl, readings, ce)
+	return pl, why
 }
 
 // placeLine places line play, pcm its audio (clipPlace): its audible end

@@ -585,7 +585,8 @@ func (c *Call) lineReceipt(ctx context.Context, play *linePlay, pcm []byte) (cli
 	if why != "" {
 		return pl, errors.New(why)
 	}
-	return pl, c.noteReceipt(ctx, &pl)
+	err := c.noteReceipt(ctx, &pl)
+	return pl, err
 }
 
 // noteReceipt waits for the page's clock receipt of the last frame of a
