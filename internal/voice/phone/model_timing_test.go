@@ -246,11 +246,12 @@ type r12MarkStep struct {
 
 // r12Inject has the route's input latency read by over the highest
 // reading of act's route at the next commit: one a release step sets
-// (r12World.inject), or once for some proposals (r12World.raise), at the
-// first commit of an answer to them.
+// (r12World.inject), or one planned for some proposals (r12World.raise),
+// once a deliver step armed it (armRaise).
 type r12Inject struct {
-	act string
-	by  float64
+	act   string
+	by    float64
+	armed bool
 }
 
 // r12World is one seed's world.
@@ -437,7 +438,7 @@ func (w *r12World) hook(point string) {
 		}
 		in := w.inject
 		w.inject = nil
-		if in == nil {
+		if in == nil && w.raise != nil && w.raise.armed {
 			in, w.raise = w.raise, nil
 		}
 		if in == nil {
@@ -573,7 +574,7 @@ func (w *r12World) propose(rng *rand.Rand) string {
 	w.mu.Lock()
 	w.raise = nil
 	if rng.IntN(2) == 0 {
-		w.raise = &r12Inject{act: a, by: float64(4+rng.IntN(7)) / 1000}
+		w.raise = &r12Inject{act: a}
 	}
 	w.mu.Unlock()
 	if line := w.f.routeStart(w.c.fc.key, a); line != "" {
@@ -1058,18 +1059,59 @@ func (w *r12World) canDeliver() bool {
 
 // deliver has the program's speech-to-text end the utterance of the
 // oldest thing Sami said.
-func (w *r12World) deliver(*rand.Rand) string {
+func (w *r12World) deliver(rng *rand.Rand) string {
 	s := w.nextSay()
 	s.delivered = true
+	raise := ""
 	if w.pending() {
 		s.act = w.act
+		raise = w.armRaise(s, rng)
 	}
 	w.c.onUtterance(utterance{words: judgeWords(s.text, s.start, false)})
-	return fmt.Sprintf("%q from %.3f s, with %q pending", s.text, s.start.Seconds(), s.act)
+	return fmt.Sprintf("%q from %.3f s, with %q pending%s", s.text, s.start.Seconds(), s.act, raise)
+}
+
+// armRaise arms the raise planned for s's proposal, in confirm mode with
+// no output latency reported (where the input latency is in T), when s is
+// a yes, the first answer to it delivered, that began less than 9 ms past
+// E and the highest T of its route's readings: at the commit the input
+// latency then reads enough over its highest to put T past the yes's
+// start (finding 14). It returns what it armed, or "".
+func (w *r12World) armRaise(s *r12Say, rng *rand.Rand) string {
+	w.mu.Lock()
+	in := w.raise
+	w.mu.Unlock()
+	if in == nil || in.act != s.act || s.text != "Yes." || w.mode != PostConfirm || w.outputOK {
+		return ""
+	}
+	if slices.ContainsFunc(w.says, func(o *r12Say) bool { return o != s && o.act == s.act && o.delivered }) {
+		return ""
+	}
+	e, ok := w.eRep[s.act]
+	if l := w.line; !ok && l != nil && l.kind == "prompt" && l.id == s.act && l.eRepOK {
+		e, ok = l.eRep, true
+	}
+	if !ok {
+		return ""
+	}
+	bound := r12PageTime(e) + w.maxT(s.act)
+	if !s.voiced {
+		bound += wordAlign
+	}
+	m := int((s.start - bound) / time.Millisecond)
+	if s.start < bound || m > 7 {
+		return ""
+	}
+	by := m + 1 + rng.IntN(9-m)
+	w.mu.Lock()
+	in.by, in.armed = float64(by)/1000, true
+	w.mu.Unlock()
+	return fmt.Sprintf("; the input latency reads %d ms over its highest at its commit", by)
 }
 
 // release lets each drain waiting at the hook go on; sometimes the route's
-// input latency reads 4 to 10 ms more at the next commit.
+// input latency reads 4 to 10 ms over its highest reading at the next
+// commit.
 func (w *r12World) release(rng *rand.Rand) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1077,7 +1119,7 @@ func (w *r12World) release(rng *rand.Rand) string {
 	if rng.IntN(10) < 4 && w.act != "" {
 		in := &r12Inject{act: w.act, by: float64(4+rng.IntN(7)) / 1000}
 		w.inject = in
-		what += fmt.Sprintf("; the input latency reads %.0f ms more at the commit", in.by*1000)
+		what += fmt.Sprintf("; the input latency reads %.0f ms over its highest at the commit", in.by*1000)
 	}
 	close(w.gate)
 	w.gate = make(chan struct{})
