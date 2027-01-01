@@ -33,8 +33,10 @@ type written struct {
 	comment, session, message string
 	// state is "" while the write is under way, and its fields above are
 	// then its own goroutine's; after that it is how the write ended.
-	state  writeState
-	undone bool
+	state writeState
+	// undone is set as an undo of it begins, and unset if that undo fails;
+	// takenBack is set once it is done.
+	undone, takenBack bool
 	// deletes says that the write deletes: Dispatch makes no second answer
 	// for it from the Idempotency-Key.
 	deletes bool
@@ -306,21 +308,32 @@ func (w *written) out() map[string]string {
 	return map[string]string{"act": w.ID, "function": w.Kind, "on": w.Title, "what": cut(w.Text, 200)}
 }
 
-// sent is the call's own record of its writes: the engine forgets the oldest
-// turns of a long call.
+// begin starts a new conversation: sent leaves out the writes before it. A
+// call that resumes one does not.
+func (f *Functions) begin() {
+	f.mu.Lock()
+	f.from = len(f.written)
+	f.mu.Unlock()
+}
+
+// sent is the program's own record of the conversation's writes: the engine
+// forgets the oldest turns of a long call.
 func (f *Functions) sent(_ context.Context, _ *tools.Call) tools.Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	writes := []map[string]string{}
-	for _, w := range f.written {
+	for _, w := range f.written[f.from:] {
 		if w.state == "" {
 			writes = append(writes, map[string]string{"act": w.ID, "function": w.Kind, "state": "still being made"})
 			continue
 		}
 		out := w.out()
 		out["state"] = string(w.state)
-		if w.undone {
+		switch {
+		case w.takenBack:
 			out["state"] = "taken back"
+		case w.undone:
+			out["state"] = "being taken back"
 		}
 		writes = append(writes, out)
 	}
@@ -397,11 +410,10 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 		}
 		return err
 	})
-	if r.Status != tools.StatusOK {
-		f.mu.Lock()
-		w.undone = false
-		f.mu.Unlock()
-	}
+	f.mu.Lock()
+	w.takenBack = r.Status == tools.StatusOK
+	w.undone = w.takenBack
+	f.mu.Unlock()
 	return r
 }
 

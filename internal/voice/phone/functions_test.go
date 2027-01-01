@@ -160,19 +160,49 @@ func TestSentListsEveryWrite(t *testing.T) {
 	call(t, f, "undo", `{}`)
 	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
 	call(t, f, "comment", `{"issue":"ISSUE-2","body":"Yes."}`)
+	if got, want := sentStates(t, f), []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
+		t.Errorf("sent = %q, want %q", got, want)
+	}
+}
+
+// sentStates is each write that sent lists: its function and its state.
+func sentStates(t *testing.T, f *Functions) []string {
+	t.Helper()
 	var out struct {
 		Writes []map[string]string `json:"writes"`
 	}
-	r := call(t, f, "sent", `{}`)
-	if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
+	if err := json.Unmarshal([]byte(call(t, f, "sent", `{}`).Output), &out); err != nil {
 		t.Fatal(err)
 	}
-	var got []string
+	got := []string{}
 	for _, w := range out.Writes {
 		got = append(got, w["function"]+" "+w["state"])
 	}
-	if want := []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
-		t.Errorf("sent = %q, want %q", got, want)
+	return got
+}
+
+// TestSentWaitsForAnUndo fails if a write reads as taken back while its undo
+// is under way, or after Dispatch refused it.
+func TestSentWaitsForAnUndo(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.hold = hold
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); call(t, f, "undo", `{}`) }()
+	waitFor(t, "the undo to begin", func() bool { return len(sentStates(t, f)) == 2 })
+	waitFor(t, "the comment to be held", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.written[0].undone })
+	if got, want := sentStates(t, f), []string{"comment being taken back", "undo still being made"}; !slices.Equal(got, want) {
+		t.Errorf("during the undo: sent = %q, want %q", got, want)
+	}
+	close(hold)
+	<-done
+	if got := sentStates(t, f); got[0] != "comment done" {
+		t.Errorf("after Dispatch refused the undo: sent = %q, want the comment done", got)
 	}
 }
 

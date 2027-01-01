@@ -3,6 +3,7 @@ package phone
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -234,6 +235,33 @@ func TestAReadNotGivenDoesNotCount(t *testing.T) {
 	conv.call("c4", "answer_ask", approve)
 	if r := conv.answer(t, "c4"); r.Status != tools.StatusOK {
 		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
+	}
+}
+
+// TestSentIsOfThisConversation fails if sent lists what an earlier call
+// sent, or leaves out what the call that this one resumes sent.
+func TestSentIsOfThisConversation(t *testing.T) {
+	f := testFunctions(t, newStandIn())
+	start := func(seed voice.Seed) *Call {
+		conv := &fakeConv{events: make(chan voice.TalkEvent, 16), answers: map[string]tools.Result{}}
+		c, err := StartCall(t.Context(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: f.cfg.Audit, Seed: seed,
+			Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first := start(voice.Seed{})
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	first.Close()
+	resumed := start(voice.Seed{Turns: []voice.SeedTurn{{Role: "user", Text: "Say no."}}})
+	if got, want := sentStates(t, f), []string{"comment done"}; !slices.Equal(got, want) {
+		t.Errorf("after a reconnect: sent = %q, want %q", got, want)
+	}
+	resumed.Close()
+	t.Cleanup(start(voice.Seed{}).Close)
+	if got := sentStates(t, f); len(got) != 0 {
+		t.Errorf("in a new call: sent = %q, want nothing", got)
 	}
 }
 
