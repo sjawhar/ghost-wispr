@@ -567,7 +567,8 @@ func (said *loopSaid) joined() string {
 type loopSound struct {
 	cancel    context.CancelFunc
 	sessionID string
-	answer    bool // a held result's answer sound, which a wake cuts
+	answer    bool            // a held result's answer sound, which a wake cuts
+	pb        *audio.Playback // its playback once begun (set under mu before it writes); nil before
 }
 
 // NewLoop starts a loop; Close stops it.
@@ -1005,6 +1006,9 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 	l.gs.spawn(func() {
 		defer cancel()
 		pb := out.Begin(audio.InputChime, new(byte))
+		l.mu.Lock()
+		s.pb = pb
+		l.mu.Unlock()
 		const frame = 960 // 20 ms at 24 kHz mono PCM16
 		for off := 0; off < len(pcm); off += frame {
 			if allowed != nil && !allowed() {
@@ -1028,16 +1032,26 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 // cutAnswerSoundsLocked cuts every answer sound playing, with the audio of
 // it still queued for the speaker.
 func (l *Loop) cutAnswerSoundsLocked() {
-	cut := false
+	l.cutSoundsLocked(func(s *loopSound) bool { return s.answer })
+}
+
+// cutSoundsLocked cuts the sounds pick chooses, with the audio of them still
+// queued for the speaker, and no other sound on the chime input. A sound whose
+// playback has not begun queues nothing once its context is done.
+func (l *Loop) cutSoundsLocked(pick func(*loopSound) bool) {
+	var begun []*audio.Playback
 	for s := range l.sounds {
-		if s.answer {
-			s.cancel()
-			delete(l.sounds, s)
-			cut = true
+		if !pick(s) {
+			continue
+		}
+		s.cancel()
+		delete(l.sounds, s)
+		if s.pb != nil {
+			begun = append(begun, s.pb)
 		}
 	}
-	if cut && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if len(begun) > 0 && l.cfg.Output != nil {
+		l.cfg.Output.CancelPlaybacks(begun...)
 	}
 }
 
