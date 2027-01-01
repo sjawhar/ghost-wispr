@@ -28,6 +28,7 @@ type fakeConv struct {
 	mu               sync.Mutex
 	answers          map[string]tools.Result
 	contexts, prompt []string
+	closed           sync.Once
 }
 
 func (c *fakeConv) Mute(bool) error { return nil }
@@ -55,7 +56,7 @@ func (c *fakeConv) HoldAudio(bool)                 {}
 func (c *fakeConv) Events() <-chan voice.TalkEvent { return c.events }
 func (c *fakeConv) Pending() int                   { return 0 }
 func (c *fakeConv) Saved() []voice.SeedTurn        { return nil }
-func (c *fakeConv) Close() error                   { return nil }
+func (c *fakeConv) Close() error                   { c.closed.Do(func() { close(c.events) }); return nil }
 
 func (c *fakeConv) call(id, name, args string) {
 	c.events <- voice.TalkEvent{Kind: voice.Call, CallID: id, Call: tools.Call{ID: id, Name: name, Args: json.RawMessage(args)}}
@@ -66,10 +67,16 @@ func (c *fakeConv) hear(text string) {
 	c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text}
 }
 
-// speak has the voice say text from start to end.
+// speak has the voice say text from start to end, and Sami hear it.
 func (c *fakeConv) speak(speech uint64, text string) {
+	c.say(speech, text, voice.OutcomeConfirmed)
+}
+
+// say has the voice say text, with outcome whether Sami heard it.
+func (c *fakeConv) say(speech uint64, text string, outcome voice.Outcome) {
 	c.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: text, Text: text}
 	c.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
+	c.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragment: text, Outcome: outcome}
 	c.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
 }
 
@@ -145,11 +152,12 @@ func TestAMessageGoesOutWithNoYes(t *testing.T) {
 	}
 }
 
-// TestAWriteGoesOnWhenSamiSpeaks fails if a write is lost, or made twice,
-// when Sami speaks while it runs and the voice takes its call back; or if
-// the voice is not told that it was made. The repeat the voice then makes
-// gets the first one's result. The control: a third time, asked for anew,
-// the message is sent again.
+// tellWatchAgain is tellWatch with its arguments in another order.
+const tellWatchAgain = `{"text": "Stop the watch.", "agent": "watcher"}`
+
+// TestAWriteGoesOnWhenSamiSpeaks fails if a write is lost when Sami speaks
+// while it runs and the voice takes its call back, or if the voice is not
+// told that it was made.
 func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	s := newStandIn()
 	s.hold = make(chan struct{})
@@ -158,12 +166,7 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	conv.call("c1", "tell_agent", tellWatch)
 	conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
 	conv.hear("And thanks.")
-	conv.call("c2", "tell_agent", tellWatch)
-	time.Sleep(50 * time.Millisecond)
 	close(s.hold)
-	if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
-		t.Fatalf("the repeat = %+v, want the first one's result", r)
-	}
 	waitFor(t, "the voice to be told that the write was made", func() bool { return conv.told("do not make it again") == 1 })
 	if _, ok := conv.answered("c1"); ok {
 		t.Error("the call the voice took back was answered")
@@ -171,15 +174,42 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	if took := s.took(); len(took) != 1 {
 		t.Fatalf("Dispatch took %+v, want the message once", took)
 	}
-	conv.call("c3", "tell_agent", tellWatch)
-	conv.answer(t, "c3")
-	if took := s.took(); len(took) != 2 {
-		t.Errorf("control: Dispatch took %d messages after a new request, want 2", len(took))
+}
+
+// TestTheRepeatOfAWriteTakenBackIsNotMade fails if the write the voice took
+// back is made twice when the voice asks for it again on the words that
+// interrupted it. The control: on later words it is a new order, and is
+// made.
+func TestTheRepeatOfAWriteTakenBackIsNotMade(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		s := newStandIn()
+		s.hold = make(chan struct{})
+		conv, _ := testCall(t, testFunctions(t, s))
+		conv.hear("Tell the watcher to stop.")
+		conv.call("c1", "tell_agent", tellWatch)
+		conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
+		conv.hear("And thanks.")
+		want := 1
+		if later {
+			conv.hear("Tell the watcher the same once more.")
+			want = 2
+		}
+		conv.call("c2", "tell_agent", tellWatchAgain)
+		time.Sleep(50 * time.Millisecond)
+		close(s.hold)
+		if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
+			t.Fatalf("the second call = %+v, want it done", r)
+		}
+		waitFor(t, "the writes", func() bool { return len(s.took()) >= want })
+		if took := s.took(); len(took) != want {
+			t.Errorf("later words %v: Dispatch took %d messages, want %d", later, len(took), want)
+		}
 	}
 }
 
 // TestAWriteOutlivesItsCall fails if the end of the phone call stops a
-// write under way, or if the next call is not told how it ended.
+// write under way, or one the voice had asked for and the call had not
+// begun; or if the next call is not told how the first ended.
 func TestAWriteOutlivesItsCall(t *testing.T) {
 	s := newStandIn()
 	s.hold = make(chan struct{})
@@ -187,11 +217,36 @@ func TestAWriteOutlivesItsCall(t *testing.T) {
 	conv, c := testCall(t, f)
 	conv.call("c1", "tell_agent", tellWatch)
 	waitFor(t, "the write to begin", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.running == 1 })
+	c.cancel()
+	conv.events <- voice.TalkEvent{Kind: voice.Call, CallID: "c2", Call: tools.Call{ID: "c2", Name: "comment", Args: json.RawMessage(`{"issue":"ISSUE-1","body":"Hi."}`)}}
 	c.Close()
 	close(s.hold)
-	waitFor(t, "the message", func() bool { return len(s.took()) == 1 })
+	waitFor(t, "the message and the comment", func() bool { return len(s.took()) == 2 })
 	next, _ := testCall(t, f)
-	waitFor(t, "the next call to hear of it", func() bool { return next.prompted("After the last call ended, this was done") == 1 })
+	waitFor(t, "the next call to hear of it", func() bool { return next.prompted("Sami was not told how this ended. tell_agent") == 1 })
+}
+
+// TestAReplySamiDidNotHearIsSaidAgain fails if an agent's reply is lost
+// when Sami speaks over the first of it, or when the call ends before the
+// voice says it. The control: one Sami heard is not said again.
+func TestAReplySamiDidNotHearIsSaidAgain(t *testing.T) {
+	f := testFunctions(t, newStandIn())
+	conv, c := testCall(t, f)
+	const reply = "The watch is stopped."
+	f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: reply})
+	waitFor(t, "the reply's prompt", func() bool { return conv.prompted(reply) == 1 })
+	conv.say(1, "The watch", voice.OutcomeUnknown)
+	conv.hear("Hold on.")
+	conv.speak(2, "Yes?")
+	waitFor(t, "the reply's second prompt", func() bool { return conv.prompted(reply) == 2 })
+	c.Close()
+	next, _ := testCall(t, f)
+	waitFor(t, "the reply's prompt in the next call", func() bool { return next.prompted(reply) == 1 })
+	next.speak(1, "The watch is stopped.")
+	time.Sleep(3 * quietWait)
+	if n := next.prompted(reply); n != 1 {
+		t.Errorf("control: the voice was asked %d times to say a reply that Sami heard, want 1", n)
+	}
 }
 
 // TestAReplyIsSaidOnceTheCallIsQuiet fails if an agent's reply is not given

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,13 @@ const (
 	// replyWait is how long the voice may leave something unanswered before
 	// it is asked again.
 	replyWait = 6 * time.Second
+	// repeatWait is how long after the voice took a write back the same
+	// write counts as its repeat, and not as a new order.
+	repeatWait = 20 * time.Second
+	// drainWait bounds the wait for an ended conversation's last events.
+	drainWait = 30 * time.Second
+	// maxTries is how often the voice is asked to say one note.
+	maxTries = 3
 )
 
 // CallConfig is what one call uses.
@@ -72,6 +80,7 @@ type Call struct {
 	mu        sync.Mutex
 	pcm       []int16 // microphone samples short of a frame
 	heard     string  // Sami's last words
+	heards    int     // how often Sami was heard
 	speaking  bool
 	speech    uint64
 	cutSpeech uint64
@@ -86,7 +95,9 @@ type Call struct {
 	due       string
 	dueAt     time.Time
 	asked     bool
-	notes     []string // what the voice is to say once it is quiet
+	notes     []*Note // what the voice is to say once it is quiet
+	telling   []*Note // the notes it was given, until Sami heard a sentence
+	ended     bool    // the call takes no more notes
 	saved     []voice.SeedTurn
 }
 
@@ -101,6 +112,8 @@ type callRun struct {
 	writes    bool
 	cancel    context.CancelFunc
 	withdrawn bool // the voice took the call back: Sami spoke on
+	heards    int  // Call.heards when it did, and when that was
+	at        time.Time
 	reused    bool // a repeat of it took its result
 	done      chan struct{}
 	result    tools.Result // once done is closed
@@ -208,14 +221,17 @@ func (c *Call) Mute(on bool) {
 	}
 }
 
-// tell gives the voice a fact with no answer wanted.
-func (c *Call) tell(text string) {
+// tell gives the voice a fact with no answer wanted, and reports whether
+// it took it.
+func (c *Call) tell(text string) bool {
 	ctx, cancel := context.WithTimeout(c.ctx, answerWait)
 	defer cancel()
 	c.cfg.Audit.Write("", "told", map[string]any{"text": text})
 	if err := c.conv.Context(ctx, voice.ProgramNote+text); err != nil {
 		c.logf("phone: context: %v", err)
+		return false
 	}
+	return true
 }
 
 // prompt has the voice act on text now, as on a turn of Sami's. A voice
@@ -244,6 +260,13 @@ func (c *Call) busyLocked(d time.Duration) {
 // dueLocked says the voice owes an answer to text. c.mu is held.
 func (c *Call) dueLocked(text string) {
 	c.due, c.dueAt, c.asked = text, time.Now(), false
+}
+
+// againLocked has the notes the voice was given and Sami did not hear wait
+// for the next quiet. c.mu is held.
+func (c *Call) againLocked() {
+	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= maxTries })
+	c.notes, c.telling = append(again, c.notes...), nil
 }
 
 // attend speaks to the voice when the call is quiet: it gives it the notes
@@ -277,7 +300,7 @@ func (c *Call) nextPrompt() string {
 		}
 		text := c.due
 		if c.asked {
-			c.due = ""
+			c.due, c.telling = "", nil
 			go c.page(&pageMessage{Type: "warning", Text: "The voice did not answer. Say it again."})
 			c.cfg.Audit.Write("", "no_answer", map[string]any{"to": text})
 			return ""
@@ -285,8 +308,13 @@ func (c *Call) nextPrompt() string {
 		c.asked, c.dueAt = true, now
 		return "You have not answered yet. " + text
 	case len(c.notes) > 0:
-		text := strings.Join(c.notes, "\n")
-		c.notes = nil
+		var says []string
+		for _, n := range c.notes {
+			n.tries++
+			says = append(says, n.Say)
+		}
+		text := strings.Join(says, "\n")
+		c.telling, c.notes = c.notes, nil
 		c.dueLocked(text)
 		return text
 	}
@@ -379,6 +407,10 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	c.heard = text
 	c.busyUntil = now.Add(quietWait)
 	if !echo {
+		c.heards++
+		// A note given as Sami began to speak may go unsaid: it waits for
+		// the next quiet.
+		c.againLocked()
 		c.dueLocked("Sami said: " + text)
 	}
 	c.mu.Unlock()
@@ -423,6 +455,11 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		frags = []string{e.Fragment}
 	}
 	c.mu.Lock()
+	if e.Outcome == voice.OutcomeConfirmed {
+		c.telling = nil
+	} else {
+		c.againLocked()
+	}
 	var texts []string
 	for _, f := range frags {
 		texts = append(texts, c.fragments[f])
@@ -434,15 +471,30 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	}
 }
 
+// sameArgs is args with its keys in order and no space between them, so
+// that two calls with the same arguments have the same text.
+func sameArgs(args json.RawMessage) string {
+	var v any
+	if json.Unmarshal(args, &v) != nil {
+		return string(args)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return string(args)
+	}
+	return string(b)
+}
+
 // onCall runs a function call of the voice's. A call it makes twice runs
-// once: one that repeats an id, or a write it took back and now makes again
-// with the same words, gets the first one's result.
+// once: one that repeats an id, or a write it took back and makes again on
+// the words that interrupted it, gets the first one's result. The same
+// write on later words is a new order.
 func (c *Call) onCall(call *tools.Call) {
-	r := &callRun{key: call.Name + " " + string(call.Args), writes: c.cfg.Functions.Writes(call.Name), done: make(chan struct{})}
+	r := &callRun{key: call.Name + " " + sameArgs(call.Args), writes: c.cfg.Functions.Writes(call.Name), done: make(chan struct{})}
 	c.mu.Lock()
 	again := c.runs[call.ID]
 	for _, x := range c.runs {
-		if again == nil && r.writes && x.withdrawn && !x.reused && x.key == r.key {
+		if again == nil && r.writes && x.withdrawn && !x.reused && x.key == r.key && c.heards-x.heards <= 1 && time.Since(x.at) < repeatWait {
 			again, x.reused = x, true
 		}
 	}
@@ -482,6 +534,9 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 	if !withdrawn {
 		actx, cancel := context.WithTimeout(c.ctx, answerWait)
 		err := c.conv.Answer(actx, call.ID, result)
+		if err == nil {
+			err = c.ctx.Err()
+		}
 		cancel()
 		if err != nil {
 			// The voice took the call back meanwhile, or the call ended.
@@ -490,23 +545,22 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 		}
 	}
 	c.mu.Lock()
+	reused := r.reused // the repeat's answer tells the voice
 	c.running--
 	c.busyLocked(quietWait)
 	if !withdrawn {
 		c.dueLocked("Sami said: " + c.heard + " The result of " + call.Name + " came; go on with it.")
 	}
 	c.mu.Unlock()
-	if !withdrawn || !r.writes || c.ctx.Err() != nil {
+	if !withdrawn || !r.writes || reused {
 		return
 	}
-	text := "Sami spoke while " + r.key + " ran. It finished with: " + cut(result.Output, 1000)
-	if result.Status == tools.StatusOK {
-		c.tell(text + " It is done: do not make it again.")
+	text := r.key + " finished with: " + cut(result.Output, 1000)
+	if result.Status == tools.StatusOK && c.ctx.Err() == nil &&
+		c.tell("Sami spoke while it ran: "+text+" It is done: do not make it again.") {
 		return
 	}
-	c.mu.Lock()
-	c.notes = append(c.notes, text+" Tell Sami.")
-	c.mu.Unlock()
+	c.cfg.Functions.deliver(&Note{Say: "Sami was not told how this ended. " + text + " Tell Sami in a few words."})
 }
 
 // withdraw takes the voice's word that it took call id back, which it does
@@ -516,7 +570,7 @@ func (c *Call) withdraw(id string) {
 	c.mu.Lock()
 	r := c.runs[id]
 	if r != nil {
-		r.withdrawn = true
+		r.withdrawn, r.heards, r.at = true, c.heards, time.Now()
 		if !r.writes {
 			r.cancel()
 		}
@@ -525,24 +579,22 @@ func (c *Call) withdraw(id string) {
 	c.cfg.Audit.Write(id, "withdrawn", nil)
 }
 
-// onNote shows the page a note, and has the voice say one it does not know
-// of: an agent's reply, or how a write ended that outlived its call.
-func (c *Call) onNote(n *Note) {
-	c.page(&pageMessage{Type: "note", Note: n})
-	text := ""
-	switch {
-	case n.Kind == "agent_reply":
-		text = n.Title + " replied to Sami's message: \"" + n.Text + "\" Tell Sami in one or two sentences."
-	case n.Late && n.Kind == "sent":
-		text = "After the last call ended, this was done on " + n.Title + ": " + n.Text + ". Tell Sami in a few words."
-	case n.Late:
-		text = "After the last call ended, this failed on " + n.Title + ": " + n.Text + " Tell Sami."
-	default:
-		return
+// onNote shows the page a note, and has the voice say one that Sami is to
+// hear. It reports whether the call took it: an ended one does not.
+func (c *Call) onNote(n *Note) bool {
+	if n.Kind == "agent_reply" {
+		n.Say = n.Title + " replied to Sami's message: \"" + n.Text + "\" Tell Sami in one or two sentences."
 	}
 	c.mu.Lock()
-	c.notes = append(c.notes, text)
+	ended := c.ended
+	if !ended && n.Say != "" {
+		c.notes = append(c.notes, n)
+	}
 	c.mu.Unlock()
+	if !ended && n.Kind != "" {
+		c.page(&pageMessage{Type: "note", Note: n})
+	}
+	return !ended
 }
 
 // Close ends the call.
@@ -554,13 +606,39 @@ func (c *Call) Close() {
 func (c *Call) end() {
 	c.cancel()
 	c.remove()
+	go c.drain()
 	saved := c.conv.Saved()
 	_ = c.conv.Close()
 	_ = c.out.Close()
 	c.mu.Lock()
-	c.saved = saved
+	c.saved, c.ended = saved, true
+	c.againLocked()
+	unsaid := c.notes
+	c.notes = nil
 	c.mu.Unlock()
+	for _, n := range unsaid {
+		c.cfg.Functions.deliver(n)
+	}
 	c.cfg.Audit.Write("", "call_ended", map[string]any{"session": c.cfg.SessionID})
+}
+
+// drain makes the writes the voice had asked for when the call ended, and
+// takes the rest of its events so that it can close.
+func (c *Call) drain() {
+	late := time.After(drainWait)
+	for {
+		select {
+		case e, ok := <-c.conv.Events():
+			if !ok {
+				return
+			}
+			if e.Kind == voice.Call && c.cfg.Functions.Writes(e.Call.Name) {
+				c.onCall(&e.Call)
+			}
+		case <-late:
+			return
+		}
+	}
 }
 
 // Saved is the conversation's saved turns (heard words only), once it ended.

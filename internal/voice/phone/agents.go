@@ -147,15 +147,16 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	if err := decode(call, &args); err != nil || strings.TrimSpace(args.Agent) == "" || strings.TrimSpace(args.Text) == "" {
 		return refused("agent and text are required")
 	}
+	session, text := strings.TrimSpace(args.Agent), strings.TrimSpace(args.Text)
+	isID := len(session) >= 20 && safeID(session)
 	all, err := f.cfg.Dispatch.Agents(ctx)
-	if err != nil {
+	if err != nil && !isID {
 		return failed(err)
 	}
-	session, text := strings.TrimSpace(args.Agent), strings.TrimSpace(args.Text)
 	to := Agent{SessionID: session, Title: "the agent"}
 	if i := slices.IndexFunc(all, func(a Agent) bool { return a.SessionID == session }); i >= 0 {
 		to = all[i]
-	} else if len(session) < 20 || !safeID(session) {
+	} else if !isID {
 		found, matched := findAgents(all, session)
 		if live := slices.DeleteFunc(slices.Clone(found), func(a Agent) bool { return a.State != "live" }); matched && len(live) > 0 {
 			found = live
@@ -180,9 +181,9 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 		w.message = sent.ID
 		switch sent.State {
 		case "failed":
-			out["delivery"] = "Dispatch keeps the message but could not deliver it: " + cut(Plain(sent.Error), 200)
+			return &undelivered{cut(Plain(sent.Error), 200)}
 		case "queued":
-			out["delivery"] = "the agent is not running now; it gets the message when it runs again"
+			out["delivery"] = "the agent is not running now; Dispatch keeps the message for it"
 		case "sent", "accepted":
 			out["delivery"] = "delivered"
 		default:

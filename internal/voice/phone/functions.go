@@ -18,13 +18,15 @@ import (
 // Note is something the page shows, and, for an agent's reply, the voice
 // says: a write made or not made, or a reply.
 type Note struct {
-	Kind    string `json:"kind"` // sent, failed, unknown or agent_reply
-	Title   string `json:"title,omitempty"`
-	Text    string `json:"text"`
-	Session string `json:"session,omitempty"`
-	// Late says that it came while no call was on.
-	Late bool      `json:"late,omitempty"`
-	At   time.Time `json:"at"`
+	Kind    string    `json:"kind"` // sent, failed, unknown or agent_reply; "" is not shown
+	Title   string    `json:"title,omitempty"`
+	Text    string    `json:"text"`
+	Session string    `json:"session,omitempty"`
+	At      time.Time `json:"at"`
+	// Say, when set, is what the voice is asked to tell Sami, and tries how
+	// often it was asked.
+	Say   string `json:"-"`
+	tries int
 }
 
 // FunctionsConfig is what the phone's functions use.
@@ -52,10 +54,7 @@ type handler struct {
 
 // askSnap is an ask as the voice last read it: what Sami was told. An
 // answer carries EditedAt, so Dispatch refuses it if the ask changed since.
-type askSnap struct {
-	EditedAt        *string
-	Title, IssueKey string
-}
+type askSnap struct{ EditedAt *string }
 
 // Functions is what the phone voice can call: the function set's Dispatch
 // reads and the phone's own functions, declared to the engine as one list.
@@ -77,10 +76,10 @@ type Functions struct {
 	written []*written // every write made, oldest first
 	routes  []route    // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
-	seen    map[string]bool // reply ids already noted
-	listen  func(*Note)     // the live call's
-	untold  []Note          // the notes that came while no call was on
-	calls   int             // the calls that listened so far
+	seen    map[string]bool  // reply ids already noted
+	listen  func(*Note) bool // the live call's
+	untold  []*Note          // the notes that came while no call was on
+	calls   int              // the calls that listened so far
 }
 
 // NewFunctions returns the phone's functions.
@@ -194,8 +193,9 @@ func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
 }
 
 // Listen gives each note to fn, the live call's, from now on, and first the
-// ones that came while no call was on. remove ends it.
-func (f *Functions) Listen(fn func(*Note)) (remove func()) {
+// ones that came while no call was on. fn reports whether it took the note:
+// an ended call takes none. remove ends it.
+func (f *Functions) Listen(fn func(*Note) bool) (remove func()) {
 	f.mu.Lock()
 	f.calls++
 	call := f.calls
@@ -203,8 +203,8 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	untold := f.untold
 	f.untold = nil
 	f.mu.Unlock()
-	for i := range untold {
-		fn(&untold[i])
+	for _, n := range untold {
+		f.deliver(n)
 	}
 	return func() {
 		f.mu.Lock()
@@ -215,22 +215,29 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	}
 }
 
-// note gives n to the live call. One that comes while no call is on waits
-// for the next.
+// note keeps n if it is an agent's reply, and gives it to the live call.
 func (f *Functions) note(n *Note) {
 	n.At = time.Now()
-	f.mu.Lock()
-	fn := f.listen
-	n.Late = fn == nil
 	if n.Kind == "agent_reply" {
+		f.mu.Lock()
 		f.replies = append(f.replies, *n)
+		f.mu.Unlock()
 	}
-	if fn == nil {
-		f.untold = append(f.untold, *n)
-	}
-	f.mu.Unlock()
-	if fn != nil {
-		fn(n)
+	f.deliver(n)
+}
+
+// deliver gives n to the live call. With no call on, it waits for the next.
+func (f *Functions) deliver(n *Note) {
+	for {
+		f.mu.Lock()
+		fn := f.listen
+		if fn == nil {
+			f.untold = append(f.untold, n)
+		}
+		f.mu.Unlock()
+		if fn == nil || fn(n) {
+			return
+		}
 	}
 }
 
@@ -368,7 +375,7 @@ func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 		b.Replies = len(a.Thread.Replies)
 	}
 	f.mu.Lock()
-	f.snaps[a.ID] = askSnap{EditedAt: a.EditedAt, Title: b.Issue, IssueKey: a.IssueKey}
+	f.snaps[a.ID] = askSnap{a.EditedAt}
 	f.mu.Unlock()
 	return b
 }
@@ -446,10 +453,9 @@ func (f *Functions) docChanges(ctx context.Context, doc *ApprovalDoc, approved i
 		out.Unavailable = "its version " + strconv.Itoa(doc.RequestedVersion) + " could not be read"
 		return out
 	}
-	// Each version is made fit for the ear first, so the diff's + and -
-	// marks stay.
+	// The texts as they are: Plain would hide a change in code or a link.
 	out.ComparedWith = since
-	out.Changes = cut(lineDiff(Plain(before), Plain(after)), 3000)
+	out.Changes = cut(lineDiff(before, after), 3000)
 	if strings.TrimSpace(out.Changes) == "" {
 		out.Changes = "no line changed"
 	}

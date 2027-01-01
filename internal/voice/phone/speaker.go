@@ -21,8 +21,9 @@ const SpeakerRate = 24000
 // much.
 const speakerHold = 300 * time.Millisecond
 
-// speakerSilent is how long Write waits with no play report from the page
-// before it fails the stream: the page is gone.
+// speakerSilent is how long Write waits while the page reports nothing
+// played before it fails the stream: the page is gone, or plays no more.
+// The page's own pause is shorter (MAX_PAUSE in app.js).
 const speakerSilent = 5 * time.Second
 
 // flushWait bounds Drop's wait for the page's account of what it played
@@ -82,8 +83,11 @@ func (s *Speaker) signal() {
 func (s *Speaker) Played(gen, frames int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.reportAt = s.now()
-	if p := min(frames, s.written); gen == s.gen && p > s.played {
+	p := min(frames, s.written)
+	if gen != s.gen || p > s.played || s.played == s.written {
+		s.reportAt = s.now()
+	}
+	if gen == s.gen && p > s.played {
 		s.played = p
 	}
 	s.signal()
@@ -140,7 +144,7 @@ func (s *Speaker) Write(frame []int16) error {
 		}
 		if s.now().Sub(s.reportAt) > speakerSilent {
 			s.mu.Unlock()
-			return errors.New("the phone page stopped reporting its playback")
+			return errors.New("the phone page stopped playing")
 		}
 		s.mu.Unlock()
 		select {
@@ -227,11 +231,4 @@ func (s *Speaker) reopen() {
 	defer s.mu.Unlock()
 	s.closed = false
 	s.reportAt = s.now()
-}
-
-// Gen is the speaker's generation.
-func (s *Speaker) Gen() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.gen
 }

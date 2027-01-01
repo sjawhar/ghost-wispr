@@ -17,6 +17,8 @@ let speaking = false; // the voice speaks (server state)
 let localPause = false;
 let loudSince = 0;
 let quietSince = 0;
+let pausedAt = 0;
+let noise = false; // the sound over this speech is not Sami
 let floor = 0.01; // the room's level while the voice is quiet
 let lastFlushAt = 0;
 
@@ -76,18 +78,28 @@ function chime(kind) {
 
 // The local pause: while the voice plays, a voice louder than the room for
 // 150 ms pauses playback at once; 1.5 s of quiet with no flush resumes it.
+// Sami's voice brings a flush within MAX_PAUSE ms. Without one the sound is
+// noise: playback goes on, and this speech is not paused again.
+const MAX_PAUSE = 3000;
 function level(v) {
   const now = performance.now();
   if (!speaking && !localPause) floor = floor * 0.98 + Math.min(v, 0.2) * 0.02;
   if (!$("pause").checked || !speaking) {
     loudSince = 0;
+    setPause(false);
     return;
+  }
+  if (localPause && lastFlushAt < pausedAt && now - pausedAt >= MAX_PAUSE) {
+    noise = true;
+    setPause(false);
+    $("state").textContent = "Speaking";
   }
   const loud = v > Math.max(0.03, floor * 4);
   if (loud) {
     quietSince = 0;
     if (!loudSince) loudSince = now;
-    if (!localPause && now - loudSince >= 150) {
+    if (!localPause && !noise && now - loudSince >= 150) {
+      pausedAt = now;
       setPause(true);
       $("state").textContent = "Paused for you";
     }
@@ -112,7 +124,8 @@ function onMessage(m) {
       player.port.postMessage({ type: "flush", gen: m.gen });
       break;
     case "ready":
-      $("state").textContent = "Listening (" + m.engine + ")";
+      if (muted) send({ type: "mute", on: true });
+      $("state").textContent = (muted ? "Muted (" : "Listening (") + m.engine + ")";
       break;
     case "heard":
       line("heard", "You: " + m.text);
@@ -122,6 +135,7 @@ function onMessage(m) {
       break;
     case "state":
       speaking = !!m.speaking;
+      noise = false;
       if (!speaking) setPause(false);
       $("state").textContent = speaking ? "Speaking" : muted ? "Muted" : "Listening";
       break;

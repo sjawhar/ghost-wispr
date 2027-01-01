@@ -32,12 +32,23 @@ type written struct {
 	// message's.
 	comment, session, message string
 	undone                    bool
+	// deletes says that the write deletes: once it may have been made, a
+	// second try that finds nothing to delete says that it was.
+	deletes bool
+}
+
+// undelivered is a message that Dispatch keeps and could not deliver.
+type undelivered struct{ why string }
+
+func (e *undelivered) Error() string {
+	return "Dispatch keeps the message, but the agent did not get it: " + e.why
 }
 
 // unclear reports whether err leaves open that Dispatch made the write: no
 // answer came, a server error, or an answer that does not show it.
 func unclear(err error) bool {
-	if err == nil || errors.Is(err, errNotSent) {
+	var u *undelivered
+	if err == nil || errors.Is(err, errNotSent) || errors.As(err, &u) {
 		return false
 	}
 	status := StatusOf(err)
@@ -59,6 +70,9 @@ func (f *Functions) write(call *tools.Call, w *written, out map[string]any, send
 		f.cfg.Audit.Write(call.ID, "send_again", map[string]any{"function": call.Name, "error": err.Error()})
 		time.Sleep(300 * time.Millisecond)
 		err = send(ctx)
+		if s := StatusOf(err); w.deletes && (s == http.StatusNotFound || s == http.StatusConflict || s == http.StatusGone) {
+			err = nil
+		}
 	}
 	w.Kind = call.Name
 	n := Note{Kind: "sent", Title: w.Title, Text: w.Text}
@@ -100,23 +114,27 @@ func signed(text string) string {
 	return text + "\n\n" + signature
 }
 
-// verdict is the label of approval ask a's option that said names: approve,
-// or request changes, as the ask lists it, else Dispatch's own.
+// verdicts are the words that give an approval ask each of its answers.
+var verdicts = map[string][]string{
+	"Approve":         {"approve", "approved", "yes"},
+	"Request changes": {"request changes", "changes requested", "changes", "reject", "rejected", "no"},
+}
+
+// verdict is the label of approval ask a's option that said names, as the
+// ask lists it, else Dispatch's own.
 func verdict(a *Ask, said string) (string, bool) {
-	said = norm(said)
-	words, label := []string{"approve", "approved", "yes"}, "Approve"
-	if strings.Contains(said, "change") || strings.HasPrefix(said, "reject") {
-		words, label = []string{said}, "Request changes"
-	}
-	if !slices.Contains(words, said) {
-		return "", false
-	}
-	for _, o := range a.Options {
-		if n := norm(o.Label); n == norm(label) {
-			return o.Label, true
+	for label, words := range verdicts {
+		if !slices.Contains(words, norm(said)) {
+			continue
 		}
+		for _, o := range a.Options {
+			if norm(o.Label) == norm(label) {
+				return o.Label, true
+			}
+		}
+		return label, true
 	}
-	return label, true
+	return "", false
 }
 
 func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Result {
@@ -132,18 +150,20 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if err != nil {
 		return refused(err.Error())
 	}
+	// The answer is bound to the ask as Sami was told it: Dispatch refuses
+	// it if the ask was edited since. A read that runs beside this one does
+	// not count: Sami has not heard it.
+	f.mu.Lock()
+	snap, told := f.snaps[id]
+	f.mu.Unlock()
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
 	if err != nil {
 		return failed(err)
 	}
-	// The answer is bound to the ask as Sami was told it: Dispatch refuses
-	// it if the ask was edited since.
 	editedAt := a.EditedAt
-	f.mu.Lock()
-	if snap, ok := f.snaps[id]; ok {
+	if told {
 		editedAt = snap.EditedAt
 	}
-	f.mu.Unlock()
 	var replaces *string
 	if a.State == "answered" && a.Answer != nil {
 		replaces = a.Answer.At
@@ -220,6 +240,9 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 			return failed(err)
 		}
 		on, askID, title = a.IssueKey, id, Plain(a.Title())
+		if on == "" {
+			return refused("This ask is on a project's document, where comment does not reach. Send what Sami says to the agent that asked, with tell_agent.")
+		}
 	}
 	if on == "" {
 		return refused("Give the issue's key, or the ask.")
@@ -267,26 +290,34 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 			break
 		}
 	}
+	undone := w != nil && w.undone
+	takes := w != nil && !undone && (w.comment != "" || w.message != "")
+	if takes {
+		w.undone = true // at once, so that two undos take back two writes
+	}
 	f.mu.Unlock()
 	switch {
 	case w == nil:
 		return refused("There is no comment or message of this voice's to take back.")
-	case w.undone:
+	case undone:
 		return refused("It was already taken back.")
-	case w.comment == "" && w.message == "":
+	case !takes:
 		return refused("Only a comment or a message can be taken back. An answer to a question can be changed: call answer_ask again. To stop what an approval began, tell the agent.")
 	}
 	d := f.cfg.Dispatch
-	r := f.write(call, &written{Title: w.Title, Text: "took back: " + w.Text}, map[string]any{"took_back": w.Text, "on": w.Title}, func(ctx context.Context) error {
+	r := f.write(call, &written{Title: w.Title, Text: "took back: " + w.Text, deletes: w.comment != ""}, map[string]any{"took_back": w.Text, "on": w.Title}, func(ctx context.Context) error {
 		if w.comment != "" {
 			return d.DeleteComment(ctx, w.comment)
 		}
-		_, err := d.SendToAgent(ctx, w.session, signed(withdrawText), "steer", w.message)
+		sent, err := d.SendToAgent(ctx, w.session, signed(withdrawText), "steer", w.message)
+		if err == nil && sent.State == "failed" {
+			return &undelivered{cut(Plain(sent.Error), 200)}
+		}
 		return err
 	})
-	if r.Status == tools.StatusOK {
+	if r.Status != tools.StatusOK {
 		f.mu.Lock()
-		w.undone = true
+		w.undone = false
 		f.mu.Unlock()
 	}
 	return r
@@ -322,7 +353,8 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 		return tools.Result{Status: tools.StatusOK, Output: cut(string(answer), maxRead)}
 	}
 	out := map[string]any{}
-	return f.write(call, &written{Title: args.Path, Text: method + " " + cut(string(body), 200)}, out, func(ctx context.Context) error {
+	w := &written{Title: args.Path, Text: method + " " + cut(string(body), 200), deletes: method == http.MethodDelete}
+	return f.write(call, w, out, func(ctx context.Context) error {
 		answer, err := f.cfg.Dispatch.API(ctx, method, args.Path, body)
 		out["answer"] = cut(string(answer), 3000)
 		return err

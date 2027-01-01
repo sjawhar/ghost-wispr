@@ -10,11 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -301,7 +299,7 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPatch {
 		key, _ := ctx.Value(idempotencyKey{}).(string)
 		if key == "" {
 			key = uuid.NewString()
@@ -666,14 +664,6 @@ type MessageSent struct {
 	ID, State, Error string
 }
 
-// DeleteMessage deletes a message the token's person wrote.
-func (d *Dispatch) DeleteMessage(ctx context.Context, id string) error {
-	if !safeID(id) {
-		return fmt.Errorf("%w: a message id is letters, digits and dashes", errNotSent)
-	}
-	return d.call(ctx, http.MethodDelete, "delete_message", "/api/v1/messages/"+id, nil, nil)
-}
-
 // ConversationReply is a reply in a message's conversation.
 type ConversationReply struct {
 	ID        string  `json:"id"`
@@ -736,77 +726,6 @@ func issueKey(key string) bool {
 	}
 	_, err := strconv.Atoi(number)
 	return err == nil
-}
-
-// FallbackTransport sends each request with Base. A read (GET) that Dispatch
-// or a broker's proxy refuses with 401, 403 or 407 is read with CLI
-// instead, and so is every read after it: a proxy that lets only the write
-// routes through then still lets the voice read (the version 2 prototype's
-// rule).
-type FallbackTransport struct {
-	Base http.RoundTripper
-	// CLI reads a path and query, as `dispatch api --path` does; nil sends
-	// every read with Base.
-	CLI  func(ctx context.Context, pathAndQuery string) ([]byte, error)
-	Logf func(format string, args ...any)
-	cli  atomic.Bool
-}
-
-// RoundTrip implements http.RoundTripper.
-func (t *FallbackTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method == http.MethodGet && t.CLI != nil && t.cli.Load() {
-		return t.viaCLI(r)
-	}
-	base := t.Base
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	resp, err := base.RoundTrip(r)
-	if err != nil || r.Method != http.MethodGet || t.CLI == nil {
-		return resp, err
-	}
-	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusProxyAuthRequired:
-		_ = resp.Body.Close()
-		if !t.cli.Swap(true) && t.Logf != nil {
-			t.Logf("dispatch: the token's read was refused (HTTP %d); reading with the dispatch command from now on, writing with the token", resp.StatusCode)
-		}
-		return t.viaCLI(r)
-	}
-	return resp, nil
-}
-
-func (t *FallbackTransport) viaCLI(r *http.Request) (*http.Response, error) {
-	out, err := t.CLI(r.Context(), r.URL.RequestURI())
-	if err != nil {
-		return nil, err
-	}
-	return &http.Response{
-		StatusCode: http.StatusOK, Status: "200 OK", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
-		Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(out)),
-		ContentLength: int64(len(out)), Request: r,
-	}, nil
-}
-
-// DispatchCLI reads pathAndQuery with this machine's dispatch command and
-// returns the JSON it printed.
-func DispatchCLI(ctx context.Context, pathAndQuery string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "dispatch", "api", "--path", pathAndQuery)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 200 {
-			msg = msg[:200]
-		}
-		return nil, fmt.Errorf("dispatch api: %w: %s", err, msg)
-	}
-	i := bytes.IndexAny(out, "[{")
-	if i < 0 {
-		return nil, errors.New("dispatch api: the answer holds no JSON")
-	}
-	return out[i:], nil
 }
 
 // logf is slog's Info with a format, for a nil Logf.

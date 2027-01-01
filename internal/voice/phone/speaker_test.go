@@ -126,8 +126,8 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 		if err != nil || n != 4200 {
 			t.Fatalf("Drop = %d, %v; want 4200 unplayed by the page's answer", n, err)
 		}
-		if s.Gen() != 1 {
-			t.Fatalf("generation %d, want 1", s.Gen())
+		if generation(s) != 1 {
+			t.Fatalf("generation %d, want 1", generation(s))
 		}
 		s.Played(0, 7200) // a late report of the old generation
 		if d, _ := s.Delay(); d != 0 {
@@ -254,7 +254,7 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 					case <-stop:
 						return
 					case <-time.After(50 * time.Millisecond):
-						s.Played(s.Gen(), 0) // the paused page still reports: nothing played
+						s.Played(generation(s), 0) // the paused page still reports: nothing played
 					}
 				}
 			}()
@@ -296,9 +296,15 @@ func TestTheOutputsInterruptFreesAWriteHeldByAPausedPage(t *testing.T) {
 				s.mu.Lock()
 				written := s.written
 				s.mu.Unlock()
-				s.Played(s.Gen(), written)
+				s.Played(generation(s), written)
 				waitFor(t, "the flush once the page played", func() bool { return flushes() > 0 })
 			}
 		})
 	}
+}
+
+func generation(s *Speaker) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
 }
