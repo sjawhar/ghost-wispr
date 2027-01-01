@@ -175,13 +175,14 @@ func (a *app) settle() {
 
 // stop runs the stop's part, as main does: it cancels the run, then stops
 // with the given shutdown deadline and lifecycle wait, and returns how long
-// the stop took.
+// the stop took, from the cancel: work the cancel ends starts to give up
+// then, so a clock started after it can miss part of that work's wait.
 func (a *app) stop(deadline, lifecycleWait time.Duration) time.Duration {
 	a.t.Helper()
+	began := time.Now()
 	a.cancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
-	began := time.Now()
 	a.recovery.stop(shutdownCtx, a.manager, lifecycleWait)
 	return time.Since(began)
 }
