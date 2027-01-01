@@ -17,7 +17,7 @@ import (
 // claim at the session's transcript generation now, with no summarized
 // revision (SummaryReadAt), so an empty summary stays owed (UpdateSummary).
 // It returns the error of the first step the store refused.
-func StoreSummary(store *storage.SQLiteStore, id string, f storage.SummaryFields) error {
+func StoreSummary(store *storage.SQLiteStore, id string, f storage.SummaryFields) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	generation, err := store.DeletionGeneration(id)
 	if err != nil {
 		return fmt.Errorf("storagetest: read the transcript generation of session %s: %w", id, err)
@@ -29,7 +29,7 @@ func StoreSummary(store *storage.SQLiteStore, id string, f storage.SummaryFields
 // generation generation: when a deletion has moved the generation since, the
 // start still takes the summary and the write stores nothing
 // (storage.ErrSuperseded, which wraps sql.ErrNoRows).
-func StoreSummaryAt(store *storage.SQLiteStore, id string, f storage.SummaryFields, generation int) error {
+func StoreSummaryAt(store *storage.SQLiteStore, id string, f storage.SummaryFields, generation int) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	claim, err := store.StartSummary(id, nil)
 	if err != nil {
 		return fmt.Errorf("storagetest: start the summary of session %s: %w", id, err)
@@ -39,7 +39,7 @@ func StoreSummaryAt(store *storage.SQLiteStore, id string, f storage.SummaryFiel
 
 // Summarize is StoreSummary, and fails the test if the store refuses any
 // step. It returns the claim the summary was stored under.
-func Summarize(t testing.TB, store *storage.SQLiteStore, id string, f storage.SummaryFields) storage.SummaryClaim {
+func Summarize(t testing.TB, store *storage.SQLiteStore, id string, f storage.SummaryFields) storage.SummaryClaim { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	t.Helper()
 	claim, err := store.StartSummary(id, nil)
 	if err != nil {

@@ -21,7 +21,7 @@ type deleteAfterSummaryCommit struct {
 	t *testing.T
 }
 
-func (s deleteAfterSummaryCommit) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error {
+func (s deleteAfterSummaryCommit) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error { //nolint:gocritic // hugeParam: it overrides the store method, which takes the fields by value
 	if err := s.SQLiteStore.UpdateSummary(claim, read, f); err != nil {
 		return err
 	}
