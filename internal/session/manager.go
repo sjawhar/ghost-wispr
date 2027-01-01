@@ -63,7 +63,8 @@ type Manager struct {
 	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
 	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
 	resumes                        int                     // capture resumes so far
-	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close go to them (keptLocked)
+	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	pausedWords                    []transcribe.Word       // words finalized during a pause that its resume found while the current session ended: they go to it (takeWordsLocked)
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -458,13 +459,18 @@ func (m *Manager) flushBuffer(ctx context.Context) error {
 func (m *Manager) flush(ctx context.Context, seal string) error {
 	// Take the words and pick their session in one step under m.mu, which
 	// PauseCapture and ResumeCapture also hold: words taken before a pause go
-	// to the session they were spoken in, or are dropped while paused, and can
+	// to the session they were spoken in, or, while paused, to a session
+	// whose end has not returned (givePausedLocked), or are dropped, and can
 	// never open a session after the resume.
 	m.mu.Lock()
 	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
 		// The session's end is writing it: words stored now would land in an
 		// ended session. They stay in the buffer, and the end takes those
 		// that are the session's once it has written it (endSession).
+		m.mu.Unlock()
+		return nil
+	}
+	if m.givePausedLocked() {
 		m.mu.Unlock()
 		return nil
 	}
@@ -491,8 +497,9 @@ func (m *Manager) flush(ctx context.Context, seal string) error {
 // all of them, unless the session is ending and capture is not paused; then
 // only those captured before its recording closed, and the words spoken
 // after it wait for the next session, which its end opens
-// (endCurrentSession), and whose recording holds them (holdPreroll). It must
-// be called with m.mu held.
+// (endCurrentSession), and whose recording holds them (holdPreroll). The
+// words a resume found while the session ended (ResumeCapture) come first.
+// It must be called with m.mu held.
 func (m *Manager) takeWordsLocked() []transcribe.Segment {
 	words := m.buffer.Flush()
 	if m.endingSession && !m.capturePaused {
@@ -500,6 +507,8 @@ func (m *Manager) takeWordsLocked() []transcribe.Segment {
 		words, later = m.splitAtCloseLocked(words)
 		m.buffer.PutBack(later)
 	}
+	words = append(m.pausedWords, words...)
+	m.pausedWords = nil
 	return transcribe.GroupWordsBySpeaker(words)
 }
 
@@ -980,13 +989,15 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// (flush): the end takes them, by the seal's rule, and stores them as a
 	// flush stores its words, until a take finds none. In that hold it ends
 	// the session and raises the floor, which would drop the words captured
-	// before the close that Deepgram finalizes later. Until the end returns
-	// they go to the session instead (closeLocked): the end stores them after
-	// its segment count, so that its short-session decision counts them, and
-	// once more as its last step, and only then do they stop going to it
-	// (finishClosing). A store that fails, as every store does once the
-	// stop's limit has cut the ends (cutStore), ends the stores: the words it
-	// held and those taken after it are lost, and logged.
+	// before the close that Deepgram finalizes later, and no session may
+	// start for those it finalizes while capture is paused. Until the end
+	// returns both go to the session instead (closeLocked,
+	// givePausedLocked): the end stores them after its segment count, so
+	// that its short-session decision counts them, and once more as its last
+	// step, and only then do they stop going to it (finishClosing). A store
+	// that fails, as every store does once the stop's limit has cut the ends
+	// (cutStore), ends the stores: the words it held and those taken after
+	// it are lost, and logged.
 	var loss lateLoss
 	m.storeLateLocked(ctx, sessionID, m.takeWordsLocked, &loss)
 	m.moveSessionLocked("")
@@ -1012,7 +1023,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	if minSegs > 0 {
 		count, err := m.db().CountSegments(sessionID)
 		m.mu.Lock()
-		count += m.storeLateLocked(ctx, sessionID, closing.take, &loss)
+		count += m.storeLateLocked(ctx, sessionID, m.takeFor(closing), &loss)
 		m.mu.Unlock()
 		if err == nil && count < minSegs {
 			if m.hub != nil {
@@ -2107,15 +2118,24 @@ func (m *Manager) finalizeReplied() {
 // ResumeCapture lets sessions start again after PauseCapture. It drops words
 // Deepgram finalized during the pause that no utterance end flushed: they are
 // from audio before the pause and must not open the first session after it.
-// It raises the floor to where the pause falls in the live stream's audio, so
-// the words Deepgram finalizes after the resume for audio from before the
-// pause are dropped too (afterFloorLocked). It must run before audio flows
-// again. It takes an arm (ArmTestSessions): the capture it opens is then a
-// test span. Without one, the capture is what it was before the closing: a
-// hold's release opens the same span again.
+// A session end under way takes them instead, as it takes every word
+// finalized during a pause until it returns (takeWordsLocked,
+// givePausedLocked). It raises the floor to where the pause falls in the
+// live stream's audio, so the words Deepgram finalizes after the resume for
+// audio from before the pause are dropped too (afterFloorLocked). It must
+// run before audio flows again. It takes an arm (ArmTestSessions): the
+// capture it opens is then a test span. Without one, the capture is what it
+// was before the closing: a hold's release opens the same span again.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	switch {
+	case !m.capturePaused:
+	case m.endingSession && m.currentSessionID != "":
+		m.pausedWords = append(m.pausedWords, m.buffer.Flush()...)
+	default:
+		m.givePausedLocked()
+	}
 	m.buffer.Flush()
 	if m.stream != nil {
 		m.floor = max(m.floor, m.stream.Captured())
@@ -2166,7 +2186,8 @@ func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []t
 // words Deepgram finalizes meanwhile that were captured before its
 // recording closed, from from to at on stream's count, fall under the floor
 // the end raised; they wait in words for the end to store instead
-// (keptLocked, finishClosing).
+// (keptLocked, finishClosing), as do those it finalizes while capture is
+// paused (givePausedLocked).
 type closing struct {
 	id       string
 	stream   LiveStream
@@ -2180,6 +2201,31 @@ func (c *closing) take() []transcribe.Segment {
 	words := c.words
 	c.words = nil
 	return transcribe.GroupWordsBySpeaker(words)
+}
+
+// takeFor returns the take of c's end: the words waiting for c, once
+// givePausedLocked has given the latest closing those in the buffer. It
+// must be called with m.mu held.
+func (m *Manager) takeFor(c *closing) func() []transcribe.Segment {
+	return func() []transcribe.Segment {
+		m.givePausedLocked()
+		return c.take()
+	}
+}
+
+// givePausedLocked gives the words in the buffer to the session whose end
+// ended it last and has not returned, while capture is paused and no
+// session is current or starting: they are from before the pause, no
+// session may start to take them, and by the seal's rule they go to the
+// session that ends (takeWordsLocked). It reports whether there was such a
+// session. It must be called with m.mu held.
+func (m *Manager) givePausedLocked() bool {
+	if !m.capturePaused || m.currentSessionID != "" || m.sessionStarts > 0 || len(m.closings) == 0 {
+		return false
+	}
+	c := m.closings[len(m.closings)-1]
+	c.words = append(c.words, m.buffer.Flush()...)
+	return true
 }
 
 // keepLocked gives word, timed on stream, to the closing session whose
@@ -2198,15 +2244,16 @@ func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word) bool {
 // closeLocked raises the floor to the close of session id's recording
 // (raiseFloorToCloseLocked) as its end ends it, and returns the session's
 // closing: until the end returns, the words from before that close, and
-// from after the floor it found, go to it. It must be called with m.mu held.
+// from after the floor it found, go to it, as do those finalized while
+// capture is paused. It must be called with m.mu held.
 func (m *Manager) closeLocked(id string) *closing {
 	c := &closing{id: id, stream: m.stream, from: m.floor}
+	m.closings = append(m.closings, c)
 	closedAt, dropped, ok := m.raiseFloorToCloseLocked()
 	if !ok || closedAt <= c.from {
 		return c
 	}
 	c.at = closedAt
-	m.closings = append(m.closings, c)
 	for _, word := range dropped {
 		m.keepLocked(c.stream, word)
 	}
@@ -2220,7 +2267,7 @@ func (m *Manager) closeLocked(id string) *closing {
 // lost (loss).
 func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) {
 	m.mu.Lock()
-	m.storeLateLocked(ctx, c.id, c.take, loss)
+	m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
 	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
 	m.mu.Unlock()
 	if loss.segments > 0 {
