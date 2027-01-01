@@ -64,9 +64,9 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 			light := &countingWaitingLight{}
 			var redChecks, announcements atomic.Int32
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Recorder: store,
-				Waiting:  light,
-				Session:  func() string { return "meeting" },
+				Recorder:             store,
+				Waiting:              light,
+				SessionMarkAndStarts: settledMark("meeting", 0),
 				Red: func() bool {
 					redChecks.Add(1)
 					return true

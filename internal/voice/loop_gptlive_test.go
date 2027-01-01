@@ -563,13 +563,15 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		Tap:      r.tap,
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
-		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
-		SessionMark: func() (string, uint64) {
+		SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return r.session, r.seq
+			of := make([]string, len(seqs))
+			for i, seq := range seqs {
+				of[i] = r.starts[seq]
+			}
+			return r.session, r.seq, of
 		},
-		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()

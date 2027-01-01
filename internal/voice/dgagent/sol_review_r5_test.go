@@ -2,6 +2,7 @@ package dgagent
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -183,10 +184,10 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return v, nil },
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
-		Session:        func() string { return "r5-record" },
-		SessionMark:    func() (string, uint64) { return "r5-record", 1 },
-		SessionOfStart: func(uint64) string { return "r5-record" },
-		Red:            func() bool { return true },
+		SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) {
+			return "r5-record", 1, slices.Repeat([]string{"r5-record"}, len(seqs))
+		},
+		Red: func() bool { return true },
 	})
 	t.Cleanup(loop.Close)
 	wake := func(words string) {

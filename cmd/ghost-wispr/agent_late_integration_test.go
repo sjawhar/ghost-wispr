@@ -99,7 +99,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			spoken := make(chan struct{}, 1)
 			loop := voice.NewLoop(&voice.LoopConfig{
 				Voice: func() (voice.Voice, error) { return v, nil }, Tools: set, Recorder: store,
-				Session: func() string { return "meeting" }, Output: out, Tap: voice.NewTap(),
+				SessionMarkAndStarts: settledMark("meeting", 0), Output: out, Tap: voice.NewTap(),
 				Detector: transcript.New([]string{"Wispr"}), Clock: clock,
 				Notify: func(kind, _ string) {
 					switch kind {

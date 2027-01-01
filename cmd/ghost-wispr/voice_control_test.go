@@ -185,8 +185,8 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 		live:      func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		functions: functions,
 		enabled:   func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { return "meeting" },
-		red:     func() bool { return true }, notify: func(string, string) {},
+		markStarts: settledMark("meeting", 0),
+		red:        func() bool { return true }, notify: func(string, string) {},
 	}); err != nil {
 		t.Fatal(err)
 	}

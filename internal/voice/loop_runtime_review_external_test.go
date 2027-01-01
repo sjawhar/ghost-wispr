@@ -43,7 +43,7 @@ func TestClosingDuringOpenInstallsLocalAudioHold(t *testing.T) {
 			l := voice.NewLoop(&voice.LoopConfig{
 				Voice: func() (voice.Voice, error) { return delayed, nil }, Enabled: enabled.Load,
 				Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}),
-				Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
+				SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) { return "sess-1", 1, make([]string, len(seqs)) },
 			})
 			t.Cleanup(l.Close)
 			l.OnTranscript(&voice.Transcript{Text: "Wispr, what is happening?", IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now()})

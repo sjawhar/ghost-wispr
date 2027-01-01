@@ -164,7 +164,7 @@ func newEndingWindowRig(t *testing.T, window endWindow, fail bool) *windowRig {
 	w := &windowRig{manager: manager, store: db, stream: &micStream{}, mic: raw.Writer(io.Discard), hold: hold, ended: make(chan string, 8), started: make(chan string, 8)}
 	manager.SetLiveStream(w.stream)
 	w.loopRig = newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
-		cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStarts = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStarts
+		cfg.SessionMarkAndStarts = manager.SessionMarkAndStarts
 	})
 	manager.SetSessionStartedHook(func(id string, seq uint64) {
 		w.l.SessionStarted(id, seq)
@@ -650,7 +650,7 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 					t.Fatal(err)
 				}
 				r := newLoopRig(t, false, func(cfg *LoopConfig, _ *loopRig) {
-					cfg.Session, cfg.SessionMark, cfg.SessionOfStart, cfg.SessionMarkAndStarts = manager.SettledSession, manager.SessionMark, manager.SessionOfStart, manager.SessionMarkAndStarts
+					cfg.SessionMarkAndStarts = manager.SessionMarkAndStarts
 				})
 				r.wake("OLD-MEETING question")
 				forward := func(text string, final bool) {

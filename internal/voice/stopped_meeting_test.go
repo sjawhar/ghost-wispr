@@ -207,7 +207,7 @@ func newManagerRig(t *testing.T) *managerRig {
 	f.m.SetSessionEndedHook(func(id string) { f.ends <- id })
 	t.Cleanup(func() { _ = f.m.StopBackground(context.Background()) })
 	f.loopRig = newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) {
-		c.Session, c.SessionMark, c.SessionOfStart, c.SessionMarkAndStarts, c.Recorder = f.m.SettledSession, f.m.SessionMark, f.m.SessionOfStart, f.m.SessionMarkAndStarts, f.store
+		c.SessionMarkAndStarts, c.Recorder = f.m.SessionMarkAndStarts, f.store
 	})
 	return f
 }
@@ -498,16 +498,11 @@ func (s *settleAfterRead) hook() {
 	cfg := &s.f.l.cfg
 	s.f.l.mu.Lock()
 	defer s.f.l.mu.Unlock()
-	session, mark, ofStart := cfg.Session, cfg.SessionMark, cfg.SessionOfStart
-	cfg.Session = func() string { id := session(); read(); return id }
-	cfg.SessionMark = func() (string, uint64) { id, starts := mark(); read(); return id, starts }
-	cfg.SessionOfStart = func(seq uint64) string { id := ofStart(seq); read(); return id }
-	if markAndStarts := cfg.SessionMarkAndStarts; markAndStarts != nil {
-		cfg.SessionMarkAndStarts = func(seqs ...uint64) (string, uint64, []string) {
-			id, starts, of := markAndStarts(seqs...)
-			read()
-			return id, starts, of
-		}
+	markAndStarts := cfg.SessionMarkAndStarts
+	cfg.SessionMarkAndStarts = func(seqs ...uint64) (string, uint64, []string) {
+		id, starts, of := markAndStarts(seqs...)
+		read()
+		return id, starts, of
 	}
 }
 

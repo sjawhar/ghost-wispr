@@ -42,8 +42,8 @@ func TestNewLoopHearsItsOutputsAudibleEvents(t *testing.T) {
 	}
 	lines := make(chan timingLine, 4)
 	loop := NewLoop(&LoopConfig{
-		Output:  out,
-		Session: func() string { return "meeting" },
+		Output:               out,
+		SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) { return "meeting", 0, make([]string, len(seqs)) },
 		Timing: func(event, sessionID string, at monoclock.Stamp, kv ...any) {
 			if event == "audible" {
 				lines <- timingLine{event: event, sessionID: sessionID, at: at, kv: kv}

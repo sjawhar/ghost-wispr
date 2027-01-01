@@ -35,19 +35,18 @@ type LoopConfig struct {
 	Tap      *Tap
 	Output   *audio.Output
 	Detector *transcript.Detector
-	// Session is the recorder session now ("" while a start is under way).
-	Session func() string
-	// SessionMark and SessionOfStart bind an exchange that opened with no
-	// settled session: the session a start's sequence settles on. A result
-	// whose words the session manager placed (Transcript.Placement) is kept,
-	// and binds a wake, where it placed them. SessionMarkAndStarts reads the
-	// mark and several starts at once, as the session manager's
-	// SessionMarkAndStarts does: every meeting the loop compares with another
-	// is read from one moment (managerRead). Without it the loop reads the
-	// mark and each start one after the other.
-	SessionMark          func() (string, uint64)
-	SessionOfStart       func(uint64) string
-	SessionMarkAndStarts func(...uint64) (string, uint64, []string)
+	// SessionMarkAndStarts is the loop's one read of the session manager
+	// (session.Manager.SessionMarkAndStarts), all of one moment: the
+	// recorder session now, "" while a start is under way; the count of
+	// settled starts; and the session each of seqs settled on, "" for one
+	// that has not. An exchange that opens with no settled session is bound
+	// to the start after that count, and a result whose words the manager
+	// placed (Transcript.Placement) is kept, and binds a wake, where it
+	// placed them. The loop reads the manager through nothing else: a mark
+	// read apart from a start reads a start that settled in between as a
+	// meeting that stopped. Nil is no session manager: no session, and no
+	// start settles.
+	SessionMarkAndStarts func(seqs ...uint64) (current string, starts uint64, ofStarts []string)
 	Waiting              WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.
@@ -275,7 +274,7 @@ type talk struct {
 	conv      Conversation // nil while it opens
 	source    Voice        // the exact configuration that opened conv
 	keeps     bool
-	openSeq   uint64 // SessionMark's count at its open
+	openSeq   uint64 // the count of settled starts at its open (managerRead)
 	sessionID string // its recorder session, "" until one binds
 	ops       *loopQueue
 	exchanges []*loopExchange
@@ -3479,9 +3478,9 @@ func (l *Loop) startWaitingLocked(ex *loopExchange) {
 // end may not have reached the loop (managerRead.resolve), and the session
 // manager placed none of t's words in ex's meeting (managerRead.runs), all
 // from one read of the manager. An exchange that waits for its start has no
-// meeting to stop yet. A result with no placement is in the meeting
-// SessionMark names, so a last final of ex's meeting read once that meeting
-// stopped ends ex unheard.
+// meeting to stop yet. A result with no placement is in the meeting the
+// manager's current session names, so a last final of ex's meeting read once
+// that meeting stopped ends ex unheard.
 func (l *Loop) anotherMeetingLocked(ex *loopExchange, t *Transcript) bool {
 	rd := l.readManagerLocked(t, ex.openSeq)
 	own := rd.resolve(ex.sessionID, ex.openSeq)
@@ -3539,10 +3538,9 @@ func (mt meeting) is(o meeting) bool {
 }
 
 // managerRead is one answer of the session manager, of one moment
-// (LoopConfig.SessionMarkAndStarts): its current session and count of
-// starts (SessionMark), and the session each start asked of it settled on
-// (SessionOfStart). Every reader that compares two meetings resolves both
-// from one answer.
+// (LoopConfig.SessionMarkAndStarts): its current session, its count of
+// settled starts, and the session each start asked of it settled on. Every
+// reader that compares two meetings resolves both from one answer.
 type managerRead struct {
 	current string
 	count   uint64
@@ -3550,9 +3548,10 @@ type managerRead struct {
 	of      []string
 }
 
-// readManagerLocked asks the session manager, in one read where it can, for
-// its mark and for the sessions of the starts after each of starts, and after
-// the count t's Placement names when t has one.
+// readManagerLocked asks the session manager, in its one read, for its mark
+// and for the sessions of the starts after each of starts, and after the count
+// t's Placement names when t has one. With no manager, rd names no session and
+// no settled start.
 func (l *Loop) readManagerLocked(t *Transcript, starts ...uint64) managerRead {
 	var rd managerRead
 	ask := func(s uint64) {
@@ -3568,18 +3567,13 @@ func (l *Loop) readManagerLocked(t *Transcript, starts ...uint64) managerRead {
 	}
 	if f := l.cfg.SessionMarkAndStarts; f != nil {
 		rd.current, rd.count, rd.of = f(rd.seqs...)
-		return rd
-	}
-	rd.current, rd.count = l.sessionMark()
-	for _, seq := range rd.seqs {
-		rd.of = append(rd.of, l.sessionOfStart(seq))
 	}
 	return rd
 }
 
 // resolve is the meeting of session, or with none, of the start after
-// starts: the session that start settled on (SessionOfStart), and whether it
-// is current or the start still waits (SessionMark), as rd tells them.
+// starts: the session that start settled on, and whether it is current or the
+// start still waits, as rd tells them.
 // Every word, exchange and conversation the loop compares with the current
 // meeting goes through it first: a start that settled on a meeting that has
 // stopped since is that meeting's, never the current one's or a start's
@@ -3633,25 +3627,15 @@ func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 	return l.meetingOfExchangeLocked(ex).session
 }
 
-func (l *Loop) sessionMark() (string, uint64) {
-	if l.cfg.SessionMark == nil {
-		return l.sessionNow(), 0
-	}
-	return l.cfg.SessionMark()
-}
-
-func (l *Loop) sessionOfStart(seq uint64) string {
-	if l.cfg.SessionOfStart == nil {
-		return ""
-	}
-	return l.cfg.SessionOfStart(seq)
-}
-
+// sessionNow is the recorder session now, from one read of the session
+// manager: "" while a start is under way, or with no manager.
 func (l *Loop) sessionNow() string {
-	if l.cfg.Session == nil {
+	f := l.cfg.SessionMarkAndStarts
+	if f == nil {
 		return ""
 	}
-	return l.cfg.Session()
+	current, _, _ := f()
+	return current
 }
 
 // --- the record, timing lines and /ws events ---

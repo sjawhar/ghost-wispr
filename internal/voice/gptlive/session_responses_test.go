@@ -418,7 +418,7 @@ func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
 	}))
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice: func() (voice.Voice, error) { return v, nil }, Output: f.output,
-		Detector: transcript.New([]string{"Wispr"}), Session: func() string { return "s1" },
+		Detector: transcript.New([]string{"Wispr"}), SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) { return "s1", 0, make([]string, len(seqs)) },
 	})
 	t.Cleanup(loop.Close)
 	loop.OnTranscript(&voice.Transcript{Text: "Wispr, what changed?", IsFinal: true, GateOpen: true, At: time.Now()})

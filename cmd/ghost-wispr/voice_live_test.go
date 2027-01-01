@@ -72,7 +72,7 @@ func TestTheVoiceStartsWithASpeaker(t *testing.T) {
 			deps := &voiceDeps{
 				output: output, tap: voice.NewTap(), link: &link, live: noLiveVoice,
 				enabled: func() bool { return false }, wakePhrases: []string{"Wispr"},
-				session: func() string { return "" }, red: func() bool { return true }, notify: func(string, string) {},
+				markStarts: settledMark("", 0), red: func() bool { return true }, notify: func(string, string) {},
 			}
 			if c.noSpeaker {
 				deps.output = nil

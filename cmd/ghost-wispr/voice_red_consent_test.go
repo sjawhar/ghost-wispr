@@ -129,7 +129,7 @@ func TestHeldAnswerSoundUsesConfirmedPhysicalLight(t *testing.T) {
 			t.Cleanup(func() { _ = output.Close() })
 			sounds := make(chan struct{}, 1)
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Recorder: store, Session: func() string { return "meeting" }, Output: output,
+				Recorder: store, SessionMarkAndStarts: settledMark("meeting", 0), Output: output,
 				Red: func() bool { return hardware.voiceRed(gate, mic) },
 				Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
 					if event == "answer_chime" {

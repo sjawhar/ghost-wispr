@@ -62,7 +62,7 @@ func TestAReplyBeforeItsMessageRowCommitsIsNakkedThenHeld(t *testing.T) {
 			agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}, listener: listener}
 			set := voiceFunctions(nil, store, nil, nil, agents)
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Tools: set, Recorder: store, Session: func() string { return "meeting" },
+				Tools: set, Recorder: store, SessionMarkAndStarts: settledMark("meeting", 0),
 				Notice: func(context.Context, string, string, string) error { return nil },
 			})
 			defer loop.Close()

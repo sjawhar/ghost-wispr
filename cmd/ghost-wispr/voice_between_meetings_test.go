@@ -134,8 +134,8 @@ func stoppedMeetingsFinal(t *testing.T, when, del string) {
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart, markStarts: manager.SessionMarkAndStarts,
-		red: func() bool { return true }, notify: func(string, string) {},
+		markStarts: manager.SessionMarkAndStarts,
+		red:        func() bool { return true }, notify: func(string, string) {},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -284,8 +284,8 @@ func TestAFirstFinalReadAfterItsMeetingWasDeletedReachesNoVoice(t *testing.T) {
 				output: output, tap: voice.NewTap(), link: &link, recorder: db,
 				live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 				enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-				session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart, markStarts: manager.SessionMarkAndStarts,
-				red: func() bool { return true }, notify: func(string, string) {},
+				markStarts: manager.SessionMarkAndStarts,
+				red:        func() bool { return true }, notify: func(string, string) {},
 			}); err != nil {
 				t.Fatal(err)
 			}

@@ -25,7 +25,7 @@ func TestTheVoiceTimesEachOfItsSpeechesOnce(t *testing.T) {
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &link,
-		session: func() string { return "meeting" },
+		markStarts: settledMark("meeting", 0),
 		timing: func(event, _ string, _ monoclock.Stamp, kv ...any) {
 			if event != "speech_end" {
 				return

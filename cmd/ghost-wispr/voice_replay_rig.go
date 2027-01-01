@@ -144,9 +144,6 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Tap:                  tap,
 		Output:               r.output,
 		Detector:             transcript.New(cfg.Voice.WakePhrases),
-		Session:              r.sessions.settled,
-		SessionMark:          r.sessions.mark,
-		SessionOfStart:       r.sessions.ofStart,
 		SessionMarkAndStarts: r.sessions.markAndStarts,
 		Red:                  r.sessions.recording,
 		Timing:               replayTiming(voiceTiming(rc.logger), rc.log),
@@ -483,18 +480,8 @@ func (s *replaySessions) settled() string {
 	return s.current
 }
 
-func (s *replaySessions) mark() (string, uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.current, s.starts
-}
-
-func (s *replaySessions) ofStart(seq uint64) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ids[seq]
-}
-
+// markAndStarts is the sessions as the session manager's one read tells
+// them (LoopConfig.SessionMarkAndStarts).
 func (s *replaySessions) markAndStarts(seqs ...uint64) (string, uint64, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

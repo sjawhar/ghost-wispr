@@ -309,17 +309,17 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		r.speeches = append(r.speeches, e)
 	}))
 	r.l = voice.NewLoopOn(&voice.LoopConfig{
-		Voice:          func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
-		Recorder:       r.rec,
-		Waiting:        r.waiting,
-		Tools:          r.functions,
-		Tap:            r.tap,
-		Output:         r.out,
-		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
-		Red:            func() bool { return true },
-		Session:        func() string { return "sess-1" },
-		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) string { return "sess-1" },
+		Voice:    func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
+		Recorder: r.rec,
+		Waiting:  r.waiting,
+		Tools:    r.functions,
+		Tap:      r.tap,
+		Output:   r.out,
+		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
+		Red:      func() bool { return true },
+		SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) {
+			return "sess-1", 1, slices.Repeat([]string{"sess-1"}, len(seqs))
+		},
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()

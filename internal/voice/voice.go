@@ -64,9 +64,9 @@ type Transcript struct {
 	FromExact bool
 	// Placement, when set, is where the session manager stores the words:
 	// the loop keeps a final's words, and binds the exchange a wake opens,
-	// with the meeting that stores them, rather than with the one
-	// SessionMark names, which still names a meeting whose end is being
-	// written after its recording closed.
+	// with the meeting that stores them, rather than with the one the
+	// manager's current session names, which still names a meeting whose end
+	// is being written after its recording closed.
 	Placement *Placement
 }
 
@@ -74,9 +74,9 @@ type Transcript struct {
 // order of Words, or one word for a result with none: the first Gone in no
 // meeting; the next, up to Split, in recorder session Session, or in none
 // when its end comes before the manager stores them; and the rest in the
-// session the start after Starts settles on, as SessionMark and
-// SessionOfStart name it. With Session "", that start takes every word past
-// Gone.
+// session the start after Starts settles on, as the manager's one read
+// (LoopConfig.SessionMarkAndStarts) names it. With Session "", that start
+// takes every word past Gone.
 type Placement struct {
 	Gone, Split int
 	Session     string

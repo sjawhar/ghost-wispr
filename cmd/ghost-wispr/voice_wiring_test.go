@@ -316,10 +316,10 @@ func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Output:  out,
-				Tap:     tap,
-				Red:     func() bool { return !capture.isClosed() },
-				Session: func() string { return "meeting-1" },
+				Output:               out,
+				Tap:                  tap,
+				Red:                  func() bool { return !capture.isClosed() },
+				SessionMarkAndStarts: settledMark("meeting-1", 0),
 			})
 			t.Cleanup(loop.Close)
 			link := &voiceLink{}
@@ -394,10 +394,10 @@ func TestVoiceTapDropsAFrameAdmittedBeforeALightCheckClosed(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Output:  out,
-				Tap:     tap,
-				Red:     func() bool { return !capture.isClosed() },
-				Session: func() string { return "meeting-1" },
+				Output:               out,
+				Tap:                  tap,
+				Red:                  func() bool { return !capture.isClosed() },
+				SessionMarkAndStarts: settledMark("meeting-1", 0),
 			})
 			t.Cleanup(loop.Close)
 			link := &voiceLink{}
@@ -468,4 +468,11 @@ func TestLiveOptionsCarryTheWakeKeyterms(t *testing.T) {
 // reaches a real speaker (ALSA's "default" can be a sound server elsewhere).
 func noSpeaker(string) (audio.PlaybackStream, int, error) {
 	return nil, 0, context.Canceled
+}
+
+// settledMark is a session manager's one read (LoopConfig.SessionMarkAndStarts)
+// that gives the same answer at every read: current is the recording session,
+// starts the count of settled starts, and no start asked of it has settled.
+func settledMark(current string, starts uint64) func(...uint64) (string, uint64, []string) {
+	return func(seqs ...uint64) (string, uint64, []string) { return current, starts, make([]string, len(seqs)) }
 }

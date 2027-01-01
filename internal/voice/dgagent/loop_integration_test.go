@@ -289,8 +289,10 @@ func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 				r.mu.Unlock()
 			}
 		},
-		Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) string { return "sess-1" }, Red: func() bool { return true },
+		SessionMarkAndStarts: func(seqs ...uint64) (string, uint64, []string) {
+			return "sess-1", 1, slices.Repeat([]string{"sess-1"}, len(seqs))
+		},
+		Red: func() bool { return true },
 	})
 	t.Cleanup(r.loop.Close)
 	return r

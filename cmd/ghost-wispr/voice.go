@@ -244,10 +244,7 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string                              // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64)                    // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) string                        // the id of the settled start with that sequence (SessionOfStart)
-	markStarts  func(...uint64) (string, uint64, []string) // mark and ofStart of several starts, read at one moment (SessionMarkAndStarts)
+	markStarts  func(...uint64) (string, uint64, []string) // the session manager's one read: the recording session now ("" while a start is under way), the count of settled starts, and the session each start asked settled on (SessionMarkAndStarts)
 	red         func() bool                                // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
@@ -276,9 +273,6 @@ func startVoice(deps *voiceDeps) error {
 		Tap:                  deps.tap,
 		Output:               deps.output,
 		Detector:             transcript.New(deps.wakePhrases),
-		Session:              deps.session,
-		SessionMark:          deps.mark,
-		SessionOfStart:       deps.ofStart,
 		SessionMarkAndStarts: deps.markStarts,
 		Waiting:              deps.waiting,
 		Red:                  deps.red,
