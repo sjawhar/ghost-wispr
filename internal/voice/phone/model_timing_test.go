@@ -96,18 +96,18 @@ const r12Frame = 10 * time.Millisecond
 type r12Plan int
 
 const (
-	r12Clean         r12Plan = iota
-	r12Over                  // Sami speaks as the clip's first loud frame waits to render
-	r12Pause                 // the page pauses while the line plays
-	r12FlushMid              // the stream flushes after its first loud frame rendered
-	r12FlushLate             // the stream flushes after its check, or after all of it rendered
-	r12CloseLate             // the stream closes idle then
-	r12DeadlineEarly         // its deadline passes while it plays
-	r12DeadlineLate          // its deadline passes after its check, or after all of it rendered
-	r12LateMark              // the prompt's mark waits for an answer heard and one still said
-	r12Reading               // the route's latencies are read again while it plays
-	r12Sink                  // the sink changes while it plays
-	r12SinkLate              // the sink changes after all of it rendered
+	r12PlanClean         r12Plan = iota
+	r12PlanOver                  // Sami speaks as the clip's first loud frame waits to render
+	r12PlanPause                 // the page pauses while the line plays
+	r12PlanFlushMid              // the stream flushes after its first loud frame rendered
+	r12PlanFlushLate             // the stream flushes after its check, or after all of it rendered
+	r12PlanCloseLate             // the stream closes idle then
+	r12PlanDeadlineEarly         // its deadline passes while it plays
+	r12PlanDeadlineLate          // its deadline passes after its check, or after all of it rendered
+	r12PlanLateMark              // the prompt's mark waits for an answer heard and one still said
+	r12PlanReading               // the route's latencies are read again while it plays
+	r12PlanSink                  // the sink changes while it plays
+	r12PlanSinkLate              // the sink changes after all of it rendered
 )
 
 // r12Plans are the plans of prompt clips and of notes' lines, and their
@@ -116,10 +116,10 @@ var r12Plans = map[string][]struct {
 	plan   r12Plan
 	weight int
 }{
-	"prompt": {{r12Clean, 25}, {r12Over, 15}, {r12Pause, 10}, {r12FlushMid, 10}, {r12FlushLate, 5}, {r12CloseLate, 5},
-		{r12DeadlineEarly, 3}, {r12DeadlineLate, 10}, {r12LateMark, 15}, {r12Sink, 2}},
-	"note": {{r12Clean, 25}, {r12Pause, 5}, {r12FlushMid, 10}, {r12FlushLate, 5}, {r12CloseLate, 5}, {r12DeadlineLate, 10},
-		{r12Reading, 20}, {r12Sink, 10}, {r12SinkLate, 10}},
+	"prompt": {{r12PlanClean, 25}, {r12PlanOver, 15}, {r12PlanPause, 10}, {r12PlanFlushMid, 10}, {r12PlanFlushLate, 5}, {r12PlanCloseLate, 5},
+		{r12PlanDeadlineEarly, 3}, {r12PlanDeadlineLate, 10}, {r12PlanLateMark, 15}, {r12PlanSink, 2}},
+	"note": {{r12PlanClean, 25}, {r12PlanPause, 5}, {r12PlanFlushMid, 10}, {r12PlanFlushLate, 5}, {r12PlanCloseLate, 5}, {r12PlanDeadlineLate, 10},
+		{r12PlanReading, 20}, {r12PlanSink, 10}, {r12PlanSinkLate, 10}},
 }
 
 // r12PlanOf chooses the plan of a line of kind.
@@ -135,7 +135,7 @@ func r12PlanOf(kind string, rng *rand.Rand) r12Plan {
 		}
 		k -= p.weight
 	}
-	return r12Clean
+	return r12PlanClean
 }
 
 // r12Worlds is the world the hook points go to (r12Hook): the one a seed
@@ -659,22 +659,22 @@ func (w *r12World) render(rng *rand.Rand) string {
 }
 
 func (w *r12World) canPause() bool {
-	return !w.paused && w.planned(r12Pause, w.line != nil && w.line.written > r12Lead && !w.line.allRendered())
+	return !w.paused && w.planned(r12PlanPause, w.line != nil && w.line.written > r12Lead && !w.line.allRendered())
 }
 
 func (w *r12World) canFlush() bool {
 	l := w.line
-	return l != nil && (w.planned(r12FlushMid, l.playing()) || w.planned(r12FlushLate, l.late()))
+	return l != nil && (w.planned(r12PlanFlushMid, l.playing()) || w.planned(r12PlanFlushLate, l.late()))
 }
 
 func (w *r12World) canCloseLate() bool {
 	l := w.line
-	return l != nil && w.planned(r12CloseLate, l.late() && l.written == l.frames)
+	return l != nil && w.planned(r12PlanCloseLate, l.late() && l.written == l.frames)
 }
 
 func (w *r12World) canDeadline() bool {
 	l := w.line
-	return l != nil && (w.planned(r12DeadlineEarly, l.written > r12Lead && !l.checked) || w.planned(r12DeadlineLate, l.late()))
+	return l != nil && (w.planned(r12PlanDeadlineEarly, l.written > r12Lead && !l.checked) || w.planned(r12PlanDeadlineLate, l.late()))
 }
 
 func (w *r12World) canRead() bool {
@@ -682,12 +682,12 @@ func (w *r12World) canRead() bool {
 }
 
 func (w *r12World) canNoteRead() bool {
-	return !w.changing && w.line != nil && w.planned(r12Reading, w.line.playing())
+	return !w.changing && w.line != nil && w.planned(r12PlanReading, w.line.playing())
 }
 
 func (w *r12World) canLineSink() bool {
 	l := w.line
-	return !w.changing && l != nil && (w.planned(r12Sink, l.playing()) || w.planned(r12SinkLate, l.kind == "note" && l.late()))
+	return !w.changing && l != nil && (w.planned(r12PlanSink, l.playing()) || w.planned(r12PlanSinkLate, l.kind == "note" && l.late()))
 }
 
 // breaks marks the line's planned event as met when it is one of plans.
@@ -699,7 +699,7 @@ func (w *r12World) breaks(plans ...r12Plan) {
 
 // pause has the page pause its playback, or resume it.
 func (w *r12World) pause(*rand.Rand) string {
-	w.breaks(r12Pause)
+	w.breaks(r12PlanPause)
 	w.paused = !w.paused
 	w.pg.mu.Lock()
 	w.pg.paused = w.paused
@@ -711,7 +711,7 @@ func (w *r12World) pause(*rand.Rand) string {
 // flush flushes the stream; the line's frames the page did not render
 // are written again.
 func (w *r12World) flush(*rand.Rand) string {
-	w.breaks(r12FlushMid, r12FlushLate)
+	w.breaks(r12PlanFlushMid, r12PlanFlushLate)
 	if _, err := w.s.Drop(); err != nil {
 		w.t.Fatalf("the flush: %v", err)
 	}
@@ -732,7 +732,7 @@ func (w *r12World) flush(*rand.Rand) string {
 // closeStream closes the stream, as the Output does when idle, and opens
 // the next.
 func (w *r12World) closeStream(*rand.Rand) string {
-	w.breaks(r12CloseLate)
+	w.breaks(r12PlanCloseLate)
 	if err := w.s.Close(); err != nil {
 		w.t.Fatalf("the stream's close: %v", err)
 	}
@@ -746,7 +746,7 @@ func (w *r12World) closeStream(*rand.Rand) string {
 // not checked yet is lost, and a line that cannot be placed ends; one
 // that was checked or placed waits for its mark.
 func (w *r12World) deadline(*rand.Rand) string {
-	w.breaks(r12DeadlineEarly, r12DeadlineLate)
+	w.breaks(r12PlanDeadlineEarly, r12PlanDeadlineLate)
 	l := w.line
 	l.cut = true
 	l.cancel()
@@ -851,7 +851,7 @@ func (w *r12World) canMark() bool {
 	if !w.on() || l == nil || l.kind != "prompt" || !l.checked {
 		return false
 	}
-	if l.plan != r12LateMark {
+	if l.plan != r12PlanLateMark {
 		return true
 	}
 	// The mark waits until an answer of Sami's after E was delivered and
@@ -980,14 +980,14 @@ func (w *r12World) say(rng *rand.Rand) string {
 
 func (w *r12World) canSayOver() bool {
 	l := w.line
-	return l != nil && w.planned(r12Over, l.written > r12Lead && !l.rendered[r12Lead]) && w.saysDelivered() &&
+	return l != nil && w.planned(r12PlanOver, l.written > r12Lead && !l.rendered[r12Lead]) && w.saysDelivered() &&
 		r12Ceil(w.now()) >= w.lastSay+1300*time.Millisecond
 }
 
 // sayOver has Sami speak for 60 to 200 ms from the next microphone frame
 // on, while the clip's first loud frame waits to be rendered.
 func (w *r12World) sayOver(rng *rand.Rand) string {
-	w.breaks(r12Over)
+	w.breaks(r12PlanOver)
 	start := max(r12Ceil(w.now()), w.micFed)
 	d := time.Duration(3+rng.IntN(8)) * micFrameTime
 	words := judgeWords("Wait.", start, false)
@@ -1044,7 +1044,7 @@ func (w *r12World) release(rng *rand.Rand) string {
 // reading has the page read the same route's latencies again: the input
 // 4 to 10 ms more or less, or the output more.
 func (w *r12World) reading(rng *rand.Rand) string {
-	w.breaks(r12Reading)
+	w.breaks(r12PlanReading)
 	var what string
 	if w.outputOK && rng.IntN(5) == 0 {
 		w.routeOut += float64(5+rng.IntN(16)) / 1000
@@ -1075,7 +1075,7 @@ func (w *r12World) reading(rng *rand.Rand) string {
 // sink has the page's output move to a sink 240 ms late: the page says
 // its route is changing.
 func (w *r12World) sink(*rand.Rand) string {
-	w.breaks(r12Sink, r12SinkLate)
+	w.breaks(r12PlanSink, r12PlanSinkLate)
 	w.trueLat = 0.24
 	w.c.RouteChanging()
 	w.changing = true
