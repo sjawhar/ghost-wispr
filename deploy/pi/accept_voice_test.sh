@@ -245,7 +245,11 @@ def log_to(name, line):
 
 def iso(ms):
     """MS, on now_ms's clock, as the service writes a time: RFC 3339 on the wall clock."""
-    ms = wall_ms(ms)
+    return iso_wall(wall_ms(ms))
+
+
+def iso_wall(ms):
+    """MS, a wall time in Unix ms, as the service writes a time: RFC 3339."""
     return datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".%03d000000Z" % (ms % 1000)
 
 
@@ -1850,7 +1854,11 @@ SLOW_LEAVE_MS = 40000
 # join-late-inside and join-late-over: the unit's round sends the step's first test Envoy session,
 # A, its first pointer of the meeting JOIN_LATE_MS after the unit stored the meeting's first line,
 # on the case's clock, which is where R3's 90 s and the step's measure of it begin: 85 s, inside
-# the 90 s with room on both sides for the fake's own polling, or 110 s, past it.
+# the 90 s, or 110 s, past it. The time is the stored line's own (first_line_times) plus
+# JOIN_LATE_MS, on both of A's clocks, and A stamps the pointer with it whenever this process comes
+# to write it, so that the case measures the pointer its name says, not the pace of a loaded
+# machine: a loaded run once printed one meant for 110 s at 160682 ms. The step reads it while it
+# waits, up to 90 s after its own first read of that line, which is no earlier than the store.
 JOIN_LATE_AGENT = "probe-session-1"
 JOIN_LATE_MS = {"join-late-inside": 85000, "join-late-over": 110000}
 # slow-first-read: how long after the unit stored the meeting's first line the step's reads of all
@@ -1865,11 +1873,13 @@ def join_late_ms():
     return next((ms for name, ms in JOIN_LATE_MS.items() if name in SCENARIO), 0)
 
 
-def first_stored_ms(session_id):
-    """When the unit stored SESSION_ID's first line, on now_ms's clock, or None before it has one."""
+def first_line_times(session_id):
+    """When the unit stored SESSION_ID's first line, on now_ms's clock and on the wall clock as the
+    line keeps it (line_wall_ms, the time the step reads), or None before it has one."""
     for session in json.loads(read("sessions.json") or "[]"):
         if session["id"] == session_id and session["segments"]:
-            return session["segments"][0].get("stored_ms")
+            line = session["segments"][0]
+            return line.get("stored_ms", 0), line_wall_ms(line)
     return None
 
 
@@ -1886,13 +1896,18 @@ def settle_leaves(rows, t):
 
 def joined_state(fn):
     """Run FN on the unit's joined agents (joined.json) under a lock, and keep what it leaves: the
-    step's two test Envoy sessions run their pointer rounds beside each other."""
+    step's two test Envoy sessions run their pointer rounds beside each other. A run that changes no
+    row writes nothing, so that a write of the table is always news to the other agent's rounds
+    (round_inputs)."""
     with open(spath("joined.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        rows = json.loads(read("joined.json") or "[]")
+        text = read("joined.json") or "[]"
+        rows = json.loads(text)
         settle_leaves(rows, now_ms())
         result = fn(rows)
-        write("joined.json", json.dumps(rows))
+        kept = json.dumps(rows)
+        if kept != text:
+            write("joined.json", kept)
         return result
 
 
@@ -1994,6 +2009,23 @@ def pointer_body(session_id, since, to, count, ended, agent, words=""):
     return "\n".join(body)
 
 
+def press_reads(session_id, query):
+    """join-round-at-press: the two reads of the step that open the window before the press. After A
+    left, the step reads the range of A's last pointer (a read with A as its reader, press-a-read),
+    and then waits to the end of A's window, reads what B got in it, and counts all the meeting's
+    lines (press-count), which opens the window in which it waits for one pointer of B and then
+    asks the person to press. pointer_round sends B nothing between them, one pointer after the
+    count, and then none until the meeting ends, so the round that names the lines read after that
+    pointer is the one that fires at the press, whenever the person comes to it."""
+    if not read("press-a-read"):
+        reader = query.get("reader")
+        if reader and any(r["agent"] == reader and r["session_id"] == session_id and r["leave_reason"] == "leave message"
+                          for r in json.loads(read("joined.json") or "[]")):
+            write("press-a-read", session_id + "\n")
+    elif not query and not read("press-count") and read("press-a-read").strip() == session_id:
+        write("press-count", "%d\n" % now_ms())
+
+
 def pointer_round(agent):
     """The pointers the unit's round would send the joined agent AGENT now: one in each interval
     while its meeting stores lines, and one last pointer at the meeting's end, which ends the join
@@ -2004,15 +2036,20 @@ def pointer_round(agent):
     the end of the meeting before it ended. Each row is read here in the moment before its send, as
     the unit reads it (internal/voice/joined_agents.go), and a row that carries a leave is dropped
     unsent. join-left-pointer: the unit goes on naming its lines to an agent that left with a LEAVE
-    message. join-round-at-press: a round was already in flight when the press arrived, which a unit
-    behaving as R3 asks does whenever a person takes longer than its interval. join-late-*: the
+    message. join-round-at-press: the round that names the lines the person reads before the press
+    fires in the gap between the step's last read and the press (press_reads). join-late-*: the
     round holds A's first pointer of the meeting back until join_late_ms after the unit stored the
-    meeting's first line."""
+    meeting's first line. It returns the pointers, and the first time on now_ms's clock at which a
+    round would send more with nothing it reads changed (FAR when none would): the end of an
+    interval, a held pointer's release, the end of a meeting that ends late, a leave the unit
+    records late. A round is run when that time comes or what it reads changes (join_probe), so no
+    pointer waits on how often a loop turns."""
     def round(rows):
         t = now_ms()
         sent = []
+        wake = [row["left_due"] for row in rows if row.get("left_due") and not row["left_at"] and row["left_due"] > t]
         if "join-leave-stops-all" in SCENARIO and any(r["left_at"] and r["leave_reason"] == "leave message" for r in rows):
-            return sent
+            return sent, FAR
         for row in rows:
             if row["agent"] != agent or (row["ended_sent"] and not row["follow_next"]):
                 continue
@@ -2036,15 +2073,22 @@ def pointer_round(agent):
                     shown = int(read("leave-shown-ms-" + agent).strip() or 0)
                     others = {r["agent"] for r in rows if r["agent"] != agent}
                     after = [int(x) for o in others for x in read("pointers-" + o).split() if int(x) > shown]
-                    if row.get("left_sent_ms") or not after or t < min(after) + POINTER_INTERVAL_MS:
+                    if row.get("left_sent_ms") or not after:
+                        continue
+                    if t < min(after) + POINTER_INTERVAL_MS:
+                        wake.append(min(after) + POINTER_INTERVAL_MS)
                         continue
                     log_to("left-late.log", agent)
                 elif "join-left-last" in SCENARIO:
                     shown = int(read("leave-shown-ms-" + agent).strip() or 0)
-                    if row.get("left_sent_ms") or not shown or t < shown + 60000:
+                    if row.get("left_sent_ms") or not shown:
+                        continue
+                    if t < shown + 60000:
+                        wake.append(shown + 60000)
                         continue
                     log_to("left-last.log", agent)
                 elif t - row.get("left_sent_ms", 0) < POINTER_INTERVAL_MS // 4:
+                    wake.append(row["left_sent_ms"] + POINTER_INTERVAL_MS // 4)
                     continue
                 row["left_sent_ms"] = t
                 row["since"] = 0
@@ -2052,9 +2096,12 @@ def pointer_round(agent):
             if row["ended_sent"]:
                 meeting = active_meeting()
                 lines = [ms for ms, _ in session_lines(meeting)] if meeting and meeting != row["session_id"] else []
-                if not lines or t - row["last_ms"] < POINTER_INTERVAL_MS:
+                if not lines:
                     continue
-                sent.append(pointer_body(meeting, 0, lines[-1], len(lines), False, agent))
+                if t - row["last_ms"] < POINTER_INTERVAL_MS:
+                    wake.append(row["last_ms"] + POINTER_INTERVAL_MS)
+                    continue
+                sent.append((pointer_body(meeting, 0, lines[-1], len(lines), False, agent), None))
                 row["last_ms"] = t
                 continue
             if not row["session_id"]:
@@ -2071,10 +2118,11 @@ def pointer_round(agent):
                 # join-clock-to-ms: it ends at a reading of the clock, past every line.
                 # join-round-at-press: a round fired between the step's last read and the press,
                 # as one does while a person reads a line aloud and walks to the power button: it
-                # names the lines the meeting had stored, and the last pointer that follows it
-                # names none.
+                # names the lines the meeting stored after the pointer the step read before the
+                # press, which had none after it (press_reads), and the last pointer that follows
+                # it names none.
                 if lines and "join-round-at-press" in SCENARIO and not row.get("pre_end_sent"):
-                    sent.append(pointer_body(row["session_id"], row["since"], lines[-1], len(lines), False, agent))
+                    sent.append((pointer_body(row["session_id"], row["since"], lines[-1], len(lines), False, agent), None))
                     row["since"] = lines[-1]
                     row["pre_end_sent"] = True
                     lines = []
@@ -2084,7 +2132,7 @@ def pointer_round(agent):
                 if "join-clock-to-ms" in SCENARIO:
                     to = wall_ms(t) + 5000
                 count = len([ms for ms in lines if ms <= to])
-                sent.append(pointer_body(row["session_id"], row["since"], to, count, True, agent))
+                sent.append((pointer_body(row["session_id"], row["since"], to, count, True, agent), None))
                 row["since"] = to
                 row["last_ms"] = t
                 row["ended_sent"] = True
@@ -2093,14 +2141,34 @@ def pointer_round(agent):
                     row["left_at"] = iso(ends_at)
                     row["leave_reason"] = "meeting ended"
                 continue
-            if not lines or t - row["last_ms"] < POINTER_INTERVAL_MS:
+            if ends_at is not None:
+                wake.append(ends_at)
+            # join-round-at-press: the agent that stays gets nothing from the step's read of the
+            # range of the one that left to the step's count before the press, one pointer after
+            # that count, and then none until the meeting ends (press_reads).
+            press = "join-round-at-press" in SCENARIO and read("press-a-read").strip() == row["session_id"]
+            if press and (row.get("press_sent") or not read("press-count")):
+                continue
+            if not lines:
+                continue
+            if t - row["last_ms"] < POINTER_INTERVAL_MS:
+                wake.append(row["last_ms"] + POINTER_INTERVAL_MS)
                 continue
             hold = join_late_ms()
+            at = None
             if hold and agent == JOIN_LATE_AGENT and row["since"] == 0:
-                first = first_stored_ms(row["session_id"])
-                if first is None or t < first + hold:
+                first = first_line_times(row["session_id"])
+                if first is None:
                     continue
-                log_to("join-late.log", "%s %d" % (agent, t - first))
+                if t < first[0] + hold:
+                    wake.append(first[0] + hold)
+                    continue
+                # The round fires at the stored line's time plus the hold and names the lines
+                # stored by then; A stamps the pointer with that time on both its clocks, however
+                # late this process comes to write it (the third field, for a reader of the log).
+                at = (first[0] + hold, first[1] + hold)
+                lines = [ms for ms in lines if ms <= at[1]]
+                log_to("join-late.log", "%s %d %d" % (agent, hold, t - first[0]))
             # join-rest-quiet: once the page has shown another agent's leave, the unit sends this
             # agent its pointers of that meeting for 60 s, inside the step's 90 s window after that
             # leave, and then none until the meeting ends, while the meeting goes on storing lines,
@@ -2120,13 +2188,42 @@ def pointer_round(agent):
                 continue
             words = 'Room quote: "%s"' % session_lines(row["session_id"])[-1][1] if "join-words" in SCENARIO else ""
             count = len(lines) + (1 if "join-wrong-count" in SCENARIO else 0)
-            sent.append(pointer_body(row["session_id"], row["since"], lines[-1], count, False, agent, words))
+            sent.append((pointer_body(row["session_id"], row["since"], lines[-1], count, False, agent, words), at))
             row["since"] = lines[-1]
-            row["last_ms"] = t
-            log_to("pointers-" + agent, str(t))
-        return sent
+            row["last_ms"] = at[0] if at else t
+            if press:
+                row["press_sent"] = True
+            log_to("pointers-" + agent, str(row["last_ms"]))
+        return sent, min(wake, default=FAR)
 
     return joined_state(round)
+
+
+# How often, in real seconds, a test Envoy session looks whether what the unit's rounds read has
+# changed (round_inputs), and waits on its input in between, which wakes it at once. A round runs
+# only when that changed or when the time the last round named has come, never on a timer of its
+# own: each look costs a few stat calls, where a round on every turn parsed the stored lines and
+# rewrote the joined table under its lock, twenty times a second in each of a case's two agents. A
+# look every 50 ms is 200 ms of the case's clock at 0.25, against the unit's 20 s interval.
+PROBE_LOOK_S = 0.05
+
+
+def round_inputs():
+    """What a pointer round reads, as each file's identity (inode, size, mtime): the joined table,
+    the stored lines and the meeting's end (sessions.json), the active meeting, the page's reads of
+    a leave, the step's reads that open the window before the press (press_reads), and each agent's
+    pointers. A replace (write) gives a new inode and an append (log_to) a new size, so every write
+    of another process shows here."""
+    names = ["joined.json", "sessions.json", "active-session", "leave-shown.log", "press-a-read", "press-count"]
+    names += [n for n in os.listdir(STATE) if n.startswith(("pointers-", "leave-shown-ms-")) and not n.endswith(".tmp")]
+    seen = []
+    for name in sorted(names):
+        try:
+            st = os.stat(spath(name))
+            seen.append((name, st.st_ino, st.st_size, st.st_mtime_ns))
+        except FileNotFoundError:
+            seen.append((name,))
+    return seen
 
 
 def join_probe(args):
@@ -2137,7 +2234,9 @@ def join_probe(args):
     input, "signal N" when signal N ended it, "wait" when its --wait or the test ran out first.
     join-probe-dies: it prints a message it received, holding a line of the meeting as a body the
     step is there to catch would, and ends before it registers; the step then says why it ended,
-    and what it says must hold no word of the meeting."""
+    and what it says must hold no word of the meeting. It runs the unit's rounds as their events
+    come (pointer_round, round_inputs), and reads its input with os.read, not a buffered readline,
+    so that a line the buffer took with an earlier one never waits for the next select."""
     import select
 
     def claim(_rows):
@@ -2145,13 +2244,14 @@ def join_probe(args):
         log_to("probes.log", "probe-session-%d" % number)
         return "probe-session-%d" % number
 
-    def emit(step, **fields):
+    def emit(step, at=None, **fields):
         """One step line as ghost-wispr agent-probe prints it (cmd/ghost-wispr/agent_probe.go,
         emit): its wall time (at) and the CLOCK_MONOTONIC reading taken with it (at_mono_ns), then
-        its fields. join-nostamp: an agent whose clock gives no monotonic reading stamps what it
-        receives with its wall time alone, as the probe does when Mono is 0."""
-        mono = mono_ns()
-        line = {"step": step, "at": iso(mono // 1_000_000)}
+        its fields; AT, when given, is the pair of them, in ms, for a pointer the unit sent at a time
+        of its own (pointer_round). join-nostamp: an agent whose clock gives no monotonic reading
+        stamps what it receives with its wall time alone, as the probe does when Mono is 0."""
+        mono, wall = (at[0] * 1_000_000, at[1]) if at else (mono_ns(), None)
+        line = {"step": step, "at": iso_wall(wall) if at else iso(mono // 1_000_000)}
         if not (step == "received" and "join-nostamp" in SCENARIO):
             line["at_mono_ns"] = mono
         line.update(fields)
@@ -2172,18 +2272,35 @@ def join_probe(args):
     wait = int(args[args.index("--wait") + 1]) if "--wait" in args else 120
     deadline = now_ms() + wait * 1000
     messages = 0
+    pending = b""
+    seen, due = None, 0
     while now_ms() < deadline and test_running():
-        if select.select([sys.stdin], [], [], 0.05)[0]:
-            line = sys.stdin.readline()
-            if line == "":
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            text = line.decode().strip()
+            if text:
+                join_message(agent, text)
+                emit("told", to=voice, text=text)
+        inputs = round_inputs()
+        if inputs != seen or now_ms() >= due:
+            # A round's own write changes what it reads, so the next turn runs one more round,
+            # which changes nothing and writes nothing.
+            seen = inputs
+            bodies, due = pointer_round(agent)
+            for body, at in bodies:
+                messages += 1
+                emit("received", at, **{"from": voice, "event": "pointer-%s-%d" % (agent, messages), "text": body})
+            continue
+        look = min(PROBE_LOOK_S, max(0, due - now_ms()) * SCALE_MILLI / 1_000_000)
+        if select.select([0], [], [], look)[0]:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                if pending.strip():
+                    join_message(agent, pending.decode().strip())
+                    emit("told", to=voice, text=pending.decode().strip())
                 log_to("probe-ends.log", "%s input %d" % (agent, now_ms()))
                 return 0
-            if line.strip():
-                join_message(agent, line.strip())
-                emit("told", to=voice, text=line.strip())
-        for body in pointer_round(agent):
-            messages += 1
-            emit("received", **{"from": voice, "event": "pointer-%s-%d" % (agent, messages), "text": body})
+            pending += chunk
     log_to("probe-ends.log", "%s wait %d" % (agent, now_ms()))
     return 0
 
@@ -2195,7 +2312,15 @@ def agent_probe(args):
     if "send-state" in SCENARIO:
         return send_state_probe()
     if "--listen" in args:
-        return join_probe(args)
+        # A fake that dies of an exception is the fake's fault, not the unit's: the run names it
+        # (fake-error), where the step could only say that its agent is no longer running.
+        try:
+            return join_probe(args)
+        except Exception:
+            import traceback
+            log_to("fake-error", "a test Envoy session (agent-probe --listen) ended on an exception: %s"
+                   % " | ".join(traceback.format_exc().splitlines()))
+            raise
     if "--tell-to" in args:
         t = now_ms() + 300
         if "agent-no-second-ready" not in SCENARIO:
@@ -3857,6 +3982,8 @@ def join_api(method, path, answer):
     since = int(query.get("since", 0))
     until = int(query.get("until", 2 ** 62))
     log_to("segment-reads.log", "%s %s %s %s" % (session_id, since, until, query.get("reader", "")))
+    if "join-round-at-press" in SCENARIO:
+        press_reads(session_id, query)
     lines = [line for line in session["segments"] if since < line_wall_ms(line) <= until]
     # slow-first-read: the step's reads of all the session's lines give none until
     # SLOW_FIRST_READ_MS after the unit stored its first line, as on a loaded machine whose step
@@ -4452,9 +4579,10 @@ driver_env() {
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
 # fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
 # agent-join waits 90 s for each pointer, which its fake sends within 20 s of a line the person
-# reads every 30 s (45 s, 11 real); its other waits are its 60 s event timeout (15 s real); its one
-# bound on its own pace, half the unit's interval from a pointer to A's leave, counts A's clock and
-# the unit's record of the leave and none of the step's reads (accept-voice.sh, step_agent_join);
+# reads every 30 s (45 s, 11 real), at the moment what its round reads changes or its interval ends,
+# not on a poll of its own (join_probe); its other waits are its 60 s event timeout (15 s real); its
+# one bound on its own pace, half the unit's interval from a pointer to A's leave, counts A's clock
+# and the unit's record of the leave and none of the step's reads (accept-voice.sh, step_agent_join);
 # and its fake refines a meeting once the next one opens, not on a timer. measure-echo and reach
 # time nothing against the fake's clock. In measure-echo, a session that ends
 # 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
@@ -4572,14 +4700,12 @@ launch_person() {
       case $line in
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
         'PERSON: Press the power button'*)
-          # join-round-at-press: the person reads one more line aloud and then takes longer than the
-          # unit's pointer interval to reach the button, which is the gap the step must be right
-          # about. Whether the unit's round fires in that gap or at the end of the meeting, the
-          # agent gets the same two pointers (pointer_round, pre_end_sent), so the case's colour is
-          # the fake's state and not the length of this wait.
+          # join-round-at-press: the person reads one more line aloud on the way to the button. The
+          # unit sent the agent nothing after the pointer the step read before the press, so the
+          # round that names this line, and any the step asked for before the press, fires at the
+          # press, however long the person takes (pointer_round, press_reads).
           if [[ $scenario == *join-round-at-press* ]]; then
             "${fake[@]}" say
-            sleep "$slow_person_s"
           fi
           "${fake[@]}" press-power && printf 'done\n' >&9
           ;;
@@ -8550,9 +8676,9 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # unit whose registry read did not answer at the JOIN fills the title at a later page read, whose own
 # registry read answers, and the step waits for it as it waits for the row. join-round-at-press must
 # pass too: the unit's round runs whenever the meeting stores a line and the agent's interval has
-# ended, so one fires while a person walks to the power button. The person of
-# join-round-at-press takes slow_person_s to reach the button, longer than the fake's interval, so
-# the step is run once with a gap of a person's own length. join-leave-slow is UNKNOWN: the unit
+# ended, so one fires while a person walks to the power button. The fake holds B's rounds from the
+# pointer the step reads before the press to the press (press_reads), so that round is the one
+# pointer B gets before its last one, whatever the load. join-leave-slow is UNKNOWN: the unit
 # records A's LEAVE more than half an interval after A's pointer arrived, so a round may have
 # planned A before the leave landed and may still send it, and the step judges nothing. A pointer
 # the unit planned before the leave and sent after it was stored is not reachable from the Pi: no
@@ -8576,10 +8702,6 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # longer than SLOW_LEAVE_MS, or the step would fail waiting for the page to show the leave before
 # it could say what the delay means.
 readonly join_args='--step agent-join --event-timeout 60 --answer-timeout 60'
-# How long the person of join-round-at-press takes to reach the power button, in real seconds: the
-# fake's pointer interval is 20 s of the case's clock, a quarter of that in real time, so this is
-# longer than a round of the unit.
-readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
   late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
