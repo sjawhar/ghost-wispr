@@ -476,13 +476,15 @@ func TestTheAttendeeClientReachesAttendeeOnASocket(t *testing.T) {
 		{"Remove", http.MethodDelete, "/bots/bot_1", "", func(ctx context.Context) error { return c.Remove(ctx, "bot_1") }},
 	} {
 		// DeleteData tries again until its context ends.
+		var err error
 		clockUnstopped(t, func() {
 			ctx, cancel := context.WithTimeout(t.Context(), clockWaitLimit)
 			defer cancel()
-			if err := tc.call(ctx); err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
+			err = tc.call(ctx)
 		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
 		calls := f.calls(tc.method, tc.path)
 		if len(calls) == 0 || string(calls[0].Body) != tc.body {
 			t.Fatalf("%s: Attendee got %+v, want a %s of %s with the body %q", tc.name, calls, tc.method, tc.path, tc.body)

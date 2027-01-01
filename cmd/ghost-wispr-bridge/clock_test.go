@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"runtime"
 	"sort"
 	"sync"
 	"testing"
@@ -230,8 +231,8 @@ func clockDo(t testing.TB, limit time.Duration, do func(), format string, args .
 // fails before that.
 func clockStops(t testing.TB) (longest func() time.Duration) {
 	quit, most := make(chan struct{}), make(chan time.Duration, 1)
+	last, top := time.Now(), time.Duration(0) // here: a stop can come before the goroutine runs
 	go func() {
-		last, top := time.Now(), time.Duration(0)
 		for running := true; running; {
 			select {
 			case <-quit:
@@ -251,11 +252,24 @@ func clockStops(t testing.TB) (longest func() time.Duration) {
 	}
 }
 
+// A stop that comes before the goroutine of clockStops first runs counts too.
+// On one thread that goroutine runs only once the test waits.
+func TestClockStopsCountsFromItsCall(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	longest := clockStops(t)
+	for began := time.Now(); time.Since(began) < 5*time.Millisecond; {
+	}
+	// A look halfway leaves half of the 5 ms on one side of it.
+	if d := longest(); d < 2*time.Millisecond {
+		t.Fatalf("clockStops counted %v of the 5 ms after its call, want 2 ms or more", d)
+	}
+}
+
 // clockUnstopped runs do, and runs it again when the host stopped the process
 // for a second or more under it (clockStops). It is for a do on real sockets
 // with a limit on the wall clock, as probe_network's 2 s and 3 s: such a stop
 // fails one that nothing else fails. What do found is judged after it,
-// whatever it is.
+// whatever it is: a do that ends the test itself does not run again.
 func clockUnstopped(t testing.TB, do func()) {
 	t.Helper()
 	const runs = 5
