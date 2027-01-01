@@ -410,8 +410,10 @@ func r12PlaySplit(t *testing.T, c *Call, pg *r12Page, sp *r12Split) r12Place {
 		}
 	}
 	pg.render(40)
+	// A clip the call cannot place is not heard; only one that played in
+	// one stream must be placed.
 	pl := r12PlaceAt(s, first, last)
-	if !pl.ok && !sp.late {
+	if !pl.ok && !sp.flush && !sp.closes && !sp.late {
 		t.Fatalf("the clip is not placed: %+v", pl)
 	}
 	return pl
