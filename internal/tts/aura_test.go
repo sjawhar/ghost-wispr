@@ -132,10 +132,15 @@ func (f *fakeSpeak) waitEnded(t *testing.T, n int) {
 
 // speakBack is a Deepgram that, on each Flush, sends the audio of the text
 // spoken since the last one, in two messages split mid-sample, then Flushed.
+// The fake serves each connection on its own goroutine, and a test can open
+// more than one, so its state is behind a lock.
 func speakBack(audioOf map[string][]byte) func(c *speakConn, typ, text string) {
+	var mu sync.Mutex
 	var pending string
 	seq := 0
 	return func(c *speakConn, typ, text string) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch typ {
 		case "Speak":
 			pending = text
