@@ -43,8 +43,11 @@ import (
 //	M0  the call's drains settle after each step.
 
 // r12Pinned are seeds that failed on the call of round 11, one or more
-// for each finding; TestModelTiming runs them first.
-var r12Pinned = []int{}
+// for each finding; TestModelTiming runs them first: 220 and 449 (finding
+// 2, M1), 62 (finding 3, M1) and 3 (finding 3, M7), 215 and 8 (finding 8,
+// M1), 94 (finding 9, M3), 458 and 989 (finding 14, M2), and 9 (finding
+// 16, M7).
+var r12Pinned = []int{220, 449, 62, 3, 215, 8, 94, 458, 989, 9}
 
 // TestModelTiming runs the timing family over the pinned seeds, then over
 // 200 more (MODEL_SEED, MODEL_SEEDS choose others).
