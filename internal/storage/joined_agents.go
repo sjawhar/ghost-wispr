@@ -244,6 +244,10 @@ func (s *SQLiteStore) SetJoinedAgentTitle(id int64, title string) error {
 // pointer of it goes anywhere, and whatever its send did reaches nobody.
 const clearedFlight = `flight = 0, flight_since_ms = 0, flight_to_ms = 0, flight_lines = 0, flight_ended = 0`
 
+// clearedOwed is the SET of an UPDATE that forgets the last pointer a join
+// is owed: Envoy stored it, or nobody is listening for it.
+const clearedOwed = `owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0`
+
 // ClearJoinedAgentFlight drops the flight of join id. Its callers are the
 // ends that leave no listener: a LEAVE message, an unbind and an agent Envoy
 // reports gone clear the flight of a join that had already ended, which
@@ -365,7 +369,7 @@ func (s *SQLiteStore) CheckJoinedAgent(id int64, sessionID string) error {
 // whether it changed the row.
 func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error) {
 	result, err := s.db.Exec(`UPDATE joined_agents
-		SET session_id = '', since_ms = 0, left_at = ?, leave_reason = ?, owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0, `+clearedFlight+`
+		SET session_id = '', since_ms = 0, left_at = ?, leave_reason = ?, `+clearedOwed+`, `+clearedFlight+`
 		WHERE id = ? AND session_id = ? AND session_id != ''`,
 		at.UTC().Format(time.RFC3339Nano), LeaveSessionGone, id, sessionID)
 	if err != nil {
@@ -404,7 +408,7 @@ func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time, order Message
 // ForgetOwedPointer drops the owed last pointer: Envoy stored it, or the
 // agent is gone.
 func (s *SQLiteStore) ForgetOwedPointer(id int64) error {
-	if _, err := s.db.Exec(`UPDATE joined_agents SET owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0 WHERE id = ?`, id); err != nil {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET `+clearedOwed+` WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("forget the last pointer join %d is owed: %w", id, err)
 	}
 	return nil

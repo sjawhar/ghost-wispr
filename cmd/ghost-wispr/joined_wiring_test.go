@@ -142,15 +142,20 @@ func (m *rosterManager) sealedHook() func(sessionID string) error {
 
 // rosterLifetime is the unit's Envoy lifetime as startJoinedAgents takes it:
 // it counts each time it is asked for its session, has one only while the
-// test opens it, and runs the hooks the unit added when the test opens it
-// (opened), as envoyLifetime runs its own at each open.
+// test opens it, runs the hooks the unit added when the test opens it
+// (opened), as envoyLifetime runs its own at each open, and names the unit's
+// own session id (rosterSelf).
 type rosterLifetime struct {
 	open  atomic.Bool
 	asked atomic.Int64
 	mu    sync.Mutex
-	hooks []func(generation uint64)
-	opens uint64
+	hooks []func()
 }
+
+// rosterSelf is the unit's own Envoy session id in the roster's wiring tests.
+const rosterSelf = "ghost-wispr-unit"
+
+func (l *rosterLifetime) sessionID() string { return rosterSelf }
 
 // rosterSession stands for the session an open lifetime holds. The roster
 // only asks whether there is one; it sends through the unit's agents.
@@ -164,7 +169,7 @@ func (l *rosterLifetime) current() envoySession {
 	return nil
 }
 
-func (l *rosterLifetime) whenOpened(hook func(generation uint64)) {
+func (l *rosterLifetime) whenOpened(hook func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.hooks = append(l.hooks, hook)
@@ -175,11 +180,10 @@ func (l *rosterLifetime) whenOpened(hook func(generation uint64)) {
 func (l *rosterLifetime) opened() {
 	l.open.Store(true)
 	l.mu.Lock()
-	l.opens++
-	generation, hooks := l.opens, slices.Clone(l.hooks)
+	hooks := slices.Clone(l.hooks)
 	l.mu.Unlock()
 	for _, hook := range hooks {
-		hook(generation)
+		hook()
 	}
 }
 
@@ -251,12 +255,13 @@ func (r *rosterTiming) all() []timingLine {
 // and on the open of the unit's Envoy session, hold new lines for the
 // configured interval, ask the unit's own Envoy lifetime before it sends,
 // take a JOIN through the voice into the store for the meeting the manager
-// names, stop below the lines the manager has stamped and not stored, name
-// its lines at the unit's own address, end a meeting's joins on the end
-// that reaches it through the voice's link while the unit's Envoy session
-// is closed and send nothing then, fix each last range on the manager's end
-// path, and make a JOIN that comes while the manager ends a meeting wait for
-// the next one. Every test of the roster itself passes without this wiring,
+// names and drop one from the unit's own Envoy session, stop below the
+// lines the manager has stamped and not stored, name its lines at the
+// unit's own address, end a meeting's joins on the end that reaches it
+// through the voice's link while the unit's Envoy session is closed and
+// send nothing then, fix each last range on the manager's end path, and
+// make a JOIN that comes while the manager ends a meeting wait for the next
+// one. Every test of the roster itself passes without this wiring,
 // because its rig supplies each of these: this test reads the unit's.
 func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	runParallel(t)
@@ -331,6 +336,11 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	if err := deliverJoin(); err != nil {
 		t.Fatalf("the voice the unit starts refused a JOIN (%v): it is not given the roster", err)
 	}
+	// A JOIN from the unit's own Envoy session would join the unit to
+	// itself: the roster drops it, by the id the unit's lifetime names.
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-self", SourceSession: rosterSelf, Text: "JOIN", IssuedAt: base}); err != nil {
+		t.Fatalf("the voice refused a JOIN from the unit's own Envoy session (%v); want it dropped, so Envoy does not bring it again", err)
+	}
 	// The JOIN checks the agent (voice, deliver), and the check meets the
 	// unit's Envoy session closed: it asks the lifetime and sends nothing.
 	waitUntil(t, "the JOIN's check of agent-1 asking the unit's Envoy lifetime whether its session is open", func() bool { return lifetime.asked.Load() > 0 })
@@ -339,7 +349,7 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(open) != 1 || open[0].Agent != "agent-1" || open[0].SessionID != "sess-1" {
-		t.Fatalf("the JOIN left %+v in the store; want agent-1 listening to sess-1, the meeting the manager names as recording", open)
+		t.Fatalf("the JOINs left %+v in the store; want agent-1 alone, listening to sess-1, the meeting the manager names as recording, and no join of the unit's own Envoy session %q", open, rosterSelf)
 	}
 
 	// A line the recorder has stamped and not stored stops the round below

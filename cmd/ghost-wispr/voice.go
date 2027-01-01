@@ -623,10 +623,14 @@ type joinedManager interface {
 
 // joinedEnvoyLifetime holds the unit's Envoy session while the meeting voice
 // is on: envoyLifetime is one. The roster sends only while it has one; what
-// it could not send while it had none goes when it opens (whenOpened).
+// it could not send while it had none goes when it opens (whenOpened). The
+// roster drops a JOIN that names the unit's own session (sessionID): the
+// unit would join itself, and each of its pointers would come back to it
+// as a held result.
 type joinedEnvoyLifetime interface {
 	current() envoySession
-	whenOpened(hook func(generation uint64))
+	whenOpened(hook func())
+	sessionID() string
 }
 
 // startJoinedAgents builds the roster of the agents that joined the meeting,
@@ -674,12 +678,13 @@ func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents vo
 		PublicURL: cfg.PublicURL,
 		Interval:  cfg.ParsedJoinPointerInterval(),
 		EnvoyOpen: func() bool { return lifetime.current() != nil },
+		Self:      lifetime.sessionID,
 		Clock:     clock,
 		Timing:    timing,
 	})
 	manager.SetSessionSealedHook(joined.SessionSealed)
 	manager.SetLinesStoredHook(joined.LinesStored)
-	lifetime.whenOpened(func(uint64) { joined.EnvoyOpened() })
+	lifetime.whenOpened(joined.EnvoyOpened)
 	manager.Go(joined.Serve)
 	return joined
 }

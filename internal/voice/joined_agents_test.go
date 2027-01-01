@@ -775,7 +775,11 @@ func (r *JoinedAgents) endIntervals() {
 			w.timer.Stop()
 			w.timer, w.due = nil, time.Time{}
 		}
-		w.lastLive, w.retryAt = time.Time{}, time.Time{}
+		if w.forget != nil {
+			w.forget.Stop()
+			w.forget = nil
+		}
+		w.lastSent, w.retryAt = time.Time{}, time.Time{}
 	}
 }
 

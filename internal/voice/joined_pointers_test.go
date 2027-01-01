@@ -972,12 +972,19 @@ func TestNoPointerAfterTheEndOrWhilePaused(t *testing.T) {
 	}
 }
 
+// TestAPointerHoldsNoWords fails if a pointer holds anything beside the
+// range it names: each pointer must be exactly its template, filled with the
+// meeting's id, the range's bounds and count read as numbers, and the
+// agent's address. A word of a stored line, of any length, is then a
+// difference from the template, where a search for the line's words would
+// miss a short one the template already holds ("the", "a") or one it skips.
+// The lines hold words of every length from one letter up.
 func TestAPointerHoldsNoWords(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
 	rig.join("agent-1")
-	spoken := []string{"The drawbridge counterweight jammed.", "Marisol rewired the hoist."}
+	spoken := []string{"The drawbridge counterweight jammed.", "Marisol rewired the hoist.", "I saw Ed's ox, a yak and elk."}
 	for _, line := range spoken {
 		rig.say("sess-1", line)
 		rig.clock.Advance(time.Second)
@@ -994,20 +1001,38 @@ func TestAPointerHoldsNoWords(t *testing.T) {
 	if len(stored) != 2 {
 		t.Fatalf("Envoy stored %d pointers, want the first and the last:\n%s", len(stored), pointersOf(stored))
 	}
-	for _, p := range stored {
-		body := strings.ToLower(p.text)
-		for i := range lines {
-			for _, word := range strings.Fields(strings.ToLower(lines[i].Text)) {
-				word = strings.Trim(word, ".,;:!?")
-				if len(word) > 3 && strings.Contains(body, word) {
-					t.Errorf("a pointer holds the word %q of a stored line:\n%s", word, p.text)
-				}
-			}
+	newest := lines[len(lines)-1].Timestamp.UnixMilli()
+	for i, want := range []struct {
+		ended            bool
+		since, to, count int64
+	}{{false, 0, newest, int64(len(lines))}, {true, newest, newest, 0}} {
+		p := stored[i]
+		since, to, count := p.number(t, "since"), p.number(t, "to_ms"), p.number(t, "lines")
+		if since != want.since || to != want.to || count != want.count {
+			t.Errorf("pointer %d names since %d, to_ms %d and %d lines; want %d, %d and %d", i, since, to, count, want.since, want.to, want.count)
 		}
-		if !strings.Contains(p.text, "/api/sessions/sess-1/segments?") || !strings.Contains(p.text, "reader=agent-1") {
-			t.Errorf("a pointer does not name where to read the lines:\n%s", p.text)
+		if template := pointerTemplate(want.ended, "sess-1", "agent-1", since, to, count); p.text != template {
+			t.Errorf("pointer %d is not its template: it holds more than the range it names.\n--- the pointer ---\n%s--- its template ---\n%s", i, p.text, template)
 		}
 	}
+}
+
+// pointerTemplate is the one text a pointer may be, written here apart from
+// pointerText: what the spec lets a pointer hold, and nothing of a meeting's
+// words.
+func pointerTemplate(ended bool, sessionID, agent string, since, to, count int64) string {
+	lines := "1 new line"
+	if count != 1 {
+		lines = fmt.Sprintf("%d new lines", count)
+	}
+	head := fmt.Sprintf("Ghost Wispr: the meeting %s stored %s. Read them, then keep to_ms as your cursor.\n", sessionID, lines)
+	tail := ""
+	if ended {
+		head = fmt.Sprintf("Ghost Wispr: the meeting %s has ended, and your join with it. It stored %s since your last pointer. Read them; to hear a later meeting, join again.\n", sessionID, lines)
+		tail = fmt.Sprintf("The meeting's refinement replaces these lines and their times once. GET /api/sessions/%s reports refinement_status.\n", sessionID)
+	}
+	return head + fmt.Sprintf("session: %s\nsince: %d\nto_ms: %d\nlines: %d\nended: %t\nread: https://unit.example.test/api/sessions/%s/segments?since=%d&until=%d&reader=%s\n",
+		sessionID, since, to, count, ended, sessionID, since, to, agent) + tail
 }
 
 func TestEachAgentsPointerHasItsOwnKey(t *testing.T) {

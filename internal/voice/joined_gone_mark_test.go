@@ -18,7 +18,8 @@ import (
 // write that ends its open join fails, so the row the held round reads before
 // the live pointer's send still owes that pointer. The send already on its
 // way cannot be called back; the live pointer behind it must not start, and
-// the agent's next check ends the join at the leave time the page read gave.
+// the agent's next round, at the end of the interval the held round's last
+// pointer started, ends the join at the leave time the page read gave.
 func TestAHeldRoundSendsNothingToAnAgentAPageReadFoundGone(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -47,6 +48,11 @@ func TestAHeldRoundSendsNothingToAnAgentAPageReadFoundGone(t *testing.T) {
 	}
 	close(release)
 	<-round
+	rig.settled()
+	// The held round sent the last pointer of sess-0, which starts the
+	// agent's interval (spec v29, Design), so the agent's next check that
+	// can send sess-1's line comes at that interval's end.
+	rig.clock.Advance(rig.roster.cfg.Interval)
 	rig.settled()
 
 	attempts := rig.envoy.attempts("agent-1")
