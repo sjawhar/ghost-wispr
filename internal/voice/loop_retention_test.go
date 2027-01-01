@@ -206,6 +206,12 @@ func TestTheWordsOfAGoneConversationAreStillWritten(t *testing.T) {
 			if got, failed := said(), rec.failed.Load(); got != "XYZ" || failed != 2 {
 				t.Fatalf("control: after the close the last row holds %q and %d writes failed, want %q and both tries", got, failed, "XYZ")
 			}
+			r.l.mu.Lock()
+			settling := len(r.l.settling)
+			r.l.mu.Unlock()
+			if settling != 1 {
+				t.Fatalf("settling keeps %d exchanges of the gone conversation, want 1", settling)
+			}
 			rec.failText.Store(false)
 			if tc.letGo {
 				r.l.mu.Lock()

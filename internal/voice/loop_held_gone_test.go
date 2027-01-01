@@ -259,8 +259,8 @@ func TestALaterStartLeavesTheAnswerOfAnotherWaiting(t *testing.T) {
 }
 
 // heldTimers keeps back the timers of d that r's loop sets from now on, once they
-// are due, until run: a timer can run late.
-func heldTimers(r *loopRig, d time.Duration) (run func()) {
+// are due, until run: a timer can run late. run fails the test when none was due.
+func heldTimers(t *testing.T, r *loopRig, d time.Duration) (run func()) {
 	due := make(chan func(), 8)
 	r.l.mu.Lock()
 	defer r.l.mu.Unlock()
@@ -272,11 +272,15 @@ func heldTimers(r *loopRig, d time.Duration) (run func()) {
 		return after(wait, f)
 	}
 	return func() {
-		for {
+		t.Helper()
+		for n := 0; ; n++ {
 			select {
 			case f := <-due:
 				f()
 			default:
+				if n == 0 {
+					t.Errorf("control: no timer of %v was due", d)
+				}
 				return
 			}
 		}
@@ -311,7 +315,7 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 					timers := func() {}
 					r, rec, _ := goneRig(t, lc.keeps, decided, func(r *loopRig, c *fakeTalk) {
 						if tc.late {
-							timers = heldTimers(r, loopIdleClose)
+							timers = heldTimers(t, r, loopIdleClose)
 						}
 						eventsEnd(r, c)
 					})
@@ -357,7 +361,7 @@ func TestAStartAtTheLimitIsLateInEveryOrder(t *testing.T) {
 				}
 			})
 			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
-			timer := heldTimers(r, loopIdleClose)
+			timer := heldTimers(t, r, loopIdleClose)
 			c.endEvents()
 			eventually(t, "the conversation gone", r.noTalks)
 			r.clock.Advance(loopIdleClose)
@@ -421,7 +425,7 @@ func TestWhatTheRoomHeardEndsNoAnswerPastItsLimit(t *testing.T) {
 			decide(t, r, next, OutcomeHeld, sayUndecided(t, next, 3503, second)...)
 			timers := func() {}
 			if tc.late {
-				timers = heldTimers(r, loopIdleClose)
+				timers = heldTimers(t, r, loopIdleClose)
 			}
 			next.endEvents()
 			eventually(t, "the second conversation gone", func() bool { return r.countTalks() == 1 })

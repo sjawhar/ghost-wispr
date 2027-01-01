@@ -21,9 +21,10 @@ import (
 // conversation ask the voice between two looks at the loop: the fake voice holds
 // them there (pendingGate).
 //
-// The cap of a closing conversation has no test here. It acts only on one that is
-// not gone, and only ends again what its close or a pause ended: its calls are
-// settled, its queue is dropped and its close runs once (onceAwaited).
+// The cap of a closing conversation has no test here. One that runs late acts only
+// on a conversation that is not gone. After a pause, a deletion or the shutdown,
+// closeNowLocked already settled its calls and dropped its queue: the cap only does
+// that again, and the close runs once (onceAwaited).
 
 // timersSet counts the timers that r's loop sets from now on.
 func timersSet(r *loopRig) *atomic.Int32 {
@@ -91,7 +92,7 @@ func TestASettleTimerThatRunsLateKeepsNoDroppedWord(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/the conversation is open %v", tc.name, open), func(t *testing.T) {
 				r, rec, c := lateAnswerRig(t, true, noSession)
 				r.clock.KeepStopped()
-				run := heldTimers(r, loopSaidSettle)
+				run := heldTimers(t, r, loopSaidSettle)
 				sayUndecided(t, c, 3301, unboundAnswer)
 				r.clock.Advance(loopSaidSettle / 2)
 				sayUndecided(t, c, 3302, "One more word.") // the timer waits again for its quiet
@@ -251,7 +252,7 @@ func TestAStartLimitThatRunsLateLeavesOtherExchanges(t *testing.T) {
 		r, _, c := lateAnswerRig(t, true, noSession, func(r *loopRig) { r.syncJournal = true })
 		decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
 		tk := r.talkOf(t, c)
-		run := heldTimers(r, loopIdleClose)
+		run := heldTimers(t, r, loopIdleClose)
 		c.endEvents()
 		eventually(t, "the conversation gone", r.noTalks)
 		r.clock.Advance(loopIdleClose)
@@ -282,7 +283,7 @@ func TestAStartLimitThatRunsLateLeavesOtherExchanges(t *testing.T) {
 func TestAWaitingLightTimerThatRunsLateLeavesTheNextLight(t *testing.T) {
 	runParallel(t)
 	r, _, _ := lateAnswerRig(t, true)
-	run := heldTimers(r, heldFlashTime)
+	run := heldTimers(t, r, heldFlashTime)
 	light := r.l.cfg.Waiting.(*fakeWaitingLight)
 	announce := func() {
 		r.l.mu.Lock()
