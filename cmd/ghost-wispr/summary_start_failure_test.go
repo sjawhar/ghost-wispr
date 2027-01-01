@@ -174,10 +174,16 @@ func failSummaryStartsOf(t *testing.T, store *storage.SQLiteStore, id string) {
 // start fails with a store error (decision D5 = A, R12Reviewer D5-1),
 // nothing of that session is sent to the provider, its row is unchanged, and
 // a log line or the submit's error names the session and the start's error.
-// Another session, listed first, starts; whether the job then goes on
-// without the failed session the plan does not rule, so its fate is only
-// logged. The control runs the same submit with every start working: both
-// sessions are sent, and the second one's row changes.
+//
+// The job then stops, as at 8ee957fb (JoinRoster's ruling on the tests
+// file's ledger): it sends no batch job, a session listed after the failed
+// one is not started, and the summary of each session started before it is
+// failed under its claim with the start's error. That session keeps its
+// title and last good summary, its row says why, and the page is told, so
+// the failure shows for it too; no claim is left running or handed back.
+//
+// The control runs the same submit with every start working: all three
+// sessions are sent, and the failing one's row changes.
 func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
 	// Not parallel: the log is read from slog's default logger.
 	for _, startFails := range []bool{true, false} {
@@ -188,8 +194,9 @@ func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			url, sent := geminiBatchSubmits(t)
 			store, first, started := summaryStartFixtureAt(t, filepath.Join(t.TempDir(), "batch-start.db"))
-			const failing = "batch-start-fails"
+			const failing, later = "batch-start-fails", "batch-start-later"
 			addSummaryStartSession(t, store, failing, started.Add(time.Hour))
+			addSummaryStartSession(t, store, later, started.Add(2*time.Hour))
 			if startFails {
 				failSummaryStartsOf(t, store, failing)
 			}
@@ -207,19 +214,22 @@ func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
 				t.Fatal("UNKNOWN: the test config cannot summarize")
 			}
 			logs := captureDefaultLog(t)
-			before, firstBefore := summaryRow(t, store, failing), summaryRow(t, store, first)
-			batch, count, err := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held)(t.Context(), []string{first, failing})
-			after, firstAfter := summaryRow(t, store, failing), summaryRow(t, store, first)
+			hub := &recordingBroadcaster{}
+			before, firstBefore, laterBefore := summaryRow(t, store, failing), summaryRow(t, store, first), summaryRow(t, store, later)
+			firstCols := batchStartColumns(t, store, first)
+			batch, count, err := newSummaryBatchSubmitter(store, hub, summaries, held)(t.Context(), []string{first, failing, later})
+			after, firstAfter, laterAfter := summaryRow(t, store, failing), summaryRow(t, store, first), summaryRow(t, store, later)
 			bodies := sent()
-			sentFirst, sentFailing := false, false
+			sentFirst, sentFailing, sentLater := false, false, false
 			for _, b := range bodies {
 				sentFirst = sentFirst || strings.Contains(b, first)
 				sentFailing = sentFailing || strings.Contains(b, failing)
+				sentLater = sentLater || strings.Contains(b, later)
 			}
-			t.Logf("submit = %q, %d sessions, %v; %d jobs sent (session %s in one: %v); %s row %q -> %q", batch, count, err, len(bodies), first, sentFirst, first, firstBefore, firstAfter)
+			t.Logf("submit = %q, %d sessions, %v; %d jobs sent; %s row %q -> %q; %s row %q -> %q", batch, count, err, len(bodies), first, firstBefore, firstAfter, later, laterBefore, laterAfter)
 			if !startFails {
-				if !sentFirst || !sentFailing || after == before {
-					t.Fatalf("control: with every start working the job sent %s: %v, %s: %v, and %s's row went %q -> %q; want both sent and a change", first, sentFirst, failing, sentFailing, failing, before, after)
+				if !sentFirst || !sentFailing || !sentLater || after == before {
+					t.Fatalf("control: with every start working the job sent %s: %v, %s: %v, %s: %v, and %s's row went %q -> %q; want all three sent and a change", first, sentFirst, failing, sentFailing, later, sentLater, failing, before, after)
 				}
 				return
 			}
@@ -233,8 +243,63 @@ func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
 			if !named && !logs.has(failing, startFailure) {
 				t.Errorf("neither the submit's error (%v) nor a log line names session %s and the start's error %q; the log:\n%s", err, failing, startFailure, logs.String())
 			}
+
+			// The job stops.
+			if err == nil {
+				t.Errorf("FAULT: the submit returned no error after the start of session %s failed", failing)
+			}
+			if len(bodies) != 0 {
+				t.Errorf("FAULT: the job went on after the start of session %s failed: %d batch jobs sent (%s in one: %v, %s in one: %v)", failing, len(bodies), first, sentFirst, later, sentLater)
+			}
+			if laterAfter != laterBefore {
+				t.Errorf("FAULT: session %s, listed after the failed start, was started: its row went %q -> %q", later, laterBefore, laterAfter)
+			}
+
+			// The session started before the failure: its claim is failed
+			// with the start's error, and it keeps what it had.
+			got := batchStartColumns(t, store, first)
+			if got.status != storage.SummaryFailed || !strings.Contains(got.reason, startFailure) || !strings.Contains(got.reason, failing) {
+				t.Errorf("FAULT: session %s, started before the failed start, ends %s with %q; want failed with the start's error (%q, naming %s)", first, got.status, got.reason, startFailure, failing)
+			}
+			if got.attempt != firstCols.attempt+1 {
+				t.Errorf("UNKNOWN: session %s's summary_attempt went %d -> %d; want one start", first, firstCols.attempt, got.attempt)
+			}
+			if got.title != firstCols.title || got.summary != firstCols.summary {
+				t.Errorf("FAULT: session %s lost what it had: title %q -> %q, summary %q -> %q", first, firstCols.title, got.title, firstCols.summary, got.summary)
+			}
+			hub.mu.Lock()
+			events := slices.Clone(hub.events)
+			hub.mu.Unlock()
+			told := 0
+			for _, e := range events {
+				if e.sessionID == first && e.status == storage.SummaryFailed && strings.Contains(e.reason, startFailure) {
+					told++
+				}
+			}
+			if told != 1 {
+				t.Errorf("FAULT: the page was told %d times that session %s's summary failed with the start's error; want once: %+v", told, first, events)
+			}
 		})
 	}
+}
+
+// batchStartCols is what a batch start's failure may change of a session's
+// summary: its title and last good summary, which it keeps, its status and
+// reason, and its summary_attempt.
+type batchStartCols struct {
+	title, summary, status, reason string
+	attempt                        int
+}
+
+// batchStartColumns reads session id's batchStartCols.
+func batchStartColumns(t *testing.T, store *storage.SQLiteStore, id string) batchStartCols {
+	t.Helper()
+	var c batchStartCols
+	if err := store.DB().QueryRow(`SELECT title, summary, summary_status, summary_error, summary_attempt FROM sessions WHERE id = ?`, id).
+		Scan(&c.title, &c.summary, &c.status, &c.reason, &c.attempt); err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 // geminiBatchSubmits is the Gemini API's batch submit as a test sees it: a
