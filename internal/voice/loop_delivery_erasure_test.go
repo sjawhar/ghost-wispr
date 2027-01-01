@@ -834,7 +834,7 @@ func TestAWakeReadsAnAnswerThatADecisionMovesWhole(t *testing.T) {
 					if len(r.l.talks) == 1 && len(r.l.talks[0].exchanges) == 2 {
 						first, next = r.l.talks[0].exchanges[0], r.l.talks[0].exchanges[1]
 					}
-					timers := first != nil && first.saidTimer != nil && next.saidTimer != nil
+					timers := first != nil && r.l.settling[first] != nil && r.l.settling[next] != nil
 					if timers {
 						r.l.flushSaidLocked(first)
 					}

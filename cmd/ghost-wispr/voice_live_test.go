@@ -72,12 +72,12 @@ func TestTheVoiceStartsWithASpeaker(t *testing.T) {
 			deps := &voiceDeps{
 				output: output, tap: voice.NewTap(), link: &link, live: noLiveVoice,
 				enabled: func() bool { return false }, wakePhrases: []string{"Wispr"},
-				session: func() string { return "" }, red: func() bool { return true }, notify: func(string, string) {},
+				red: func() bool { return true }, notify: func(string, string) {},
 			}
 			if c.noSpeaker {
 				deps.output = nil
 			}
-			err := startVoice(deps)
+			err := startVoice(deps, oneMeeting(""))
 			if started := link.get() != nil; started != c.starts {
 				t.Fatalf("started %v (error %v), want %v", started, err, c.starts)
 			}

@@ -36,10 +36,8 @@ func TestTheVoiceEndsWithTheRecordersMeeting(t *testing.T) {
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return openingVoice{opened: opened}, nil },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { return "meeting" },
-		mark:    func() (string, uint64) { return "meeting", 1 },
-		red:     func() bool { return true }, notify: func(string, string) {},
-	}); err != nil {
+		red: func() bool { return true }, notify: func(string, string) {},
+	}, oneMeeting("meeting")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)
