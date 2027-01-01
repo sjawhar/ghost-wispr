@@ -199,8 +199,8 @@ func TestAClosingDeliveryMovesToItsFinalOwnersExchange(t *testing.T) {
 // TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds fails if a
 // decision write that fails leaves its row pending once the conversation is
 // gone (Sol's fifth review of #274): one failure is retried and the row is
-// held; two failures mark it unknown at its own exchange. Control: with no
-// failure the row is held after one write.
+// held; two failures mark it unknown at its own exchange, and it stays a held
+// result. Control: with no failure the row is held after one write.
 func TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -251,8 +251,8 @@ func TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds(t *testing.T) {
 				t.Fatalf("the failed write was not logged: %q", r.logsNow())
 			}
 			got := onlySaidRow(t, r.rec)
-			if got.ID != original.ID || got.Status != tc.want || got.Exchange != 1 || got.Held != (tc.want == storage.VoiceDeliveryHeld) {
-				t.Fatalf("after the conversation ended, row = %+v; want row %d %q in exchange 1", got, original.ID, tc.want)
+			if got.ID != original.ID || got.Status != tc.want || got.Exchange != 1 || !got.Held {
+				t.Fatalf("after the conversation ended, row = %+v; want row %d %q in exchange 1, held", got, original.ID, tc.want)
 			}
 		})
 	}

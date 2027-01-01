@@ -732,6 +732,47 @@ func TestThePromptAndHistoryStayWithin25000Characters(t *testing.T) {
 	})
 }
 
+// TestThePromptNamesHeldResultsOnlyWhenTheHistoryHasOne fails if the prompt
+// says that held results end the History while the instructions leave room for
+// none, or if the prompt and the History then pass the seed's share of the
+// context. Its control is instructions that leave room for the result: the
+// prompt says so, and the History ends with it.
+func TestThePromptNamesHeldResultsOnlyWhenTheHistoryHasOne(t *testing.T) {
+	const held = "The bridge is ready."
+	fixed := utf8.RuneCountInString(instructions("", nil)) - utf8.RuneCountInString(meetingInstructions)
+	for _, unfinished := range []bool{false, true} {
+		heading := utf8.RuneCountInString(heldNote) + 2
+		if unfinished {
+			heading += utf8.RuneCountInString(unfinishedNote)
+		}
+		for _, tc := range []struct {
+			name string
+			room int // the characters of the seed's share that the instructions leave
+			want []dgagenttest.History
+		}{
+			{"no room", 0, nil},
+			{"room for the note alone", heading, nil},
+			{"control: room for the result", heading + len(held), []dgagenttest.History{{Type: "History", Role: "assistant", Content: held}}},
+		} {
+			t.Run(fmt.Sprintf("%s, unfinished %v", tc.name, unfinished), func(t *testing.T) {
+				start := voice.Start{SessionID: "sess-1", Unfinished: unfinished, Seed: voice.Seed{
+					Held: []storage.HeldResultRows{{Text: held, At: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}},
+				}}
+				o := openWith(t, Config{Instructions: strings.Repeat("i", maxContext-updateRoom-fixed-tc.room)}, start)
+				if got := o.settings.Agent.Context.Messages; !slices.Equal(got, tc.want) {
+					t.Errorf("agent.context.messages = %+v, want %+v", got, tc.want)
+				}
+				if says := strings.Contains(o.settings.Agent.Think[0].Prompt, heldNote); says != (tc.want != nil) {
+					t.Errorf("the prompt says that held results end the History: %v, want %v", says, tc.want != nil)
+				}
+				if n := contextSize(&o.settings); n > maxContext-updateRoom {
+					t.Errorf("the Settings hold %d characters, want at most the seed's share of %d", n, maxContext-updateRoom)
+				}
+			})
+		}
+	}
+}
+
 // TestTheNotesOfAFullSessionSeedTheNext fails if the updates a full session
 // kept back, the notes of its saved conversation, do not reach the next
 // session's prompt under their heading, where UpdatePrompt would have put

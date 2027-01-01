@@ -102,6 +102,9 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 			t.Run(speech.name+", "+lc.name, func(t *testing.T) {
 				r, updates := recordEventRig(t, lc.keeps)
 				c := r.wake("when does it ship?")
+				// The wake's telling writes what waits before it reads the
+				// record. One that runs in a burst sends a notice of its own.
+				r.opsDone(t, c)
 				c.setPending(1)
 				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "initial", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})

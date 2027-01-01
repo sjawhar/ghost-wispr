@@ -165,7 +165,9 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 		r.setSession("")
 		r.hear("Wispr,", false)
 		c := r.waitOpen()
-		eventually(t, "the wake's held lines, its sound's first frame included", func() bool { return r.unsentHas("wake_chime_queued") })
+		eventually(t, "every line the wake holds: its sound's first frame and what it told the voice", func() bool {
+			return r.unsentHas("wake_chime_queued") && r.unsentHas("wake_told")
+		})
 		return r, c
 	}
 	aThenB := func(r *loopRig) {

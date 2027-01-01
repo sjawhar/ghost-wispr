@@ -506,7 +506,7 @@ func (s *session) decideFragmentLocked(f *deliveryFragment, outcome voice.Outcom
 	if owner == 0 && !f.ambiguous {
 		owner = f.speech
 	}
-	s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: owner, Fragments: []string{f.key}, Outcome: outcome, At: time.Now()})
+	s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: owner, Fragments: []string{f.key}, Outcome: outcome, AtClose: s.closed, At: time.Now()})
 }
 
 // addDispositionLocked records a delta's 20 ms frames from its start, and
