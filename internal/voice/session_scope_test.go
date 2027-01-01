@@ -471,6 +471,43 @@ func TestTheLatestStartIsFoundAcrossTheCountersWrap(t *testing.T) {
 	}
 }
 
+// TestAnEventNamingOnlyAMergeKeepsNoWord fails if an event that names a
+// merged session and none of its sources keeps a word of a later meeting, or
+// if a delete of a merge together with its sources, all older than that
+// meeting, drops it. A merged session's id names no start and sorts nowhere,
+// and the store tells the voice of a merge's sources in notices of their own,
+// one at a time, so until they come the loop cannot tell whose words went.
+func TestAnEventNamingOnlyAMergeKeepsNoWord(t *testing.T) {
+	runParallel(t)
+	const earlier = "20270101090000" // a meeting before A, merged with A
+	merged := earlier + "-merged"
+	for _, tc := range []struct {
+		name string
+		run  func(l *Loop)
+		kept bool
+	}{
+		{"a line delete of the merge", func(l *Loop) { l.SegmentsDeleted(merged) }, false},
+		{"a delete of the merge alone", func(l *Loop) { l.SessionsDeleted([]string{merged}) }, false},
+		{"a delete of the merge and its older sources", func(l *Loop) { l.SessionsDeleted([]string{merged, earlier, meetingA}) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.startSession(meetingA)
+			r.clock.Advance(time.Millisecond)
+			r.startSession(meetingB)
+			r.clock.Advance(time.Millisecond)
+			r.hear("ROOM-B the launch is on Friday.", true)
+			if !loopHolds(r, "ROOM-B") {
+				t.Fatal("control: the loop does not hold B's room final")
+			}
+			tc.run(r.l)
+			if got := loopHolds(r, "ROOM-B"); got != tc.kept {
+				t.Errorf("after %s the loop holds B's room final: %v, want %v", tc.name, got, tc.kept)
+			}
+		})
+	}
+}
+
 // TestAStartWhoseEndCameFirstKeepsNoWordAcrossAnOlderEnd fails if the loop
 // keeps a word across an older meeting's end, or gives it to a later
 // meeting's seed, when the start the word is tagged with had ended before
