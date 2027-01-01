@@ -315,7 +315,8 @@ type talk struct {
 	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
 	settled      bool          // its delivery_settled line is queued
 	ended        bool          // its recorder session ended: it joins no saved conversation
-	consent      *consentEvent // once it has a reason, it stopped tk's voice: a later call reads refused (paused)
+	paused       bool          // a consent event closed it: a later call reads refused (paused)
+	consent      *consentEvent // the first one after it opened: once it has a reason, no start or sound follows
 	refusal      string        // a later call is refused with this, with no row
 	gone         chan struct{} // closed once it closed and its turns are saved
 	eventsDone   chan struct{} // closed once delivery events have been handled
@@ -869,6 +870,7 @@ func (l *Loop) consentLocked(reason string, keep bool) {
 	}
 	l.timingLocked("stop", sessionID, monoclock.Now(), "reason", reason)
 	for _, tk := range slices.Clone(l.talks) {
+		tk.paused = true
 		if tk.closing {
 			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
 			continue
@@ -3075,7 +3077,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 // consent event its row reads refused (paused); after any other close
 // nothing answers or records it.
 func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
-	if tk.consent.reason == "" || tk.refusal != "" {
+	if !tk.paused || tk.refusal != "" {
 		l.logf("voice: a call of a closed conversation was refused")
 		return
 	}
