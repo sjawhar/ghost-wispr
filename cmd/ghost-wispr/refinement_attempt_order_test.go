@@ -1136,7 +1136,6 @@ func (r *orderRun) open(label string) *orderUnit {
 	u.manager.SetSessionSealedHook(u.sealed)
 	u.manager.SetEventPublisher(orderPublisher{u: u})
 	u.manager.SetRefinementWaitTimeout(time.Minute)
-	orderWireManager(u.manager, u.warnings)
 	refused := newRefusedCuts(db)
 	if u.runner, err = orderDeleteRunner(db, u.cfgStore, u.manager, refused, u.warnings); err != nil {
 		r.t.Fatal(err)
@@ -1685,8 +1684,13 @@ func (r *orderRun) appendSegments(db *storage.SQLiteStore) {
 }
 
 // removeRecording is the disk cleanup's removal of the recording (the real
-// MarkAudioRemoved), then of its file.
+// MarkAudioRemoved), then of its file. The cleanup marks only a synced
+// session, and an end's or a kept recording's writes leave the sync pending:
+// a Drive sync of the session finishes first (orderFinishSync).
 func (r *orderRun) removeRecording(db *storage.SQLiteStore) {
+	if synced, err := orderFinishSync(db, r.id); !synced {
+		r.t.Fatalf("harness: sync the session before removing its recording: %v", err)
+	}
 	row, err := readOrderRow(db, r.id)
 	if err != nil {
 		r.t.Fatal(err)
@@ -1944,27 +1948,35 @@ func orderWarningText(row orderRow, local bool) string {
 	if strings.HasPrefix(reason, "refinement refused") {
 		return "Session <session> was not refined, and keeps its deleted text out: " + reason
 	}
-	text := "Session <session> is not refined: " + reason
+	text := "Session <session> is not refined: " + reason + "."
+	if row.RefinementStatus == storage.RefinementCompleted {
+		// Ruling (b): a Retry that failed before its claim on a completed
+		// row keeps the refinement and stores why.
+		text = "Session <session> keeps its earlier refinement, but Retry refinement failed: " + reason + "."
+	}
 	switch {
 	case local:
-		return text + ". Press Retry refinement."
+		return text + " Press Retry refinement."
 	case row.AudioRemovedAt == "":
-		return text + ". It cannot be refined again: no recording is available on this unit or Drive."
+		return text + " It cannot be refined again: no recording is available on this unit or Drive."
 	case strings.TrimSpace(row.GDriveFolderID) == "":
-		return text + ". It cannot be refined again: the recording was removed from this unit, but no Drive folder is listed."
+		return text + " It cannot be refined again: the recording was removed from this unit, but no Drive folder is listed."
 	case row.SyncState == storage.SyncStateRemoteDeleted:
-		return text + ". It cannot be refined again: the recording was removed from this unit and its Drive folder is deleted."
+		return text + " It cannot be refined again: the recording was removed from this unit and its Drive folder is deleted."
 	case row.SyncStatus != storage.SyncSynced:
-		return text + ". It cannot be refined again: the recording was removed from this unit and its Drive copy is not synced."
+		return text + " It cannot be refined again: the recording was removed from this unit and its Drive copy is not synced."
 	}
-	return text + ". Press Retry refinement."
+	return text + " Press Retry refinement."
 }
 
 // wantWarnings is I3: exactly one refinement warning for a row that plan
 // 2.7's query lists, and none otherwise.
 func (r *orderRun) wantWarnings(row orderRow) []string {
-	listed := (row.RefinementStatus == storage.RefinementFailed || row.RefinementStatus == storage.RefinementNoAudio) &&
-		(row.RefinementStatus == storage.RefinementFailed || row.RefinementError != "" || row.Resume == "exhausted") &&
+	notRefined := (row.RefinementStatus == storage.RefinementFailed || row.RefinementStatus == storage.RefinementNoAudio) &&
+		(row.RefinementStatus == storage.RefinementFailed || row.RefinementError != "" || row.Resume == "exhausted")
+	// Ruling (b): a completed row whose Retry failed before its claim.
+	retryFailed := row.RefinementStatus == storage.RefinementCompleted && row.RefinementError != ""
+	listed := (notRefined || retryFailed) &&
 		(row.Resume == "" || row.Resume == "exhausted") &&
 		row.Status != storage.SessionMerged && row.Status != storage.SessionDiscarded && !row.TestSession
 	if !listed {
@@ -2297,6 +2309,41 @@ func (r *orderRun) checkGC() {
 	}
 }
 
+// checkD2 is the start's rule (decision D2, tests file 3.10): a newer
+// refinement entry (retry, merge, recovery) is refused only while the older
+// attempt's refinement runs: the held steps transcriber and commit. At any
+// other step the older holds, a summary writer's included, the newer's start
+// takes the row: its first call sees a refinement_attempt above the
+// fixture's that is not the older's (an end held at sealed has not started
+// yet, and starts after the newer). R8's pairs (the newer at an older kept
+// recording's summarizer) are of the second kind.
+func (r *orderRun) checkD2() {
+	c := r.c
+	if c.restarts() || c.at == orderAtStart || c.ending == orderCancelled || r.newerBlocked || !r.atRest {
+		return
+	}
+	switch c.newer {
+	case orderRetry, orderMerge, orderRecovery:
+	default:
+		return
+	}
+	r.mu.Lock()
+	older, olderSeen := r.refAttempt[labelOlder]
+	newer, newerSeen := r.refAttempt[labelNewer]
+	r.mu.Unlock()
+	if !olderSeen {
+		older = 0
+	}
+	started := newerSeen && newer > r.before.RefinementAttempt && newer != older
+	running := c.older.refines() && (c.at == orderAtTranscriber || c.at == orderAtCommit)
+	switch {
+	case running && started:
+		r.t.Errorf("D2: the newer %s started while the older %s attempt's refinement ran (the newer saw refinement_attempt %d; the older's %d)", c.newer, c.older, newer, older)
+	case !running && !started:
+		r.t.Errorf("D2: the newer %s did not start while the older %s attempt held the row at %s, where no refinement runs (the newer saw refinement_attempt %d, seen=%t; the older's %d)", c.newer, c.older, c.at, newer, newerSeen, older)
+	}
+}
+
 // orderFinishSync runs a Drive sync of session id to its end, as the sync
 // sweep's claim and mark do (ClaimSync, MarkSynced), with no upload: the
 // session reads synced. It reports whether the mark held.
@@ -2369,6 +2416,7 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 			}
 			r.checkAtRest()
 			r.checkGC()
+			r.checkD2()
 			r.logWinner()
 			oracle.check(r)
 		})
@@ -2913,25 +2961,11 @@ func orderTrackHooks(hooks *server.ControlHooks, bind func() func(run func(conte
 	}
 }
 
-// orderWireManager wires the manager as main does beyond the store and the
-// fakes: the refinement warning hook while the manager has one (step 2
-// deletes it, and main's call: the warnings are rows).
-func orderWireManager(manager *session.Manager, warnings *warningsRegistry) {
-	if hooked, ok := any(manager).(interface {
-		SetRefinementWarningHook(func(sessionID, warning string))
-	}); ok {
-		hooked.SetRefinementWarningHook(refinementWarningHook(warnings))
-	}
-}
-
 // orderRecoverAtStart is the start's recovery of the refinements the last
-// stop cut off (recoverAtStart), with its warnings, as main runs it before
-// anything can start a refinement. Step 5 deletes the warnings of the
-// refinements to retry: they are rows.
-func orderRecoverAtStart(db *storage.SQLiteStore, warnings *warningsRegistry) *stopRecovery {
-	recovery := recoverAtStart(db)
-	recovery.warnRefinementsToRetry(warnings)
-	return recovery
+// stop cut off (recoverAtStart), as main runs it before anything can start a
+// refinement. Its warnings are the rows (step 5).
+func orderRecoverAtStart(db *storage.SQLiteStore, _ *warningsRegistry) *stopRecovery {
+	return recoverAtStart(db)
 }
 
 // orderRetryAtStart starts the start's automatic retries (stopRecovery.retry),
@@ -2944,9 +2978,9 @@ func orderRetryAtStart(ctx context.Context, recovery *stopRecovery, warnings *wa
 
 // orderResumeStopped is the start's automatic retry of the refinements a stop
 // cut off (resumeStoppedRefinementsChecked, with the runner's entry check as
-// main wires it), run to its end. Step 5 drops the registry.
-func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, warnings *warningsRegistry, runner *segmentDeleteRunner) {
-	resumeStoppedRefinementsChecked(ctx, db, warnings, runner.retryRefinement, runner.automaticRetryRefused)
+// main wires it), run to its end.
+func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, _ *warningsRegistry, runner *segmentDeleteRunner) {
+	resumeStoppedRefinementsChecked(ctx, db, runner.retryRefinement, runner.automaticRetryRefused)
 }
 
 // orderRefineUnfinishedDeletion is the start's recovery of session id's refinement after a
