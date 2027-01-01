@@ -3287,6 +3287,10 @@ def curl(args):
     if not running():
         return refuse_connection()
     path = url.split("8080", 1)[1]
+    # agent-join: each request the step makes of the unit, with its time on now_ms's clock, the
+    # clock the test Envoy sessions log their ends on (check_agent_join_cases, stop_agents).
+    if "agent-join" in SCENARIO:
+        log_to("unit-requests.log", "%d %s %s" % (now_ms(), method, path))
     # cleanup-status-release: once the person armed it (state replace-at-status), the next GET
     # /api/status replaces the build by the release before it answers: a replacement inside the
     # exit's cleanup, after its first read of the unit (Sol's review of #245 at 071a736e).
@@ -8785,7 +8789,7 @@ pointer_ms() {
 }
 
 check_agent_join_cases() {
-  local name what measured gap ends signalled stop_gap slow
+  local name what measured gap ends signalled between slow
   expect_rc join 0
   expect_line join 'PASS: agent-join: test Envoy session A registered with the hub as probe-session-1'
   expect_line join 'PASS: agent-join: test Envoy session B registered with the hub as probe-session-2'
@@ -8839,13 +8843,22 @@ check_agent_join_cases() {
   # still there 5 s later. The fake probe logs how each ended (probe-ends.log): each must end by the
   # end of its input, which comes once no process but the step holds a writer of its pipe, so an
   # agent whose input another process holds open is signalled after 5 s instead. The step stops
-  # them one after the other, so the later end comes within the step's 5 s for it after the other.
+  # them one after the other and asks the unit nothing until the later one has ended, so no request
+  # of the step (unit-requests.log, on the same clock; /ws is its stream, open all along) falls
+  # between the two ends. One that does shows that the step gave up its wait for the later agent,
+  # which then ended only when another holder of its input let go. A bound of 5 s between the two
+  # ends counted the step's own work between them too: a loaded run measured 7571 ms, with each
+  # agent ended by its input (2027-01-01).
   ends=$(awk '{ print $1, $2 }' "$root/join/state/probe-ends.log" 2>/dev/null | sort | paste -sd ' ' -)
   [[ $ends == 'probe-session-1 input probe-session-2 input' ]] \
     || check_failed "join: stop_agents ended the test Envoy sessions so: ${ends:-nothing logged}; want each by the end of its input, with no signal"
-  stop_gap=$(awk '$2 == "input" { t[++n] = $3 } END { if (n == 2) print (t[2] > t[1] ? t[2] - t[1] : t[1] - t[2]) }' "$root/join/state/probe-ends.log" 2>/dev/null)
-  [[ -z $stop_gap ]] || ((stop_gap < 5000)) \
-    || check_failed "join: the second test Envoy session ended $stop_gap ms after the first, not within the 5 s stop_agents waits for it"
+  [[ -s $root/join/state/unit-requests.log ]] \
+    || check_failed "join: the fake logged no request of the step (unit-requests.log), so nothing orders the step's work after the ends of its test Envoy sessions"
+  between=$(awk 'FNR == NR { if ($2 == "input") t[++n] = $3; next }
+    n == 2 && $3 != "/ws" && $1 > (t[1] < t[2] ? t[1] : t[2]) && $1 < (t[1] < t[2] ? t[2] : t[1]) { print; exit }' \
+    "$root/join/state/probe-ends.log" "$root/join/state/unit-requests.log" 2>/dev/null)
+  [[ -z $between ]] \
+    || check_failed "join: the step asked the unit \"$between\" between the ends of its two test Envoy sessions, so it gave up its wait for the later one, which ended only when another holder of its input let go: $(tr '\n' '|' <"$root/join/state/probe-ends.log")"
   # No case ends a test Envoy session by a signal, the cases that end early, through join_cleanup,
   # too.
   for ends in "$root"/join/state/probe-ends.log "$root"/join-*/state/probe-ends.log; do
