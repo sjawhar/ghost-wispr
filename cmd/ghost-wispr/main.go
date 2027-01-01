@@ -1556,13 +1556,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 
 	// Summarize recovered sessions (and any with pending/empty summaries), as
 	// work the stop cuts off and waits for, each with the summarizer of the
-	// settings saved last. The backfill owns every summary pending now, the
-	// one a segment deletion still owes included; the start's deletion
-	// recovery (deletion.recoverAtStart, below) makes that summary only when
-	// no backfill runs. Neither waits for the other.
-	startBackfill := summaries.get() != nil
-	deletion.startBackfillSummarizes = startBackfill
-	if startBackfill {
+	// settings saved last. It leaves the sessions the start's deletion
+	// recovery (deletion.recoverAtStart, below) owns to that recovery, which
+	// makes their summaries (storage's GetSessionsForStartBackfill). Neither
+	// waits for the other.
+	if summaries.get() != nil {
 		startSummaryBackfill(ctx, manager, summaryBackfill{
 			store:     store,
 			batchJobs: cfg.Summarization.BatchJobs,

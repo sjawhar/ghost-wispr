@@ -496,26 +496,33 @@ func (s *SQLiteStore) OldestPendingSplice(sessionID string) (time.Time, bool, er
 	return at, true, nil
 }
 
-// DeletionsToRefine returns the sessions whose segment deletion has its
-// recording spliced (none of its splices is pending), or that "Delete text"
-// changed, but whose refinement or summary has not run since: refinement
-// still pending, as the deletion set it, or a summary pending or cut off
-// running. The deletion runner refines and summarizes the session after its
-// splice, or after "Delete text", so a stop between the two leaves such a
-// session, and nothing else starts either. The Drive replacement waits for
-// both, so the startup recovery runs them. A merged session's sources, an
-// active session, and one with no audio to refine (the startup summary pass
-// makes its summary) are not listed.
+// deletionRecoveryOwns is the SQL condition of a session whose refinement
+// and summary the start's deletion recovery makes (cmd's
+// segmentDeleteRunner.recoverPendingSplices): one that a segment deletion or
+// "Delete text" changed, not merged or active, with audio to refine, whose
+// refinement is still pending, as the deletion set it, or whose summary is
+// pending or was cut off running. The deletion runner refines and summarizes
+// the session after its splice, or after "Delete text", so a stop between
+// the two leaves such a session. The recovery finishes a splice still
+// pending first (PendingSplices), then takes the rest (DeletionsToRefine).
+// The start's summary backfill leaves these sessions to it
+// (GetSessionsForStartBackfill), so each summary has one maker at the start.
+// One with no audio to refine is the backfill's.
+const deletionRecoveryOwns = `status NOT IN ('` + SessionActive + `', '` + SessionMerged + `')
+	AND (EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id)
+	     OR EXISTS (SELECT 1 FROM deleted_text_spans WHERE deleted_text_spans.session_id = sessions.id))
+	AND audio_path != '' AND refinement_status != '` + RefinementNoAudio + `'
+	AND (refinement_status = '` + RefinementPending + `' OR summary_status IN ('` + SummaryPending + `', '` + SummaryRunning + `'))`
+
+// DeletionsToRefine returns the sessions the start's deletion recovery owns
+// (deletionRecoveryOwns) whose recording has no splice pending: their
+// refinement or summary has not run since the deletion. The Drive
+// replacement waits for both, so the startup recovery runs them.
 func (s *SQLiteStore) DeletionsToRefine() ([]string, error) {
 	rows, err := s.db.Query(`SELECT id FROM sessions
-		WHERE status NOT IN (?, ?)
-		  AND (EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id)
-		       OR EXISTS (SELECT 1 FROM deleted_text_spans WHERE deleted_text_spans.session_id = sessions.id))
+		WHERE ` + deletionRecoveryOwns + `
 		  AND NOT EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id AND splice_complete = 0)
-		  AND audio_path != '' AND refinement_status != ?
-		  AND (refinement_status = ? OR summary_status IN (?, ?))
-		ORDER BY started_at ASC`,
-		SessionActive, SessionMerged, RefinementNoAudio, RefinementPending, SummaryPending, SummaryRunning)
+		ORDER BY started_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list segment deletions to refine: %w", err)
 	}

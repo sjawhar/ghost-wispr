@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,7 +113,7 @@ func summaryMade(t *testing.T, store *storage.SQLiteStore, id string, wait time.
 // replacementReady): a summary pending for good keeps the deleted words and
 // the unspliced recording on Drive. The app starts again with batch
 // transcription and summaries off, so the start runs no summary backfill
-// (main, startBackfillSummarizes false), and its deletion recovery, which
+// (main), and its deletion recovery, which
 // lists the session (DeletionsToRefine), starts no refinement
 // (ErrRefinementNotOwed). That recovery must make the summary, on both of
 // its paths: a deletion whose splice was done (refineUnfinishedDeletion) and
@@ -202,48 +205,272 @@ func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testin
 	})
 }
 
-// TestTheStartsBackfillAloneMakesADeletionsOwedSummary: the same session,
-// on a unit that refines nothing, starts with summaries on. The start's
-// summary backfill owns every summary pending then (main,
-// startBackfillSummarizes), so the start's deletion recovery makes no
-// summarizer call and leaves the summary pending, and the backfill makes it
-// with exactly one call. Neither waits for the other: in main they run at
-// once; here the recovery runs first, the order in which a recovery that
-// also summarized would be seen.
-func TestTheStartsBackfillAloneMakesADeletionsOwedSummary(t *testing.T) {
+// sessionSummaries answers every summary call and counts the calls per
+// session, in phases: phase names the start's pass that runs now.
+type sessionSummaries struct {
+	mu    sync.Mutex
+	phase string
+	calls map[string]int // "phase/session" -> calls
+}
+
+func (s *sessionSummaries) setPhase(phase string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase = phase
+}
+
+func (s *sessionSummaries) count(phase, sessionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[phase+"/"+sessionID]
+}
+
+func (s *sessionSummaries) total(sessionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for key, calls := range s.calls {
+		if _, id, _ := strings.Cut(key, "/"); id == sessionID {
+			n += calls
+		}
+	}
+	return n
+}
+
+func (s *sessionSummaries) called(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.calls == nil {
+		s.calls = map[string]int{}
+	}
+	s.calls[s.phase+"/"+sessionID]++
+}
+
+func (s *sessionSummaries) Summarize(_ context.Context, sessionID, _ string) (string, string, string, string, error) {
+	s.called(sessionID)
+	return "title", "summary of " + sessionID, "general", "{}", nil
+}
+
+func (s *sessionSummaries) SummarizeWithPreset(_ context.Context, sessionID, _, _ string) (string, string, string, error) {
+	s.called(sessionID)
+	return "title", "summary of " + sessionID, "{}", nil
+}
+
+func (s *sessionSummaries) SummarizeReported(_ context.Context, sessionID, _ string) (string, string, string, string, string, error) {
+	s.called(sessionID)
+	return "title", "summary of " + sessionID, "general", "{}", "model", nil
+}
+
+// TestTheStartsDeletionRecoveryAloneMakesADeletionsOwedSummary: the session
+// a stop left between a deletion's splice and its summary
+// (deletionOwingItsSummary) starts with summaries on. The start's deletion
+// recovery owns its summary (storage's deletionRecoveryOwns), and the start's
+// backfill leaves it out (GetSessionsForStartBackfill) while it makes the
+// other summaries pending: so the summary is made once, online, by the
+// recovery, whatever the backfill does. The start's passes run here in the
+// order main starts them, the backfill first.
+func TestTheStartsDeletionRecoveryAloneMakesADeletionsOwedSummary(t *testing.T) {
 	const id = "20261120080125"
-	store, dir := deletionOwingItsSummary(t, id)
-	summarizer := &countingSummarizer{}
-	manager := session.NewManager(store, nil, summarizer, nil, session.NewDetector(time.Hour), 0) // no batch transcriber
-	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
-	if manager.RefinesRecordings() {
-		t.Fatal("UNKNOWN: the unit refines recordings; the case needs one that refines none")
+	type start struct {
+		store      *storage.SQLiteStore
+		summarizer *sessionSummaries
+		runner     *segmentDeleteRunner
+		others     []string
 	}
-	runner := deletionRunnerOf(t, store, manager, dir)
-	runner.startBackfillSummarizes = true // as main sets it when it starts the backfill
+	// begin opens the stopped unit's file with others more sessions whose
+	// summary is pending, and a manager that refines when refines.
+	begin := func(t *testing.T, others int, refines bool) *start {
+		t.Helper()
+		store, dir := deletionOwingItsSummary(t, id)
+		s := &start{store: store, summarizer: &sessionSummaries{}}
+		for i := range others {
+			other := fmt.Sprintf("2026112009%04d", i)
+			endedSessionWithWords(t, store, other, storage.SummaryPending)
+			s.others = append(s.others, other)
+		}
+		manager := session.NewManager(store, nil, s.summarizer, nil, session.NewDetector(time.Hour), 0)
+		t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+		if refines {
+			manager.SetBatchTranscriber(&transcriptions{})
+		}
+		if manager.RefinesRecordings() != refines {
+			t.Fatalf("UNKNOWN: the unit refines recordings: %v; the case needs %v", manager.RefinesRecordings(), refines)
+		}
+		s.runner = deletionRunnerOf(t, store, manager, dir)
+		return s
+	}
+	online := func(s *start, listed *[]string) func(context.Context, []string) {
+		summarize := newOnlineSummaries(s.store, fixedSummarizerOf(s.summarizer), &recordingBroadcaster{}, func(string) {})
+		return func(ctx context.Context, ids []string) {
+			*listed = append(*listed, ids...)
+			summarize(ctx, ids)
+		}
+	}
+	recoverAtTheStart := func(t *testing.T, s *start, within time.Duration) storage.Session {
+		t.Helper()
+		s.summarizer.setPhase("recovery")
+		s.runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+		got, _ := summaryMade(t, s.store, id, within)
+		return got
+	}
 
-	runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
-	got, _ := summaryMade(t, store, id, 0)
-	t.Logf("after the start's deletion recovery: summary %q, %d summarizer calls", got.SummaryStatus, summarizer.calls.Load())
-	if calls := summarizer.calls.Load(); calls != 0 {
-		t.Errorf("FAULT: the start's deletion recovery made %d summarizer calls; the backfill owns the summary", calls)
+	t.Run("summaries on, a unit that refines nothing", func(t *testing.T) {
+		s := begin(t, 1, false)
+		var listed []string
+		s.summarizer.setPhase("backfill")
+		summaryBackfill{store: s.store, online: online(s, &listed)}.run(context.Background())
+		t.Logf("the backfill listed %v and called the summarizer %d times for the deletion's session, %d for %s",
+			listed, s.summarizer.count("backfill", id), s.summarizer.count("backfill", s.others[0]), s.others[0])
+		if !slices.Contains(listed, s.others[0]) || s.summarizer.count("backfill", s.others[0]) != 1 {
+			t.Errorf("control: the backfill did not make the other pending summary (listed %v)", listed)
+		}
+		if n := s.summarizer.count("backfill", id); n != 0 || slices.Contains(listed, id) {
+			t.Errorf("FAULT: the start's backfill listed %v and called the summarizer %d times for the session the deletion recovery owns; want none", listed, n)
+		}
+		got := recoverAtTheStart(t, s, 0)
+		t.Logf("after the recovery: summary %q %q; summarizer calls for it %d", got.SummaryStatus, got.Summary, s.summarizer.total(id))
+		if n := s.summarizer.count("recovery", id); got.SummaryStatus != storage.SummaryCompleted || n != 1 {
+			t.Errorf("FAULT: after the recovery the summary is %q after %d calls of the recovery; want it made by its one call", got.SummaryStatus, n)
+		}
+	})
+
+	t.Run("summary batch jobs on, with four more pending", func(t *testing.T) {
+		s := begin(t, startupBatchMin, false)
+		var batch, listed []string
+		s.summarizer.setPhase("backfill")
+		summaryBackfill{
+			store: s.store, batchJobs: true,
+			submit: func(_ context.Context, ids []string) (string, int, error) {
+				batch = append(batch, ids...)
+				return "batches/start", len(ids), nil
+			},
+			poll:   func(context.Context, string) (map[string]any, error) { return map[string]any{"abandoned": true}, nil },
+			online: online(s, &listed), pollEvery: time.Millisecond,
+		}.run(context.Background())
+		t.Logf("the start's batch job took %v; online %v", batch, listed)
+		if len(batch) != startupBatchMin {
+			t.Errorf("control: the start's batch job took %v; want the %d other pending sessions", batch, startupBatchMin)
+		}
+		if slices.Contains(batch, id) || slices.Contains(listed, id) {
+			t.Errorf("FAULT: the start's backfill put the session the deletion recovery owns in its batch job %v (online %v); its Drive replacement would wait for the job", batch, listed)
+		}
+		got := recoverAtTheStart(t, s, 0)
+		t.Logf("after the recovery: summary %q %q; summarizer calls for it %d", got.SummaryStatus, got.Summary, s.summarizer.total(id))
+		if n := s.summarizer.count("recovery", id); got.SummaryStatus != storage.SummaryCompleted || n != 1 {
+			t.Errorf("FAULT: after the recovery the summary is %q after %d calls of the recovery; want it made online by one", got.SummaryStatus, n)
+		}
+	})
+
+	t.Run("summaries on, a unit that refines", func(t *testing.T) {
+		s := begin(t, 0, true)
+		var listed []string
+		s.summarizer.setPhase("backfill")
+		summaryBackfill{store: s.store, online: online(s, &listed)}.run(context.Background())
+		got := recoverAtTheStart(t, s, 20*time.Second)
+		t.Logf("backfill listed %v; after the recovery: refinement %q, summary %q %q; summarizer calls for it: backfill %d, recovery %d",
+			listed, got.RefinementStatus, got.SummaryStatus, got.Summary, s.summarizer.count("backfill", id), s.summarizer.count("recovery", id))
+		if n := s.summarizer.count("backfill", id); n != 0 || slices.Contains(listed, id) {
+			t.Errorf("FAULT: the start's backfill listed %v and called the summarizer %d times for the session the deletion recovery owns; want none", listed, n)
+		}
+		if got.SummaryStatus != storage.SummaryCompleted {
+			t.Errorf("FAULT: after the recovery's refinement the summary is %q; want it made", got.SummaryStatus)
+		}
+		if n := s.summarizer.total(id); n != 1 {
+			t.Errorf("FAULT: the session's summary took %d summarizer calls (backfill %d, recovery %d); want one, by the recovery's refinement",
+				n, s.summarizer.count("backfill", id), s.summarizer.count("recovery", id))
+		}
+	})
+}
+
+// TestTheStartsBackfillAndTheDeletionRecoveryAgreeOnTheirSessions: the
+// start's backfill (GetSessionsForStartBackfill) leaves out exactly the
+// sessions the start's deletion recovery takes: those with a splice still
+// pending (PendingSplices) and the rest it lists (DeletionsToRefine). A
+// person's backfill (GetSessionsForBackfill) still lists them. Every other
+// backfillable session is the start's backfill's.
+func TestTheStartsBackfillAndTheDeletionRecoveryAgreeOnTheirSessions(t *testing.T) {
+	const (
+		owedSummary   = "20261120080125" // spliced, summary pending: the recovery's
+		pendingSplice = "20261120080126" // splice pending, summary pending: the recovery's
+		failedSummary = "20261120080127" // spliced, summary failed: the backfill's
+		plainPending  = "20261120080128" // no deletion, summary pending: the backfill's
+		noAudio       = "20261120080129" // spliced, no audio to refine, summary pending: the backfill's
+		cutOffRunning = "20261120080130" // spliced, summary cut off running, made pending at the start: the recovery's
+	)
+	store, dir := deletionOwingItsSummary(t, owedSummary)
+	for _, id := range []string{pendingSplice, failedSummary, plainPending, noAudio, cutOffRunning} {
+		recording := endedResumeSession(t, store, dir, id)
+		if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ?, summary_status = ? WHERE id = ?`,
+			storage.RefinementCompleted, storage.SummaryPending, id); err != nil {
+			t.Fatal(err)
+		}
+		if id == plainPending {
+			continue
+		}
+		spliced := 1
+		if id == pendingSplice {
+			spliced = 0
+		}
+		if _, err := store.DB().Exec(`INSERT INTO deleted_segments(session_id, audio_path, start, end, sha256_before, sha256_after, splice_complete, deleted_at)
+			VALUES(?, ?, 1, 2, 'before', 'after', ?, '2026-11-20T09:00:00Z')`, id, recording, spliced); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got.SummaryStatus != storage.SummaryPending {
-		t.Errorf("FAULT: the start's deletion recovery left the summary %q; want it pending, for the backfill", got.SummaryStatus)
+	for id, set := range map[string]string{
+		failedSummary: `summary_status = 'failed'`,
+		noAudio:       `refinement_status = 'no_audio', audio_path = ''`,
+		cutOffRunning: `summary_status = 'running'`,
+	} {
+		if _, err := store.DB().Exec(`UPDATE sessions SET `+set+` WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.RecoverInterruptedSummaries(); err != nil { // as the start does, before either pass
+		t.Fatal(err)
 	}
 
-	var listed []string
-	online := newOnlineSummaries(store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
-	summaryBackfill{store: store, online: func(ctx context.Context, ids []string) {
-		listed = append(listed, ids...)
-		online(ctx, ids)
-	}}.run(context.Background())
-	got, made := summaryMade(t, store, id, 0)
-	t.Logf("after the start's backfill (listed %v): summary %q %q, %d summarizer calls", listed, got.SummaryStatus, got.Summary, summarizer.calls.Load())
-	if !slices.Contains(listed, id) {
-		t.Errorf("control: the backfill did not list session %s (it listed %v)", id, listed)
+	everyone, err := store.GetSessionsForBackfill()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if calls := summarizer.calls.Load(); !made || calls != 1 {
-		t.Errorf("FAULT: after the recovery and the backfill the summary is %q after %d summarizer calls; want it made by exactly one", got.SummaryStatus, calls)
+	start, err := store.GetSessionsForStartBackfill()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refine, err := store.DeletionsToRefine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans, err := store.PendingSplices(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := slices.Clone(refine)
+	for i := range spans {
+		if !slices.Contains(recovery, spans[i].SessionID) {
+			recovery = append(recovery, spans[i].SessionID)
+		}
+	}
+	t.Logf("a person's backfill %v; the start's backfill %v; the recovery's: DeletionsToRefine %v, pending splices %v", everyone, start, refine, recovery)
+
+	for _, id := range []string{owedSummary, pendingSplice, cutOffRunning} {
+		if !slices.Contains(everyone, id) || !slices.Contains(recovery, id) {
+			t.Errorf("control: session %s is not both backfillable (%v) and the recovery's (%v); the case does not test the skip", id, everyone, recovery)
+		}
+	}
+	for _, id := range everyone {
+		if inStart, inRecovery := slices.Contains(start, id), slices.Contains(recovery, id); inStart == inRecovery {
+			t.Errorf("FAULT: session %s: in the start's backfill %v, taken by the start's deletion recovery %v; want exactly one", id, inStart, inRecovery)
+		}
+	}
+	for _, id := range start {
+		if !slices.Contains(everyone, id) {
+			t.Errorf("FAULT: the start's backfill lists %s, which a person's backfill does not", id)
+		}
+	}
+	for _, id := range []string{failedSummary, plainPending, noAudio} {
+		if !slices.Contains(start, id) {
+			t.Errorf("FAULT: the start's backfill does not list %s, which no recovery makes", id)
+		}
 	}
 }

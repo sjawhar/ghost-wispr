@@ -203,7 +203,8 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 // another attempt's refinement runs gives way: that attempt's commit makes
 // the refinement and the summary. On a unit that refines no recording, or
 // for a session it owes none, no refinement is owed, and nothing warns; the
-// summary the deletion still owes is made then (summarizeOwedAfterDeletion).
+// summary the deletion still owes, if it is still pending, is made then
+// (summarizeOwedAfterDeletion).
 func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	ctx, err := d.startRefinement(ctx, sessionID)
 	switch {
@@ -232,13 +233,10 @@ func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID
 // cut off. Without it the summary stays pending for good on a unit with
 // summaries off, whose start runs no summary backfill, and the Drive
 // replacement the deletion owes waits for it (gdrive's replacementReady), so
-// Drive keeps the deleted words. When the start's summary backfill runs
-// (startBackfillSummarizes), that backfill owns the summary, as it owns every
-// summary pending at the start, and this makes none.
+// Drive keeps the deleted words. It makes it whatever the summaries setting:
+// the start's summary backfill does not list a session this recovery owns
+// (storage's GetSessionsForStartBackfill), so the summary has one maker.
 func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, sessionID string) error {
-	if d.startBackfillSummarizes {
-		return nil
-	}
 	session, err := d.store.GetSession(sessionID)
 	if err != nil {
 		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)

@@ -2818,10 +2818,25 @@ const backfillable = `status = 'ended' AND test_session = 0
 	AND (summary_status IN ('failed', 'pending') OR (` + owedEmptySummary + `))`
 
 // GetSessionsForBackfill returns the sessions whose summary a backfill
-// makes (backfillable), oldest first: the start's backlog, and POST
-// /api/sessions/backfill and /api/sessions/batch-backfill.
+// makes (backfillable), oldest first: POST /api/sessions/backfill and
+// /api/sessions/batch-backfill, which a person presses. It lists a session
+// the start's deletion recovery owns too, so a person can make a summary a
+// failed recovery left.
 func (s *SQLiteStore) GetSessionsForBackfill() ([]string, error) {
-	rows, err := s.db.Query(`SELECT id FROM sessions WHERE ` + backfillable + ` ORDER BY started_at ASC`)
+	return s.backfillSessions(`SELECT id FROM sessions WHERE ` + backfillable + ` ORDER BY started_at ASC`)
+}
+
+// GetSessionsForStartBackfill returns the sessions the start's summary
+// backfill makes: those of GetSessionsForBackfill but the ones the start's
+// deletion recovery owns (deletionRecoveryOwns), which that recovery
+// summarizes, whatever the summaries setting, online and once.
+func (s *SQLiteStore) GetSessionsForStartBackfill() ([]string, error) {
+	return s.backfillSessions(`SELECT id FROM sessions WHERE (` + backfillable + `) AND NOT (` + deletionRecoveryOwns + `) ORDER BY started_at ASC`)
+}
+
+// backfillSessions runs query, which lists session ids.
+func (s *SQLiteStore) backfillSessions(query string) ([]string, error) {
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, fmt.Errorf("query sessions for backfill: %w", err)
 	}

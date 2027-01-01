@@ -326,8 +326,9 @@ func summarizeMerged(ctx context.Context, store *storage.SQLiteStore, current fu
 }
 
 // summaryBackfill is the start's summary backfill: the sessions whose summary
-// is missing, failed or never ended (storage.SQLiteStore.GetSessionsForBackfill)
-// are summarized as one batch job of the summarization provider when
+// is missing, failed or never ended, but those the start's deletion recovery
+// owns and summarizes (storage.SQLiteStore.GetSessionsForStartBackfill), are
+// summarized as one batch job of the summarization provider when
 // batchJobs (summarization.batch_jobs) is on, there are startupBatchMin or
 // more, and the provider takes the job (submit, then poll every pollEvery
 // until it ends), and else each online, in order (online).
@@ -341,7 +342,7 @@ type summaryBackfill struct {
 }
 
 func (b summaryBackfill) run(ctx context.Context) {
-	pendingIDs, err := b.store.GetSessionsForBackfill()
+	pendingIDs, err := b.store.GetSessionsForStartBackfill()
 	if err != nil {
 		slog.Warn("failed to query sessions needing summary", "error", err)
 		return
