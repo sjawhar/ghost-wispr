@@ -2033,6 +2033,9 @@ func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
 func (l *Loop) saidSettled(ex *loopExchange) {
 	l.mu.Lock()
 	defer l.unlock()
+	if l.settling[ex] == nil {
+		return // its words were dropped while this waited for mu (abandonSaidLocked)
+	}
 	delete(l.settling, ex)
 	if l.closed {
 		return // Close wrote it as each conversation closed
@@ -2614,7 +2617,10 @@ func (ex *loopExchange) calling() bool {
 // ended exchange reachable for up to its wait after it ended.
 // A timer uses weakly only where f acts on p only while the loop still holds
 // p, as the current exchange (l.ex), one in l.settling, or a talk in l.talks or
-// l.unstarted: f has nothing to do once nothing else holds p.
+// l.unstarted: f has nothing to do once nothing else holds p. f can have p in hand
+// and still wait for mu as the loop lets go of p, and no Stop stops it then: once it
+// has mu, it looks whether the loop still holds p before it changes anything or
+// waits again.
 func weakly[T any](p *T, f func(*T)) func() {
 	w := weak.Make(p)
 	return func() {
@@ -2997,6 +3003,9 @@ func (l *Loop) awaitStartLocked(tk *talk) {
 	l.after(loopIdleClose, weakly(tk, func(tk *talk) {
 		l.mu.Lock()
 		defer l.unlock()
+		if !slices.Contains(l.unstarted, tk) {
+			return // its answer was recorded or dropped
+		}
 		l.takeStartsLocked() // the loop may not know of a start that settled before startBy
 		if slices.Contains(l.unstarted, tk) {
 			l.dropAnswerLocked(tk, "none started within "+loopIdleClose.String()+" of the end of the voice's session")
