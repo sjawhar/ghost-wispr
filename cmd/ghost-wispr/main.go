@@ -1169,9 +1169,6 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
-	store.SetVoiceRecordErased(func(sessionID string) {
-		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
-	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 
@@ -1498,7 +1495,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		pollSummaryBatch:   pollSummaryBatch,
 	})
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
-	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
+	wireVoiceRecordErased(store, hub, &voiceHooks)
 
 	// A refinement that cannot use the model a "Delete text" was recorded
 	// under publishes nothing and says so here, until the session refines.
