@@ -21,13 +21,14 @@ readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" devic
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
 # The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, and envoy-broker, the .env
-# line that names the secrets broker (dispatch://INFRA-7414), each of which begin names.
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, envoy-broker, the .env
+# line that names the secrets broker (dispatch://INFRA-7414), and update-once, one release read a
+# night (dispatch://INFRA-3663), each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater unit-limits durable-writes power-cut envoy-broker)
+  drift update-once launcher half-replaced-updater unit-limits durable-writes power-cut envoy-broker)
 current_case=setup
 ran_cases=' '
 
@@ -247,9 +248,12 @@ cat >"$bin/systemctl" <<'EOF'
 # - is-active: the recorder's unit is active while $TEST_STATE/active exists.
 # - show: MainPID ($TEST_STATE/main-pid, 4242 by default, 0 while the unit is not active),
 #   LoadState (loaded while the unit file is in the unit directory, else not-found), DropInPaths
-#   (each *.conf in the unit's .d directory there) and ExecMainStartTimestamp ($TEST_STATE/main-start,
+#   (each *.conf in the unit's .d directory there), ExecMainStartTimestamp ($TEST_STATE/main-start,
 #   the real time the recorder's main process started, as --timestamp=us+utc prints it; empty while
-#   the unit is not active), as NAME=VALUE lines or, with --value, values.
+#   the unit is not active), and, as --timestamp=us+utc prints them, ghost-wispr-update.timer's
+#   LastTriggerUSec ($TEST_STATE/timer-trigger) and ghost-wispr-update.service's
+#   InactiveExitTimestamp, the start of its run ($TEST_STATE/update-start), each empty without its
+#   file, as NAME=VALUE lines or, with --value, values.
 # - show-environment: $TEST_STATE/manager-env, else a manager's few variables; it exits
 #   $TEST_STATE/manager-env-exit (0 by default).
 # - daemon-reload logs the recorder's unit file as it reads it. The Nth one fails, once, when
@@ -360,6 +364,14 @@ case ${1:-} in
           [[ $timestamp == us+utc ]] || unexpected show "$prop with --timestamp=$timestamp"
           v=''
           if [[ -e $state/active ]]; then v=$(cat -- "$state/main-start" 2>/dev/null || true); fi
+          ;;
+        LastTriggerUSec | InactiveExitTimestamp)
+          [[ $timestamp == us+utc ]] || unexpected show "$prop with --timestamp=$timestamp"
+          case $prop:$unit in
+            LastTriggerUSec:ghost-wispr-update.timer) v=$(cat -- "$state/timer-trigger" 2>/dev/null || true) ;;
+            InactiveExitTimestamp:ghost-wispr-update.service) v=$(cat -- "$state/update-start" 2>/dev/null || true) ;;
+            *) unexpected show "$prop of $unit" ;;
+          esac
           ;;
         *) unexpected show "$prop" ;;
       esac
@@ -1126,9 +1138,10 @@ written_after_start() {
 # install_set NAME [DRIVE] puts release NAME's deploy set in place on the fake Pi as update.sh
 # leaves a set it installed and verified: each file where C2 puts it, the config rendered with the
 # shared drive DRIVE when given, an .env of the four owned lines and one operator line, the
-# bootstrap files as provision.sh installs them, deploy.verified naming the set, the fake journald
-# restarted and flushed on the installed journald setting, so its usage line shows it, and the
-# recorder running the installed binary, started after each of these files was written.
+# bootstrap files as provision.sh installs them, deploy.verified naming the set, the release's
+# tarball and its checksum asset kept beside it as deploy.verified.tar.gz and its .sha256, the fake
+# journald restarted and flushed on the installed journald setting, so its usage line shows it, and
+# the recorder running the installed binary, started after each of these files was written.
 install_set() {
   local name=$1 drive=${2:-} deploy=$releases/$1/ghost-wispr-pi-deploy file
   for file in "${set_files[@]}" "${bootstrap_files[@]}"; do
@@ -1141,6 +1154,8 @@ install_set() {
   write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
     GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
   record_verified "$name"
+  cp -- "$releases/$name/ghost-wispr-pi-deploy.tar.gz" "$opt/deploy.verified.tar.gz"
+  cp -- "$releases/$name/ghost-wispr-pi-deploy.tar.gz.sha256" "$opt/deploy.verified.tar.gz.sha256"
   GHOST_WISPR_SYSTEM_ROOT=$root "$fakes/journald" "$state/journald" apply
   cp -- "$opt/ghost-wispr" "$state/running-image"
   mark_recorder_started
@@ -1275,12 +1290,12 @@ $(diff <(printf '%s\n' "$2") <(printf '%s\n' "$now") || true)"
 }
 
 # run_update [ARGUMENT] runs the fake Pi's installed update.sh (or $updater), as the launcher does,
-# from its working directory, with release $release the latest; its output is in $out and its exit
-# status in $status. With $cut_session set, update.sh runs in a session and process group of its
-# own, which a power cut kills whole (power-cut). The test fails on anything the fakes found that
-# update.sh must never do.
+# from its working directory, with release $release the latest and the test's clock at
+# $start_clock (1000 by default); its output is in $out and its exit status in $status. With
+# $cut_session set, update.sh runs in a session and process group of its own, which a power cut
+# kills whole (power-cut). The test fails on anything the fakes found that update.sh must never do.
 run_update() {
-  echo 1000 >"$state/clock"
+  echo "${start_clock:-1000}" >"$state/clock"
   status=0
   # shellcheck disable=SC2086 # setsid and its option are two words, or none.
   out=$(cd -- "$opt" && env PATH="$bin:$timeout_bin:$PATH" \
@@ -3691,6 +3706,178 @@ serve_unknown 'hanging'
 (($(<"$state/clock") - 1000 == 10)) || fail "drift (Serve hanging): the Serve read took $(($(<"$state/clock") - 1000)) s of the test's clock, want its 10 s bound"
 
 # ---------------------------------------------------------------------------------------------------
+begin update-once
+# update-once (dispatch://INFRA-3663): ghost-wispr-update.timer starts 11 runs a night, so that a run
+# that finds the recorder busy, or fails, is tried again 15 minutes later. Each run read the latest
+# release from GitHub's API and downloaded its tarball and checksum before it checked whether the
+# release was current. Now a run whose release has the commit deploy.verified names, while the
+# installed set is the one it lists, reads the set from the copy it kept, deploy.verified.tar.gz, and
+# downloads nothing. Once a run that the timer started installs the release, or finds it current and
+# refreshes it, update.night-done names the night, and the night's later runs of the timer end
+# before any request. A run that ends busy, held or failed writes no mark, so the next run tries
+# again, and a run started by hand reads the release whatever the mark says.
+# timer_start: the next run is one that ghost-wispr-update.timer started, 2 ms after its trigger.
+# hand_start: the next run is one started by hand, an hour after the timer's last trigger.
+timer_start() {
+  printf 'Fri 2027-01-01 03:30:00.000000 UTC\n' >"$state/timer-trigger"
+  printf 'Fri 2027-01-01 03:30:00.002000 UTC\n' >"$state/update-start"
+}
+hand_start() {
+  printf 'Fri 2027-01-01 03:30:00.000000 UTC\n' >"$state/timer-trigger"
+  printf 'Fri 2027-01-01 04:30:00.000000 UTC\n' >"$state/update-start"
+}
+# night WHAT RUNS: RUNS runs of update.sh that the timer starts on the night of $start_clock, each of
+# which must exit 0. first_out and last_out are the first and last run's output; reads, downloads
+# and refreshes are the night's release API reads, asset downloads and pi-secrets reads, which it
+# prints.
+night() {
+  local run
+  : >"$state/curl.log"
+  : >"$state/pi-secrets.log"
+  for ((run = 1; run <= $2; run++)); do
+    timer_start
+    run_update
+    [[ $status == 0 ]] || fail "$1: run $run of $2 exited $status; output: $out"
+    if ((run == 1)); then first_out=$out; fi
+  done
+  last_out=$out
+  count_requests
+  printf 'update test: %s: %d runs, %d release reads, %d downloads, %d pi-secrets reads\n' "$1" "$2" "$reads" "$downloads" "$refreshes"
+}
+# count_requests sets reads, downloads and refreshes from curl.log and pi-secrets.log.
+count_requests() {
+  reads=$(grep -c ' https://test.invalid/releases/latest$' "$state/curl.log" || true)
+  downloads=$(grep -c ' https://test.invalid/assets/' "$state/curl.log" || true)
+  refreshes=$(grep -cx call "$state/pi-secrets.log" || true)
+}
+# Each break goes into once_broken, so that the case names them all at its end.
+once_broken=''
+# expect_night WHAT READS DOWNLOADS REFRESHES: the night made that many of each.
+expect_night() {
+  [[ $reads == "$2" && $downloads == "$3" && $refreshes == "$4" ]] \
+    || once_broken+="$1: $reads release reads, $downloads downloads and $refreshes pi-secrets reads; want $2, $3 and $4"$'\n'
+}
+# expect_once WHAT TEST...: the test command holds, else WHAT goes into once_broken.
+expect_once() {
+  local what=$1
+  shift
+  "$@" || once_broken+="$what"$'\n'
+}
+# kept_is WHAT NAME: deploy.verified.tar.gz and its .sha256 are release NAME's tarball and checksum.
+kept_is() {
+  cmp -s -- "$releases/$2/ghost-wispr-pi-deploy.tar.gz" "$opt/deploy.verified.tar.gz" \
+    && cmp -s -- "$releases/$2/ghost-wispr-pi-deploy.tar.gz.sha256" "$opt/deploy.verified.tar.gz.sha256" \
+    || once_broken+="$1: deploy.verified.tar.gz and its .sha256 are not release $2's"$'\n'
+}
+printf -v first_night '%(%F)T' 1000
+readonly skip_line="ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded ($opt/update.night-done names $first_night); this run reads no release"
+# The count itself first: an update.sh that reads the release once more each run counts more reads
+# in the same night. Break it catches: a count that never sees a read, which would pass any night.
+mkdir -p -- "$work_dir/planted"
+cp -- "$repo_root/deploy/pi/pi-lib.sh" "$work_dir/planted/pi-lib.sh"
+# shellcheck disable=SC2016 # $RELEASE_API is update.sh's own variable, in the line planted there.
+sed 's/^  release_json=\$(curl /  curl --max-time 30 --silent "$RELEASE_API" >\/dev\/null\n&/' "$repo_root/deploy/pi/update.sh" \
+  >"$work_dir/planted/update.sh"
+chmod 0755 "$work_dir/planted/update.sh"
+# shellcheck disable=SC2016 # The text "$RELEASE_API", as update.sh writes it.
+[[ $(grep -c '"$RELEASE_API"' "$work_dir/planted/update.sh") == $(($(grep -c '"$RELEASE_API"' "$repo_root/deploy/pi/update.sh") + 1)) ]] \
+  || fail 'control: the planted update.sh does not read the release once more than update.sh'
+new_pi
+install_set b
+release=b night 'control: update.sh' 3
+plain_reads=$reads
+new_pi
+install_set b
+updater=$work_dir/planted/update.sh release=b night 'control: update.sh with one more read a run' 3
+((reads > plain_reads)) || fail "control: one more read a run counted $reads reads, as many as update.sh's $plain_reads"
+# A current night: one read, no download, one refresh of the secrets and the certificate, and ten
+# runs that end at once.
+new_pi
+install_set b
+release=b night 'a current night' 11
+expect_night 'a current night' 1 0 1
+expect_once "a current night: its first run printed no line \"ghost-wispr update: already current at commit $commit_b\": $first_out" \
+  grep -Fqx "ghost-wispr update: already current at commit $commit_b" <<<"$first_out"
+expect_once "a current night: its last run printed no line \"$skip_line\": $last_out" grep -Fqx -- "$skip_line" <<<"$last_out"
+expect_once "a current night: update.night-done is not $first_night" cmp -s -- <(printf '%s\n' "$first_night") "$opt/update.night-done"
+# Then a run started by hand reads the release, as before; with the release current, it downloads
+# nothing.
+hand_start
+: >"$state/curl.log"
+: >"$state/pi-secrets.log"
+release=b run_update
+count_requests
+expect_run 'a start by hand after the night succeeded' 0 "ghost-wispr update: already current at commit $commit_b"
+expect_night 'a start by hand after the night succeeded' 1 0 1
+# The next night reads the release again.
+start_clock=$((1000 + 86400)) release=b night 'the next night' 11
+expect_night 'the next night' 1 0 1
+# A night that installs a new release: its four downloads, then nothing; it keeps the new release's
+# tarball, so the next night downloads nothing.
+new_pi
+install_set a
+release=b night 'a night that installs' 11
+expect_night 'a night that installs' 1 4 1
+expect_once "a night that installs: its first run did not install commit $commit_b: $first_out" \
+  grep -Fqx "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)" <<<"$first_out"
+kept_is 'a night that installs' b
+start_clock=$((1000 + 86400)) release=b night 'the night after the install' 11
+expect_night 'the night after the install' 1 0 1
+# Busy, then free: the busy run reads nothing and writes no mark, and the next run reads the release.
+new_pi
+install_set b
+printf 'SESSION\nIDLE\n' >"$state/status"
+timer_start
+release=b run_update
+expect_run 'busy, then free (the busy run)' 0 'ghost-wispr update: active session; leaving the current release in place'
+expect_once 'busy, then free: the busy run wrote update.night-done' test ! -e "$opt/update.night-done"
+release=b night 'busy, then free (the runs after)' 10
+expect_night 'busy, then free (the runs after)' 1 0 1
+# Held by the bridge: no mark, so each run reads and downloads the release, as before, and refreshes
+# the release the Pi runs.
+new_pi
+install_set a
+printf '%s\n' "$link_status" >"$state/status"
+link_versions='[1]' pack_release linked
+release=linked night 'held by the bridge' 3
+expect_night 'held by the bridge' 3 6 3
+expect_once "held by the bridge: its last run was not held: $last_out" \
+  grep -Fqx 'ghost-wispr update: held: the bridge accepts link versions [2], this release [1]' <<<"$last_out"
+expect_once 'held by the bridge: wrote update.night-done' test ! -e "$opt/update.night-done"
+# A failed run writes no mark: the next run reads the release again.
+new_pi
+install_set b
+printf 'fail\n' >"$state/pi-secrets-mode"
+: >"$state/curl.log"
+timer_start
+release=b run_update
+expect_run 'a failed run' 10
+expect_once 'a failed run: wrote update.night-done' test ! -e "$opt/update.night-done"
+timer_start
+release=b run_update
+count_requests
+expect_once "a failed run: the next run read the release $((reads - 1)) times, want once" test "$reads" == 2
+# A Pi whose kept tarball is missing, of another release, or not the bytes its checksum names (the
+# update before this one kept none): one download of the tarball and its checksum, which it keeps.
+for kept in missing 'of another release' corrupt; do
+  new_pi
+  install_set b
+  case $kept in
+    missing) rm -f -- "$opt/deploy.verified.tar.gz" "$opt/deploy.verified.tar.gz.sha256" ;;
+    'of another release')
+      cp -- "$releases/a/ghost-wispr-pi-deploy.tar.gz" "$opt/deploy.verified.tar.gz"
+      cp -- "$releases/a/ghost-wispr-pi-deploy.tar.gz.sha256" "$opt/deploy.verified.tar.gz.sha256"
+      ;;
+    corrupt) printf 'x' >>"$opt/deploy.verified.tar.gz" ;;
+  esac
+  release=b night "a current night, the kept tarball $kept" 11
+  expect_night "a current night, the kept tarball $kept" 1 2 1
+  kept_is "a current night, the kept tarball $kept" b
+done
+[[ -z $once_broken ]] || fail "a night that asks GitHub more than it needs, or leaves out a run it needs:
+$once_broken"
+
+# ---------------------------------------------------------------------------------------------------
 # launcher: the fixed start of each update (R8). It prints the run's invocation and trigger, runs
 # update.sh under its limit, and counts failed runs in update.failed-runs. It runs update.sh.prev at
 # once when update.sh broke (an exit other than 0 or 10: a shell error, or the limit's 124 or 137),
@@ -4062,7 +4249,8 @@ begin durable-writes
 # durable-writes: each installed copy of the Pi's secrets and certificate, and of the rest of its
 # deploy set, goes in place by pi-lib.sh's durable_rename: the file, written in full, is synced, then
 # renamed over its target, then the target's directory is synced. So are the .prev copies, the
-# certificate's journal and version file, deploy.verified and ghost-wispr.yaml.before-release-config.
+# certificate's journal and version file, deploy.verified, the kept tarball and its checksum,
+# update.night-done and ghost-wispr.yaml.before-release-config.
 # Each removal that a later step counts on (the journal, the version file, a .prev copy, the old
 # ghost-wispr.verified) is followed by a sync of its directory (durable_remove). After a power cut
 # each such file is then whole, old or new, and no later step went ahead on a change that the cut
@@ -4135,7 +4323,7 @@ for file in "${set_files[@]}" .env ghost-wispr device.crt device.crt.version; do
   names+=(rename "$opt/$file.prev")
 done
 expect_durable "$what" "${names[@]}" rename "$opt/device.crt.version.new" remove "$opt/device.crt.version.new" \
-  rename "$opt/deploy.verified"
+  rename "$opt/deploy.verified" rename "$opt/deploy.verified.tar.gz" rename "$opt/deploy.verified.tar.gz.sha256"
 # The first install of this update.sh: the old config kept, and the old record removed.
 old_pi
 release=b run_update
@@ -4177,6 +4365,17 @@ expect_run "$what" 10
 [[ $(<"$opt/device.crt") == 'INSTALLED CERTIFICATE' && ! -e $opt/device.crt.version ]] \
   || fail "$what: device.crt is [$(<"$opt/device.crt")] with a version file $(cat -- "$opt/device.crt.version" 2>/dev/null || echo missing); want the old one and none"
 expect_durable "$what" remove "$opt/device.crt.version"
+# A run of the timer that finds the release current with no kept tarball: the downloaded tarball and
+# checksum kept, and the night's mark.
+new_pi
+install_set b
+rm -f -- "$opt/deploy.verified.tar.gz" "$opt/deploy.verified.tar.gz.sha256"
+timer_start
+release=b run_update
+what='durable-writes, a current release with no kept tarball'
+expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b"
+expect_durable "$what" rename "$opt/deploy.verified.tar.gz" rename "$opt/deploy.verified.tar.gz.sha256" \
+  rename "$opt/update.night-done"
 # update.sh secrets: the new .env.
 new_pi
 install_set b

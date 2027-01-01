@@ -570,6 +570,9 @@ EOF
 # - show -p LoadState -p DropInPaths UNIT prints the unit's load state from $TEST_UNITS/load-UNIT
 #   (loaded when absent) and its drop-ins from $TEST_UNITS/dropins-UNIT; show -p DropInPaths
 #   --value prints none, and show -p MainPID --value prints 0, a recorder with no image to read.
+#   show -p LastTriggerUSec of ghost-wispr-update.timer and show -p InactiveExitTimestamp of
+#   ghost-wispr-update.service print nothing, as for a timer that never ran: provision.sh starts
+#   the update by hand.
 # - enable fails, as systemctl does, for a unit with no file in TEST_UNIT_DIR.
 # - start ghost-wispr-update.service is the nightly update. It writes to $TEST_LOG.start the
 #   SHA-256 of each file the update runs on, or "missing". With TEST_UPDATE_EXIT it fails as a
@@ -706,6 +709,8 @@ case "$*" in
       printf '\n'
     fi
     ;;
+  'show -p LastTriggerUSec --timestamp=us+utc --value ghost-wispr-update.timer' | \
+    'show -p InactiveExitTimestamp --timestamp=us+utc --value ghost-wispr-update.service') printf '\n' ;;
   'show -p DropInPaths --value '*) printf '\n' ;;
   show-environment)
     [[ -z ${TEST_MANAGER_ENV_HANG:-} ]] || exec hang show-environment
