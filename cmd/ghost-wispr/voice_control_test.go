@@ -170,8 +170,8 @@ func roomResult(text string) *voice.Transcript {
 	return tr
 }
 
-// oneMeeting is a recorder that has recorded the session with that ID since its
-// one start, or, as "", none.
+// oneMeeting is a recorder after its one start, which records the session with
+// that ID, or, as "", no session any more.
 type oneMeeting string
 
 func (m oneMeeting) SettledSession() string        { return string(m) }

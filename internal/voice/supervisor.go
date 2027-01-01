@@ -710,8 +710,8 @@ func (l *Loop) SessionEnded(sessionID string) {
 // this meeting too, waits on in the record, unless its own words were erased: the
 // store refuses those. One that is not decided yet is left unknown, as when its
 // conversation closes. A row that the record is owed stays owed. What a gone
-// conversation said stays until it is written (settling), and its notes until the
-// next wake (cutNotes), since that answer waits on.
+// conversation said stays until it is written (settling), and its notes until a
+// wake in a later recording session (wakeCutsLocked), since that answer waits on.
 func (l *Loop) SegmentsDeleted(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
