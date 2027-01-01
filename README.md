@@ -1126,8 +1126,8 @@ release run; to keep the Pi on an older release, revert the change on main.
   does not answer. A launcher runs it under a 45-minute time limit. The update prints a line for each
   install, hold and failure, and a drift line when a provisioning file or Tailscale Serve differs
   from the release. It downloads nothing for a release that is already installed, and once a run of
-  the night installs the release or finds it current, the night's later runs end before they ask
-  GitHub anything.
+  the timer installs the release or finds it current, the timer's later runs that night end before
+  they ask GitHub anything.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).

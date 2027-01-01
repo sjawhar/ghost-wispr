@@ -1206,17 +1206,33 @@ hold_if_bridge_rejects() {
   exit 0
 }
 
-# started_by_timer: ghost-wispr-update.timer started this run: the timer's last trigger is at most
-# 60 s before ghost-wispr-update.service left inactive for this run, and a start by hand finds the
-# trigger of an earlier run. The TRIGGER_UNIT that the launcher prints cannot tell the two apart:
+# started_by_timer: ghost-wispr-update.timer started this run. This run is the one that
+# ghost-wispr-update.service runs now: INVOCATION_ID, which systemd gives the unit's processes, is
+# the unit's InvocationID, and the unit is activating (a oneshot unit is activating while its
+# ExecStart runs). A run from a shell has no such INVOCATION_ID, and the two timestamps below stay
+# as the timer's last run left them. Then the timer's last trigger is at most 10 s before the unit
+# left inactive for this run: a start by hand finds the trigger of an earlier run. A timer run
+# that waited longer for its start, as at boot for network-online.target, counts as a start by
+# hand and runs as one. The TRIGGER_UNIT that the launcher prints cannot tell the two apart:
 # systemd keeps a unit's first activation details for each later start, one by hand too, until a
 # daemon-reload (systemd v257, src/core/unit.c, unit_start: "Older details object wins").
 started_by_timer() {
-  local trigger start trigger_us start_us
+  local trigger service line state='' invocation='' start='' trigger_us start_us
+  [[ -n ${INVOCATION_ID:-} ]] || return 1
   trigger=$(systemctl --user show -p LastTriggerUSec --timestamp=us+utc --value ghost-wispr-update.timer 2>/dev/null) || return 1
-  start=$(systemctl --user show -p InactiveExitTimestamp --timestamp=us+utc --value ghost-wispr-update.service 2>/dev/null) || return 1
+  # NAME=VALUE lines: with --value, systemctl prints the values in its own order, not this one.
+  service=$(systemctl --user show -p ActiveState -p InvocationID -p InactiveExitTimestamp --timestamp=us+utc \
+    ghost-wispr-update.service 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case $line in
+      ActiveState=*) state=${line#*=} ;;
+      InvocationID=*) invocation=${line#*=} ;;
+      InactiveExitTimestamp=*) start=${line#*=} ;;
+    esac
+  done <<<"$service"
+  [[ $state == activating && $invocation == "$INVOCATION_ID" ]] || return 1
   trigger_us=$(timestamp_us "$trigger") && start_us=$(timestamp_us "$start") || return 1
-  ((start_us >= trigger_us && start_us - trigger_us <= 60000000))
+  ((start_us >= trigger_us && start_us - trigger_us <= 10000000))
 }
 
 # mark_night_done NIGHT writes NIGHT to NIGHT_DONE. A failure only prints a line: the timer's next
@@ -1256,8 +1272,9 @@ nightly() {
   make_stage
   if $current && kept_tarball_is_release; then
     cp -- "$KEPT_TARBALL" "$stage/ghost-wispr-pi-deploy.tar.gz" \
-      && cp -- "$KEPT_TARBALL.sha256" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" \
       || fail "could not copy the kept tarball $KEPT_TARBALL into $stage"
+    cp -- "$KEPT_TARBALL.sha256" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" \
+      || fail "could not copy the kept checksum $KEPT_TARBALL.sha256 into $stage"
     kept=true
   else
     download "$tarball_url" "$stage/ghost-wispr-pi-deploy.tar.gz" 60

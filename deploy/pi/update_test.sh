@@ -253,7 +253,9 @@ cat >"$bin/systemctl" <<'EOF'
 #   the unit is not active), and, as --timestamp=us+utc prints them, ghost-wispr-update.timer's
 #   LastTriggerUSec ($TEST_STATE/timer-trigger) and ghost-wispr-update.service's
 #   InactiveExitTimestamp, the start of its run ($TEST_STATE/update-start), each empty without its
-#   file, as NAME=VALUE lines or, with --value, values.
+#   file; and ghost-wispr-update.service's ActiveState ($TEST_STATE/update-state, inactive without
+#   it) and InvocationID ($TEST_STATE/update-invocation, empty without it), as NAME=VALUE lines or,
+#   with --value, values.
 # - show-environment: $TEST_STATE/manager-env, else a manager's few variables; it exits
 #   $TEST_STATE/manager-env-exit (0 by default).
 # - daemon-reload logs the recorder's unit file as it reads it. The Nth one fails, once, when
@@ -372,6 +374,14 @@ case ${1:-} in
             InactiveExitTimestamp:ghost-wispr-update.service) v=$(cat -- "$state/update-start" 2>/dev/null || true) ;;
             *) unexpected show "$prop of $unit" ;;
           esac
+          ;;
+        ActiveState | InvocationID)
+          [[ $unit == ghost-wispr-update.service ]] || unexpected show "$prop of $unit"
+          if [[ $prop == ActiveState ]]; then
+            v=$(cat -- "$state/update-state" 2>/dev/null || echo inactive)
+          else
+            v=$(cat -- "$state/update-invocation" 2>/dev/null || true)
+          fi
           ;;
         *) unexpected show "$prop" ;;
       esac
@@ -1290,10 +1300,11 @@ $(diff <(printf '%s\n' "$2") <(printf '%s\n' "$now") || true)"
 }
 
 # run_update [ARGUMENT] runs the fake Pi's installed update.sh (or $updater), as the launcher does,
-# from its working directory, with release $release the latest and the test's clock at
-# $start_clock (1000 by default); its output is in $out and its exit status in $status. With
-# $cut_session set, update.sh runs in a session and process group of its own, which a power cut
-# kills whole (power-cut). The test fails on anything the fakes found that update.sh must never do.
+# from its working directory, with release $release the latest, the test's clock at $start_clock
+# (1000 by default) and INVOCATION_ID $invocation (test-invocation-7 when unset; empty for a run
+# from a shell); its output is in $out and its exit status in $status. With $cut_session set,
+# update.sh runs in a session and process group of its own, which a power cut kills whole
+# (power-cut). The test fails on anything the fakes found that update.sh must never do.
 run_update() {
   echo "${start_clock:-1000}" >"$state/clock"
   status=0
@@ -1302,7 +1313,7 @@ run_update() {
     TEST_STATE="$state" TEST_RELEASES="$releases" TEST_RELEASE="${release:-none}" TEST_FAKES="$fakes" \
     TEST_PI_SECRETS="$fakes/pi-secrets" TEST_BUSY_PID="$work_dir/busy.pid" \
     TEST_SLOW="${slow:-}" TEST_RESTART_SECONDS="${restart_seconds:-0}" \
-    INVOCATION_ID=test-invocation-7 \
+    INVOCATION_ID="${invocation-test-invocation-7}" \
     GHOST_WISPR_DEPLOY_DIR="$opt" GHOST_WISPR_UNIT_DIR="$units" GHOST_WISPR_SYSTEM_ROOT="$root" \
     GHOST_WISPR_PROC_DIR="$pi/proc" GHOST_WISPR_IDENTITY_KEY="$device_key" \
     GHOST_WISPR_RELEASE_API=https://test.invalid/releases/latest \
@@ -3715,17 +3726,22 @@ begin update-once
 # downloads nothing. Once a run that the timer started installs the release, or finds it current and
 # refreshes it, update.night-done names the night, and the night's later runs of the timer end
 # before any request. A run that ends busy, held or failed writes no mark, so the next run tries
-# again, and a run started by hand reads the release whatever the mark says.
+# again. A run counts as the timer's only when it is the run that ghost-wispr-update.service runs
+# now and began at most 10 s after the timer's last trigger; a start by hand, or a run from a shell,
+# reads the release whatever the mark says, and writes none.
+# unit_start TRIGGER START: the next run is the one that ghost-wispr-update.service runs now (the
+# unit activating, its InvocationID the run's INVOCATION_ID), which left inactive at START, with the
+# timer's last trigger at TRIGGER, each as --timestamp=us+utc prints it.
+unit_start() {
+  printf '%s\n' "$1" >"$state/timer-trigger"
+  printf '%s\n' "$2" >"$state/update-start"
+  printf 'activating\n' >"$state/update-state"
+  printf 'test-invocation-7\n' >"$state/update-invocation"
+}
 # timer_start: the next run is one that ghost-wispr-update.timer started, 2 ms after its trigger.
+timer_start() { unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 03:30:00.002000 UTC'; }
 # hand_start: the next run is one started by hand, an hour after the timer's last trigger.
-timer_start() {
-  printf 'Fri 2027-01-01 03:30:00.000000 UTC\n' >"$state/timer-trigger"
-  printf 'Fri 2027-01-01 03:30:00.002000 UTC\n' >"$state/update-start"
-}
-hand_start() {
-  printf 'Fri 2027-01-01 03:30:00.000000 UTC\n' >"$state/timer-trigger"
-  printf 'Fri 2027-01-01 04:30:00.000000 UTC\n' >"$state/update-start"
-}
+hand_start() { unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 04:30:00.000000 UTC'; }
 # night WHAT RUNS: RUNS runs of update.sh that the timer starts on the night of $start_clock, each of
 # which must exit 0. first_out and last_out are the first and last run's output; reads, downloads
 # and refreshes are the night's release API reads, asset downloads and pi-secrets reads, which it
@@ -3800,15 +3816,47 @@ expect_once "a current night: its first run printed no line \"ghost-wispr update
   grep -Fqx "ghost-wispr update: already current at commit $commit_b" <<<"$first_out"
 expect_once "a current night: its last run printed no line \"$skip_line\": $last_out" grep -Fqx -- "$skip_line" <<<"$last_out"
 expect_once "a current night: update.night-done is not $first_night" cmp -s -- <(printf '%s\n' "$first_night") "$opt/update.night-done"
-# Then a run started by hand reads the release, as before; with the release current, it downloads
-# nothing.
-hand_start
-: >"$state/curl.log"
-: >"$state/pi-secrets.log"
-release=b run_update
-count_requests
-expect_run 'a start by hand after the night succeeded' 0 "ghost-wispr update: already current at commit $commit_b"
-expect_night 'a start by hand after the night succeeded' 1 0 1
+# Runs that ghost-wispr-update.timer did not start read the release whatever the mark says, and
+# write no mark; with the release current, they download nothing. Breaks they catch: a run from a
+# shell, which finds the two timestamps as the timer's last run left them, 2 ms apart, taken for
+# the timer's: on a night the timer finished it would end at once, and before 03:30 it would write
+# the date and so end that night's timer runs before they read anything.
+# not_timer WHAT SETUP...: after SETUP, a run on a Pi whose mark names tonight reads the release
+# once, and a run on a Pi with no mark writes none.
+not_timer() {
+  local what=$1 mark
+  shift
+  for mark in "$first_night" none; do
+    rm -f -- "$opt/update.night-done"
+    if [[ $mark != none ]]; then printf '%s\n' "$mark" >"$opt/update.night-done"; fi
+    "$@"
+    : >"$state/curl.log"
+    : >"$state/pi-secrets.log"
+    release=b run_update
+    unset invocation
+    count_requests
+    expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b"
+    expect_night "$what, the mark $mark" 1 0 1
+    if [[ $mark == none ]]; then
+      expect_once "$what: wrote update.night-done" test ! -e "$opt/update.night-done"
+    else
+      expect_once "$what: changed update.night-done" cmp -s -- <(printf '%s\n' "$mark") "$opt/update.night-done"
+    fi
+  done
+}
+not_timer 'a start by hand' hand_start
+# A run from a shell has no INVOCATION_ID.
+from_shell() { timer_start && invocation=''; }
+not_timer 'a run from a shell' from_shell
+# Each condition alone: the unit is not running, the unit runs another invocation, the timer's
+# last trigger is after the unit's start (it fired during a run by hand, which it joined), and the
+# unit's start is more than 10 s after the trigger.
+unit_inactive() { timer_start && printf 'inactive\n' >"$state/update-state"; }
+not_timer 'a run while the unit is inactive' unit_inactive
+other_invocation() { timer_start && printf 'another-invocation\n' >"$state/update-invocation"; }
+not_timer "a run that is not the unit's invocation" other_invocation
+not_timer 'a run begun before the trigger' unit_start 'Fri 2027-01-01 03:45:00.000000 UTC' 'Fri 2027-01-01 03:30:00.002000 UTC'
+not_timer 'a run begun 11 s after the trigger' unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 03:30:11.000000 UTC'
 # The next night reads the release again.
 start_clock=$((1000 + 86400)) release=b night 'the next night' 11
 expect_night 'the next night' 1 0 1
@@ -3968,10 +4016,13 @@ run_launcher
   || fail "after an exit 10: exit $status, ran $(<"$state/launcher.log"), count $(failed_runs)"
 # network_fault WHAT GLOB LINE: the real update.sh, on an idle recorder whose status it reads, finds
 # each call to a URL that GLOB matches failing as on a network fault. It prints LINE and exits 10;
-# the launcher counts the run and runs no update.sh.prev, and nothing restarts.
+# the launcher counts the run and runs no update.sh.prev, and nothing restarts. The Pi keeps no copy
+# of the release's tarball (deploy.verified.tar.gz), so the run downloads the release even though it
+# is current.
 network_fault() {
   new_pi
   install_set b
+  rm -f -- "$opt/deploy.verified.tar.gz" "$opt/deploy.verified.tar.gz.sha256"
   install -m 0755 -- "$launcher_file" "$opt/ghost-wispr-update-launcher.sh"
   fake_update "$opt/update.sh.prev" update.sh.prev
   : >"$state/launcher.log"
