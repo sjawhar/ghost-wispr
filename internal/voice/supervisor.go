@@ -234,7 +234,7 @@ type Loop struct {
 	heldMu         sync.Mutex // serializes delivery with clearing a finished meeting
 	heldTimer      loopTimer
 	heldGeneration uint64
-	heldEpoch      uint64
+	heldChanged    map[string]bool // the sessions ended or deleted since the delivery under way began (Deliver); nil while none is
 	heldLit        bool
 	heldFor        string
 	later          []func() // run once mu is released (unlock)
@@ -674,7 +674,7 @@ func (l *Loop) MidAnswerGaps() int64 {
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
-	l.heldEpoch++
+	l.heldChangedLocked(sessionID)
 	l.cancelHeldSessionLocked(sessionID)
 	l.clearPendingAnnouncementsLocked(sessionID)
 	maps.DeleteFunc(l.tellings, func(key exchangeKey, _ *tellings) bool { return key.sessionID == sessionID })
@@ -744,7 +744,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 // and the log of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
-	l.heldEpoch++
+	l.heldChangedLocked(sessionIDs...)
 	defer l.unlock()
 	l.dropOwedLocked(sessionIDs...)
 	l.recent = nil
