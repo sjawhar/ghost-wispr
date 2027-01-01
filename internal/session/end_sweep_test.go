@@ -331,6 +331,7 @@ func (s *sweepStore) EndSession(id string, endedAt time.Time, audioPath, queue s
 	return err
 }
 
+//nolint:gocritic // Test double matches the production Store contract.
 func (s *sweepStore) AppendSegment(id string, segment transcribe.Segment) error {
 	err := s.storeMock.AppendSegment(id, segment)
 	if s.note(s.role(id, "append "+segment.Text)) {

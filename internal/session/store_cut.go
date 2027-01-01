@@ -75,6 +75,7 @@ func (s cutStore) DiscardSession(id string) error {
 	return s.store.DiscardSession(id)
 }
 
+//nolint:gocritic // It implements Store, whose append API passes one segment by value.
 func (s cutStore) AppendSegment(sessionID string, seg transcribe.Segment) error {
 	if err := s.refused(); err != nil {
 		return err

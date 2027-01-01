@@ -579,6 +579,7 @@ func (s *cutCallStore) EndSession(id string, endedAt time.Time, audioPath, queue
 	return s.Store.EndSession(id, endedAt, audioPath, queue)
 }
 
+//nolint:gocritic // Test double matches the production Store contract.
 func (s *cutCallStore) AppendSegment(id string, segment transcribe.Segment) error {
 	s.note("append " + segment.Text)
 	return s.Store.AppendSegment(id, segment)

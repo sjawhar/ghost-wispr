@@ -358,6 +358,7 @@ func (s *endWordsStore) EndSession(id string, endedAt time.Time, audioPath, queu
 	return s.storeMock.EndSession(id, endedAt, audioPath, queue)
 }
 
+//nolint:gocritic // Test double matches the production Store contract.
 func (s *endWordsStore) AppendSegment(id string, segment transcribe.Segment) error {
 	if s.holdText != "" && strings.HasPrefix(segment.Text, s.holdText) {
 		s.appendOnce.Do(func() {
