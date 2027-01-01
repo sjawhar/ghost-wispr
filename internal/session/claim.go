@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -77,7 +78,10 @@ func (m *Manager) StartRefinement(ctx context.Context, sessionID string) (contex
 // error for that outcome: one that wraps ErrRefinementFailed once the
 // failure is recorded, and ErrRefinementSuperseded when a newer attempt
 // holds the refinement or a segment deletion changed the text since the
-// start. With no claim in ctx it records nothing and returns cause.
+// start. With no claim in ctx it records nothing and returns cause. An
+// attempt the app's stop cut off (stopping.CutOff) did not fail: it records
+// nothing and returns stopping.ErrStopped, as Run does once StopBackground has
+// run, and the next start's recovery retries the refinement.
 func (m *Manager) FailRefinementAttempt(ctx context.Context, sessionID string, startedAt time.Time, reason string, cause error) error {
 	claim, carried, err := RefinementClaimOf(ctx, sessionID)
 	if err != nil {
@@ -85,6 +89,12 @@ func (m *Manager) FailRefinementAttempt(ctx context.Context, sessionID string, s
 	}
 	if !carried {
 		return cause
+	}
+	if stopping.CutOff(ctx) {
+		// The app's stop ends the app's context before StopBackground runs,
+		// so this write can come first: it must not record the stop as the
+		// refinement's failure.
+		return fmt.Errorf("refine session %s: %w", sessionID, stopping.ErrStopped)
 	}
 	return m.Run(ctx, func(ctx context.Context) error {
 		return m.commitRefinement(ctx, sessionID, "refine_session", startedAt, claim, attemptResult{outcome: refinementFailed, reason: reason, err: cause})
