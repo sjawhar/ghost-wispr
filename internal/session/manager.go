@@ -39,6 +39,8 @@ type Manager struct {
 	sessionSealed      func(sessionID string) error // SetSessionSealedHook; called concurrently, also for one session
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
+	meetingSink        func(Fact)       // SetMeetingSink; called under mu, in the hold where the manager does what the fact reports
+	clock              func() time.Time // SetClock; nil reads time.Now
 
 	mu                             sync.Mutex
 	currentSessionID               string
@@ -2627,7 +2629,7 @@ func (m *Manager) finishSessionStart() {
 		if m.starts == nil {
 			m.starts = map[uint64]settledStart{}
 		}
-		m.starts[seq] = settledStart{id: id, at: time.Now()}
+		m.starts[seq] = settledStart{id: id, at: m.nowLocked()}
 		// The start startIDsKept back, in the counter's own wrapping
 		// arithmetic: before that many starts it names none, and across the
 		// counter's wrap it names the start the record must drop.
