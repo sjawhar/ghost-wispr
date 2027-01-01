@@ -76,7 +76,8 @@ func (WallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
 	return time.AfterFunc(d, f)
 }
 
-// Tools is the function-set surface the loop uses.
+// Tools is the function-set surface the loop uses. Run first says that the function
+// has begun (tools.Call.Begun).
 type Tools interface {
 	Functions() []tools.Function
 	Run(context.Context, tools.Call) tools.Result
@@ -267,6 +268,9 @@ type Loop struct {
 	settling map[*loopExchange]loopTimer
 	// deleting counts the deletes under way of each recorder session (HoldCalls).
 	deleting map[string]int
+	// starting has the functions that the loop started and that have not ended: each
+	// closes its channel as it begins (tools.Call.Begun).
+	starting map[chan struct{}]struct{}
 
 	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
 
@@ -398,9 +402,8 @@ type loopCall struct {
 	ex        *loopExchange
 	row       *loopRow
 	cancel    context.CancelFunc
-	begun     chan struct{} // set as the loop starts its function, closed as that begins
-	settled   bool          // delivered, withdrawn, refused or dropped: nothing more
-	queued    bool          // accepted by the operation queue, still withdrawable
+	settled   bool // delivered, withdrawn, refused or dropped: nothing more
+	queued    bool // accepted by the operation queue, still withdrawable
 	cancelled bool
 	result    tools.Result
 	read      *recordRead // the record that result lists, if it read one
@@ -608,7 +611,7 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
-		settling: map[*loopExchange]loopTimer{}, deleting: map[string]int{},
+		settling: map[*loopExchange]loopTimer{}, deleting: map[string]int{}, starting: map[chan struct{}]struct{}{},
 		consent: &consentEvent{},
 	}
 	l.gs.idle = make(chan struct{})
@@ -746,7 +749,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 
 // HoldCalls is the word that a delete of sessionIDs begins. Once it returns, no
 // function starts for a call of those sessions, and each one that the loop started
-// before has begun or is cancelled, so none starts after the delete commits. The
+// before, of any session, is in Tools.Run, so none begins after the delete commits. The
 // delete calls release as it ends. A call that came meanwhile waits: if the sessions
 // are deleted, SessionsDeleted, which comes before release, refuses it. If not,
 // release starts it. If its conversation closes first, it does not run, and its row
@@ -756,14 +759,7 @@ func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
 	for _, id := range sessionIDs {
 		l.deleting[id]++
 	}
-	var starting []chan struct{}
-	for _, tk := range l.talks {
-		for _, c := range tk.calls {
-			if c.begun != nil {
-				starting = append(starting, c.begun)
-			}
-		}
-	}
+	starting := slices.Collect(maps.Keys(l.starting))
 	l.unlock()
 	for _, begun := range starting {
 		<-begun
@@ -3235,16 +3231,18 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	ctx, cancel := context.WithCancel(l.ctx)
 	c.cancel = cancel
 	call, begun := c.call, make(chan struct{})
-	c.begun = begun
+	call.Begun = sync.OnceFunc(func() { close(begun) })
+	l.starting[begun] = struct{}{}
 	l.gs.spawn(func() {
 		defer cancel()
-		close(begun)
 		r := tools.Result{Output: `{"error":"no functions"}`, Status: tools.StatusError}
 		if l.cfg.Tools != nil {
 			r = l.cfg.Tools.Run(ctx, call)
 		}
+		call.Begun() // if Run did not say so, or a delete would wait for ever (HoldCalls)
 		l.mu.Lock()
 		defer l.unlock()
+		delete(l.starting, begun)
 		l.resultLocked(c, r)
 	})
 }

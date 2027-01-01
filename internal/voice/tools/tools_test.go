@@ -13,6 +13,37 @@ func TestSetAnswersAnUnknownFunctionWithAnError(t *testing.T) {
 	}
 }
 
+// TestRunSaysFirstThatTheFunctionHasBegun fails if Run does not call Begun, or calls it
+// only after the function did something: a delete of the call's recorder session waits
+// for that word (voice.Loop.HoldCalls).
+func TestRunSaysFirstThatTheFunctionHasBegun(t *testing.T) {
+	begun := 0
+	set := &Set{handlers: map[string]handler{"probe": {function: Function{Name: "probe"}, run: func(context.Context, *Call) Result {
+		if begun != 1 {
+			t.Errorf("the function runs, and Run said %d times that it has begun, want once", begun)
+		}
+		return Result{Status: StatusOK}
+	}}}, calls: map[string]*runningCall{}}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		call string
+		want Status
+	}{
+		{"a function", context.Background(), "probe", StatusOK},
+		{"a function that there is not", context.Background(), "none", StatusError},
+		{"a call that is cancelled", cancelled, "probe", StatusCancelled},
+	} {
+		begun = 0
+		got := set.Run(tc.ctx, Call{ID: "c1", Name: tc.call, Begun: func() { begun++ }})
+		if got.Status != tc.want || begun != 1 {
+			t.Errorf("%s: Run gave status %q and said %d times that it has begun, want %q and once", tc.name, got.Status, begun, tc.want)
+		}
+	}
+}
+
 func TestFunctionsAreSortedByNameAndUnique(t *testing.T) {
 	set := &Set{handlers: map[string]handler{
 		"later":     {function: Function{Name: "zebra"}},

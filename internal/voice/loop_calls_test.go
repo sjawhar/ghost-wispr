@@ -3,12 +3,14 @@ package voice
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -704,51 +706,145 @@ func TestAWaitingCallHasNoneOfTheWordsThatAreDeleted(t *testing.T) {
 
 // TestADeleteWaitsForAFunctionThatTheLoopStarts fails if HoldCalls returns before a
 // function that the loop started has begun, which the delete could then overtake, or
-// if it waits for that function to end. No test can keep the goroutine of a function
-// from beginning, so the call gets a begun that the test closes.
+// if it waits on for that function to end. It waits also for the function of a call
+// that the voice withdrew. If the function set does not say that the function has
+// begun, HoldCalls waits for its end, and not for ever.
 func TestADeleteWaitsForAFunctionThatTheLoopStarts(t *testing.T) {
 	runParallel(t)
-	synctest.Test(t, func(t *testing.T) {
-		r := bubbleRig(t, true, func(_ *LoopConfig, r *loopRig) { r.tools.hold = true })
-		c := r.wake("what is happening?")
-		c.call(t, "c1", time.Time{})
-		synctest.Wait()
-		if runs := r.tools.runsNow(); len(runs) != 1 {
-			t.Fatalf("control: the functions %+v run, want one", runs)
-		}
-		hold := func() (held chan struct{}) {
-			held = make(chan struct{})
-			go func() {
-				defer close(held)
-				r.l.HoldCalls([]string{"sess-1"})()
-			}()
-			synctest.Wait()
-			return held
-		}
-		select {
-		case <-hold():
-		default:
-			t.Error("the delete waits for the end of a function that runs")
-		}
+	for _, tc := range []struct {
+		name              string
+		withdrawn, silent bool
+	}{
+		{"it begins", false, false},
+		{"the voice withdrew its call", true, false},
+		{"the function set does not say that it has begun", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pause := make(chan struct{})
+				r := bubbleRig(t, true, func(_ *LoopConfig, r *loopRig) {
+					r.tools.hold, r.tools.pause, r.tools.silent = true, pause, tc.silent
+				})
+				c := r.wake("what is happening?")
+				c.call(t, "c1", time.Time{})
+				var want []tools.Status
+				if tc.withdrawn {
+					c.deliver(TalkEvent{Kind: Cancelled, CallID: "c1"})
+				} else {
+					want = []tools.Status{tools.StatusOK}
+				}
+				synctest.Wait()
+				held := make(chan struct{})
+				go func() {
+					defer close(held)
+					r.l.HoldCalls([]string{"sess-1"})()
+				}()
+				goesOn := func() bool {
+					synctest.Wait()
+					select {
+					case <-held:
+						return true
+					default:
+						return false
+					}
+				}
+				if goesOn() {
+					t.Error("the delete went on before a function that the loop started had begun")
+				}
+				close(pause)
+				if got := goesOn(); got == tc.silent {
+					t.Errorf("while the function runs, the delete goes on: %v, want %v", got, !tc.silent)
+				}
+				r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+				if !goesOn() {
+					t.Error("the delete waits on after the function ended")
+				}
+				if _, got := answerStatuses(c); !slices.Equal(got, want) {
+					t.Errorf("the voice got the answers %q to a function that ran over a delete that failed, want %q", got, want)
+				}
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				if n := len(r.l.starting); n != 0 {
+					t.Errorf("the loop still has %d functions that it started, after they ended", n)
+				}
+			})
+		})
+	}
+}
 
-		tk, begun := r.talkOf(t, c), make(chan struct{})
-		r.l.mu.Lock()
-		tk.calls["c1"].begun = begun
-		r.l.mu.Unlock()
-		held := hold()
-		select {
-		case <-held:
-			t.Error("the delete went on before a function that the loop started had begun")
-		default:
+// TestNoFunctionBeginsAfterTheStoreDeletedItsRecording fails if a function that the
+// loop started begins after the store committed the delete of its recording, with the
+// deleted words: the goroutine of the function can get no CPU before it enters
+// Tools.Run. Control: a function that began before the delete does not hold it up.
+func TestNoFunctionBeginsAfterTheStoreDeletedItsRecording(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, paused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/paused before it begins %v", lc.name, paused), func(t *testing.T) {
+				store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				if err := store.CreateSession("sess-1", loopBase.Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				pause := make(chan struct{})
+				r := newLoopRig(t, lc.keeps, func(cfg *LoopConfig, r *loopRig) {
+					cfg.Recorder = store
+					if paused {
+						r.tools.pause = pause
+					}
+				})
+				c := r.wake("what is happening?")
+				c.barrier(t)
+				if err := store.EndSession("sess-1", loopBase, "", ""); err != nil {
+					t.Fatal(err)
+				}
+				r.setSession("")
+				held, atCommit := make(chan struct{}), 0
+				store.SetSessionDeleteHooks(func(ids []string) func() {
+					release := r.l.HoldCalls(ids)
+					close(held)
+					return release
+				}, func(ids []string) {
+					atCommit = len(r.tools.runsNow())
+					r.l.SessionsDeleted(ids)
+				})
+				c.call(t, "c1", time.Time{})
+				c.barrier(t) // the loop has started the function's goroutine
+				if !paused {
+					r.tools.waitRun(t)
+				}
+				deleted := make(chan error, 1)
+				go func() {
+					_, err := store.DeleteSession("sess-1", "")
+					deleted <- err
+				}()
+				if paused {
+					select {
+					case <-held: // nothing stops the delete: it commits before the function begins
+						err := <-deleted
+						deleted <- err
+					case <-time.After(100 * time.Millisecond):
+					}
+					close(pause)
+					r.tools.waitRun(t)
+				}
+				select {
+				case err := <-deleted:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(testWait):
+					t.Fatal("the delete did not end")
+				}
+				if runs := r.tools.runsNow(); atCommit != 1 || len(runs) != 1 {
+					t.Errorf("%d functions had begun as the recording was deleted, and %d at the end, want 1 and 1", atCommit, len(runs))
+				}
+			})
 		}
-		close(begun)
-		<-held
-		r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
-		synctest.Wait()
-		if _, got := answerStatuses(c); !slices.Equal(got, []tools.Status{tools.StatusOK}) {
-			t.Errorf("the voice got the answers %q to a function that ran over a delete that failed, want ok", got)
-		}
-	})
+	}
 }
 
 // TestACancelledCallReachesToolsCancel fails if a call the voice withdraws
