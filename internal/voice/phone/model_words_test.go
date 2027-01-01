@@ -433,7 +433,7 @@ func (w *wordsWorld) give(msgs ...string) {
 // read only the writes' states and what the stand-in Dispatch holds.
 func (w *wordsWorld) settle() {
 	w.t.Helper()
-	waitFor(w.t, "the drain of the proposal's answers to end", func() bool {
+	w.wait("the drain of the proposal's answers to end", func() bool {
 		w.f.mu.Lock()
 		defer w.f.mu.Unlock()
 		return !slices.ContainsFunc(w.f.acts, func(a *act) bool { return a.draining })
