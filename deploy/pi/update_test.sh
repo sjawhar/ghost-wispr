@@ -145,7 +145,8 @@ cat >"$bin/curl" <<'EOF'
 # status read the .env and certificate it found to $TEST_STATE/status-reads.log. With TEST_SLOW=1
 # each call takes all of its --max-time on the test's clock, as a call at its worst; each call to a
 # URL that the glob TEST_CURL_FAIL matches fails as curl does on a network fault (exit 6, the host
-# could not be resolved).
+# could not be resolved). $TEST_STATE/copy-at-tarball, a line SOURCE and a line TARGET, copies
+# SOURCE onto TARGET once, when the tarball downloads: a person who puts back a file meanwhile.
 set -euo pipefail
 state=${TEST_STATE:?}
 output='' url='' max_time=''
@@ -232,6 +233,11 @@ case $url in
     if [[ $url == */ghost-wispr-linux-arm64 ]]; then
       "${TEST_FAKES:?}/after" download
     fi
+    if [[ $url == */ghost-wispr-pi-deploy.tar.gz && -f $state/copy-at-tarball ]]; then
+      mapfile -t copy <"$state/copy-at-tarball"
+      rm -f -- "$state/copy-at-tarball"
+      cp -p -- "${copy[0]}" "${copy[1]}"
+    fi
     ;;
   */api/status) status_answer ;;
   */api/version) version_answer ;;
@@ -250,12 +256,13 @@ cat >"$bin/systemctl" <<'EOF'
 #   LoadState (loaded while the unit file is in the unit directory, else not-found), DropInPaths
 #   (each *.conf in the unit's .d directory there), ExecMainStartTimestamp ($TEST_STATE/main-start,
 #   the real time the recorder's main process started, as --timestamp=us+utc prints it; empty while
-#   the unit is not active), and, as --timestamp=us+utc prints them, ghost-wispr-update.timer's
-#   LastTriggerUSec ($TEST_STATE/timer-trigger) and ghost-wispr-update.service's
-#   InactiveExitTimestamp, the start of its run ($TEST_STATE/update-start), each empty without its
-#   file; and ghost-wispr-update.service's ActiveState ($TEST_STATE/update-state, inactive without
-#   it) and InvocationID ($TEST_STATE/update-invocation, empty without it), as NAME=VALUE lines or,
-#   with --value, values.
+#   the unit is not active), ghost-wispr-update.timer's LastTriggerUSec ($TEST_STATE/timer-trigger,
+#   written as --timestamp=us+utc prints a time) as systemd 257 prints it whatever --timestamp says:
+#   the pretty form, in whole seconds, in the zone TZ names, else the Pi's own (PST8 here, so a read
+#   that leaves out TZ=UTC finds no UTC); and ghost-wispr-update.service's InactiveExitTimestamp,
+#   the start of its run ($TEST_STATE/update-start), as --timestamp=us+utc prints it, ActiveState
+#   ($TEST_STATE/update-state, inactive without it) and InvocationID ($TEST_STATE/update-invocation),
+#   each empty without its file, as NAME=VALUE lines or, with --value, values.
 # - show-environment: $TEST_STATE/manager-env, else a manager's few variables; it exits
 #   $TEST_STATE/manager-env-exit (0 by default).
 # - daemon-reload logs the recorder's unit file as it reads it. The Nth one fails, once, when
@@ -367,13 +374,18 @@ case ${1:-} in
           v=''
           if [[ -e $state/active ]]; then v=$(cat -- "$state/main-start" 2>/dev/null || true); fi
           ;;
-        LastTriggerUSec | InactiveExitTimestamp)
+        LastTriggerUSec)
+          # systemd 257 prints it with FORMAT_TIMESTAMP, the pretty form, whatever --timestamp says.
+          [[ $unit == ghost-wispr-update.timer ]] || unexpected show "$prop of $unit"
+          v=''
+          if [[ $(cat -- "$state/timer-trigger" 2>/dev/null) =~ ^[A-Za-z]{3}\ ([0-9-]{10}\ [0-9:]{8})\.[0-9]{6}\ UTC$ ]]; then
+            v=$(TZ=${TZ-PST8} /bin/date -d "@$(/bin/date -u -d "${BASH_REMATCH[1]} UTC" +%s)" '+%a %Y-%m-%d %H:%M:%S %Z')
+          fi
+          ;;
+        InactiveExitTimestamp)
           [[ $timestamp == us+utc ]] || unexpected show "$prop with --timestamp=$timestamp"
-          case $prop:$unit in
-            LastTriggerUSec:ghost-wispr-update.timer) v=$(cat -- "$state/timer-trigger" 2>/dev/null || true) ;;
-            InactiveExitTimestamp:ghost-wispr-update.service) v=$(cat -- "$state/update-start" 2>/dev/null || true) ;;
-            *) unexpected show "$prop of $unit" ;;
-          esac
+          [[ $unit == ghost-wispr-update.service ]] || unexpected show "$prop of $unit"
+          v=$(cat -- "$state/update-start" 2>/dev/null || true)
           ;;
         ActiveState | InvocationID)
           [[ $unit == ghost-wispr-update.service ]] || unexpected show "$prop of $unit"
@@ -3745,7 +3757,8 @@ hand_start() { unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 0
 # night WHAT RUNS: RUNS runs of update.sh that the timer starts on the night of $start_clock, each of
 # which must exit 0. first_out and last_out are the first and last run's output; reads, downloads
 # and refreshes are the night's release API reads, asset downloads and pi-secrets reads, which it
-# prints.
+# prints; first_calls and calls are the curl calls of the first run and of the night, the
+# recorder's status and version reads included.
 night() {
   local run
   : >"$state/curl.log"
@@ -3754,8 +3767,12 @@ night() {
     timer_start
     run_update
     [[ $status == 0 ]] || fail "$1: run $run of $2 exited $status; output: $out"
-    if ((run == 1)); then first_out=$out; fi
+    if ((run == 1)); then
+      first_out=$out
+      first_calls=$(wc -l <"$state/curl.log")
+    fi
   done
+  calls=$(wc -l <"$state/curl.log")
   last_out=$out
   count_requests
   printf 'update test: %s: %d runs, %d release reads, %d downloads, %d pi-secrets reads\n' "$1" "$2" "$reads" "$downloads" "$refreshes"
@@ -3816,6 +3833,8 @@ expect_once "a current night: its first run printed no line \"ghost-wispr update
   grep -Fqx "ghost-wispr update: already current at commit $commit_b" <<<"$first_out"
 expect_once "a current night: its last run printed no line \"$skip_line\": $last_out" grep -Fqx -- "$skip_line" <<<"$last_out"
 expect_once "a current night: update.night-done is not $first_night" cmp -s -- <(printf '%s\n' "$first_night") "$opt/update.night-done"
+# The ten later runs make no call at all, the recorder's status read included.
+expect_once "a current night: its ten later runs made $((calls - first_calls)) calls; want none" test "$calls" == "$first_calls"
 # Runs that ghost-wispr-update.timer did not start read the release whatever the mark says, and
 # write no mark; with the release current, they download nothing. Breaks they catch: a run from a
 # shell, which finds the two timestamps as the timer's last run left them, 2 ms apart, taken for
@@ -3826,7 +3845,7 @@ expect_once "a current night: update.night-done is not $first_night" cmp -s -- <
 not_timer() {
   local what=$1 mark
   shift
-  for mark in "$first_night" none; do
+  for mark in none "$first_night"; do
     rm -f -- "$opt/update.night-done"
     if [[ $mark != none ]]; then printf '%s\n' "$mark" >"$opt/update.night-done"; fi
     "$@"
@@ -3857,6 +3876,14 @@ other_invocation() { timer_start && printf 'another-invocation\n' >"$state/updat
 not_timer "a run that is not the unit's invocation" other_invocation
 not_timer 'a run begun before the trigger' unit_start 'Fri 2027-01-01 03:45:00.000000 UTC' 'Fri 2027-01-01 03:30:00.002000 UTC'
 not_timer 'a run begun 11 s after the trigger' unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 03:30:11.000000 UTC'
+# A run begun 10 s after the trigger is still the timer's: on a night the timer finished, it ends
+# before any call.
+printf '%s\n' "$first_night" >"$opt/update.night-done"
+unit_start 'Fri 2027-01-01 03:30:00.000000 UTC' 'Fri 2027-01-01 03:30:10.000000 UTC'
+: >"$state/curl.log"
+release=b run_update
+expect_run 'a run begun 10 s after the trigger' 0 "$skip_line"
+expect_once "a run begun 10 s after the trigger: it made $(wc -l <"$state/curl.log") calls; want none" test ! -s "$state/curl.log"
 # The next night reads the release again.
 start_clock=$((1000 + 86400)) release=b night 'the next night' 11
 expect_night 'the next night' 1 0 1
@@ -3871,13 +3898,18 @@ expect_once "a night that installs: its first run did not install commit $commit
 kept_is 'a night that installs' b
 start_clock=$((1000 + 86400)) release=b night 'the night after the install' 11
 expect_night 'the night after the install' 1 0 1
-# Busy, then free: the busy run reads nothing and writes no mark, and the next run reads the release.
+# Busy, then free: the busy run reads nothing, downloads nothing and writes no mark, and the next run
+# reads the release.
 new_pi
 install_set b
 printf 'SESSION\nIDLE\n' >"$state/status"
+: >"$state/curl.log"
+: >"$state/pi-secrets.log"
 timer_start
 release=b run_update
+count_requests
 expect_run 'busy, then free (the busy run)' 0 'ghost-wispr update: active session; leaving the current release in place'
+expect_night 'busy, then free (the busy run)' 0 0 0
 expect_once 'busy, then free: the busy run wrote update.night-done' test ! -e "$opt/update.night-done"
 release=b night 'busy, then free (the runs after)' 10
 expect_night 'busy, then free (the runs after)' 1 0 1
@@ -3905,9 +3937,61 @@ timer_start
 release=b run_update
 count_requests
 expect_once "a failed run: the next run read the release $((reads - 1)) times, want once" test "$reads" == 2
-# A Pi whose kept tarball is missing, of another release, or not the bytes its checksum names (the
-# update before this one kept none): one download of the tarball and its checksum, which it keeps.
-for kept in missing 'of another release' corrupt; do
+# An install whose secrets read fails fails too, after the install: it writes no mark.
+new_pi
+install_set a
+printf 'fail\n' >"$state/pi-secrets-mode"
+timer_start
+release=b run_update
+expect_run 'an install whose secrets read fails' 10 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_once 'an install whose secrets read fails: wrote update.night-done' test ! -e "$opt/update.night-done"
+# A start by hand that installs the release writes no mark either.
+new_pi
+install_set a
+hand_start
+release=b run_update
+expect_run 'a start by hand that installs' 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_once 'a start by hand that installs: wrote update.night-done' test ! -e "$opt/update.night-done"
+# A mark that cannot be written costs the night's later runs a read each, and fails no run.
+new_pi
+install_set b
+printf 'update.night-done\n' >"$state/fail-rename"
+timer_start
+release=b run_update
+expect_run 'a mark that cannot be written' 0 \
+  "ghost-wispr update: could not write $opt/update.night-done, so the next run of the timer tonight reads the release again"
+expect_once 'a mark that cannot be written: the update never renamed a file onto update.night-done' test ! -e "$state/fail-rename"
+expect_once 'a mark that cannot be written: wrote update.night-done' test ! -e "$opt/update.night-done"
+expect_once 'a mark that cannot be written: left .update.night-done.tmp' test ! -e "$opt/.update.night-done.tmp"
+# The night is the Pi's local date: where the zone is 8 h west of UTC, the test's clock (1000 s after
+# the epoch) is on 1969-12-31.
+new_pi
+install_set b
+timer_start
+TZ=PST8 release=b run_update
+expect_run 'a night in a zone west of UTC' 0 "ghost-wispr update: already current at commit $commit_b"
+expect_once "a night in a zone west of UTC: update.night-done is $(cat -- "$opt/update.night-done" 2>/dev/null), not 1969-12-31" \
+  cmp -s -- <(printf '1969-12-31\n') "$opt/update.night-done"
+# A file of the set edited on the Pi, and put back while the tarball downloads: the set is current
+# again after the download, so the run installs nothing and downloads no binary.
+new_pi
+install_set b
+cp -p -- "$opt/pi.env" "$work_dir/pi.env.verified"
+printf '# edited on the Pi\n' >>"$opt/pi.env"
+printf '%s\n' "$work_dir/pi.env.verified" "$opt/pi.env" >"$state/copy-at-tarball"
+: >"$state/curl.log"
+: >"$state/pi-secrets.log"
+timer_start
+release=b run_update
+count_requests
+expect_run 'a file put back during the download' 0 "ghost-wispr update: already current at commit $commit_b"
+expect_night 'a file put back during the download' 1 2 1
+expect_once 'a file put back during the download: the tarball download never put pi.env back' test ! -e "$state/copy-at-tarball"
+# A Pi whose kept tarball is missing, of another release, not the bytes its checksum names (the
+# update before this one kept none), or the same release's files packed again (other bytes, a valid
+# tarball of the right commit, which only the checksum tells apart): one download of the tarball and
+# its checksum, which it keeps.
+for kept in missing 'of another release' corrupt repacked; do
   new_pi
   install_set b
   case $kept in
@@ -3917,6 +4001,12 @@ for kept in missing 'of another release' corrupt; do
       cp -- "$releases/a/ghost-wispr-pi-deploy.tar.gz.sha256" "$opt/deploy.verified.tar.gz.sha256"
       ;;
     corrupt) printf 'x' >>"$opt/deploy.verified.tar.gz" ;;
+    repacked)
+      gzip -dc -- "$opt/deploy.verified.tar.gz" | gzip -1 -n >"$work_dir/repacked.tar.gz"
+      ! cmp -s -- "$work_dir/repacked.tar.gz" "$opt/deploy.verified.tar.gz" \
+        || fail 'update-once: packing the kept tarball again gave the same bytes'
+      mv -f -- "$work_dir/repacked.tar.gz" "$opt/deploy.verified.tar.gz"
+      ;;
   esac
   release=b night "a current night, the kept tarball $kept" 11
   expect_night "a current night, the kept tarball $kept" 1 2 1

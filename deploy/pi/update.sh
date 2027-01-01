@@ -1210,16 +1210,22 @@ hold_if_bridge_rejects() {
 # ghost-wispr-update.service runs now: INVOCATION_ID, which systemd gives the unit's processes, is
 # the unit's InvocationID, and the unit is activating (a oneshot unit is activating while its
 # ExecStart runs). A run from a shell has no such INVOCATION_ID, and the two timestamps below stay
-# as the timer's last run left them. Then the timer's last trigger is at most 10 s before the unit
-# left inactive for this run: a start by hand finds the trigger of an earlier run. A timer run
-# that waited longer for its start, as at boot for network-online.target, counts as a start by
-# hand and runs as one. The TRIGGER_UNIT that the launcher prints cannot tell the two apart:
+# as the timer's last run left them. Then the second of the timer's last trigger is at most 10 s
+# before the unit left inactive for this run: a start by hand finds the trigger of an earlier run. A
+# timer run that waited longer for its start, as at boot for network-online.target, counts as a
+# start by hand and runs as one. The TRIGGER_UNIT that the launcher prints cannot tell the two apart:
 # systemd keeps a unit's first activation details for each later start, one by hand too, until a
 # daemon-reload (systemd v257, src/core/unit.c, unit_start: "Older details object wins").
 started_by_timer() {
   local trigger service line state='' invocation='' start='' trigger_us start_us
   [[ -n ${INVOCATION_ID:-} ]] || return 1
-  trigger=$(systemctl --user show -p LastTriggerUSec --timestamp=us+utc --value ghost-wispr-update.timer 2>/dev/null) || return 1
+  # systemctl prints LastTriggerUSec in the pretty form whatever --timestamp says, in whole seconds
+  # and the local zone: in systemd 257 only a property whose name ends in Timestamp follows
+  # --timestamp (src/systemctl/systemctl-show.c, print_property; src/shared/bus-print-properties.c).
+  # TZ=UTC makes that zone UTC. The second it gives is at or before the trigger.
+  trigger=$(TZ=UTC systemctl --user show -p LastTriggerUSec --value ghost-wispr-update.timer 2>/dev/null) || return 1
+  [[ $trigger =~ ^([A-Za-z]{3}\ [0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2})\ UTC$ ]] || return 1
+  trigger="${BASH_REMATCH[1]}.000000 UTC"
   # NAME=VALUE lines: with --value, systemctl prints the values in its own order, not this one.
   service=$(systemctl --user show -p ActiveState -p InvocationID -p InactiveExitTimestamp --timestamp=us+utc \
     ghost-wispr-update.service 2>/dev/null) || return 1
@@ -1238,9 +1244,10 @@ started_by_timer() {
 # mark_night_done NIGHT writes NIGHT to NIGHT_DONE. A failure only prints a line: the timer's next
 # run that night then reads the release again.
 mark_night_done() {
-  printf '%s\n' "$1" >"$DEPLOY_DIR/.update.night-done.tmp" \
-    && durable_rename "$DEPLOY_DIR/.update.night-done.tmp" "$NIGHT_DONE" \
-    || printf 'ghost-wispr update: could not write %s, so the next run of the timer tonight reads the release again\n' "$NIGHT_DONE"
+  local tmp="$DEPLOY_DIR/.update.night-done.tmp"
+  if printf '%s\n' "$1" >"$tmp" && durable_rename "$tmp" "$NIGHT_DONE"; then return 0; fi
+  rm -f -- "$tmp"
+  printf 'ghost-wispr update: could not write %s, so the next run of the timer tonight reads the release again\n' "$NIGHT_DONE"
 }
 
 nightly() {
@@ -1283,6 +1290,10 @@ nightly() {
   check_asset "$stage/ghost-wispr-pi-deploy.tar.gz" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" ghost-wispr-pi-deploy.tar.gz
   extract_set
   check_manifest
+  # A set that was not current before the download can be current after it (a person put back an
+  # edited file while it ran): the check runs again, so that run installs nothing and downloads no
+  # binary.
+  if ! $current && release_is_current; then current=true; fi
 
   if $current; then
     $kept || keep_tarball

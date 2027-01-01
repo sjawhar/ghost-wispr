@@ -1369,12 +1369,12 @@ holds a release or fails writes no date, so the next run of the night tries agai
 the timer reads or writes the date. `update.sh` counts a run as the timer's when it is the run that
 `ghost-wispr-update.service` runs now (its `INVOCATION_ID` is the unit's `InvocationID`, and the
 unit is `activating`) and the unit's start (`InactiveExitTimestamp`) is at most 10 s after the
-timer's last trigger (`LastTriggerUSec`). So a run of `update.sh` from a shell, and a start of the
-unit by hand, always run and write no date, except a start of the unit less than 10 s after a
-trigger whose run already ended, which counts as the timer's. A timer run that waited more than
-10 s to start, as at boot for the network, runs as a start by hand. The `TRIGGER_UNIT` that the
-launcher prints cannot tell a timer run from a start by hand, since systemd keeps a unit's first
-trigger for each later start until a daemon-reload.
+second of the timer's last trigger (`LastTriggerUSec`, which `systemctl` shows to the second). So a
+run of `update.sh` from a shell, and a start of the unit by hand, always run and write no date,
+except a start of the unit within those 10 s of a trigger whose run already ended, which counts as
+the timer's. A timer run that waited more than 10 s to start, as at boot for the network, runs as a
+start by hand. The `TRIGGER_UNIT` that the launcher prints cannot tell a timer run from a start by
+hand, since systemd keeps a unit's first trigger for each later start until a daemon-reload.
 
 The unit runs the launcher, `/opt/ghost-wispr/ghost-wispr-update-launcher.sh`, which runs
 `/opt/ghost-wispr/update.sh` under `timeout --kill-after=60s 45m`. That is the one time limit on a

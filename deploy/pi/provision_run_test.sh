@@ -710,7 +710,7 @@ case "$*" in
       printf '\n'
     fi
     ;;
-  'show -p LastTriggerUSec --timestamp=us+utc --value ghost-wispr-update.timer') printf '\n' ;;
+  'show -p LastTriggerUSec --value ghost-wispr-update.timer') printf '\n' ;;
   'show -p ActiveState -p InvocationID -p InactiveExitTimestamp --timestamp=us+utc ghost-wispr-update.service')
     printf '%s\n' ActiveState=inactive InvocationID= InactiveExitTimestamp=
     ;;
