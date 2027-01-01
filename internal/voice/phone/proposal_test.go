@@ -200,11 +200,16 @@ func propSentence(r tools.Result) string {
 // propYes has Sami hear the program's clip of proposal r to its end, then
 // say a plain yes placed past the margin after its end, as a call takes
 // them (Functions.clipHeard, Functions.answered), for a proposal made with
-// no conversation (run), and fails the test if that commits nothing. In
-// at-once mode hearing it commits it.
+// no conversation (run), on a route its page reported (Functions.routeStart),
+// and fails the test if that commits nothing. In at-once mode hearing it
+// commits it.
 func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
+	f.routeMoved("", 1, true)
+	if line := f.routeStart("", id); line != "" {
+		t.Fatalf("the proposal %q came up to play on no route: %s", id, line)
+	}
 	prompt := f.clipHeard("", id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true})
 	if f.Mode() == PostAtOnce {
 		return

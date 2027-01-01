@@ -2,7 +2,6 @@
 // speaker, and what the call does on screen.
 "use strict";
 
-const SPEAKER_RATE = 24000;
 const base = location.pathname.replace(/[^/]*$/, "");
 const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "ws";
 const $ = (id) => document.getElementById(id);
@@ -13,6 +12,7 @@ let player = null;
 let micNode = null;
 let stream = null; // the microphone
 let pinger = 0;
+let router = 0; // the poll of the audio route (route)
 let muted = false;
 let speaking = false; // the voice speaks (server state)
 let localPause = false;
@@ -227,14 +227,12 @@ async function start() {
     node.port.onmessage = (e) => {
       if (ctx !== audio || ws !== sock) return;
       const m = e.data;
-      // What the speaker holds past the worklet is not played yet: the
-      // frames the worklet gave out up to outputLatency before m.at are
-      // those audible at m.at, so a report's frames, less those, are
-      // audible by its stamp, on the context clock the microphone's
-      // stamps share.
-      const behind = Math.round((audio.outputLatency || 0) * SPEAKER_RATE);
-      if (m.type === "played") send({ type: "played", gen: m.gen, frames: Math.max(0, m.frames - behind), at: m.at });
-      else if (m.type === "flushed") send({ type: "flushed", gen: m.gen, frames: Math.max(0, m.frames - behind) });
+      // A report's frames are the raw count the worklet rendered, which
+      // paces the server; now is when it made the report and at when the
+      // last frame counted is audible, on the context clock the
+      // microphone's stamps share (worklet.js).
+      if (m.type === "played") send({ type: "played", gen: m.gen, frames: m.frames, now: m.now, at: m.at });
+      else if (m.type === "flushed") send({ type: "flushed", gen: m.gen, frames: m.frames });
     };
     mic.port.onmessage = (e) => {
       if (ctx !== audio || ws !== sock) return;
@@ -274,15 +272,60 @@ function stop() {
 }
 
 // latency tells the server, in seconds, the microphone's input latency
-// (track's), which widens the margin Sami's yes must begin after a
-// proposal's end, and the audio context's output and base latencies; null
-// for one the browser does not give.
+// (track's) and the audio context's output and base latencies, which set
+// the time Sami's yes must begin after a proposal's end; null for one the
+// browser does not give. The player adds the output and base latencies to
+// its play reports' stamps (worklet.js). Only a change is sent again.
 function latency(sock, audio, track) {
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
   const settings = track && track.getSettings ? track.getSettings() : {};
-  sock.send(
-    JSON.stringify({ type: "latency", input: num(settings.latency), output: num(audio.outputLatency), base: num(audio.baseLatency) }),
-  );
+  const m = { type: "latency", input: num(settings.latency), output: num(audio.outputLatency), base: num(audio.baseLatency) };
+  if (ctx === audio && player) player.port.postMessage({ type: "latency", base: m.base, output: m.output });
+  const text = JSON.stringify(m);
+  if (text === sock.latency || sock.readyState !== 1) return;
+  sock.latency = text;
+  sock.send(text);
+}
+
+// route tells the server the page's audio route: the microphone's device,
+// group and label, the output's device and label, the microphone's
+// processing, whether its track is live (and the context running), the
+// sample rates, and the latencies. The server times a yes by it, and a
+// change of it drops a proposal that waits for Sami's answer (Sol's ninth
+// review, finding 4), so the page sends it at the start and again on each
+// change it can see, and only then.
+async function route(sock, audio, track) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const flag = (v) => (typeof v === "boolean" ? v : null);
+  const settings = track && track.getSettings ? track.getSettings() : {};
+  const sink = typeof audio.sinkId === "string" ? audio.sinkId : "";
+  let outputLabel = "";
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const out = devices.find((d) => d.kind === "audiooutput" && d.deviceId === (sink || "default"));
+    if (out) outputLabel = out.label;
+  } catch {}
+  if (ctx !== audio || ws !== sock || sock.readyState !== 1) return;
+  const r = {
+    input_id: settings.deviceId || "",
+    input_group: settings.groupId || "",
+    input_label: track ? track.label : "",
+    output_id: sink,
+    output_label: outputLabel,
+    echo_cancellation: flag(settings.echoCancellation),
+    noise_suppression: flag(settings.noiseSuppression),
+    auto_gain_control: flag(settings.autoGainControl),
+    live: !!track && track.readyState === "live" && !track.muted && audio.state === "running",
+    sample_rate: num(audio.sampleRate),
+    track_rate: num(settings.sampleRate),
+    input: num(settings.latency),
+    base: num(audio.baseLatency),
+    output: num(audio.outputLatency),
+  };
+  const text = JSON.stringify(r);
+  if (text === sock.route) return;
+  sock.route = text;
+  sock.send(JSON.stringify({ type: "route", route: r }));
 }
 
 // connect opens the call's socket for player, the call's own worklet, with
@@ -292,6 +335,12 @@ function connect(node, audio, track) {
   const sock = new WebSocket(wsUrl);
   ws = sock;
   sock.binaryType = "arraybuffer";
+  // Each change the page can see of its audio route is sent (route); the
+  // track's settings and the latencies are read again each second, as no
+  // event tells of their change.
+  const changed = () => {
+    if (ws === sock) route(sock, audio, track);
+  };
   sock.onopen = () => {
     if (ws !== sock) return;
     // A new call: the player starts from generation 0, as its speaker does.
@@ -300,14 +349,27 @@ function connect(node, audio, track) {
     sock.send(JSON.stringify({ type: "mic_format", stamped: true }));
     sock.stamped = true;
     latency(sock, audio, track);
+    route(sock, audio, track);
+    navigator.mediaDevices.addEventListener("devicechange", changed);
+    audio.addEventListener("sinkchange", changed);
+    audio.addEventListener("statechange", changed);
+    if (track) ["mute", "unmute", "ended"].forEach((k) => track.addEventListener(k, changed));
     $("state").textContent = "Connecting the voice";
     $("mute").disabled = false;
     clearInterval(pinger);
     pinger = setInterval(() => send({ type: "ping" }), 15000);
+    clearInterval(router);
+    router = setInterval(() => {
+      if (ws !== sock) return;
+      latency(sock, audio, track);
+      route(sock, audio, track);
+    }, 1000);
   };
   sock.onclose = () => {
     if (ws !== sock) return;
     clearInterval(pinger);
+    clearInterval(router);
+    navigator.mediaDevices.removeEventListener("devicechange", changed);
     stop();
     $("state").textContent = "Disconnected";
     $("mute").disabled = true;

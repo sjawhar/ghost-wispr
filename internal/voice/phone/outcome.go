@@ -36,6 +36,7 @@ const (
 	reasonStopped     = "stopped"     // the voice stopped before the write's undo time ended
 	reasonUndelivered = "undelivered" // Dispatch made and keeps the message, but could not deliver it (errUndelivered)
 	reasonEnded       = "ended"       // the call ended, or the voice stopped, before Sami answered a proposal (callEndedLocked)
+	reasonRoute       = "route"       // the page reported no audio route when the proposal's clip came up to play (Functions.routeStart)
 )
 
 // sentLines is a sent write's line, by its kind; a review's by its kind and
@@ -64,6 +65,7 @@ var failedLines = map[string]string{
 	reasonRefused:     "Not sent: it was refused.",
 	reasonUndelivered: "Message kept, not delivered yet.",
 	reasonEnded:       "Not sent: the call ended first.",
+	reasonRoute:       "Not sent. I cannot time a yes on this audio route.",
 }
 
 const (
@@ -309,11 +311,21 @@ type outcomeSay struct {
 }
 
 // linePlay is the line playing now (Call.playing): cut cuts it, for why.
+// lead is the frames of silence before its audio. loud is where in its
+// audio, in frames, its first loud window begins (-1 until one came;
+// sawAudio), and start its audible start on the page's clock, once placed
+// (Call.lineStartOf).
 type linePlay struct {
 	say    *outcomeSay
 	pb     *audio.Playback
 	cancel context.CancelCauseFunc
 	out    *audio.Output
+	lead   int
+
+	mu      sync.Mutex
+	loud    int
+	scanned int // the frames of its audio sawAudio judged, in whole windows
+	start   pageEnd
 }
 
 // cut ends the line before its end, for why: its writes and its wait stop,
@@ -321,6 +333,28 @@ type linePlay struct {
 func (p *linePlay) cut(why string) {
 	p.cancel(errors.New(why))
 	p.out.CancelPlaybacks(p.pb)
+}
+
+// sawAudio takes pcm, the line's audio queued so far (all of it when
+// whole), and finds its first loud window (loud) as loudEnd judges them:
+// only whole windows until the audio is whole.
+func (p *linePlay) sawAudio(pcm []byte, whole bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(pcm) / 2
+	for p.loud < 0 && p.scanned < n {
+		to := p.scanned + speakerLoudWindow
+		if to > n {
+			if !whole {
+				return
+			}
+			to = n
+		}
+		if windowLoud(pcm, p.scanned, to) {
+			p.loud = p.scanned
+		}
+		p.scanned = to
+	}
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -395,7 +429,8 @@ func (c *Call) playLine(say *outcomeSay) {
 	ctx, cancel := context.WithCancelCause(c.ctx)
 	defer cancel(nil)
 	pb := c.out.Begin(audio.InputChime, "outcome "+say.act)
-	play := &linePlay{say: say, pb: pb, cancel: cancel, out: c.out}
+	lead := int(lineLead * SpeakerRate / time.Second)
+	play := &linePlay{say: say, pb: pb, cancel: cancel, out: c.out, lead: lead, loud: -1}
 	c.lineMu.Lock()
 	c.playing = play
 	c.lineMu.Unlock()
@@ -415,7 +450,7 @@ func (c *Call) playLine(say *outcomeSay) {
 			return
 		}
 	}
-	lead := int(lineLead * SpeakerRate / time.Second)
+	defer c.watchStall(play)()
 	start := time.Now()
 	// A line of the program's answers Sami's last turn: the watch on it
 	// ends (watchTurn).
@@ -437,13 +472,23 @@ func (c *Call) playLine(say *outcomeSay) {
 	pcm := say.pcm
 	if err == nil {
 		if say.stream {
-			pcm, err = c.streamLine(ctx, pb, say.line, format)
+			pcm, err = c.streamLine(ctx, pb, say.line, format, play)
 		} else {
+			play.sawAudio(pcm, true)
 			err = pb.WriteAll(ctx, pcm, format)
 		}
 	}
 	if err == nil {
 		err = pb.WaitSettled(ctx, int64(lead+len(pcm)/2))
+	}
+	// A prompt clip is heard only once the page reported its last frame
+	// audible, with no speech of Sami's over it (promptCheck).
+	var e pageEnd
+	if err == nil && say.heard != nil {
+		var why string
+		if e, why = c.promptCheck(ctx, play, pcm); why != "" {
+			err = errors.New(why)
+		}
 	}
 	unplay()
 	end := time.Now()
@@ -457,9 +502,7 @@ func (c *Call) playLine(say *outcomeSay) {
 	} else if say.id != "" {
 		c.cfg.Functions.Heard(say.id)
 	}
-	var e pageEnd
 	if err == nil && say.heard != nil {
-		e = c.lineAudible(pb, pcm, lead)
 		fields["end_ok"], fields["end_lo"], fields["end_hi"] = e.ok, e.lo.sec(), e.hi.sec()
 	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
@@ -479,9 +522,10 @@ const lineMost = time.Minute
 // queues its audio on pb as it comes, whole frames at a time: no wait for
 // the whole clip (Aura's first audio comes about 130 ms after the text on a
 // warm socket, and a proposal's 6 to 8 s of audio in about 3 s). It returns
-// the audio queued. A socket that fails before any audio came is opened
-// again, once: a warm socket may have been closed while idle.
-func (c *Call) streamLine(ctx context.Context, pb *audio.Playback, text string, format audio.AudioFormat) ([]byte, error) {
+// the audio queued, which play sees as it is queued (linePlay.sawAudio). A
+// socket that fails before any audio came is opened again, once: a warm
+// socket may have been closed while idle.
+func (c *Call) streamLine(ctx context.Context, pb *audio.Playback, text string, format audio.AudioFormat, play *linePlay) ([]byte, error) {
 	var pcm []byte
 	var odd []byte
 	emit := func(chunk []byte) error {
@@ -498,6 +542,7 @@ func (c *Call) streamLine(ctx context.Context, pb *audio.Playback, text string, 
 			return err
 		}
 		pcm = append(pcm, chunk...)
+		play.sawAudio(pcm, false)
 		return nil
 	}
 	for try := 0; ; try++ {
@@ -582,16 +627,22 @@ func loudEnd(pcm []byte) int {
 	end := 0
 	for from := 0; from < n; from += speakerLoudWindow {
 		to := min(from+speakerLoudWindow, n)
-		var sum float64
-		for i := from; i < to; i++ {
-			v := float64(int16(binary.LittleEndian.Uint16(pcm[2*i:])))
-			sum += v * v
-		}
-		if levelDB(sum, to-from) > speakerLoudDB {
+		if windowLoud(pcm, from, to) {
 			end = to
 		}
 	}
 	return end
+}
+
+// windowLoud reports whether frames [from, to) of pcm (PCM16 at
+// SpeakerRate) are loud: their level passes speakerLoudDB.
+func windowLoud(pcm []byte, from, to int) bool {
+	var sum float64
+	for i := from; i < to; i++ {
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[2*i:])))
+		sum += v * v
+	}
+	return levelDB(sum, to-from) > speakerLoudDB
 }
 
 // unheard is why a line played under ctx ended before the page played it

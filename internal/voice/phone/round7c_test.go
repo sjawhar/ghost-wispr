@@ -61,11 +61,12 @@ func r7cLast(a *Audit, event string) map[string]any {
 }
 
 // TestThePagesInputLatencyWidensTheYesMargin fails if the microphone's
-// input latency the page reports over its socket does not widen the margin
-// a plain yes must begin after the end (yesMargin: 300 ms and the latency,
-// up to 300 ms more, or 600 ms when none is reported), or if a negative,
-// missing or huge latency is taken as given, or replaces a good one. The
-// control: with no latency message, the margin is 600 ms.
+// input latency the page reports over its socket does not set the
+// threshold a plain yes must begin after the end (thresholdOf: 300 ms and
+// the larger of 300 ms and the latency, with no cap since Sol's ninth
+// review, finding 4), or if a negative or missing latency is taken as
+// given, or replaces a good one. A huge one counts up to pageLatencyMax.
+// The control: with no latency message, the threshold is 600 ms.
 func TestThePagesInputLatencyWidensTheYesMargin(t *testing.T) {
 	const good = `{"type":"latency","input":0.1,"output":0.02,"base":0.01}`
 	for _, tc := range []struct {
@@ -75,13 +76,13 @@ func TestThePagesInputLatencyWidensTheYesMargin(t *testing.T) {
 		latency any
 		logged  map[string]any // the page_latency audit of the last message, when set
 	}{
-		{"a headset's 100 ms", []string{good}, 400, int64(100), map[string]any{"input_ms": int64(100), "output_ms": int64(20), "base_ms": int64(10)}},
-		{"500 ms, past the cap", []string{`{"type":"latency","input":0.5,"output":0.02,"base":0.01}`}, 600, int64(500), nil},
+		{"a headset's 100 ms", []string{good}, 600, int64(100), map[string]any{"input_ms": int64(100), "output_ms": int64(20), "base_ms": int64(10)}},
+		{"500 ms, past the old cap", []string{`{"type":"latency","input":0.5,"output":0.02,"base":0.01}`}, 800, int64(500), nil},
 		{"a negative latency", []string{`{"type":"latency","input":-0.1,"output":0.02,"base":0.01}`}, 600, "none", nil},
 		{"no latency the browser gives", []string{`{"type":"latency","input":null,"output":null,"base":null}`}, 600, "none",
 			map[string]any{"input_ms": "none", "output_ms": "none", "base_ms": "none"}},
-		{"a huge latency", []string{`{"type":"latency","input":1e300,"output":0.02,"base":0.01}`}, 600, int64(10000), nil},
-		{"a good latency, then a negative one", []string{good, `{"type":"latency","input":-0.1,"output":0.02,"base":0.01}`}, 400, int64(100), nil},
+		{"a huge latency", []string{`{"type":"latency","input":1e300,"output":0.02,"base":0.01}`}, 10300, int64(10000), nil},
+		{"a good latency, then a negative one", []string{good, `{"type":"latency","input":-0.1,"output":0.02,"base":0.01}`}, 600, int64(100), nil},
 		{"control: no latency message", nil, 600, "none", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,14 +144,14 @@ func TestThePagesInputLatencyWidensTheYesMargin(t *testing.T) {
 			c := call
 			mu.Unlock()
 			c.mu.Lock()
-			latency, reported := c.inputLatency, c.latencyReported
+			route := c.route
 			c.mu.Unlock()
 			got := any("none")
-			if reported {
-				got = latency.Milliseconds()
+			if route.inputOK {
+				got = route.input.Milliseconds()
 			}
-			if margin := yesMargin(latency, reported).Milliseconds(); margin != tc.margin || got != tc.latency {
-				t.Errorf("margin %d ms, input latency %v; want %d ms, %v", margin, got, tc.margin, tc.latency)
+			if margin := thresholdOf(route, echoFound{}).t.Milliseconds(); margin != tc.margin || got != tc.latency {
+				t.Errorf("threshold %d ms, input latency %v; want %d ms, %v", margin, got, tc.margin, tc.latency)
 			}
 		})
 	}

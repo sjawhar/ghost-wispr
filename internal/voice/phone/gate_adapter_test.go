@@ -23,7 +23,8 @@ type gateState struct {
 
 // gateOpen builds a case's call. Its fake Aura streams gateClipLen of loud
 // audio for a proposal (gateWhole), fails 400 ms into it (gateStops), or
-// never opens (gateEngine).
+// never opens (gateEngine). Its page reports a live audio route, with no
+// latencies, as the page does at its start (Call.Route).
 func gateOpen(t *testing.T, g *gateCall) {
 	t.Helper()
 	g.listen = &gateListen{g: g}
@@ -34,11 +35,13 @@ func gateOpen(t *testing.T, g *gateCall) {
 		t.Fatal(err)
 	}
 	c.StampMic(true)
+	c.Route(&routeReport{InputID: "mic", InputLabel: "Test microphone", OutputLabel: "Test speaker", Live: true})
 	g.c = c
 }
 
-// gatePlayed is the page's play report, stamped at at on its clock.
-func gatePlayed(s *Speaker, gen, frames int64, at float64) { s.PlayedAt(gen, frames, &at) }
+// gatePlayed is the page's play report, made at at on its clock, and
+// audible then: the case's page reports no output latency.
+func gatePlayed(s *Speaker, gen, frames int64, at float64) { s.Report(gen, frames, &at, &at) }
 
 // gateMic sends the call a microphone frame captured at at on the page
 // clock, with its stamp before its audio.
@@ -79,7 +82,8 @@ func gateClosed(s *Speaker) bool {
 
 // gateEnd is the proposal's audible end E on the page clock, as the call
 // took it when its clip was heard to its end, and whether the call placed
-// it.
+// it. It is not placed when the proposal dropped first: speech of Sami's
+// over its clip drops it (Sol's ninth review, finding 2).
 func gateEnd(t *testing.T, g *gateCall) (float64, bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -88,6 +92,10 @@ func gateEnd(t *testing.T, g *gateCall) (float64, bool) {
 			ok, _ := fields["end_ok"].(bool)
 			end, _ := fields["end_hi"].(float64)
 			return end, ok
+		}
+		if r7cCount(g.f.cfg.Audit, "proposal_dropped") > 0 {
+			t.Logf("the proposal dropped; outcome_heard: %v", r8Events(g.f.cfg.Audit, "outcome_heard"))
+			return 0, false
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

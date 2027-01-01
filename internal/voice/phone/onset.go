@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
@@ -93,15 +94,16 @@ const micFloorDB = -90.0
 const pageLatencyMax = 10 * time.Second
 
 // audioWindow is how long after the audible end of what Sami heard the
-// first word of his plain yes must start, before the input latency
-// (yesMargin): it covers the frames' quantization (20 ms), the
-// worklet's 20 ms block, the speech-to-text's word times, and margin.
+// first word of his plain yes must start, on top of the allowance for the
+// delay the page's stamps may not show (yesThreshold): it covers the
+// frames' quantization (20 ms), the worklet's 20 ms block, the
+// speech-to-text's word times, and margin.
 const audioWindow = 300 * time.Millisecond
 
-// inputLatencyCap bounds the microphone's input latency that the margin
-// adds, and is the latency taken when the page reports none: a Bluetooth
-// headset's microphone is about 200 ms behind.
-const inputLatencyCap = 300 * time.Millisecond
+// allowanceFloor is the least allowance A the threshold takes for the
+// delay the page's stamps may not show (yesThreshold), whatever the page
+// reports: a Bluetooth headset's microphone is about 200 ms behind.
+const allowanceFloor = 300 * time.Millisecond
 
 // onsetRule is the speech detector's rule. A frame's level is its RMS in
 // dBFS. The noise floor starts at floorStart; outside speech it follows a
@@ -161,12 +163,18 @@ type micSpeech struct {
 	stamps []micStamp
 	first  int64
 	k0     int64
+	// newest is the newest stamp taken, if newestOK: the microphone audio
+	// has come through its frame (through).
+	newest   pageTime
+	newestOK bool
 }
 
-// micStamp is one frame's stamp, if it has one.
+// micStamp is one frame's stamp, if it has one, and its level: its RMS in
+// full scale, from 0 to 1, which the echo measurement reads (findEcho).
 type micStamp struct {
-	at pageTime
-	ok bool
+	at  pageTime
+	ok  bool
+	amp float32
 }
 
 // newMicSpeech is a call's microphone, with rule.
@@ -182,7 +190,10 @@ func (m *micSpeech) take(at pageTime, ok bool, pcm []int16) int64 {
 	k := m.n
 	m.n++
 	prev, had := m.stampLocked(k - 1)
-	m.stamps = append(m.stamps, micStamp{at: at, ok: ok})
+	m.stamps = append(m.stamps, micStamp{at: at, ok: ok, amp: micAmp(pcm)})
+	if ok && (!m.newestOK || at > m.newest) {
+		m.newest, m.newestOK = at, true
+	}
 	if !ok || !had || at.sub(prev.add(micFrameTime)) > micGap || at < prev {
 		m.breakLocked(k)
 	}
@@ -350,6 +361,110 @@ func (m *micSpeech) gapIn(from, to pageTime) string {
 		}
 	}
 	return fmt.Sprintf("the microphone audio has no frame from %.3f s to %.3f s", at.sec(), to.sec())
+}
+
+// joined reports whether frames k1 to k2 are each kept and stamped, with
+// no break of the stream between them: each stamp at or after the one
+// before it, and at most micGap past its 20 ms (take). A word whose start
+// and end lie on either side of a break is tied to no time: the program
+// cannot tell that its sound was one word (Sol's ninth review, finding 6).
+func (m *micSpeech) joined(k1, k2 int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev, ok := m.stampLocked(k1)
+	if !ok || k2 < k1 {
+		return false
+	}
+	for k := k1 + 1; k <= k2; k++ {
+		s, ok := m.stampLocked(k)
+		if !ok || s < prev || s.sub(prev.add(micFrameTime)) > micGap {
+			return false
+		}
+		prev = s
+	}
+	return true
+}
+
+// runAt is the start of the earliest stamped speech run with a speech
+// frame in [from, to], and whether one has: the program's own onset of
+// the speech that holds a word said over that span.
+func (m *micSpeech) runAt(from, to pageTime) (pageTime, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.runs {
+		if r.ok && r.startAt <= to && r.lastAt.add(micFrameTime) > from {
+			return r.startAt, true
+		}
+	}
+	return 0, false
+}
+
+// through reports whether the microphone audio came through t: a frame
+// stamped at or past t's 20 ms before it was taken.
+func (m *micSpeech) through(t pageTime) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.newestOK && m.newest.add(micFrameTime) >= t
+}
+
+// waitThrough waits, at most bound, for the microphone audio to come
+// through t (through), and reports whether it did.
+func (m *micSpeech) waitThrough(ctx context.Context, t pageTime, bound time.Duration) bool {
+	deadline := time.Now().Add(bound)
+	for !m.through(t) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(micFrameTime):
+		}
+	}
+	return true
+}
+
+// micLevelAt is one stamped microphone frame's stamp and level (micStamp),
+// and whether a speech run holds it.
+type micLevelAt struct {
+	at     pageTime
+	amp    float64
+	speech bool
+}
+
+// envelope is the level of each stamped frame kept that begins in [from,
+// to), oldest first, each marked when a stamped speech run holds it: the
+// echo measurement leaves those out, as Sami's speech is no echo (findEcho).
+func (m *micSpeech) envelope(from, to pageTime) []micLevelAt {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []micLevelAt
+	for _, s := range m.stamps {
+		if !s.ok || s.at < from || s.at >= to {
+			continue
+		}
+		l := micLevelAt{at: s.at, amp: float64(s.amp)}
+		for _, r := range m.runs {
+			if r.ok && s.at >= r.startAt && s.at < r.lastAt.add(micFrameTime) {
+				l.speech = true
+				break
+			}
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// micAmp is pcm's RMS in full scale, from 0 to 1.
+func micAmp(pcm []int16) float32 {
+	if len(pcm) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, v := range pcm {
+		sum += float64(v) * float64(v)
+	}
+	return float32(math.Sqrt(sum/float64(len(pcm))) / 32768)
 }
 
 // micLevel is pcm's RMS in dBFS, at least micFloorDB.

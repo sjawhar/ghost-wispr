@@ -29,6 +29,7 @@ func outLines() []string {
 		"Message withdrawn.", "Withdrawal kept, not delivered yet.", "Declined.",
 		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
 		"Not sent: it was refused.", "Not sent: the call ended first.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
+		"Not sent. I cannot time a yes on this audio route.",
 		"Message kept, not delivered yet.", "While you were away:",
 		"Say yes again to send it.", "Say yes again to delete it.", "Say yes again to withdraw it.",
 		"Nothing is waiting for a yes.", "Nothing is waiting for an answer.", "Say that again?",
