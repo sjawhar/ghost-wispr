@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -190,6 +191,103 @@ func TestAWriteWithNoClearAnswerIsSentOnceMore(t *testing.T) {
 				t.Errorf("Dispatch had the tries %q, want %d under one key", keys, tc.tries)
 			}
 		})
+	}
+}
+
+// TestAMessageNotDeliveredIsNotDone fails if the voice is told that a
+// message reached its agent when Dispatch kept it and could not deliver it,
+// or if it is sent a second time.
+func TestAMessageNotDeliveredIsNotDone(t *testing.T) {
+	s := newStandIn()
+	s.undelivered = true
+	r := call(t, testFunctions(t, s), "tell_agent", tellWatch)
+	if r.Status == tools.StatusOK || !strings.Contains(r.Output, `"done":false`) || !strings.Contains(r.Output, "no such session") {
+		t.Errorf("tell_agent = %+v, want it not done, and why", r)
+	}
+	if took := s.took(); len(took) != 1 {
+		t.Errorf("Dispatch took %d messages, want 1", len(took))
+	}
+}
+
+// TestARetriedWriteIsToldRight fails if the second try of a change has
+// another Idempotency-Key than the first, or if a delete is told as not
+// done because the second try finds the first one made.
+func TestARetriedWriteIsToldRight(t *testing.T) {
+	for method, second := range map[string]int{http.MethodPatch: 200, http.MethodDelete: 409} {
+		s := newStandIn()
+		var keys []string
+		s.fail = func(w http.ResponseWriter, r *http.Request) bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			keys = append(keys, r.Header.Get("Idempotency-Key"))
+			w.WriteHeader([]int{502, second}[len(keys)-1])
+			_, _ = io.WriteString(w, `{}`)
+			return true
+		}
+		r := call(t, testFunctions(t, s), "dispatch_api", `{"method":"`+method+`","path":"/api/v1/comments/c1","body":{"body":"Hi."}}`)
+		if r.Status != tools.StatusOK || len(keys) != 2 {
+			t.Errorf("%s = %+v after %d tries, want it done after 2", method, r, len(keys))
+		}
+		if method == http.MethodPatch && (keys[0] == "" || keys[0] != keys[1]) {
+			t.Errorf("the tries of PATCH had keys %q, want one key", keys)
+		}
+	}
+}
+
+// TestAnAnswerKeepsToTheAskAsItWasTold fails if an answer takes the
+// revision of an ask that another read, beside the answer's own, brought
+// after Sami was told of it.
+func TestAnAnswerKeepsToTheAskAsItWasTold(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	later, once := "2026-12-31T10:00:00Z", sync.Once{}
+	s.beforeRead = func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.asks[0].EditedAt = &later
+			s.mu.Unlock()
+			call(t, f, "inbox", `{}`)
+		})
+	}
+	if r := call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
+		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
+	}
+}
+
+// TestTwoUndosTakeBackTwoWrites fails if two undos at the same time take
+// back the same write.
+func TestTwoUndosTakeBackTwoWrites(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	for range 2 {
+		call(t, f, "comment", `{"issue":"ISSUE-1","body":"Hi."}`)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { call(t, f, "undo", `{}`) })
+	}
+	wg.Wait()
+	var deleted []string
+	for _, w := range s.took() {
+		if w.Method == http.MethodDelete {
+			deleted = append(deleted, w.Path)
+		}
+	}
+	slices.Sort(deleted)
+	if !slices.Equal(deleted, []string{"/comments/comment-1", "/comments/comment-2"}) {
+		t.Errorf("deleted %q, want each comment once", deleted)
+	}
+}
+
+// TestTheVerdictIsWhatSamiSaid fails if the words for one answer to an
+// approval give the other.
+func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
+	a := newStandIn().asks[1]
+	for said, want := range map[string]string{"Approve": "Approve", "yes": "Approve", "request changes": "Request changes", "reject": "Request changes", "approve the changes": ""} {
+		if got, _ := verdict(&a, said); got != want {
+			t.Errorf("%q gives %q, want %q", said, got, want)
+		}
 	}
 }
 

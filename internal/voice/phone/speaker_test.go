@@ -81,8 +81,15 @@ func TestWriteWaitsWhileThePageHoldsTheHold(t *testing.T) {
 }
 
 // TestASilentPageFailsTheStream fails if Write waits on forever when the
-// page stops reporting, or fails while it still reports.
+// page stops reporting, or reports that it plays no more; or if it fails at
+// once.
 func TestASilentPageFailsTheStream(t *testing.T) {
+	for _, reports := range []bool{false, true} {
+		t.Run(fmt.Sprint("the page reports ", reports), func(t *testing.T) { silentPage(t, reports) })
+	}
+}
+
+func silentPage(t *testing.T, reports bool) {
 	page := &pageSink{}
 	s := NewSpeaker(page.send)
 	fill(t, s, 7200)
@@ -101,6 +108,9 @@ func TestASilentPageFailsTheStream(t *testing.T) {
 	mu.Lock()
 	now = now.Add(speakerSilent + time.Second)
 	mu.Unlock()
+	if reports {
+		s.Played(0, 0)
+	}
 	select {
 	case err := <-done:
 		if err == nil {

@@ -32,6 +32,10 @@ type standIn struct {
 	// fail, when set, answers a write in the place of the stand-in, and
 	// reports whether it did.
 	fail func(w http.ResponseWriter, r *http.Request) bool
+	// undelivered has each message kept and not delivered.
+	undelivered bool
+	// beforeRead, when set, runs as an ask is read.
+	beforeRead func()
 	// hold, when set, is waited on by each write before it is taken.
 	hold chan struct{}
 }
@@ -48,6 +52,12 @@ func newStandIn() *standIn {
 
 func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
+	s.mu.Lock()
+	before := s.beforeRead
+	s.mu.Unlock()
+	if before != nil && r.Method == http.MethodGet && strings.HasPrefix(path, "/asks/") {
+		before()
+	}
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	if r.Method == http.MethodGet {
 		s.mu.Lock()
@@ -124,7 +134,11 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/answer"):
 		out(map[string]any{"id": strings.Split(path, "/")[2], "state": "answered", "answer": map[string]any{"selected": got.Body["selected"], "text": cmp.Or(got.Body["text"], any(nil))}})
 	case strings.HasSuffix(path, "/messages"):
-		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": "sent"}}})
+		state := "sent"
+		if s.undelivered {
+			state = "failed"
+		}
+		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": state, "error": "no such session"}}})
 	case strings.HasSuffix(path, "/comments"):
 		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
 	case path == "/issues":
