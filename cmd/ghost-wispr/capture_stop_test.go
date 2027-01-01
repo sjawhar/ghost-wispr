@@ -439,8 +439,14 @@ func TestAPausesEndDuringTheStopsEndFinishesIt(t *testing.T) {
 	if !overlapped.Load() {
 		t.Fatal("control: the settlement's end did not begin while the store refused the stop's end")
 	}
+	// The settlement releases its last end's context once its work has ended
+	// (startSettling), which can be just after the stop returned.
+	capture.mu.Lock()
+	settled := capture.settled
+	capture.mu.Unlock()
+	awaitClosed(t, settled, "the pause's settlement")
 	if made, released := ends.made.Load(), ends.released.Load(); made == 0 || released != made {
-		t.Errorf("the settlement released %d of the %d end contexts it made once the stop returned; want all, and at least one", released, made)
+		t.Errorf("the settlement released %d of the %d end contexts it made once it ended; want all, and at least one", released, made)
 	}
 	if !closeStore(ctx, db) {
 		t.Fatal("closeStore left the store open")
@@ -560,7 +566,7 @@ func TestAnOpeningTheStopOvertakesOpensNothing(t *testing.T) {
 			settling, releaseSettle := make(chan struct{}), make(chan struct{})
 			resuming, releaseResume := make(chan struct{}), make(chan struct{})
 			var resumed atomic.Bool
-			capture := newCaptureGate(nil, func() { close(settling); <-releaseSettle }, func() {
+			capture := newCaptureGate(nil, settleWith(func() { close(settling); <-releaseSettle }), func() {
 				resumed.Store(true)
 				if stop == "the gate's stop during beforeResume" {
 					close(resuming)
@@ -647,10 +653,10 @@ func TestAShutdownKeepsAnAcceptedResumesSavedState(t *testing.T) {
 				capture := newSessionCaptureGate(appCtx, manager, recorder, func() deepgramFinalizer { return nil }, 10*time.Millisecond, testEndRetry, nopLogf)
 				settling, releaseSettle := make(chan struct{}), make(chan struct{})
 				settle := capture.settle
-				capture.settle = func() {
+				capture.settle = func() func() {
 					close(settling)
 					<-releaseSettle
-					settle()
+					return settle()
 				}
 				openings := &countedBackground{backgroundWork: manager}
 				capture.background = openings

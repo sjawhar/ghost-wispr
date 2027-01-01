@@ -397,10 +397,13 @@ func TestNoFlushStartsAStoreCallOnceTheStopsLimitHasCutTheEnds(t *testing.T) {
 					defer release()
 					ended := make(chan error, 1)
 					go func() {
-						ended <- manager.Run(context.Background(), func(context.Context) error {
-							defer release()
+						err := manager.Run(context.Background(), func(context.Context) error {
 							return manager.ForceEndSession(end)
 						})
+						// Released once the work has ended, as every end on
+						// EndContext is (EndContext).
+						release()
+						ended <- err
 					}()
 					<-saving
 					go func() {

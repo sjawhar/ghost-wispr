@@ -358,7 +358,7 @@ func TestFailedMicStartClosesTheDevice(t *testing.T) {
 func TestAPauseDuringAStartsOpenCancelsTheStart(t *testing.T) {
 	settle := make(chan struct{})
 	t.Cleanup(sync.OnceFunc(func() { close(settle) }))
-	capture := newCaptureGate(nil, func() { <-settle }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-settle }), nil)
 	// As wireLightConsent wires it: the open's red confirmation consults the gate.
 	capture.beforeMicOpenRed = func(allowed func() error) error { return allowed() }
 	capture.Pause() // during audio.NewMic

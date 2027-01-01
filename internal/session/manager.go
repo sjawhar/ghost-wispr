@@ -1136,7 +1136,10 @@ func (m *Manager) SetStoredWordsGrace(d time.Duration) {
 // StopBackground stops waiting, at the latest the stored-words grace past its
 // context's deadline, or, made after that, shortly after it is made. Until
 // cancel is called, StopBackground waits for its work past its deadline, up
-// to that limit, so the caller calls cancel as soon as the end has returned.
+// to that limit. The caller calls cancel as soon as the end has returned and
+// the work it runs in (Run, Go) has ended, in that order: a stop past its
+// deadline that finds the end released and its work still running gives up
+// on that work, with its deadline's error, though the work was about to end.
 func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
