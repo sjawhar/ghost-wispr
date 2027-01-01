@@ -211,22 +211,30 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 			return err
 		}
 		w.message = sent.ID
-		switch sent.State {
-		case "failed":
-			return &undelivered{cut(Plain(sent.Error), 200)}
-		case "queued":
-			out["not_delivered_yet"] = "the agent is not running now, and Dispatch keeps the message for it"
-		case "sent", "accepted":
+		if w.waits, err = reached(sent); err == nil && w.waits == "" {
 			out["delivery"] = "delivered"
-		default:
-			out["not_delivered_yet"] = "it is on its way"
 		}
-		return nil
+		return err
 	})
 	if r.Status == tools.StatusOK {
 		go f.watchReplies(w.message, to)
 	}
 	return r
+}
+
+// reached says why the agent a message was sent to does not have it yet, ""
+// when it does. The error is one of a message it will not get.
+func reached(sent MessageSent) (waits string, err error) {
+	switch sent.State {
+	case "failed":
+		return "", &undelivered{cut(Plain(sent.Error), 200)}
+	case "sent", "accepted":
+		return "", nil
+	case "queued":
+		return "the agent is not running now, and Dispatch keeps the message for it", nil
+	default:
+		return "it is on its way", nil
+	}
 }
 
 // watchReplies notes each reply the session writes in message id's
