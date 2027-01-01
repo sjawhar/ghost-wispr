@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -91,6 +92,15 @@ type Voice struct {
 	Enabled     bool     `yaml:"enabled"`
 	Engine      string   `yaml:"engine"`       // gptlive or dgagent
 	WakePhrases []string `yaml:"wake_phrases"` // said at the start of a sentence
+	// Instructions are what the voice is told: what it is, and how it works
+	// and speaks. Blank, it is told the engine's own text for a meeting.
+	Instructions string `yaml:"instructions,omitempty"`
+	// Tools are the functions the voice has, by name. With none named, it has
+	// every function its program can give it.
+	Tools []string `yaml:"tools,omitempty"`
+	// Keyterms are words the phone voice's speech-to-text listens for, beside
+	// the names of the agents that run.
+	Keyterms []string `yaml:"keyterms,omitempty"`
 	// PausedListener makes a pause from the power button or the page go to
 	// listening, where a listener in the process holds the microphone for
 	// "Wispr, start recording" alone, in a build that has it (-tags kws) and
@@ -110,8 +120,11 @@ type Voice struct {
 	// DGAgent is voice C's provider and the model that keeps its turns.
 	DGAgent DGAgent `yaml:"dgagent"`
 	// DispatchURL is Dispatch's API, which the voice's functions read and
-	// write with the unit's own token (GHOST_WISPR_DISPATCH_TOKEN).
+	// write with the token that DispatchTokenEnv's variable holds.
 	DispatchURL string `yaml:"dispatch_url"`
+	// DispatchTokenEnv is that variable's name, and so whom the voice acts
+	// as; "" is the unit's own, GHOST_WISPR_DISPATCH_TOKEN.
+	DispatchTokenEnv string `yaml:"dispatch_token_env,omitempty"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
 }
@@ -864,7 +877,7 @@ func loadSecrets(cfg *Config, envFile map[string]string) {
 			cfg.ProviderKeys[name] = v
 		}
 	}
-	cfg.DispatchToken = os.Getenv(EnvPrefix + "DISPATCH_TOKEN")
+	cfg.DispatchToken = os.Getenv(cmp.Or(strings.TrimSpace(cfg.Voice.DispatchTokenEnv), EnvPrefix+"DISPATCH_TOKEN"))
 }
 
 type googleCredentialInfo struct {

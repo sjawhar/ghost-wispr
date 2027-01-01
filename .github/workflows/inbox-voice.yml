@@ -42,11 +42,13 @@ jobs:
           exit 1
 
       - name: Build
-        run: go build -trimpath -ldflags "-X main.revision=${GITHUB_SHA}" -o inbox-voice ./cmd/inbox-voice
+        run: go build -trimpath -ldflags "-X main.revision=${GITHUB_SHA}" -o inbox-voice ./cmd/inbox-voice && cp deploy/inbox/inbox.yaml .
 
       - name: Upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: inbox-voice-linux-amd64
-          path: inbox-voice
+          path: |
+            inbox-voice
+            inbox.yaml
           retention-days: 14
