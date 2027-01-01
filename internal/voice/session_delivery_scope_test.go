@@ -66,6 +66,10 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 				cfg.Recorder = store
 				cfg.Red = func() bool { return true }
 			})
+			// Cleanups run last first: this one runs before the rig's close,
+			// which would wait for a delivery that holds its write.
+			release := sync.OnceFunc(func() { close(store.release) })
+			t.Cleanup(release)
 			r.startSession("sess-2")
 			done := make(chan error, 1)
 			go func() {
@@ -77,7 +81,7 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 				t.Fatal("the delivery never wrote its reply")
 			}
 			c.event(r.l)
-			close(store.release)
+			release()
 			var err error
 			select {
 			case err = <-done:
