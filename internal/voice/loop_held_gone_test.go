@@ -63,7 +63,7 @@ func lostAnswers(r *loopRig) []string {
 // and never its words.
 func wantLost(t *testing.T, r *loopRig, n int) {
 	t.Helper()
-	if lost := lostAnswers(r); len(lost) != n || strings.Contains(strings.Join(lost, " "), unboundAnswer) {
+	if lost := lostAnswers(r); len(lost) != n || strings.Contains(strings.Join(lost, " "), "before the start") { // as unboundAnswer has
 		t.Errorf("the loop logged %q; want %d line(s) that an answer was dropped, without its words", lost, n)
 	}
 }
@@ -251,6 +251,10 @@ func TestALaterStartLeavesTheAnswerOfAnotherWaiting(t *testing.T) {
 	wantLost(t, r, 0)
 	r.clock.Advance(loopIdleClose)
 	wantLost(t, r, 1)
+	drainRecord(t, r)
+	if held := heldTexts(rec); !slices.Equal(held, []string{second}) {
+		t.Errorf("after the limit the record holds %q, want the answer of the second start", held)
+	}
 }
 
 // heldTimers keeps back the timers of d that r's loop sets from now on, once they
