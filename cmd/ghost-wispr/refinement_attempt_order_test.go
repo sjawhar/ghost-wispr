@@ -927,12 +927,22 @@ func (r *orderRun) seen(numbers map[string]int, label string) (int, bool) {
 	return n, ok
 }
 
-// cutOff is what a held call returns when the stop cancelled its attempt:
-// the stop's cause, so the attempt reads it as a stop (stopping.CutOff).
-func cutOff(ctx context.Context) error {
-	if ctx != nil && ctx.Err() != nil {
-		return context.Cause(ctx)
+// cutOff is what label's held call returns when the stop cuts its attempt
+// off. A real call returns its stop error once the stop has cancelled the
+// context it was given, so cutOff waits (at most 10 s) for ctx to end and
+// returns its cause, which the attempt reads as a stop (stopping.CutOff). The
+// stop cancels that context while the gate releases the call: returned at
+// once, the stop's error met a context not yet cancelled, and the attempt
+// recorded a failure the stop never causes.
+func (r *orderRun) cutOff(ctx context.Context, label string) error {
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(10 * time.Second):
+		}
 	}
+	r.note("UNKNOWN: the stop did not end the %s attempt's call within 10 s", label)
 	return fmt.Errorf("the attempt was cut off: %w", stopping.ErrStopped)
 }
 
@@ -1025,7 +1035,7 @@ func (tr orderTranscriber) Transcribe(ctx context.Context, _ string) (transcribe
 		case orderExit:
 			return transcribe.BatchResult{}, errOrderExited
 		case orderCancelled:
-			return transcribe.BatchResult{}, cutOff(ctx)
+			return transcribe.BatchResult{}, r.cutOff(ctx, label)
 		case orderFails:
 			return transcribe.BatchResult{}, fmt.Errorf("the %s attempt's transcription fails", label)
 		case orderStoreError: // the commit's
@@ -1055,7 +1065,7 @@ func (s orderSummarizer) summarize(ctx context.Context) (title, text string, err
 		case orderExit:
 			return "", "", errOrderExited
 		case orderCancelled:
-			return "", "", cutOff(ctx)
+			return "", "", r.cutOff(ctx, label)
 		case orderFails:
 			return "", "", fmt.Errorf("the %s attempt's summary fails", label)
 		case orderStoreError: // the write's
@@ -1320,7 +1330,7 @@ func (r *orderRun) holdRestore(ctx context.Context, label string) error {
 	case orderExit:
 		return errOrderExited
 	case orderCancelled:
-		return cutOff(ctx)
+		return r.cutOff(ctx, label)
 	case orderFails:
 		return errors.New("the Drive restore failed: the download was refused")
 	}
