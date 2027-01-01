@@ -1119,12 +1119,12 @@ func (r *orderRun) deliver(u *orderUnit, id string) {
 		return
 	}
 	label, sent := "?", true
-	var text, status string
-	if err := u.db.DB().QueryRow(`SELECT COALESCE(summary, ''), summary_status FROM sessions WHERE id = ?`, id).Scan(&text, &status); err == nil {
+	var text, summaryStatus, status string
+	var ended bool
+	if err := u.db.DB().QueryRow(`SELECT COALESCE(summary, ''), summary_status, status, ended_at IS NOT NULL FROM sessions WHERE id = ?`, id).Scan(&text, &summaryStatus, &status, &ended); err == nil {
 		label = summaryLabel(text)
-		// Envoy's publisher sends nothing for a summary that is not
-		// completed, or is empty (PublishSummaryReady).
-		sent = status == storage.SummaryCompleted && strings.TrimSpace(text) != ""
+		// Envoy's publisher sends only what summarySendable allows.
+		sent = ended && orderSummarySendable(status, summaryStatus, text)
 	}
 	if sent {
 		r.count(r.delivered, label)
@@ -1134,6 +1134,83 @@ func (r *orderRun) deliver(u *orderUnit, id string) {
 			r.note("the older repair's publish went on (%s)", ending)
 		}
 	}
+}
+
+// deliveryFaults is I4's count of summary_ready deliveries: per label, the
+// deliveries equal the summaries stored (stored), by the rules in it. It
+// returns a fault for each label that breaks them.
+func (r *orderRun) deliveryFaults(stored, delivered map[string]int, lines []orderLogLine, row orderRow) []string {
+	stores := maps.Clone(stored)
+	for label := range delivered {
+		if _, ok := stores[label]; !ok {
+			stores[label] = 0
+		}
+	}
+	// A delivery sends what the session holds as it is sent: a summary
+	// replaced before its delivery went out is delivered as the summary that
+	// replaced it, which then has one delivery more than it stored for each
+	// earlier summary with one fewer.
+	firstStore, lastStore := map[string]int{}, map[string]int{}
+	for i, l := range lines {
+		if !orderSummaryStore(l) {
+			continue
+		}
+		label := summaryLabel(l.NewSummary)
+		if _, ok := firstStore[label]; !ok {
+			firstStore[label] = i
+		}
+		lastStore[label] = i
+	}
+	deficit, excess := map[string]int{}, map[string]int{}
+	for label, n := range stores {
+		if d := delivered[label]; d < n {
+			deficit[label] = n - d
+		} else if d > n {
+			excess[label] = d - n
+		}
+	}
+	for label := range deficit {
+		for other := range excess {
+			for deficit[label] > 0 && excess[other] > 0 && lastStore[other] > firstStore[label] {
+				deficit[label]--
+				excess[other]--
+			}
+		}
+	}
+	// A summary that a later write replaced or cleared before its delivery
+	// read the session is not sent: the delivery sends what the session
+	// holds, and nothing for an empty or unfinished summary.
+	replacedAfter := map[string]bool{}
+	for i, l := range lines {
+		old := summaryLabel(l.OldSummary)
+		if last, ok := lastStore[old]; ok && i > last && l.NewSummary != l.OldSummary {
+			replacedAfter[old] = true
+		}
+	}
+	var faults []string
+	for label, n := range stores {
+		d := delivered[label]
+		switch {
+		case deficit[label] == 0 && excess[label] == 0:
+		case deficit[label] > 0 && excess[label] == 0 && replacedAfter[label]:
+		case r.stopped && deficit[label] > 0 && excess[label] == 0 && summaryLabel(row.Summary) == label && row.EnvoyPublishStatus == "pending" &&
+			orderSummarySendable(row.Status, row.SummaryStatus, row.Summary):
+		default:
+			faults = append(faults, fmt.Sprintf("I4: %d summary_ready deliveries of the %s summary, and %d stored (%d not delivered, %d delivered more than stored, after a replaced summary's)", d, label, n, deficit[label], excess[label]))
+		}
+	}
+	slices.Sort(faults)
+	return faults
+}
+
+// orderSummarySendable is Envoy's rule for a summary it may be sent
+// (summarySendable in internal/envoy/publisher.go), for a session whose
+// ended_at is set: an ended session's summary with text, completed, or
+// failed with the text it kept. A running summary, or one with no text, is
+// never sent.
+func orderSummarySendable(status, summaryStatus, summary string) bool {
+	return status == storage.SessionEnded && strings.TrimSpace(summary) != "" &&
+		(summaryStatus == storage.SummaryCompleted || summaryStatus == storage.SummaryFailed)
 }
 
 type orderPublisher struct{ u *orderUnit }
@@ -1700,13 +1777,17 @@ func (r *orderRun) owedToTheNextStart(row orderRow) bool {
 func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 	deadline := time.Now().Add(within)
 	last, quietSince := r.calls.Load(), time.Now()
+	var lastSummary [3]string
 	for {
 		row, err := readOrderRow(u.db, r.id)
 		if err != nil {
 			return false
 		}
-		if n := r.calls.Load(); n != last {
-			last, quietSince = n, time.Now()
+		// A summary's write starts the quiet moment again, as a fake's call
+		// does: a summary path stores its summary, then sends its delivery.
+		summary := [3]string{row.Summary, row.SummaryStatus, strconv.Itoa(row.SummaryVersion)}
+		if n := r.calls.Load(); n != last || summary != lastSummary {
+			last, lastSummary, quietSince = n, summary, time.Now()
 		}
 		atRest := row.RefinementStatus != storage.RefinementRunning && row.SummaryStatus != storage.SummaryRunning &&
 			(!slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume) || r.owedToTheNextStart(row))
@@ -1899,6 +1980,27 @@ func (r *orderRun) removeRecording(db *storage.SQLiteStore) {
 	}
 }
 
+// waitEndSummary waits, at most 5 s, for the end's own summary to end: an
+// end whose refinement could not start summarizes its live words in the
+// manager's background (endSummary with no claim, generateSummary). Its
+// calls carry no label of their own and take the phase's (label), so the
+// newer phase must not begin before they end: a summary started after it
+// would count as the newer attempt's.
+func (r *orderRun) waitEndSummary(u *orderUnit) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		row, err := readOrderRow(u.db, r.id)
+		if err == nil && row.SummaryAttempt > r.before.SummaryAttempt && row.SummaryStatus != storage.SummaryRunning {
+			return
+		}
+		if err != nil || time.Now().After(deadline) {
+			r.t.Errorf("UNKNOWN: the end's own summary did not end within 5 s of its call's return (row summary_attempt %d, status %q, before %d; %v)", row.SummaryAttempt, row.SummaryStatus, r.before.SummaryAttempt, err)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // runOrderCase runs case c once and returns the run at rest.
 func runOrderCase(t *testing.T, root string, c *orderCase) *orderRun {
 	r := newOrderRun(t, root, c)
@@ -1913,6 +2015,9 @@ func runOrderCase(t *testing.T, root string, c *orderCase) *orderRun {
 			r.note("UNKNOWN: the older attempt did not return within 10 s")
 		}
 		r.wg(labelOlder).Wait()
+		if c.older == orderEnd {
+			r.waitEndSummary(u)
+		}
 		r.settle(u)
 		r.disarmChecked()
 		r.runNextPoll(u)
@@ -2438,64 +2543,23 @@ func (r *orderRun) checkAtRest() {
 	}
 	// summary_ready deliveries per label equal the summaries stored. A
 	// process that exited or stopped may not send the last one it stored:
-	// that one must then still be queued for Envoy, whose publisher sends it
-	// at the next start.
+	// that one must then still be queued for Envoy, and sendable, so that
+	// the next start's publish sweep (GetSessionsNeedingEnvoyPublish) sends
+	// it.
+	// The summary path sends its delivery after it stores the summary, on a
+	// goroutine the rest (settle) does not wait for: a count that fails is
+	// taken again, for at most 1 s, while deliveries still come.
 	delivered := r.counted(r.delivered)
-	for label := range delivered {
-		if _, ok := stores[label]; !ok {
-			stores[label] = 0
+	faults := r.deliveryFaults(stores, delivered, lines, row)
+	for deadline := time.Now().Add(time.Second); len(faults) > 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+		if now := r.counted(r.delivered); !maps.Equal(now, delivered) {
+			delivered = now
+			faults = r.deliveryFaults(stores, delivered, lines, row)
 		}
 	}
-	// A delivery sends what the session holds as it is sent: a summary
-	// replaced before its delivery went out is delivered as the summary that
-	// replaced it, which then has one delivery more than it stored for each
-	// earlier summary with one fewer.
-	firstStore, lastStore := map[string]int{}, map[string]int{}
-	for i, l := range lines {
-		if !orderSummaryStore(l) {
-			continue
-		}
-		label := summaryLabel(l.NewSummary)
-		if _, ok := firstStore[label]; !ok {
-			firstStore[label] = i
-		}
-		lastStore[label] = i
-	}
-	deficit, excess := map[string]int{}, map[string]int{}
-	for label, n := range stores {
-		if d := delivered[label]; d < n {
-			deficit[label] = n - d
-		} else if d > n {
-			excess[label] = d - n
-		}
-	}
-	for label := range deficit {
-		for other := range excess {
-			for deficit[label] > 0 && excess[other] > 0 && lastStore[other] > firstStore[label] {
-				deficit[label]--
-				excess[other]--
-			}
-		}
-	}
-	// A summary that a later write replaced or cleared before its delivery
-	// read the session is not sent: the delivery sends what the session
-	// holds, and nothing for an empty or unfinished summary.
-	replacedAfter := map[string]bool{}
-	for i, l := range lines {
-		old := summaryLabel(l.OldSummary)
-		if last, ok := lastStore[old]; ok && i > last && l.NewSummary != l.OldSummary {
-			replacedAfter[old] = true
-		}
-	}
-	for label, n := range stores {
-		d := delivered[label]
-		switch {
-		case deficit[label] == 0 && excess[label] == 0:
-		case deficit[label] > 0 && excess[label] == 0 && replacedAfter[label]:
-		case r.stopped && deficit[label] > 0 && excess[label] == 0 && summaryLabel(row.Summary) == label && row.EnvoyPublishStatus == "pending":
-		default:
-			t.Errorf("I4: %d summary_ready deliveries of the %s summary, and %d stored (%d not delivered, %d delivered more than stored, after a replaced summary's)", d, label, n, deficit[label], excess[label])
-		}
+	for _, fault := range faults {
+		t.Error(fault)
 	}
 	for label, n := range r.counted(r.transcribed) {
 		if n > 1 {
