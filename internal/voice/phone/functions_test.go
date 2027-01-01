@@ -149,6 +149,95 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	}
 }
 
+// TestSentListsEveryWrite fails if sent leaves out a write of the call, or
+// says that one was made which was refused or taken back.
+func TestSentListsEveryWrite(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	call(t, f, "undo", `{}`)
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	call(t, f, "comment", `{"issue":"ISSUE-2","body":"Yes."}`)
+	if got, want := sentStates(t, f), []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
+		t.Errorf("sent = %q, want %q", got, want)
+	}
+}
+
+// TestSentTellsWhatAnAgentHas fails if sent gives a message, or the word that
+// takes it back, as one the agent has while Dispatch still keeps it.
+func TestSentTellsWhatAnAgentHas(t *testing.T) {
+	const not = ", but the agent did not have "
+	for _, tc := range []struct {
+		message, undo string
+		want          []string
+	}{
+		{"sent", "sent", []string{"tell_agent taken back", "undo done"}},
+		{"sent", "queued", []string{"tell_agent taken back" + not + "the word of it", "undo done" + not + "it"}},
+		{"queued", "", []string{"tell_agent done" + not + "it"}},
+	} {
+		s := newStandIn()
+		f := testFunctions(t, s)
+		s.delivery = tc.message
+		call(t, f, "tell_agent", tellWatch)
+		if tc.undo != "" {
+			s.delivery = tc.undo
+			if r := call(t, f, "undo", `{}`); strings.Contains(r.Output, "not_delivered_yet") != (tc.undo == "queued") {
+				t.Errorf("%+v: undo = %+v", tc, r)
+			}
+		}
+		got := sentStates(t, f)
+		for i := range got {
+			got[i], _, _ = strings.Cut(got[i], " when it was sent")
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%+v: sent = %q", tc, got)
+		}
+	}
+}
+
+// sentStates is each write that sent lists: its function and its state.
+func sentStates(t *testing.T, f *Functions) []string {
+	t.Helper()
+	var out struct {
+		Writes []map[string]string `json:"writes"`
+	}
+	if err := json.Unmarshal([]byte(call(t, f, "sent", `{}`).Output), &out); err != nil {
+		t.Fatal(err)
+	}
+	got := []string{}
+	for _, w := range out.Writes {
+		got = append(got, w["function"]+" "+w["state"])
+	}
+	return got
+}
+
+// TestSentWaitsForAnUndo fails if a write reads as taken back while its undo
+// is under way, or after Dispatch refused it.
+func TestSentWaitsForAnUndo(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.hold = hold
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); call(t, f, "undo", `{}`) }()
+	waitFor(t, "the undo to begin", func() bool { return len(sentStates(t, f)) == 2 })
+	waitFor(t, "the comment to be held", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.written[0].undone })
+	if got, want := sentStates(t, f), []string{"comment being taken back", "undo still being made"}; !slices.Equal(got, want) {
+		t.Errorf("during the undo: sent = %q, want %q", got, want)
+	}
+	close(hold)
+	<-done
+	if got := sentStates(t, f); got[0] != "comment done" {
+		t.Errorf("after Dispatch refused the undo: sent = %q, want the comment done", got)
+	}
+}
+
 // TestUndoTakesBackNothingElse fails if undo, asked for the last write,
 // takes back an earlier one because the last was an answer, or was not
 // done, or has no known end. The control: the earlier one is named, and is
@@ -449,7 +538,7 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 func TestTheFunctionsFitEveryThinkModel(t *testing.T) {
 	keywords := dgagent.GeminiKeywords()
 	f := testFunctions(t, newStandIn())
-	f.cfg.GitHub = NewGitHub("", "token", nil, nil)
+	f.cfg.GitHub = NewGitHub("", func(string) (string, error) { return "token", nil }, nil, nil)
 	f.register()
 	functions := f.Functions()
 	if len(functions) < 15 {

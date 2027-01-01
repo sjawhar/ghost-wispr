@@ -87,6 +87,7 @@ type Functions struct {
 	titles  map[string]string      // agents' titles, by session
 	written []*written             // every write asked for, in the order asked
 	orders  int                    // how many were
+	talk    []string               // the calls (tools.Call.SessionID) of this conversation
 	routes  []route                // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
@@ -157,6 +158,7 @@ func (f *Functions) register() {
 			schema(`"project":{"type":"string","description":"The project key, such as INFRA"},"title":{"type":"string"},"body":{"type":"string","description":"The issue's text, in markdown"},"parent":{"type":"string","description":"The key of its parent issue"}`, `"project","title","body"`), true, f.createIssue)
 		add("undo", "Take back the last write, or the one act names, if it is a comment or a message. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
 			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the last write"}`, ``), true, f.undo)
+		add("sent", "Read every write of this call, and of the call it resumed, in order, and how each ended. Use it when Sami asks what was sent, answered or changed: you may no longer remember the start of a long call.", schema(``, ``), false, f.sent)
 		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does, such as changing an issue's status, priority or assignee, or reading an agent's conversation.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
 		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first.",
