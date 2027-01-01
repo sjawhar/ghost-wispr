@@ -456,14 +456,22 @@ func TestRTFailedRetryClearsTheFailureWarning(t *testing.T) {
 	}
 }
 
-// R6b. The warning the start gives of a failed refinement is taken off by a
-// Retry that fails, while the refinement stays failed.
+// R6b, in its row form (plan part 6, R6). The start warns of a failed
+// refinement; the person presses Retry, which fails at its transcription.
+// While the Retry's attempt holds the row, the page shows no warning (plan
+// 2.7). When the attempt has ended failed, the row must warn again, exactly
+// once, with this failure's reason. Controls: a Failed commit that stores no
+// reason (plan R6 (2)), and one that leaves the attempt's mark on the row, so
+// the failed Retry takes the warning off while the refinement stays failed.
 func TestRTFailedRetryClearsTheStartsWarning(t *testing.T) {
+	const reason = "the transcription provider is down"
 	dir, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "rt.db")
 	rtSession(t, dbPath, dir, rtID, false)
+	var transcriptions atomic.Int32
 	u := rtStart(t, dbPath, dir, &rtOptions{
 		tr: func(context.Context, string) (transcribe.BatchResult, error) {
-			return transcribe.BatchResult{}, errors.New("the transcription provider is down")
+			transcriptions.Add(1)
+			return transcribe.BatchResult{}, errors.New(reason)
 		},
 		sum: func(_ context.Context, transcript, _ string) (string, error) { return rtTitle(transcript), nil },
 	})
@@ -473,10 +481,25 @@ func TestRTFailedRetryClearsTheStartsWarning(t *testing.T) {
 		t.Fatal("control: the start warns of no failed refinement")
 	}
 	u.post(rtPath(rtID, "retry-refinement"), "")
-	cleared := within(3*time.Second, func() bool { return len(u.statusWarnings()) == 0 })
-	t.Logf("after the Retry fails: %+v %q", u.state(rtID), u.statusWarnings())
-	if cleared && u.state(rtID).Refinement == storage.RefinementFailed {
-		t.Errorf("FAULT: the refinement is still failed, and the failed Retry took the start's warning off /api/status")
+	rtMust(t, "the Retry's end", func() bool {
+		s := u.state(rtID)
+		return transcriptions.Load() == 1 && s.Refinement == storage.RefinementFailed && s.SummaryStatus == storage.SummaryCompleted
+	})
+	after := u.statusWarnings()
+	t.Logf("after the Retry fails: %+v %q", u.state(rtID), after)
+	var mine []string
+	for _, w := range after {
+		if strings.Contains(w, rtID) {
+			mine = append(mine, w)
+		}
+	}
+	switch {
+	case len(mine) == 0:
+		t.Errorf("FAULT: the refinement is still failed, and the failed Retry took the start's warning off /api/status: %q", after)
+	case len(mine) > 1:
+		t.Errorf("FAULT: %d warnings of one failed refinement, want one: %q", len(mine), mine)
+	case !strings.Contains(mine[0], reason):
+		t.Errorf("FAULT: the warning does not name the failed Retry's reason %q: %q", reason, mine[0])
 	}
 }
 

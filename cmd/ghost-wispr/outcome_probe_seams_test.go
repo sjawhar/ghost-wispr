@@ -9,10 +9,9 @@ package main
 //
 // A mechanism the plan deletes is not called here: a refinement warning is
 // the session row's (storage.SQLiteStore.RefinementWarnings, plan 2.6-2.7),
-// read by GET /api/status, so no helper sets or wires one in the registry
-// (warnRefinementsToRetry, Manager.SetRefinementWarningHook). The store
-// fault seams wrap the claim API's methods, which the session Store names
-// from step 2 on (StartRefinement, ClaimRefinement).
+// read by GET /api/status, so no helper sets or wires one in the registry.
+// The store fault seams wrap the claim API's methods, which the session
+// Store names from step 2 on (StartRefinement, ClaimRefinement).
 
 import (
 	"context"
@@ -28,17 +27,17 @@ import (
 )
 
 // probeStatusWarnings is the warnings GET /api/status lists for store and
-// registry (apiStatusWarnings).
+// registry (apiStatusWarnings), on a unit whose audio directory is not set:
+// a recording path is read as it is stored.
 func probeStatusWarnings(store *storage.SQLiteStore, registry *warningsRegistry) []string {
-	return apiStatusWarnings(registry, newRefusedCuts(store))()
+	return probeStatusWarningsIn(store, registry, "")
 }
 
 // probeStatusWarningsIn is probeStatusWarnings for a unit whose recordings
 // are in audioDir, where the warnings read from the rows check, as Retry
-// does, for a recording on the unit. apiStatusWarnings does not take the
-// unit's audio directory in this tree, so audioDir is not read here.
-func probeStatusWarningsIn(store *storage.SQLiteStore, registry *warningsRegistry, _ string) []string {
-	return probeStatusWarnings(store, registry)
+// does, for a recording on the unit.
+func probeStatusWarningsIn(store *storage.SQLiteStore, registry *warningsRegistry, audioDir string) []string {
+	return apiStatusWarnings(registry, newRefusedCuts(store), func() string { return audioDir })()
 }
 
 // probeRecoverAtStart is the start's recovery of the refinements the last

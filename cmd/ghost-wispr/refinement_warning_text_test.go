@@ -20,10 +20,12 @@ import (
 //
 // Each row's reason is the first of: the refinement_error the row stores;
 // "its automatic retry was cut off" when its automatic retry was cut off;
-// "its refinement failed" (plan v5.1 D3). Whether the
-// person can press Retry is the check Retry runs
-// (refinementRecordingAvailable): a recording on this unit, or one removed
-// from it whose synced Drive folder still exists.
+// "its refinement failed" (plan v5.1 D3). A completed row that stores a
+// reason is a Retry that failed before its claim (a restore failure) on a
+// session that keeps its earlier refinement, and it warns with its own text
+// (JoinRoster's ruling (b)). Whether the person can press Retry is the check
+// Retry runs (refinementRecordingAvailable): a recording on this unit, or one
+// removed from it whose synced Drive folder still exists.
 func TestEachRefinementWarningHasThePlansText(t *testing.T) {
 	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "warning-text.db"))
@@ -87,6 +89,12 @@ func TestEachRefinementWarningHasThePlansText(t *testing.T) {
 			want: "Session no-recording is not refined: its refinement failed. It cannot be refined again: no recording is available on this unit or Drive."},
 		{id: "model-refused", refine: storage.RefinementFailed, reason: refusal, at: onUnit,
 			want: "Session model-refused was not refined, and keeps its deleted text out: " + refusal},
+		// A Retry that failed before its claim on a session that keeps its
+		// earlier refinement (ruling (b)).
+		{id: "completed-retry-failed", refine: storage.RefinementCompleted, reason: restore, at: onDrive,
+			want: "Session completed-retry-failed keeps its earlier refinement, but Retry refinement failed: " + restore + pressRetry},
+		{id: "completed-retry-failed-gone", refine: storage.RefinementCompleted, reason: restore, at: removedFolderDeleted,
+			want: "Session completed-retry-failed-gone keeps its earlier refinement, but Retry refinement failed: " + restore + ". It cannot be refined again: the recording was removed from this unit and its Drive folder is deleted."},
 		// No warning: refined, held or owed by the start, gone from the list,
 		// or never recorded.
 		{id: "completed", refine: storage.RefinementCompleted, at: onUnit},
@@ -94,6 +102,8 @@ func TestEachRefinementWarningHasThePlansText(t *testing.T) {
 		{id: "held-attempted", refine: storage.RefinementFailed, resume: "attempted", reason: timedOut, at: onUnit},
 		{id: "held-seal-wait", refine: storage.RefinementPending, resume: "seal_wait", at: onUnit},
 		{id: "held-restoring", refine: storage.RefinementPending, resume: "restoring", at: removedNotSynced},
+		{id: "completed-retry-held", refine: storage.RefinementCompleted, resume: "restoring", reason: restore, at: onDrive},
+		{id: "completed-retry-merged", refine: storage.RefinementCompleted, reason: restore, at: onDrive, session: storage.SessionMerged},
 		{id: "merged", refine: storage.RefinementFailed, reason: timedOut, at: onUnit, session: storage.SessionMerged},
 		{id: "discarded", refine: storage.RefinementFailed, reason: timedOut, at: onUnit, session: storage.SessionDiscarded},
 		{id: "test-session", refine: storage.RefinementFailed, reason: timedOut, at: onUnit, test: true},

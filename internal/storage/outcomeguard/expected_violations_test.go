@@ -24,16 +24,6 @@ import (
 // directory removed (keyOf), so it survives edits above it. Run the guard
 // with OUTCOME_GUARD_KEYS=1 to print the key of every finding.
 var expectedViolations = []string{
-	"cmd/ghost-wispr/deletion_restore.go: Clear of a refinement warning in the registry (key part \"retry-refinement-\"); it is read from the session row now",
-	"cmd/ghost-wispr/deletion_restore.go: Set of a refinement warning in the registry (key part \"retry-refinement-\"); it is read from the session row now",
-	"cmd/ghost-wispr/deletion_restore.go: the key \"retry-refinement-\" of a refinement warning the registry no longer holds",
-	"cmd/ghost-wispr/pending_splice_warning.go: Clear of a refinement warning in the registry (key part \"segment-deletion-refinement:\"); it is read from the session row now",
-	"cmd/ghost-wispr/pending_splice_warning.go: Set of a refinement warning in the registry (key part \"segment-deletion-refinement:\"); it is read from the session row now",
-	"cmd/ghost-wispr/pending_splice_warning.go: the key \"segment-deletion-refinement:\" of a refinement warning the registry no longer holds",
-	"cmd/ghost-wispr/session_warnings.go: Clear of a refinement warning in the registry (key part \"retry-refinement-\"); it is read from the session row now",
-	"cmd/ghost-wispr/session_warnings.go: Clear of a refinement warning in the registry (key part \"segment-deletion-refinement:\"); it is read from the session row now",
-	"cmd/ghost-wispr/session_warnings.go: the key \"refinement-model-\" of a refinement warning the registry no longer holds",
-	"cmd/ghost-wispr/stop_recovery.go: Set of a refinement warning in the registry (key part \"retry-refinement-\"); it is read from the session row now",
 	"internal/storage/kept_recording.go RecordKeptRecordingLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
 	"internal/storage/recording_restore.go RestoreAudioForRefinementLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
 	"internal/storage/refined_segments.go PublishRefinementAtGeneration sets refinement_status,refined_transcript,refinement_model,refined_revision: VIOLATION; missing: refinement_attempt",
