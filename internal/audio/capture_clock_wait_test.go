@@ -316,6 +316,76 @@ func TestCaptureClockKeepsALateRunsReportThroughAJump(t *testing.T) {
 	}
 }
 
+// TestCaptureClockGivesAJumpsReportWithinTheWaitAfterAStart fails if a Start
+// leaves the report window of the stream before it in place: the frames read
+// start again from zero at a Start, so a catch-up near the end of a long
+// stream would hold a jump's report in the next stream until its count passed
+// the old one. The stream before ends with a run of late reads (8 periods,
+// looks 250 ms apart) and the reads keeping up for 3 s; after a Start, the
+// capture drops 100 ms before period 50 and the reads keep up. No buffer's
+// time steps back, so the jump's report waits the whole captureJumpWait after
+// the rise that agreed, and then the first buffer at or past it: 21 periods.
+func TestCaptureClockGivesAJumpsReportWithinTheWaitAfterAStart(t *testing.T) {
+	const ms = time.Millisecond
+	const jumpAt = 50 // the capture drops 100 ms before period jumpAt ends
+	for _, c := range []struct {
+		name   string
+		before int // periods in the stream before the Start, 0 for none
+	}{
+		{"no stream before", 0},
+		{"after a 1 min stream that caught up at its end", 240},
+		{"after a 10 min stream that caught up at its end", 2400},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newPeriodLooks()
+			start := clockTestStart
+			end := func(k int, shift time.Duration) time.Time { return start.Add(time.Duration(k)*250*ms + shift) }
+			near := func(k int, shift time.Duration) {
+				e := end(k, shift)
+				p.count(e.Add(-5*ms), e.Add(5*ms))
+			}
+			if c.before > 0 {
+				for k := 1; k <= c.before; k++ {
+					near(k, 0)
+				}
+				for k := c.before + 1; k <= c.before+8; k++ {
+					p.counted += 4000
+					p.look(end(k, 0).Add(5 * ms))
+					p.clock.Took(4000)
+					p.clock.Stamp()
+				}
+				for k := c.before + 9; k <= c.before+20; k++ {
+					near(k, 0)
+				}
+				if r, ok := p.clock.CaughtUp(); !ok || r.Late != 8*250*ms {
+					t.Fatalf("the stream before gave %+v (%v), want its run's report, 2s late", r, ok)
+				}
+				start = end(c.before+21, time.Second)
+				p.clock.Start(start)
+				p.counted = 0
+			}
+			got := -1
+			for k := 1; k <= jumpAt+100 && got < 0; k++ {
+				shift := time.Duration(0)
+				if k >= jumpAt {
+					shift = 100 * ms
+				}
+				near(k, shift)
+				if r, ok := p.clock.CaughtUp(); ok {
+					got = k
+					t.Logf("the jump's report after period %d: %+v", k, r)
+					if r.Late != 0 || r.Later < 90*ms {
+						t.Errorf("report %+v, want the jump's: late 0 and a move later of about 100ms", r)
+					}
+				}
+			}
+			if got != jumpAt+21 {
+				t.Errorf("the jump's report came after period %d, want after period %d: 5 s after the rise that agreed (period %d), and the first buffer past it", got, jumpAt+21, jumpAt+1)
+			}
+		})
+	}
+}
+
 // TestCaptureClockReportsNoShortRunThatMovedNoTime fails if a run of late
 // reads shorter than a second, whose times moved by no more than 1 ms, gives
 // a report (CaughtUp), as a look 30 ms after the look before makes while the

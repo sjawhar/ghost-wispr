@@ -1694,8 +1694,12 @@ func TestMicStreamJournalsAJumpWhileTheReadsKeepUp(t *testing.T) {
 // the report waits for the step back up to 5 s after the jump. When a look
 // 30 ms late sees the second late count, whose rise agrees with the jump, the
 // run it opens waits for the step back, and when it sees the third, the run
-// it opens waits in the report's place. Past 5 s, the step back gives no
-// line: 22 counted 100 ms late on 250 ms periods.
+// it opens waits in the report's place. Six counted 200 ms late on 375 ms
+// periods step back in two parts, 65 then 129 ms: the line covers the second
+// after the first. On a capture clock 1000 ppm fast, whose rate is not yet
+// learned, the floor steps the times back by 0.25 ms before the real step
+// back: a step back of no more than 1 ms does not end the wait. Past 5 s, the
+// step back gives no line: 22 counted 100 ms late on 250 ms periods.
 func TestMicStreamJournalsAStepBackAfterALateLookOrALongRunOfLateCounts(t *testing.T) {
 	const at, ms = 200, time.Millisecond
 	p375, p100 := framesIn(375*ms), framesIn(100*ms)
@@ -1708,25 +1712,28 @@ func TestMicStreamJournalsAStepBackAfterALateLookOrALongRunOfLateCounts(t *testi
 		far   int  // a look 30 ms late sees the count of the period ending far periods after the first late one's end (late itself if it is one of the late ones)
 		slow  bool // whether far is set
 		lines int
-		seen  bool // whether a line with late_s under 1 s gives the step back
+		seen  bool    // whether a line with late_s under 1 s gives the step back
+		ppm   float64 // how far the capture clock is off the nominal rate, in parts per million
 	}{
-		{"250 ms periods, two counted 50ms late, a look 30 ms late sees the next period", clockFrames, 1, 2, 50 * ms, 2, true, 2, true},
-		{"375 ms periods, two counted 100ms late, a look 30 ms late sees the next period", p375, 1, 2, 100 * ms, 2, true, 2, true},
-		{"250 ms periods, a look 30 ms late 0.75 s before two counted 50ms late", clockFrames, 5, 2, 50 * ms, -4, true, 1, true},
-		{"250 ms periods, a look 30 ms late just before five counted 50ms late", clockFrames, 2, 5, 50 * ms, -1, true, 1, true},
-		{"250 ms periods, six counted 100ms late", clockFrames, 1, 6, 100 * ms, 0, false, 1, true},
-		{"375 ms periods, six counted 100ms late", p375, 1, 6, 100 * ms, 0, false, 1, true},
-		{"100 ms periods, six counted 50ms late", p100, 1, 6, 50 * ms, 0, false, 1, true},
-		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the second", p375, 1, 6, 100 * ms, 1, true, 1, true},
-		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the second", clockFrames, 1, 8, 100 * ms, 1, true, 1, true},
-		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the third", p375, 1, 6, 100 * ms, 2, true, 2, true},
-		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the third", clockFrames, 1, 8, 100 * ms, 2, true, 2, true},
-		{"250 ms periods, 20 counted 100ms late", clockFrames, 1, 20, 100 * ms, 0, false, 1, true},
-		{"250 ms periods, 22 counted 100ms late", clockFrames, 1, 22, 100 * ms, 0, false, 1, false},
+		{"250 ms periods, two counted 50ms late, a look 30 ms late sees the next period", clockFrames, 1, 2, 50 * ms, 2, true, 2, true, 0},
+		{"375 ms periods, two counted 100ms late, a look 30 ms late sees the next period", p375, 1, 2, 100 * ms, 2, true, 2, true, 0},
+		{"250 ms periods, a look 30 ms late 0.75 s before two counted 50ms late", clockFrames, 5, 2, 50 * ms, -4, true, 1, true, 0},
+		{"250 ms periods, a look 30 ms late just before five counted 50ms late", clockFrames, 2, 5, 50 * ms, -1, true, 1, true, 0},
+		{"250 ms periods, six counted 100ms late", clockFrames, 1, 6, 100 * ms, 0, false, 1, true, 0},
+		{"375 ms periods, six counted 100ms late", p375, 1, 6, 100 * ms, 0, false, 1, true, 0},
+		{"100 ms periods, six counted 50ms late", p100, 1, 6, 50 * ms, 0, false, 1, true, 0},
+		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the second", p375, 1, 6, 100 * ms, 1, true, 1, true, 0},
+		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the second", clockFrames, 1, 8, 100 * ms, 1, true, 1, true, 0},
+		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the third", p375, 1, 6, 100 * ms, 2, true, 2, true, 0},
+		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the third", clockFrames, 1, 8, 100 * ms, 2, true, 2, true, 0},
+		{"250 ms periods, 20 counted 100ms late", clockFrames, 1, 20, 100 * ms, 0, false, 1, true, 0},
+		{"375 ms periods, six counted 200ms late", p375, 1, 6, 200 * ms, 0, false, 1, true, 0},
+		{"375 ms periods, six counted 100ms late, on a capture clock 1000 ppm fast", p375, 1, 6, 100 * ms, 0, false, 1, true, 1000},
+		{"250 ms periods, 22 counted 100ms late", clockFrames, 1, 22, 100 * ms, 0, false, 1, false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			logged := logtest.Capture(t)
-			capture := audiotest.NewVirtualCapture(clockBase, clockRate, c.step)
+			capture := audiotest.NewVirtualCapture(clockBase, clockRate*(1+c.ppm/1e6), c.step)
 			// slowAt less 1 is the number of the one Wait that takes 30 ms, 0
 			// for none; last is the last Wait's number, and slowed says the
 			// 30 ms Wait came.
