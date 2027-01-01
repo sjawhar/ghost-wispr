@@ -17,8 +17,8 @@ type AuditEvent struct {
 }
 
 // Audit is the phone voice's audit log: one JSON line for each function
-// call, write, undo, send, failure, false claim and echo, appended to a file
-// on the devbox and kept in memory for the tests and the status page.
+// call and its result, each thing heard and said, each note and each
+// failure, appended to a file and kept in memory for the tests.
 type Audit struct {
 	mu     sync.Mutex
 	file   *os.File

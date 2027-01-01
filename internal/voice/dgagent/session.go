@@ -129,7 +129,10 @@ func (c *call) pending(now time.Time) bool {
 	return !c.answered || !c.audioDone || !c.said || now.Before(c.settled)
 }
 
-var _ voice.Conversation = (*session)(nil)
+var (
+	_ voice.Conversation = (*session)(nil)
+	_ voice.Prompter     = (*session)(nil)
+)
 
 func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.Start, used int) *session {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -221,6 +224,15 @@ func (s *session) Context(ctx context.Context, text string) error {
 		return fmt.Errorf("dgagent: an update of %d characters with %d of %d held: %w", size, used, maxContext, ErrContextFull)
 	}
 	return s.writeJSON(updatePrompt{Type: "UpdatePrompt", Prompt: prompt})
+}
+
+// Prompt has the agent answer text now, as a turn of the room's
+// (voice.Prompter).
+func (s *session) Prompt(ctx context.Context, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.writeJSON(injectUserMessage{Type: "InjectUserMessage", Content: voice.ProgramNote + text})
 }
 
 // fullMessage is the log record of an update Context kept back.
@@ -600,7 +612,8 @@ func (s *session) lost(err error) {
 }
 
 // heard takes words Deepgram heard the room say: the reply the room spoke
-// over has ended, and no late word of an earlier reply is due.
+// over has ended, and no late word of an earlier reply is due. The
+// program's own (Prompt) begin a turn as the room's do, and are not Heard.
 func (s *session) heard(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -620,7 +633,9 @@ func (s *session) heard(text string) {
 	s.turns++
 	s.saved = append(s.saved, savedTurn{SeedTurn: voice.SeedTurn{Role: "user", Text: text, At: now}})
 	s.mu.Unlock()
-	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
+	if !strings.HasPrefix(text, voice.ProgramNote) {
+		s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
+	}
 }
 
 // said takes words of the agent's: those of the reply whose audio comes
