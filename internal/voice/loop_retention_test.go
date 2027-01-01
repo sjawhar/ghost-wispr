@@ -81,8 +81,8 @@ func reachable(r *loopRig, alive func() int) int {
 // pause or the shutdown closes is not kept at all. No timer keeps it, one that was
 // stopped included: the test clock keeps each of those. An answer that is recorded
 // before its delivery was decided is the exception: the loop holds it until its
-// late words settled (settling) and the next wake, which its notes are for
-// (cutNotes).
+// late words settled (settling) and a wake in a later recording session, which
+// forgets its notes (wakeCutsLocked).
 func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -96,6 +96,10 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 			r.clock.Advance(loopSaidSettle)
 			r.startSession("sess-2")
 			r.wake("is anyone there?")
+		}},
+		{name: "it is recorded and its session deleted", do: func(r *loopRig) {
+			r.startSession("sess-1")
+			r.l.SessionsDeleted([]string{"sess-1"})
 		}},
 		{name: "its limit passes", do: func(r *loopRig) { r.clock.Advance(loopIdleClose) }},
 		{name: "a pause drops it", do: (*loopRig).closeGate},

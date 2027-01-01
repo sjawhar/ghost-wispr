@@ -1972,7 +1972,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
-		if err := startVoice(withRecording(&voiceDeps{
+		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
 			link:        &voiceHooks,
@@ -1986,7 +1986,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
 			waiting:     waitingLED{hardware},
-		}, manager)); err != nil {
+		}, manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}

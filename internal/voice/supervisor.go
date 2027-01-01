@@ -709,7 +709,9 @@ func (l *Loop) SessionEnded(sessionID string) {
 // once. Another meeting's conversation keeps its words. An answer that waits, in
 // this meeting too, waits on in the record, unless its own words were erased: the
 // store refuses those. One that is not decided yet is left unknown, as when its
-// conversation closes. A row that the record is owed stays owed.
+// conversation closes. A row that the record is owed stays owed. What a gone
+// conversation said stays until it is written (settling), and its notes until the
+// next wake (cutNotes), since that answer waits on.
 func (l *Loop) SegmentsDeleted(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
@@ -745,14 +747,20 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
+	forget := func(ex *loopExchange) {
+		if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
+			ex.deleted = true
+			l.abandonSaidLocked(ex)
+			ex.dropHeard()
+		}
+	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
-			if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
-				ex.deleted = true
-				l.abandonSaidLocked(ex)
-				ex.dropHeard()
-			}
+			forget(ex)
 		}
+	}
+	for ex := range l.settling { // its conversation may be gone
+		forget(ex)
 	}
 	for _, tk := range slices.Concat(l.talks, l.unstarted) {
 		if slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) {

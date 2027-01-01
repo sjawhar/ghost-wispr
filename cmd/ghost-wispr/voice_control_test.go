@@ -170,6 +170,15 @@ func roomResult(text string) *voice.Transcript {
 	return tr
 }
 
+// oneMeeting is a recorder that has recorded the session with that ID since its
+// one start, or, as "", none.
+type oneMeeting string
+
+func (m oneMeeting) SettledSession() string        { return string(m) }
+func (m oneMeeting) SessionMark() (string, uint64) { return string(m), 1 }
+func (m oneMeeting) SessionOfStart(uint64) string  { return string(m) }
+func (oneMeeting) StartSettledAt(uint64) time.Time { return time.Time{} }
+
 // TestAWakeOpensTheVoiceStartVoiceBuilds fails if, with the voice as
 // startVoice builds it, a wake does not open the voice voice.engine names
 // with the meeting's session, the speaker output and the function set's
@@ -186,9 +195,8 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 		live:      func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		functions: functions,
 		enabled:   func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { return "meeting" },
-		red:     func() bool { return true }, notify: func(string, string) {},
-	}); err != nil {
+		red: func() bool { return true }, notify: func(string, string) {},
+	}, oneMeeting("meeting")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)
@@ -212,10 +220,10 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 }
 
 // TestTheLoopReadsTheManagersRecordingSessions fails if the loop's
-// configuration, as main and startVoice build it, lacks one of its reads of the
-// recording sessions. The loop runs without one and says nothing: an answer said
-// before a start is then lost (SessionOfStart), or waits for one without a limit
-// (StartSettledAt).
+// configuration, as startVoice builds it from the session manager, lacks one of
+// its reads of the recording sessions. The loop runs without one and says
+// nothing: an answer said before a start is then lost (SessionOfStart), or a
+// start after its limit can still take it (StartSettledAt).
 func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
 	runParallel(t)
 	manager := session.NewManager(voiceStore(t), nil, nil, nil, session.NewDetector(time.Hour), 0)
@@ -225,7 +233,7 @@ func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := time.Now()
-	cfg := voiceLoopConfig(withRecording(&voiceDeps{wakePhrases: []string{"Wispr"}}, manager))
+	cfg := voiceLoopConfig(&voiceDeps{wakePhrases: []string{"Wispr"}}, manager)
 	if cfg.Session == nil {
 		t.Error("the loop cannot read the session that records")
 	} else if got := cfg.Session(); got != id {

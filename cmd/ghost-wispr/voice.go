@@ -18,7 +18,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
-	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -245,23 +244,19 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string           // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
-	settledAt   func(uint64) time.Time  // when that start settled (StartSettledAt)
-	red         func() bool             // the light reads red and audio passes the gate
+	red         func() bool // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
-// withRecording is deps with what the voice reads of manager's recording sessions.
-func withRecording(deps *voiceDeps, manager *session.Manager) *voiceDeps {
-	deps.session = manager.SettledSession
-	deps.mark = manager.SessionMark
-	deps.ofStart = manager.SessionOfStart
-	deps.settledAt = manager.StartSettledAt
-	return deps
+// recordingSessions is what the voice reads of the recorder's sessions: the
+// session.Manager.
+type recordingSessions interface {
+	SettledSession() string
+	SessionMark() (sessionID string, starts uint64)
+	SessionOfStart(seq uint64) string
+	StartSettledAt(seq uint64) time.Time
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -271,20 +266,21 @@ type waitingLED struct{ hardware *hardwareControl }
 func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
-// startVoice starts the exchange loop over the speaker output, and sets it on
-// deps.link. voice.enabled and voice.engine are read at each wake, so it
-// starts whatever they say; it returns why it cannot start.
-func startVoice(deps *voiceDeps) error {
+// startVoice starts the exchange loop over the speaker output and the
+// recorder's sessions, and sets it on deps.link. voice.enabled and voice.engine
+// are read at each wake, so it starts whatever they say; it returns why it
+// cannot start.
+func startVoice(deps *voiceDeps, recordings recordingSessions) error {
 	if deps.output == nil {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
-	deps.link.set(voice.NewLoop(voiceLoopConfig(deps)))
+	deps.link.set(voice.NewLoop(voiceLoopConfig(deps, recordings)))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
 }
 
-// voiceLoopConfig is the exchange loop's configuration from deps.
-func voiceLoopConfig(deps *voiceDeps) *voice.LoopConfig {
+// voiceLoopConfig is the exchange loop's configuration from deps and recordings.
+func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopConfig {
 	return &voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
@@ -293,10 +289,10 @@ func voiceLoopConfig(deps *voiceDeps) *voice.LoopConfig {
 		Tap:            deps.tap,
 		Output:         deps.output,
 		Detector:       transcript.New(deps.wakePhrases),
-		Session:        deps.session,
-		SessionMark:    deps.mark,
-		SessionOfStart: deps.ofStart,
-		StartSettledAt: deps.settledAt,
+		Session:        recordings.SettledSession,
+		SessionMark:    recordings.SessionMark,
+		SessionOfStart: recordings.SessionOfStart,
+		StartSettledAt: recordings.StartSettledAt,
 		Waiting:        deps.waiting,
 		Red:            deps.red,
 		Timing:         deps.timing,
