@@ -332,6 +332,11 @@ func summarizeMerged(ctx context.Context, store *storage.SQLiteStore, current fu
 // more, and the provider takes the job (submit, then poll every pollEvery
 // until it ends), and else each online, in order (online).
 type summaryBackfill struct {
+	// after, when set, closes once the start's deletion recovery has
+	// returned (segmentDeleteRunner.recoverAtStart): the backfill lists its
+	// sessions only then, so a summary that recovery makes
+	// (summarizeOwedAfterDeletion) is not made twice.
+	after     <-chan struct{}
 	store     *storage.SQLiteStore
 	batchJobs bool
 	submit    func(ctx context.Context, sessionIDs []string) (batchName string, count int, err error)
@@ -341,6 +346,13 @@ type summaryBackfill struct {
 }
 
 func (b summaryBackfill) run(ctx context.Context) {
+	if b.after != nil {
+		select {
+		case <-b.after:
+		case <-ctx.Done():
+			return
+		}
+	}
 	pendingIDs, err := b.store.GetSessionsForBackfill()
 	if err != nil {
 		slog.Warn("failed to query sessions needing summary", "error", err)
