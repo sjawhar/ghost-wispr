@@ -124,12 +124,12 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 						refusals++
 					}
 				}
-				switch {
-				case event == "its words deleted":
+				switch event {
+				case "its words deleted":
 					if withWords || lc.keeps && len(runs) != 1 {
 						t.Errorf("after its words were deleted the waiting call ran %d times with heard %q, want none of them, and once in a kept conversation", len(runs), heard)
 					}
-				case event == "it deleted":
+				case "it deleted":
 					if len(runs) != 0 || refusals != 1 || len(answers) != 1 {
 						t.Errorf("after the meeting's delete the waiting call ran %d times with heard %q, and the voice got the answers %q; want no run and one answer, the refusal", len(runs), heard, answers)
 					}

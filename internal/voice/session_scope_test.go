@@ -565,7 +565,7 @@ func TestASavedTurnSavedAgainAfterTheOlderEndStaysForItsMeeting(t *testing.T) {
 		}, func(t *testing.T, first []SeedTurn) []SeedTurn {
 			again := first[0]
 			again.At = again.At.In(time.FixedZone("an hour east", 3600))
-			if again.At == first[0].At || !again.At.Equal(first[0].At) {
+			if again.At == first[0].At || !again.At.Equal(first[0].At) { //nolint:staticcheck // QF1009: an intentional cross-zone control: == compares the location too
 				t.Fatal("control: the turn saved again is not the same instant written otherwise")
 			}
 			return []SeedTurn{again}
