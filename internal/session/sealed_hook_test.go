@@ -139,17 +139,28 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 // after it was discarded: each join of it is still owed its last pointer,
 // and the hook is where the unit fixes it. It breaks if the hook moves below
 // the discard, or out of the too-short path; the segment count may be read
-// before the hook, since reading it changes no line.
+// before the hook, since reading it changes no line. The session-ended hook
+// (publishSessionEnded) runs after the sealed hook returned, as on the path
+// that keeps the meeting: the sealed hook waits 200 ms for one started
+// before it.
 func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 	store := newStoreMock()
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 2)
+	endedHook := make(chan string, 2)
+	manager.SetSessionEndedHook(func(sessionID string) { endedHook <- sessionID })
 	sealed := make(chan string, 1)
 	status := make(chan string, 1)
+	endedDuring := make(chan string, 1)
 	manager.SetSessionSealedHook(func(sessionID string) error {
 		store.mu.Lock()
-		defer store.mu.Unlock()
 		sealed <- sessionID
 		status <- store.status[sessionID]
+		store.mu.Unlock()
+		select {
+		case id := <-endedHook:
+			endedDuring <- id
+		case <-time.After(200 * time.Millisecond):
+		}
 		return nil
 	})
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
@@ -173,6 +184,16 @@ func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 	}
 	if got := <-status; got != "ended" {
 		t.Errorf("the session was %q when the hook ran; want it ended, not yet discarded", got)
+	}
+	select {
+	case id := <-endedDuring:
+		t.Errorf("the session-ended hook ran for %s while the sealed hook ran; want it after the sealed hook returned", id)
+	default:
+	}
+	select {
+	case <-endedHook:
+	case <-time.After(2 * time.Second):
+		t.Error("the session-ended hook never ran after the sealed one")
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
