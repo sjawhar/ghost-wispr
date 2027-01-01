@@ -3550,19 +3550,27 @@ def session_status(session, t):
     return "ended" if len(session["segments"]) >= MIN_SEGMENTS else "discarded"
 
 
-def refinement_status(session, t):
+def refinement_status(session, sessions, t):
     """A session's refinement, which replaces its lines and their times once it has ended: pending
-    while it records, running for 2 s after its end, then completed. In agent-join it runs for the
-    whole step, as the unit's lands long after the last pointer, whose range the step reads against
-    the lines as they stand. join-refined-early: it is completed from the moment the meeting ends,
-    with no timer of its own, so every read the step makes after the pause gives the same answer
-    however the machine is loaded."""
+    while it records, running for 2 s after its end, then completed. In agent-join it runs until
+    the unit opens a later meeting that is no test session (SESSIONS, the unit's sessions in the
+    order it opened them), as the unit's lands long after the last pointer, whose range the step
+    reads against the lines as they stand: each of the step's reads that compares a time of the
+    meeting that ended comes before it asks for the next press of the power button, and the step
+    waits for the refinement only after that meeting. A timer of its own, 60 s of the case's clock
+    as it was (15 s real at 0.25), ends before those reads on a machine that holds the step back
+    that long. join-refined-early: it is completed from the moment the meeting ends, with no timer
+    of its own, so every read the step makes after the pause gives the same answer however the
+    machine is loaded."""
     if session["ends_at"] is None or t < session["ends_at"]:
         return "pending"
-    running = 2000
-    if "agent-join" in SCENARIO:
-        running = 0 if "join-refined-early" in SCENARIO else 60000
-    return "running" if t < session["ends_at"] + running else "completed"
+    if "agent-join" not in SCENARIO:
+        return "running" if t < session["ends_at"] + 2000 else "completed"
+    if "join-refined-early" in SCENARIO:
+        return "completed"
+    ids = [s["id"] for s in sessions]
+    later = sessions[ids.index(session["id"]) + 1:] if session["id"] in ids else []
+    return "completed" if any(not s.get("test") for s in later) else "running"
 
 
 def hear(words):
@@ -3706,7 +3714,8 @@ def echo_api(method, path, body, answer):
         return answer(200, listed)
     session_id = path.rsplit("/", 1)[1]
     if method == "GET":
-        for s in json.loads(read("sessions.json") or "[]"):
+        sessions = json.loads(read("sessions.json") or "[]")
+        for s in sessions:
             if s["id"] == session_id:
                 status = session_status(s, t)
                 log_to("session-reads.log", "%s %s" % (session_id, status))
@@ -3724,7 +3733,7 @@ def echo_api(method, path, body, answer):
                     log_to("folder-reads.log", session_id)
                 return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
                                                 "test_session": s.get("test", False),
-                                                "refinement_status": refinement_status(s, t),
+                                                "refinement_status": refinement_status(s, sessions, t),
                                                 "gdrive_folder_id": folder},
                                     "segments": segments})
         return answer(404, {"error": "get session: not found"})
@@ -4443,8 +4452,11 @@ driver_env() {
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
 # fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
 # agent-join waits 90 s for each pointer, which its fake sends within 20 s of a line the person
-# reads every 30 s (45 s, 11 real), and reads nothing against a tighter bound; measure-echo and
-# reach time nothing against the fake's clock. In measure-echo, a session that ends
+# reads every 30 s (45 s, 11 real); its other waits are its 60 s event timeout (15 s real); its one
+# bound on its own pace, half the unit's interval from a pointer to A's leave, counts A's clock and
+# the unit's record of the leave and none of the step's reads (accept-voice.sh, step_agent_join);
+# and its fake refines a meeting once the next one opens, not on a timer. measure-echo and reach
+# time nothing against the fake's clock. In measure-echo, a session that ends
 # 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
 # ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too, as
 # does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
@@ -8556,7 +8568,14 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # agent that stamps no CLOCK_MONOTONIC reading on what it receives, and join-wall-step a Pi whose
 # wall clock steps 1 s just after the meeting's first line: the step cannot show that the wall
 # time it measures by is the store's own, so each is UNKNOWN, never a pass.
-readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
+# The step's waits for the fake, each its event timeout (the agent's registration, its sends, the
+# page's row and leave, the pause, /ws), are 60 s, the driver's own default: at 0.25 that is 15 s
+# real, against 2.5 s at the 10 s these cases once used, which a loaded machine outlasted in /ws's
+# connection and in an agent's registration (2026-12-31). No case needs one of these waits to run
+# out, so a longer one costs a passing case nothing. The slow LEAVE (join-leave-slow) needs it
+# longer than SLOW_LEAVE_MS, or the step would fail waiting for the page to show the leave before
+# it could say what the delay means.
+readonly join_args='--step agent-join --event-timeout 60 --answer-timeout 60'
 # How long the person of join-round-at-press takes to reach the power button, in real seconds: the
 # fake's pointer interval is 20 s of the case's clock, a quarter of that in real time, so this is
 # longer than a round of the unit.
@@ -8591,9 +8610,8 @@ run_agent_join_cases() {
   # store, not at a clip): the time from that line to A's first pointer is 1 s off.
   # shellcheck disable=SC2086
   launch_person join-wall-step 'agent-join,join-wall-step,realtime-step' -- $join_args
-  # The slow LEAVE needs an event timeout longer than SLOW_LEAVE_MS, or the step would fail waiting
-  # for the page to show the leave before it could say what the delay means.
-  launch_person join-leave-slow 'agent-join,join-leave-slow' -- --step agent-join --event-timeout 60 --answer-timeout 60
+  # shellcheck disable=SC2086
+  launch_person join-leave-slow 'agent-join,join-leave-slow' -- $join_args
   # A unit set to another pointer interval: the step's windows and its bound on a leave are built on
   # the shipped 60 s, so it judges nothing, before it asks the person for anything.
   # shellcheck disable=SC2086
@@ -8645,7 +8663,7 @@ pointer_ms() {
 }
 
 check_agent_join_cases() {
-  local name what measured gap ends signalled stop_gap
+  local name what measured gap ends signalled stop_gap slow
   expect_rc join 0
   expect_line join 'PASS: agent-join: test Envoy session A registered with the hub as probe-session-1'
   expect_line join 'PASS: agent-join: test Envoy session B registered with the hub as probe-session-2'
@@ -8861,6 +8879,13 @@ check_agent_join_cases() {
   expect_line join-leave-slow "UNKNOWN: agent-join: the page showed A's leave "
   expect_no_line join-leave-slow 'PASS: agent-join: in the 90 s after A left'
   expect_no_line join-leave-slow 'FAIL: '
+  # The gap it names is the unit's: the fake records the LEAVE 40 s after it came, and the part of
+  # the gap after A's line that the hub took the LEAVE is past the bound alone. A step that measured
+  # only to that line would miss a unit that records a leave late.
+  slow=$(grep -oE '\([0-9]+ s of it after the hub took the LEAVE\)' "$root/join-leave-slow/out" 2>/dev/null | grep -oE '^\([0-9]+' | tr -d '(')
+  if ! [[ $slow =~ ^[0-9]+$ ]] || ((slow <= 30)); then
+    check_failed "join-leave-slow: the UNKNOWN names ${slow:-no} s of the gap after the hub took the LEAVE, want more than 30 of the fake's 40"
+  fi
   # A unit set to a 20 s interval: UNKNOWN, naming the setting, before the step asks the person.
   expect_rc join-other-interval 2
   expect_line join-other-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"

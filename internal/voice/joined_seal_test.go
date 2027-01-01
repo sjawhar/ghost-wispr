@@ -109,9 +109,9 @@ func TestTheSealedHookFixesTheLastRangeOfAJoinThatWaitedForTheMeeting(t *testing
 			rig.endWrite("sess-1")
 
 			if tc.bindFails > 0 {
-				rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "bind", times: tc.bindFails}
+				rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "bind", times: tc.bindFails})
 				err := rig.roster.SessionSealed("sess-1")
-				rig.roster.cfg.Store = rig.rounds
+				rig.useStore(rig.rounds)
 				if err == nil {
 					t.Fatal("the sealed hook reported the last ranges fixed while every bind of the waiting join failed")
 				}
@@ -163,7 +163,7 @@ func TestAJoinThatReadTheMeetingBeforeItsEndHasItsLastRangeFixed(t *testing.T) {
 	rig.record("sess-1")
 	last := rig.threeLines("sess-1")
 	sampled := &sampledMeeting{JoinedStore: rig.rounds, sampled: make(chan struct{}), release: make(chan struct{})}
-	rig.roster.cfg.Store = sampled
+	rig.useStore(sampled)
 	rig.envoy.lives("agent-1", "the bridge agent")
 	joined := make(chan error, 1)
 	go func() { joined <- rig.roster.Join(context.Background(), "agent-1", storage.MessageOrder{}) }()
@@ -188,7 +188,7 @@ func TestAJoinThatReadTheMeetingBeforeItsEndHasItsLastRangeFixed(t *testing.T) {
 	if err := <-sealed; err != nil {
 		t.Fatalf("the sealed hook: %v", err)
 	}
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	rig.refine("sess-1")
 	rig.roster.SessionEnded("sess-1")
 	rig.round()
@@ -222,9 +222,9 @@ func TestASealedHookThatCannotCountTheLinesSaysSoUntilItCan(t *testing.T) {
 			last := rig.threeLines("sess-1")
 			rig.endWrite("sess-1")
 
-			rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "lines", times: tc.fails}
+			rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "lines", times: tc.fails})
 			err := rig.roster.SessionSealed("sess-1")
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 			if tc.fails < sealAttempts {
 				if err != nil {
 					t.Fatalf("the sealed hook reported %v after %d failed reads; want the range fixed on a later try", err, tc.fails)
@@ -264,9 +264,9 @@ func TestAJoinIsRefusedWhileItsOldJoinCannotBeEnded(t *testing.T) {
 	rig.record("sess-2")
 	rig.say("sess-2", "another meeting")
 
-	rig.roster.cfg.Store = &unreadableMeeting{JoinedStore: rig.rounds, sessionID: "sess-1"}
+	rig.useStore(&unreadableMeeting{JoinedStore: rig.rounds, sessionID: "sess-1"})
 	err := rig.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(2))
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	if err == nil {
 		t.Fatal("a JOIN whose agent's old join could not be ended was taken as delivered, so Envoy would never bring it again")
 	}
@@ -301,11 +301,11 @@ func (r *joinRig) landAtTheEnd(call string) int64 {
 	r.endWrite("sess-1")
 	r.seal("sess-1")
 	if call != "" {
-		r.roster.cfg.Store = &failingStep{JoinedStore: r.rounds, call: call}
+		r.useStore(&failingStep{JoinedStore: r.rounds, call: call})
 	}
 	close(release)
 	<-round
-	r.roster.cfg.Store = r.rounds
+	r.useStore(r.rounds)
 	return tail
 }
 
@@ -406,7 +406,7 @@ func TestTheRowCarriesTheFlightAndTheLastRangeAcrossARestart(t *testing.T) {
 	for name, call := range map[string]string{"control: the pointer lands": "", "the landing write fails": "cursor"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
-			rig.roster.cfg.Envoy = &envoyDownAfterOneStore{joinEnvoy: rig.envoy}
+			rig.useEnvoy(&envoyDownAfterOneStore{joinEnvoy: rig.envoy})
 			tail := rig.landAtTheEnd(call)
 			rig.clock.Advance(time.Minute)
 			rig.round()
@@ -456,7 +456,7 @@ func TestAFailedReadOfTheOwedJoinsCostsThePointerNothingAcrossARestart(t *testin
 	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
-			rig.roster.cfg.Envoy = &envoyDownAfterOneStore{joinEnvoy: rig.envoy}
+			rig.useEnvoy(&envoyDownAfterOneStore{joinEnvoy: rig.envoy})
 			tail := rig.landAtTheEnd(call)
 			rig.clock.Advance(time.Minute)
 			rig.round()
@@ -489,11 +489,11 @@ func TestALivePointerNoReadCouldPlaceNamesItsLinesOnce(t *testing.T) {
 			go func() { defer close(round); rig.round() }()
 			rig.awaitSend(started, "the live pointer")
 			if call != "" {
-				rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: call}
+				rig.useStore(&failingStep{JoinedStore: rig.rounds, call: call})
 			}
 			close(release)
 			<-round
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 
 			rig.clock.Advance(time.Minute)
 			next := rig.say("sess-1", "the hinge is cut")

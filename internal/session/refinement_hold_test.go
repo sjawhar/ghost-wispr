@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,12 +20,14 @@ import (
 
 // sealingStore is the unit's store with reads of a meeting's lines that
 // fail while failures is above 0, one for each read, and that closes refined
-// once the meeting's refinement is published.
+// once the meeting's refinement is published. owedReads counts the reads of
+// the joins owed a last pointer that have returned.
 type sealingStore struct {
 	*storage.SQLiteStore
-	failures atomic.Int32
-	refined  chan struct{}
-	once     sync.Once
+	failures  atomic.Int32
+	owedReads atomic.Int32
+	refined   chan struct{}
+	once      sync.Once
 }
 
 func (s *sealingStore) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
@@ -31,6 +35,12 @@ func (s *sealingStore) SegmentsInRange(sessionID string, sinceMs, untilMs int64)
 		return nil, errors.New("the lines could not be read")
 	}
 	return s.SQLiteStore.SegmentsInRange(sessionID, sinceMs, untilMs)
+}
+
+func (s *sealingStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
+	owed, err := s.SQLiteStore.JoinedAgentsOwedAPointer()
+	s.owedReads.Add(1)
+	return owed, err
 }
 
 //nolint:gocritic // Test double matches the production Store contract.
@@ -77,6 +87,14 @@ func (e *lockedEnvoy) all() []string {
 // control. It breaks if the sealed hook fixes only bound joins, if it
 // reports nil whatever it could not fix, and if the manager starts the
 // refinement whatever the hook answered.
+//
+// The roster's start sweep is an event: it checks each agent (Serve), and
+// an agent owed a line of the meeting that records gets its live pointer
+// then (spec, "The pointer"), whose lines the last pointer then leaves out.
+// The sweep runs on a goroutine of the roster's own, so the test waits for
+// it to read the table, while no join is in it, before the meeting starts:
+// a sweep that came after the first flush would send that live pointer, and
+// the test would no longer read the last pointer alone.
 func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -109,6 +127,12 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 			})
 			manager.SetSessionSealedHook(roster.SessionSealed)
 			stop := serveRoster(t, roster)
+			// Nothing but the start's sweep reads the joins owed a last
+			// pointer before the JOIN below, and the sweep makes all its
+			// reads in one hold of the roster's lock (sweptAgents), which
+			// the JOIN takes too: once one read has returned, the sweep
+			// reads no join and checks no agent.
+			waitRoster(t, "the roster's start sweep", func() bool { return store.owedReads.Load() > 0 })
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", model: "refinement-model"})
 			endHook := make(chan struct{})
 			manager.SetSessionEndedHook(func(sessionID string) {
@@ -161,7 +185,9 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 			// last pointer on a goroutine of the roster's own; the stop waits
 			// for every round in flight, so no second send can come after
 			// the count.
-			waitRoster(t, "the last pointer of the meeting", func() bool { return len(sent.all()) > 0 })
+			waitRoster(t, "the last pointer of the meeting", func() bool {
+				return slices.ContainsFunc(sent.all(), func(m string) bool { return strings.Contains(m, "\nended: true\n") })
+			})
 			stop()
 
 			refined, err := db.GetSegments(id)

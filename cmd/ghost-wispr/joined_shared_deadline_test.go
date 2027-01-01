@@ -23,7 +23,7 @@ func TestAnAgentsSendsShareItsRoundDeadlineWithItsRegistryRead(t *testing.T) {
 		readWait  = 10 * time.Second
 		storeWait = 25 * time.Second
 		// The send has the round's 30 s less the 10 s read; the window
-		// leaves 2 s each side for a loaded pod, and excludes both the 25 s
+		// leaves 2 s each side for a loaded machine, and excludes both the 25 s
 		// a stored send takes and the 30 s a fresh deadline would give.
 		cutFrom, cutBy = 18 * time.Second, 22 * time.Second
 	)

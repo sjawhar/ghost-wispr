@@ -33,7 +33,7 @@ const (
 	// milliseconds a listener with no delay takes, and far below both the
 	// 10 s a cut call reached before R4 and the 14 s a stored one reaches
 	// after it. A probe whose control used either bound could not tell the
-	// two apart on a loaded pod.
+	// two apart on a loaded machine.
 	probeHeldLongEnough = 5 * time.Second
 )
 

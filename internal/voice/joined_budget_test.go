@@ -172,7 +172,7 @@ func TestAFourteenSecondStoreIsStoredAndCostsAnotherAgentNothing(t *testing.T) {
 	line := rig.say("m1", "one")
 	hub := newBudgetEnvoy(rig)
 	hub.storeTakes("a1", 14*time.Second)
-	rig.roster.cfg.Envoy = hub
+	rig.useEnvoy(hub)
 
 	inBubble(t, rig.roster, rig.round)
 
@@ -207,7 +207,7 @@ func TestAnAgentWhoseRegistryReadNeverAnswersStillGetsItsPointer(t *testing.T) {
 	hub := newBudgetEnvoy(rig)
 	// No deadline covers an hour, so the read never answers.
 	hub.readTakes("a1", time.Hour)
-	rig.roster.cfg.Envoy = hub
+	rig.useEnvoy(hub)
 
 	inBubble(t, rig.roster, rig.round)
 
@@ -277,7 +277,7 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 			hub := newBudgetEnvoy(rig)
 			hub.readTakes("a1", tc.read)
 			hub.storeTakes("a1", 14*time.Second)
-			rig.roster.cfg.Envoy = hub
+			rig.useEnvoy(hub)
 
 			// The round starts at once, so its start is the clock now.
 			began := rig.clock.Now()
@@ -314,7 +314,7 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 			// a hub with no spans, over the same Envoy, which holds what the
 			// cut round stored.
 			next := newBudgetEnvoy(rig)
-			rig.roster.cfg.Envoy = next
+			rig.useEnvoy(next)
 			retry := began.Add(time.Minute)
 			rig.clock.Advance(retry.Add(-time.Millisecond).Sub(rig.clock.Now()))
 			rig.settled()
@@ -352,11 +352,11 @@ func TestAnAgentReadAsGoneGetsNoSendEvenWhenItsEndIsNotWritten(t *testing.T) {
 	rig.clock.Advance(2 * time.Hour)
 	rig.envoy.gone("a1", stopped)
 	step := &failingStep{JoinedStore: rig.rounds, call: "end"}
-	rig.roster.cfg.Store = step
+	rig.useStore(step)
 
 	rig.round()
 
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	if !step.spent() {
 		t.Fatal("control: the write that ends the join of a1 never failed, so this round never met the case")
 	}

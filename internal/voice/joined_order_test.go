@@ -23,14 +23,17 @@ func onStreamA(seq uint64) storage.MessageOrder {
 
 // refuse delivers command from agent at order with the store's call failing
 // once, and fails the test unless that call failed and the roster refused
-// the message, so that Envoy would bring it again.
+// the message, so that Envoy would bring it again. It then waits for each
+// round the message started: a JOIN that applies a held LEAVE first ends
+// that hold, which checks the agent, before its own write fails.
 func (r *joinRig) refuse(command, agent string, order storage.MessageOrder, call string) {
 	r.t.Helper()
 	r.envoy.lives(agent, "agent "+agent)
 	step := &failingStep{JoinedStore: r.rounds, call: call}
-	r.roster.cfg.Store = step
+	r.useStore(step)
 	err := r.roster.deliver(context.Background(), command, agent, order)
-	r.roster.cfg.Store = r.rounds
+	r.useStore(r.rounds)
+	r.settled()
 	if !step.spent() {
 		r.t.Fatalf("%s from %s at %d made no %s call to fail", command, agent, order.Seq, call)
 	}
@@ -367,6 +370,7 @@ func TestALoopDeliveryCarriesItsPlaceToTheRoster(t *testing.T) {
 			t.Fatalf("%s at stream-A %d: %v", m.Text, m.Seq, err)
 		}
 	}
+	rig.settled()
 
 	rig.noOpenJoin("agent-1")
 	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
@@ -377,7 +381,11 @@ func TestALoopDeliveryCarriesItsPlaceToTheRoster(t *testing.T) {
 // TestALoopDeliveryOfNewerMessagesApplies fails if the loop hands the roster
 // a place without its sequence (held.go): every message after an agent's
 // first on a stream would then stand at the stored place, so its LEAVE would
-// change nothing (R5), and nor would its JOIN after that (R1).
+// change nothing (R5), and nor would its JOIN after that (R1). A JOIN is an
+// event that checks its agent (spec, "The pointer"), and the first pointer
+// of a join begins at 0, so JOIN 12's own round names the line stored while
+// agent-1 was away; the test waits for each delivery's round, as the rig's
+// join does, before it counts.
 func TestALoopDeliveryOfNewerMessagesApplies(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -390,6 +398,7 @@ func TestALoopDeliveryOfNewerMessagesApplies(t *testing.T) {
 		if err := loop.l.Deliver(context.Background(), m); err != nil {
 			t.Fatalf("%s at stream-A %d: %v", m.Text, m.Seq, err)
 		}
+		rig.settled()
 	}
 	deliver(&envoy.Message{EventID: "join-10", SourceSession: "agent-1", Text: "JOIN", IssuedAt: loopBase, StreamID: "stream-A", Seq: 10})
 	deliver(&envoy.Message{EventID: "leave-11", SourceSession: "agent-1", Text: "LEAVE", IssuedAt: loopBase, StreamID: "stream-A", Seq: 11})
@@ -400,8 +409,13 @@ func TestALoopDeliveryOfNewerMessagesApplies(t *testing.T) {
 
 	deliver(&envoy.Message{EventID: "join-12", SourceSession: "agent-1", Text: "JOIN", IssuedAt: loopBase, StreamID: "stream-A", Seq: 12})
 	rig.openJoin("agent-1")
-	if got := rig.laterRound("sess-1", "the hinge is cut", "agent-1"); len(got) != 1 {
-		t.Errorf("agent-1 sent JOIN 12 after LEAVE 11 through the loop, and it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+	first := rig.onePointer("agent-1")
+	if first.number(t, "since") != 0 || first.number(t, "lines") != 1 {
+		t.Errorf("JOIN 12's own round sent agent-1:\n%s\nwant the new join's first pointer, since 0, with the 1 line stored while agent-1 was away", first.text)
+	}
+	got := rig.laterRound("sess-1", "the hinge is cut", "agent-1")
+	if len(got) != 1 || got[0].number(t, "since") != first.number(t, "to_ms") || got[0].number(t, "lines") != 1 {
+		t.Errorf("agent-1 sent JOIN 12 after LEAVE 11 through the loop, and the round after its first pointer sent it:\n%s\nwant one pointer, since %d, with the 1 new line", pointersOf(got), first.number(t, "to_ms"))
 	}
 }
 
@@ -583,9 +597,9 @@ func TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused(t *testing.T) {
 	clean := newJoinRig(t, "")
 	clean.owedLastPointerAndRefusedLeave()
 	count := &orderReads{JoinedStore: clean.rounds}
-	clean.roster.cfg.Store = count
+	clean.useStore(count)
 	err := clean.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
-	clean.roster.cfg.Store = clean.rounds
+	clean.useStore(clean.rounds)
 	if err != nil {
 		t.Fatalf("control: JOIN 3 with every order read answered: %v", err)
 	}
@@ -606,9 +620,9 @@ func TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused(t *testing.T) {
 			rig := newJoinRig(t, "")
 			rig.owedLastPointerAndRefusedLeave()
 			step := &orderReads{JoinedStore: rig.rounds, fail: fail}
-			rig.roster.cfg.Store = step
+			rig.useStore(step)
 			err := rig.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 			if step.reads != fail {
 				t.Fatalf("JOIN 3 made %d order reads, want %d, the last, its %s, failing", step.reads, fail, read)
 			}
@@ -738,7 +752,7 @@ func TestAJoinThatChangesNothingMakesNoRegistryRead(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	registry := &countingRegistry{joinEnvoy: rig.envoy}
-	rig.roster.cfg.Envoy = registry
+	rig.useEnvoy(registry)
 	rig.record("sess-1")
 	rig.joinAt("agent-1", onStreamA(2))
 	if reads := registry.reads.Load(); reads != 1 {

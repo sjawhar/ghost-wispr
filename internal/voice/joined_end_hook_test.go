@@ -96,7 +96,7 @@ func TestAnEndGivesEachAgentsRoundADeadlineOfItsOwn(t *testing.T) {
 	rig.endWrite("m1")
 	holds := map[string]time.Duration{"a1": 29 * time.Second, "a2": 14 * time.Second}
 	hub := &heldHub{JoinedEnvoy: rig.envoy, holds: holds}
-	rig.roster.cfg.Envoy = hub
+	rig.useEnvoy(hub)
 	// Spec v17's one deadline of 30 s for one agent's round, written here
 	// rather than read from agentRoundWait, so the test holds the code to
 	// the spec's number.

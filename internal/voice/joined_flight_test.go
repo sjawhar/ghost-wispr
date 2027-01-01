@@ -60,9 +60,9 @@ func TestARestartResendsThePointerEnvoyStoredBeforeTheLandingWrite(t *testing.T)
 	rig.record("m1")
 	rig.join("a1")
 	first := rig.say("m1", "one")
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "cursor", times: 1 << 20}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "cursor", times: 1 << 20})
 	rig.round()
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	stored := rig.envoy.to("a1")
 	if len(stored) != 1 {
 		t.Fatalf("the hub holds %d pointers for a1, want the one the unit could not record:\n%s", len(stored), pointersOf(stored))
@@ -320,11 +320,11 @@ func TestAPointerWhoseFlightWriteFailedIsNotSent(t *testing.T) {
 	rig.join("a1")
 	line := rig.say("m1", "one")
 	step := &failingStep{JoinedStore: rig.rounds, call: "flight"}
-	rig.roster.cfg.Store = step
+	rig.useStore(step)
 
 	rig.round()
 
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	if !step.spent() {
 		t.Fatal("control: the write of a1's flight never failed, so the round never met the case")
 	}

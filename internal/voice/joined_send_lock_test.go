@@ -103,7 +103,7 @@ func TestAnEndDuringAnAgentsRoundStartsNoSecondRoundForIt(t *testing.T) {
 	rig.join("a1")
 	first := rig.say("m1", "one")
 	count := newOverlapEnvoy(rig.envoy)
-	rig.roster.cfg.Envoy = count
+	rig.useEnvoy(count)
 
 	started, release := rig.envoy.holdNextSendTo("a1")
 	letGo := sync.OnceFunc(func() { close(release) })

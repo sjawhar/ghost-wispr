@@ -6936,7 +6936,8 @@ wait_listed() {
 }
 
 # wait_left NAME SESSION REASON: wait for the page of SESSION to show NAME's leave time, with the
-# reason REASON.
+# reason REASON, and keep that time, as the page gives it, in left_at.
+left_at=
 wait_left() {
   local deadline=$(($(now_ms) + event_timeout * 1000)) why left=''
   while :; do
@@ -6950,6 +6951,7 @@ wait_left() {
   done
   why=$(jq -r '.leave_reason // ""' <<<"$joined_row")
   [[ $why == "$3" ]] || fail "$step: the page gives $1's leave the reason \"$why\", want \"$3\""
+  left_at=$left
   pass "$step: the page of recorder session $2 shows $1 left at $left, reason $why"
 }
 
@@ -7228,6 +7230,7 @@ join_precondition() {
 # never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
 step_agent_join() {
   local session second before answers spokens deadline last_to_ms name landed gap interval opened
+  local left_pointer told_json told told_wall recorded
   # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
   # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
   # shorter one would fail a correct unit, so the step judges the shipped interval only. R3 states
@@ -7282,13 +7285,24 @@ step_agent_join() {
   done
 
   # A leaves straight after a pointer to it arrives, while the person reads. The unit sends a joined
-  # agent at most one pointer in a round and starts its next round one interval after this one
-  # started, so when the leave lands nothing is planned for A and nothing is on the wire to it:
-  # every message A gets after the leave is one the unit decided after it, and R5 allows none. The
-  # step checks that this held, from when A's pointer arrived (as A stamped it, not when the step
-  # came to read it) to when the page showed the leave. Past half an interval, a round may have
-  # planned A before the leave landed and may still send it, which the unit is allowed to do, so the
-  # step judges nothing and is UNKNOWN; it never widens the bound to pass.
+  # agent at most one pointer in a round, and its next round that names new lines starts no sooner
+  # than one interval after this one started, so when the leave lands nothing is planned for A and
+  # nothing is on the wire to it: every message A gets after the leave is one the unit decided after
+  # it, and R5 allows none. The step checks that this held, from when A's pointer arrived (as A
+  # stamped it, not when the step came to read it) to when the unit recorded the leave. Past half
+  # an interval, a round may have planned A before the leave landed and may still send it, which
+  # the unit is allowed to do, so the step judges nothing and is UNKNOWN; it never widens the bound
+  # to pass.
+  # The step's own work stays out of that span: A sends the LEAVE as soon as the step has read its
+  # pointer, and the span ends when the unit recorded the leave (left_at, which the page gives), not
+  # when the step read the page. Up to A's line that the hub took the LEAVE (told) the span is A's
+  # own CLOCK_MONOTONIC, from the pointer's arrival; the rest is the unit's, left_at less the wall
+  # time A stamped on that line, since the unit gives left_at on the wall clock alone. A unit that
+  # records the leave late shows there. The step judges A's pointer once B's pointer after the leave
+  # has come, so that between the page showing the leave and the window after it the step reads
+  # only the lines at the leave. Measured to the step's read of the page, with the step's reads of
+  # the pointer between the pointer and the LEAVE, the span was 31 to 68 s of the test's clock on a
+  # loaded machine, of a fake unit that records a leave at once (accept_voice_test.sh, 2026-12-31).
   # Not reachable here: a pointer the unit planned before the leave and sent after the leave was
   # stored, which the read of the row the unit makes before each send stops. No field the step can
   # read tells such a pointer from one already on the wire at the leave, so no step on the Pi can see
@@ -7302,21 +7316,34 @@ step_agent_join() {
   landed=$pointer_at
   [[ $landed =~ ^[0-9]+$ ]] \
     || unknown "$step: A's pointer before it left carries no time of its arrival (at_mono_ns), so the step cannot show that its leave landed before the unit's next round: $(agent_says A)"
-  read_pointer A "A's pointer before it left" "$session" false
-  count_lines "$session" "the lines at A's leave"
-  before=$line_count
+  left_pointer=$pointer_text
   drain_messages A
   drain_messages B
   send_agent A LEAVE
   wait_left A "$session" 'leave message'
-  gap=$(($(now_ms) - landed))
-  ((gap <= pointer_interval_s * 1000 / 2)) \
-    || unknown "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, more than half the unit's $pointer_interval_s s interval, so the unit's next round may have planned a pointer for A before the leave landed, which it may still send: the window after the leave judges nothing"
-  note "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, within half the unit's $pointer_interval_s s interval, so no round had planned A again"
+  count_lines "$session" "the lines at A's leave"
+  before=$line_count
   opened=$(now_ms)
+  told_json=$(jq -c 'select(type == "object" and .step == "told" and .text == "LEAVE")' "${agent_log[A]}" 2>/dev/null | tail -n 1)
+  told=$(mono_ms "$told_json")
+  told_wall=$(time_ms "$(jq -r '.at // empty' <<<"$told_json" 2>/dev/null)")
+  recorded=$(time_ms "$left_at")
+  if ! { whole_number "$told" && whole_number "$told_wall" && whole_number "$recorded"; }; then
+    unknown "$step: A's LEAVE carries no time the hub took it (at and at_mono_ns of its told line), or the page gives the leave no time the step can read ($left_at), so the step cannot show that the leave landed before the unit's next round: $(agent_says A)"
+  fi
+  # A leave the unit recorded before A's line was written adds nothing: the span is then shorter
+  # than the one up to that line.
+  recorded=$((recorded - told_wall))
+  ((recorded > 0)) || recorded=0
+  gap=$((told - landed + recorded))
+  ((gap <= pointer_interval_s * 1000 / 2)) \
+    || unknown "$step: the page showed A's leave at $left_at, which the unit recorded $((gap / 1000)) s after A's pointer arrived ($((recorded / 1000)) s of it after the hub took the LEAVE), more than half the unit's $pointer_interval_s s interval, so the unit's next round may have planned a pointer for A before the leave landed, which it may still send: the window after the leave judges nothing"
+  note "$step: the page showed A's leave at $left_at, which the unit recorded $((gap / 1000)) s after A's pointer arrived, within half the unit's $pointer_interval_s s interval, so no round had planned A again"
   pointer_in_window B "$opened" "$session" "$before" 'the window after A left' 'after A left'
   window_grew "$session" "$before" 'the window after A left'
   read_pointer B "B's pointer after A left" "$session" false
+  pointer_text=$left_pointer
+  read_pointer A "A's pointer before it left" "$session" false
   # A is judged to the window's end, not to B's pointer: a unit that ignores the LEAVE may send A
   # its pointer later in the window than B's.
   quiet_window A "$((opened + pointer_window_s * 1000))" "the window after A left" \

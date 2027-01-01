@@ -84,10 +84,10 @@ func TestALeaveWhoseOwnBindIsNotWrittenIsRefused(t *testing.T) {
 				failing = rig.openJoin("agent-2").ID
 			}
 			store := &failingBind{JoinedStore: rig.rounds, id: failing}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 
 			err := rig.roster.Leave("agent-1", storage.MessageOrder{})
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 
 			if own {
 				if err == nil {

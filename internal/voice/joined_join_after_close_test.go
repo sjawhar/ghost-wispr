@@ -314,9 +314,9 @@ func TestAJoinPastAnEndWhoseWriteFailsIsRefused(t *testing.T) {
 	rig.failEndRecording("m1", rig.clock.Now())
 	rig.clock.Advance(time.Second)
 
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "join"}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "join"})
 	err := rig.roster.Join(context.Background(), "a1", storage.MessageOrder{})
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	if err == nil {
 		t.Fatal("a JOIN past the failed end of m1, whose waiting join could not be written, was taken as delivered, so Envoy would never bring it again")
 	}

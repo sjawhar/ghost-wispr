@@ -1349,7 +1349,7 @@ type dueWork struct {
 // round for each agent in each interval, not one for each event.
 //
 // Its pointer_round line is written where the round ends, a gone agent's
-// included, and names the meeting planAgent read as recording.
+// included, and names the round's meeting (roundMeeting).
 func (r *JoinedAgents) roundOf(agent string) {
 	if r.life.Err() != nil || !r.envoyOpen() {
 		return
@@ -1379,7 +1379,7 @@ func (r *JoinedAgents) roundOf(agent string) {
 	if !gone {
 		liveSent, failed = r.sendAgent(round, agent, items, timing)
 	}
-	r.writePointerRound(timing, live, agent)
+	r.writePointerRound(timing, roundMeeting(items, live), agent)
 	if liveSent {
 		r.sentLive(agent, began)
 	}
@@ -1640,10 +1640,21 @@ func (t *pointerRound) sent(r *JoinedAgents, began time.Time, went bool) {
 	}
 }
 
+// roundMeeting is the meeting a round's pointer_round line names: that of
+// the newest pointer the round planned, so the round that sends a meeting's
+// last pointer names that meeting, which no longer records; with none
+// planned, live, the meeting the round read as recording, "" while none did.
+func roundMeeting(items []pointer, live string) string {
+	if n := len(items); n > 0 {
+		return items[n-1].sessionID
+	}
+	return live
+}
+
 // writePointerRound writes the pointer_round line of one agent's round,
-// stamped now, where that round ends. sessionID is the meeting the round
-// read as recording, "" while none did. It carries ids and counts alone,
-// nothing of a meeting's words.
+// stamped now, where that round ends. sessionID is the round's meeting
+// (roundMeeting). It carries ids and counts alone, nothing of a meeting's
+// words.
 func (r *JoinedAgents) writePointerRound(t *pointerRound, sessionID, agent string) {
 	if t == nil {
 		return
@@ -1805,7 +1816,7 @@ func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []poin
 		out := r.flyPointer(ctx, p, timing)
 		liveSent = liveSent || (!p.ended && (out == flightLanded || out == flightLost))
 		switch out {
-		case flightLanded, flightDropped:
+		case flightLanded:
 			continue
 		case flightLost, flightFault:
 			return liveSent, true
@@ -1832,13 +1843,12 @@ const (
 	flightFault
 	// flightHeld: not sent, as the agent's LEAVE is held (leaving).
 	flightHeld
-	// flightStale: not sent, as the row changed after the round planned it:
-	// a JOIN, a LEAVE, a meeting's end or a sweep ran meanwhile. The agent
-	// is checked again at once, and planned from the row as it is now.
+	// flightStale: not sent, as the row no longer owes it as the round
+	// planned it: a JOIN, a LEAVE, a meeting's end, a sweep or an answer
+	// that the agent is gone ran meanwhile, or its meeting no longer stores
+	// lines (owesPointerLocked). The agent is checked again at once, and
+	// planned from the row as it is now.
 	flightStale
-	// flightDropped: not sent, as the join is owed it no more. It holds
-	// nothing behind it.
-	flightDropped
 )
 
 // agentSender is the send lock of one agent and the count of its senders
@@ -1880,7 +1890,7 @@ func (r *JoinedAgents) releaseSender(agent string, lock *agentSender) {
 // flyPointer sends one pointer: it writes the flight on the join's row, it
 // sends, and it lands the flight when the answer proves Envoy holds the
 // message. It reports what became of the pointer: the pointers behind it
-// go on only after flightLanded and flightDropped.
+// go on only after flightLanded.
 //
 // The flight is written before the send and is the only record of it. A
 // restart, a lost answer, or a crash between the send and the landing write
@@ -1900,11 +1910,8 @@ func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointe
 		p.deleted = r.meetingDeleted(p.sessionID)
 	}
 	if out := r.beginFlight(p); out != flightGo {
-		// A pointer its join is owed no more — a last pointer a leave
-		// dropped, or the live pointer of an ended join that landed
-		// meanwhile (owesPointerLocked) — holds nothing behind it; every
-		// other refusal holds the pointers behind it, so an agent hears the
-		// end of one meeting before the next one.
+		// Every refusal holds the pointers behind it, so an agent hears
+		// the end of one meeting before the next one.
 		return out
 	}
 	if err := r.send(ctx, p, timing); err != nil {
@@ -1958,22 +1965,33 @@ func (r *JoinedAgents) beginFlight(p pointer) flightOutcome {
 // Three rows owe a pointer, and no other does: one whose flight is this
 // pointer, which is the resend of a send whose answer proved nothing; an
 // open join of the meeting the pointer names whose next range begins where
-// it begins; and a join owed exactly this last range. A LEAVE, an unbind and
-// an agent Envoy reports gone clear the flight and what the join was owed,
-// so none of the three holds for them. The store's own write cannot decide
-// this: it writes a flight on a row that has ended, which the last pointer
-// of a meeting needs.
+// it begins, while that meeting is still the one whose lines are stored now
+// (meetingNowLocked); and a join owed exactly this last range. A LEAVE, an
+// unbind and an agent Envoy reports gone clear the flight and what the join
+// was owed, so none of the three holds for them. The store's own write
+// cannot decide this: it writes a flight on a row that has ended, which the
+// last pointer of a meeting needs.
 //
-// flightDropped reports a pointer the join is owed no more, which holds
-// nothing behind it: a last pointer a leave dropped after this round planned
-// it, or the live pointer of a join that has ended, which landed before this
-// round reached its resend. Every other refusal holds the pointers behind
-// it, so an agent hears the end of one meeting before the next one: a row
-// that changed is flightStale, and the agent is planned again from the row
-// as it is now. A read of the rows that fails is flightFault: a row the read
-// did not return is no row that owes nothing, and taken for one it let the
-// next meeting's pointer go before the resend of a last pointer (spec v17:
-// the resend goes before any newer pointer to that agent). The agent's next
+// The first send of a live pointer goes only while its meeting stores lines:
+// the unit sends no pointer for a new line after the end (spec, "The
+// pointer"), and the lines it would name are the last pointer's. An end
+// whose count of the lines failed leaves the join open until a later call
+// of the sealed hook or a sweep fixes its last range, so the open row alone
+// does not tell the end. The resend of a live flight still goes after the
+// end: its send is out already, and the last pointer begins where it ends.
+//
+// Every refusal holds the pointers behind it, so an agent hears the end of
+// one meeting before the next one: a row that owes the pointer no more is
+// flightStale, and the agent is planned again from the row as it is now.
+// Stopping there holds back nothing the agent is still owed: a LEAVE, an
+// unbind and an answer that the agent is gone forget each pointer it is
+// owed and end its open join, and one round of an agent runs at a time, so
+// no other send lands a pointer between this round's plan and its send.
+//
+// A read of the rows that fails is flightFault: a row the read did not
+// return is no row that owes nothing, and taken for one it let the next
+// meeting's pointer go before the resend of a last pointer (spec v17: the
+// resend goes before any newer pointer to that agent). The agent's next
 // round reads the rows again and sends them in order.
 func (r *JoinedAgents) owesPointerLocked(p pointer) flightOutcome {
 	rows, err := r.joinedRowsLocked()
@@ -1993,22 +2011,22 @@ func (r *JoinedAgents) owesPointerLocked(p pointer) flightOutcome {
 			if a.Owed != nil && *a.Owed == (storage.OwedPointer{SinceMs: p.since, ToMs: p.to, Lines: p.lines}) {
 				return flightGo
 			}
-			r.cfg.Logf("voice: %s is no longer owed the last pointer of the meeting %q, so its pointers behind it go on", p.agent, p.sessionID)
-			return flightDropped
+			r.cfg.Logf("voice: %s is no longer owed the last pointer of the meeting %q, so it is not sent", p.agent, p.sessionID)
+			return flightStale
 		}
 		if a.LeftAt.IsZero() && sinceOf(a) == p.since {
+			if _, live := r.meetingNowLocked(); live != p.sessionID {
+				r.cfg.Logf("voice: the meeting %q no longer stores its lines now, so the new lines of %s go in its last pointer", p.sessionID, p.agent)
+				return flightStale
+			}
 			return flightGo
-		}
-		if !a.LeftAt.IsZero() && a.Flight == nil && a.SinceMs >= p.to {
-			r.cfg.Logf("voice: the pointer of %s to %d landed before this round reached it, so its pointers behind it go on", p.agent, p.to)
-			return flightDropped
 		}
 		r.cfg.Logf("voice: the join of %s changed before its pointer was sent, so it is not sent", p.agent)
 		return flightStale
 	}
 	if p.ended {
-		r.cfg.Logf("voice: %s is no longer owed the last pointer of the meeting %q, so its pointers behind it go on", p.agent, p.sessionID)
-		return flightDropped
+		r.cfg.Logf("voice: %s is no longer owed the last pointer of the meeting %q, so it is not sent", p.agent, p.sessionID)
+		return flightStale
 	}
 	r.cfg.Logf("voice: the join of %s is gone, so its pointer of the meeting %q is not sent", p.agent, p.sessionID)
 	return flightStale

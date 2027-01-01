@@ -321,6 +321,11 @@ type joinRig struct {
 	clock  *fakeclock.Clock
 	holds  *joinAppends
 	roster *JoinedAgents
+	// faults are the store and the Envoy the roster holds for its whole
+	// life: a test puts a store or an Envoy that fails in place with
+	// useStore and useEnvoy, never by a write of the roster's config, which
+	// a round reads on a goroutine of the roster's own.
+	faults *rigFaults
 
 	mu      sync.Mutex
 	meeting string
@@ -329,6 +334,123 @@ type joinRig struct {
 	// manager names in PhaseEnding alone (claimEnd, beginEnd).
 	endsAt time.Time
 	open   bool
+}
+
+// rigFaults is the store and the Envoy that a rig's roster calls, each of
+// which hands every call to the one a test put in place last. A round runs
+// on a goroutine of the roster's own, and an event it did not wait for (a
+// JOIN's, a LEAVE's, a timer's) can start one while a test swaps its fault
+// in or out: each swap and each read of it is atomic, so the round meets the
+// old one or the new one, whole.
+type rigFaults struct {
+	store atomic.Pointer[JoinedStore]
+	envoy atomic.Pointer[JoinedEnvoy]
+}
+
+// useStore puts s in place as the store every later call of the roster
+// reaches; useStore(r.rounds) puts the rig's own store back.
+func (r *joinRig) useStore(s JoinedStore) { r.faults.store.Store(&s) }
+
+// useEnvoy puts e in place as the Envoy every later call of the roster
+// reaches; useEnvoy(r.envoy) puts the rig's own fake back.
+func (r *joinRig) useEnvoy(e JoinedEnvoy) { r.faults.envoy.Store(&e) }
+
+// faultStore is the rig's roster's store: each call goes to the store in
+// place when it is made (useStore).
+type faultStore struct{ f *rigFaults }
+
+func (s faultStore) in() JoinedStore { return *s.f.store.Load() }
+
+func (s faultStore) AddJoinedAgent(agent, title, sessionID string, at time.Time, order storage.MessageOrder) (bool, error) {
+	return s.in().AddJoinedAgent(agent, title, sessionID, at, order)
+}
+
+func (s faultStore) AddJoinedAgentBeside(agent, title, beside string, at time.Time, order storage.MessageOrder) (bool, error) {
+	return s.in().AddJoinedAgentBeside(agent, title, beside, at, order)
+}
+
+func (s faultStore) LeaveJoinedAgent(agent string, at time.Time, order storage.MessageOrder) (bool, error) {
+	return s.in().LeaveJoinedAgent(agent, at, order)
+}
+
+func (s faultStore) JoinOrderOf(agent string) (storage.MessageOrder, error) {
+	return s.in().JoinOrderOf(agent)
+}
+
+func (s faultStore) OpenJoinedAgents() ([]storage.JoinedAgent, error) {
+	return s.in().OpenJoinedAgents()
+}
+
+func (s faultStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
+	return s.in().JoinedAgentsOwedAPointer()
+}
+
+func (s faultStore) JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error) {
+	return s.in().JoinedAgentsOf(sessionID)
+}
+
+func (s faultStore) BindJoinedAgent(id int64, sessionID string) (bool, error) {
+	return s.in().BindJoinedAgent(id, sessionID)
+}
+
+func (s faultStore) SetJoinedAgentTitle(id int64, title string) error {
+	return s.in().SetJoinedAgentTitle(id, title)
+}
+
+func (s faultStore) StoreJoinedAgentFlight(id int64, sessionID string, flight storage.PointerFlight) (bool, error) {
+	return s.in().StoreJoinedAgentFlight(id, sessionID, flight)
+}
+
+func (s faultStore) LandJoinedAgentPointer(id int64, sessionID string, sinceMs, toMs int64) (bool, error) {
+	return s.in().LandJoinedAgentPointer(id, sessionID, sinceMs, toMs)
+}
+
+func (s faultStore) ClearJoinedAgentFlight(id int64) error {
+	return s.in().ClearJoinedAgentFlight(id)
+}
+
+func (s faultStore) EndJoinedAgent(id int64, at time.Time, reason string, owed *storage.OwedPointer) error {
+	return s.in().EndJoinedAgent(id, at, reason, owed)
+}
+
+func (s faultStore) ForgetOwedPointer(id int64) error {
+	return s.in().ForgetOwedPointer(id)
+}
+
+func (s faultStore) GetSession(id string) (storage.Session, error) {
+	return s.in().GetSession(id)
+}
+
+func (s faultStore) FirstSessionNotEndedBy(at time.Time, live string) (storage.Session, bool, error) {
+	return s.in().FirstSessionNotEndedBy(at, live)
+}
+
+func (s faultStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error) {
+	return s.in().UnbindJoinedAgent(id, sessionID, at)
+}
+
+func (s faultStore) UncheckedJoinedAgents() ([]storage.JoinedAgent, error) {
+	return s.in().UncheckedJoinedAgents()
+}
+
+func (s faultStore) CheckJoinedAgent(id int64, sessionID string) error {
+	return s.in().CheckJoinedAgent(id, sessionID)
+}
+
+func (s faultStore) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
+	return s.in().SegmentsInRange(sessionID, sinceMs, untilMs)
+}
+
+// faultEnvoy is the rig's roster's Envoy: each call goes to the Envoy in
+// place when it is made (useEnvoy).
+type faultEnvoy struct{ f *rigFaults }
+
+func (e faultEnvoy) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	return (*e.f.envoy.Load()).Lookup(ctx, id)
+}
+
+func (e faultEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
+	return (*e.f.envoy.Load()).Send(ctx, request)
 }
 
 // countingStore counts the writes with which a sender finishes a pointer: it
@@ -384,11 +506,13 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	rig := &joinRig{t: t, store: store, rounds: &countingStore{JoinedStore: store}, path: path, open: true, clock: fakeclock.New(t, loopBase), holds: &joinAppends{}}
+	rig := &joinRig{t: t, store: store, rounds: &countingStore{JoinedStore: store}, path: path, open: true, clock: fakeclock.New(t, loopBase), holds: &joinAppends{}, faults: &rigFaults{}}
 	rig.envoy = newJoinEnvoy(rig.clock.Now)
+	rig.useStore(rig.rounds)
+	rig.useEnvoy(rig.envoy)
 	rig.roster = NewJoinedAgents(&JoinedAgentsConfig{
-		Store:     rig.rounds,
-		Envoy:     rig.envoy,
+		Store:     faultStore{rig.faults},
+		Envoy:     faultEnvoy{rig.faults},
 		Meeting:   rig.nowMeeting,
 		Appends:   rig.holds,
 		PublicURL: "https://unit.example.test",
@@ -639,17 +763,6 @@ func (r *joinRig) round() {
 	r.roster.endIntervals()
 	r.roster.wakeJoined()
 	r.settled()
-}
-
-// roundNow runs a round of every agent owed a pointer, as if each agent's
-// interval had just ended and no failed send waited for its retry, and
-// returns once no round runs. It is the rig's round for a caller with no rig.
-func (r *JoinedAgents) roundNow() {
-	r.endIntervals()
-	r.wakeJoined()
-	for !r.idle() {
-		time.Sleep(100 * time.Microsecond)
-	}
 }
 
 // endIntervals ends every agent's interval and retry wait, and stops their

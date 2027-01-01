@@ -276,10 +276,10 @@ func TestAJoinWhoseOwnBindIsNotWrittenIsRefused(t *testing.T) {
 				failing = rig.openJoin("agent-2").ID
 			}
 			store := &failingBind{JoinedStore: rig.rounds, id: failing}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 
 			err := rig.roster.Join(context.Background(), "agent-1", storage.MessageOrder{})
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 
 			if own {
 				if err == nil {
@@ -464,7 +464,7 @@ func TestAFailedCountOfTheLastLinesLeavesTheEndOwed(t *testing.T) {
 	first := rig.onePointer("agent-1")
 	rig.clock.Advance(time.Second)
 	last := rig.say("sess-1", "the hinge is cut")
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "lines"}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "lines"})
 
 	rig.end("sess-1")
 	rig.clock.Advance(time.Minute)
@@ -555,7 +555,7 @@ func TestASlowRegistryCostsARoundOneReadNotOnePerAgent(t *testing.T) {
 	rig.say("sess-1", "the bridge holds")
 	began := rig.clock.Now()
 	registry := &slowRegistry{joinEnvoy: rig.envoy, clock: rig.clock, reads: len(agents), took: 10 * time.Second, alone: 2 * time.Second}
-	rig.roster.cfg.Envoy = registry
+	rig.useEnvoy(registry)
 
 	rig.round()
 
@@ -642,7 +642,7 @@ func TestAnAgentsNextPointerWaitsForTheLastPointerBeforeIt(t *testing.T) {
 	rig := newJoinRig(t, "")
 	refusing := &refusingEnded{joinEnvoy: rig.envoy}
 	refusing.refusing.Store(true)
-	rig.roster.cfg.Envoy = refusing
+	rig.useEnvoy(refusing)
 	rig.record("sess-1")
 	rig.join("agent-1")
 	rig.say("sess-1", "the bridge holds")
@@ -759,7 +759,7 @@ func TestARoundSendsToItsAgentsTogether(t *testing.T) {
 	// agent-0 is owed the last pointer of sess-1 beside its pointer of
 	// sess-2: the round makes one send more than it has agents.
 	together := &meetingEnvoy{joinEnvoy: rig.envoy, sends: agents + 1, bound: 5 * time.Second, perAgent: map[string]int{}, met: make(chan struct{})}
-	rig.roster.cfg.Envoy = together
+	rig.useEnvoy(together)
 
 	rig.round()
 
@@ -832,11 +832,11 @@ func TestALeaveWhoseDropFailsIsRefusedSoEnvoyBringsItAgain(t *testing.T) {
 	rig.end("sess-1")
 	rig.envoy.fails(nil)
 
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "forget"}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "forget"})
 	if err := rig.roster.Leave("agent-1", storage.MessageOrder{}); err == nil {
 		t.Fatal("a LEAVE whose owed pointer could not be forgotten was taken as delivered, so Envoy would never bring it again and the agent would get that pointer")
 	}
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 
 	// Envoy brings the refused LEAVE again.
 	rig.leave("agent-1")
@@ -880,11 +880,11 @@ func TestNoPointerReachesAnAgentWhoseLeaveWasRefused(t *testing.T) {
 				rig.envoy.fails(nil)
 			}
 
-			rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: tc.call}
+			rig.useStore(&failingStep{JoinedStore: rig.rounds, call: tc.call})
 			if err := rig.roster.Leave("agent-1", storage.MessageOrder{}); err == nil {
 				t.Fatalf("a LEAVE whose %s call failed was taken as delivered", tc.call)
 			}
-			rig.roster.cfg.Store = rig.rounds
+			rig.useStore(rig.rounds)
 
 			// A round before Envoy brings the LEAVE again.
 			rig.clock.Advance(time.Minute)
@@ -969,7 +969,7 @@ func TestAFailedCursorWriteNamesNoLineTwice(t *testing.T) {
 	rig.record("sess-1")
 	rig.join("agent-1")
 	first := rig.say("sess-1", "the bridge holds")
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "cursor"}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "cursor"})
 
 	rig.round()
 	rig.clock.Advance(time.Second)
@@ -1104,6 +1104,72 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	}
 }
 
+// TestNoLivePointerGoesOutAfterAnEndThatCouldNotFixTheLastRange fails if a
+// round that planned a live pointer while a meeting recorded sends it after
+// that meeting's end, when the end could not fix the join's last range: the
+// sealed hook's count of the lines failed on every try, so the join is still
+// open, and the manager holds the meeting's refinement until a later call of
+// the hook fixes the range. After the end the unit sends no pointer for a
+// new line (spec, "The pointer"): the lines that live pointer would name are
+// the last pointer's, which names the lines stored after the previous
+// pointer. agent-2's live pointer of sess-1 waits behind the last pointer of
+// sess-0, whose send is held while the end runs. The run with no end is the
+// control: the same held round then sends the live pointer.
+func TestNoLivePointerGoesOutAfterAnEndThatCouldNotFixTheLastRange(t *testing.T) {
+	runParallel(t)
+	for _, end := range []bool{true, false} {
+		name := "the end's count of the lines fails on every try"
+		if !end {
+			name = "control: no end"
+		}
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.oweLastPointer("agent-2", "sess-0")
+			rig.record("sess-1")
+			rig.join("agent-2")
+			line := rig.say("sess-1", "the bridge holds")
+			held, release := rig.envoy.holdNextSendTo("agent-2")
+			round := make(chan struct{})
+			go func() { defer close(round); rig.round() }()
+			rig.awaitSend(held, "agent-2's last pointer of sess-0")
+			if end {
+				rig.endWrite("sess-1")
+				rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "lines", times: sealAttempts})
+				err := rig.roster.SessionSealed("sess-1")
+				rig.useStore(rig.rounds)
+				if err == nil {
+					t.Fatal("control: the sealed hook reported the last range fixed although each count of the lines failed")
+				}
+				rig.openJoin("agent-2")
+			}
+			close(release)
+			<-round
+			rig.settled()
+
+			var live []sentPointer
+			for _, p := range rig.envoy.attempts("agent-2") {
+				if p.field("session") == "sess-1" && p.field("ended") == "false" {
+					live = append(live, p)
+				}
+			}
+			if !end {
+				if len(live) != 1 || live[0].number(t, "to_ms") != line {
+					t.Fatalf("control: with no end the held round sent agent-2 these live pointers of sess-1:\n%s\nwant one, to %d", pointersOf(live), line)
+				}
+				return
+			}
+			if len(live) != 0 {
+				t.Errorf("the round sent agent-2 a live pointer of sess-1 after sess-1 ended:\n%s\nwant none: its lines are the last pointer's", pointersOf(live))
+			}
+			stored := rig.envoy.to("agent-2")
+			last := stored[len(stored)-1]
+			if last.field("session") != "sess-1" || last.field("ended") != "true" || last.number(t, "since") != 0 || last.number(t, "lines") != 1 || last.number(t, "to_ms") != line {
+				t.Errorf("agent-2's newest pointer is:\n%s\nwant the last pointer of sess-1, since 0, to %d, with its 1 line", last.text, line)
+			}
+		})
+	}
+}
+
 // heldSecondPointer is a round whose sends to agent-2 begin with a last
 // pointer of sess-0 that is held on its way, with agent-2's pointer of
 // sess-1 behind it: live, or, with last, the last pointer of sess-1, whose
@@ -1188,7 +1254,7 @@ func TestARefusedLeaveBeforeTheSendStopsThePointer(t *testing.T) {
 			// agent-1's sends run while agent-2's first send is held, and
 			// they read the store, so the failing store is set first.
 			step := &failingStep{JoinedStore: rig.rounds}
-			rig.roster.cfg.Store = step
+			rig.useStore(step)
 			release, round := rig.heldSecondPointer(last)
 			call := "leave"
 			if last {
@@ -1263,7 +1329,7 @@ func TestALeaveDuringTheMeetingReadOfALastPointerStopsIt(t *testing.T) {
 			rig.join("agent-1")
 			rig.say("sess-1", "the bridge holds")
 			store := &leaveAtMeetingRead{JoinedStore: rig.rounds, roster: rig.roster, meeting: "sess-1", agent: "agent-1"}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 			store.armed.Store(leave)
 
 			rig.end("sess-1")
@@ -1322,7 +1388,7 @@ func TestAJoinBoundToAnotherMeetingGetsNoPointerOfTheOneThatRecords(t *testing.T
 	rig.endWrite("sess-1")
 	rig.record("sess-2")
 	rig.say("sess-2", "another meeting")
-	rig.roster.cfg.Store = &unreadableMeeting{JoinedStore: rig.rounds, sessionID: "sess-1"}
+	rig.useStore(&unreadableMeeting{JoinedStore: rig.rounds, sessionID: "sess-1"})
 
 	rig.round()
 
@@ -1444,9 +1510,9 @@ func TestALastPointerAfterAFailedEndCountBeginsAtTheCursor(t *testing.T) {
 	last := rig.say("sess-1", "the hinge is cut")
 	rig.endWrite("sess-1")
 
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "lines"}
+	rig.useStore(&failingStep{JoinedStore: rig.rounds, call: "lines"})
 	rig.round()
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 	rig.clock.Advance(time.Minute)
 	rig.round()
 

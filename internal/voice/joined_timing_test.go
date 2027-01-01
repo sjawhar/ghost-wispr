@@ -134,7 +134,7 @@ func TestTheLinesSpanIsRealTimeUnderTheWallClock(t *testing.T) {
 	rig.record("m1")
 	rig.join("a1")
 	rig.say("m1", "one")
-	rig.roster.cfg.Envoy = &sleepyEnvoy{JoinedEnvoy: rig.envoy, read: 40 * time.Millisecond, send: 30 * time.Millisecond}
+	rig.useEnvoy(&sleepyEnvoy{JoinedEnvoy: rig.envoy, read: 40 * time.Millisecond, send: 30 * time.Millisecond})
 	rig.roster.cfg.Clock = WallClock{}
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
@@ -194,8 +194,8 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 			hub := newBudgetEnvoy(rig)
 			hub.readTakes("a1", tc.read)
 			hub.storeTakes("a1", tc.store)
-			rig.roster.cfg.Envoy = hub
-			rig.roster.cfg.Store = &slowFlightStore{JoinedStore: rig.rounds, clock: rig.clock, took: tc.flightWrite}
+			rig.useEnvoy(hub)
+			rig.useStore(&slowFlightStore{JoinedStore: rig.rounds, clock: rig.clock, took: tc.flightWrite})
 			log := &timingLog{}
 			rig.roster.cfg.Timing = log.write
 
@@ -330,8 +330,9 @@ func TestEveryAgentsRoundWritesALine(t *testing.T) {
 // says falsely where its time went: with none, the journal would not show
 // the round that sent the last pointer or what it waited on. The round reads
 // the registry, 1 s here, and Envoy takes 2 s to store the last pointer. The
-// line names the meeting the round read as recording, and none records once
-// the meeting has ended.
+// line names the meeting whose pointer the round sent, m1, although no
+// meeting records once m1 has ended: a line that named none would not tie
+// the round to the meeting whose last pointer it sent.
 func TestTheRoundAnEndStartsWritesALine(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -344,7 +345,7 @@ func TestTheRoundAnEndStartsWritesALine(t *testing.T) {
 	hub := newBudgetEnvoy(rig)
 	hub.readTakes("a1", time.Second)
 	hub.storeTakes("a1", 2*time.Second)
-	rig.roster.cfg.Envoy = hub
+	rig.useEnvoy(hub)
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
 
@@ -358,8 +359,8 @@ func TestTheRoundAnEndStartsWritesALine(t *testing.T) {
 		t.Fatalf("control: Envoy stored %d pointers for a1, want the live one and the last pointer the end's round sent:\n%s", len(stored), pointersOf(stored))
 	}
 	line := log.only(t)
-	if line.sessionID != "" || line.kv["agent"] != "a1" || line.number(t, "pointers") != 1 {
-		t.Errorf("the end's round wrote %+v, want a1's round with its 1 pointer, naming no meeting, since none records", line)
+	if line.sessionID != "m1" || line.kv["agent"] != "a1" || line.number(t, "pointers") != 1 {
+		t.Errorf("the end's round wrote %+v, want m1's round of a1 with its 1 pointer, the last pointer of m1", line)
 	}
 	got := [3]int64{line.number(t, "registry_ms"), line.number(t, "sends_ms"), line.number(t, "round_ms")}
 	if want := [3]int64{1000, 2000, 3000}; got != want {
@@ -378,7 +379,7 @@ func TestARefusedSendCountsNoPointer(t *testing.T) {
 	rig.say("m1", "one")
 	hub := newBudgetEnvoy(rig)
 	hub.storeTakes("a1", 3*time.Second)
-	rig.roster.cfg.Envoy = hub
+	rig.useEnvoy(hub)
 	rig.envoy.fails(errEnvoyDown)
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write

@@ -1152,9 +1152,9 @@ func TestAGoneAgentGetsNoPointerWhenItsEndIsNotWritten(t *testing.T) {
 	rig.clock.Advance(time.Hour + time.Minute)
 	line := rig.say("sess-1", "the hinge is cut")
 	step := &failingStep{JoinedStore: rig.rounds, call: "end"}
-	rig.roster.cfg.Store = step
+	rig.useStore(step)
 	rig.round()
-	rig.roster.cfg.Store = rig.rounds
+	rig.useStore(rig.rounds)
 
 	if !step.spent() {
 		t.Fatal("control: no end write failed in that round, so the round never tried to end the join of the gone agent")
@@ -1239,7 +1239,7 @@ func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-			rig.roster.cfg.Envoy = registry
+			rig.useEnvoy(registry)
 			rig.join("agent-1")
 			rig.join("agent-2")
 			seen := time.Time{}
@@ -1384,7 +1384,7 @@ func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 	t.Run("the registry did not answer for the agent", func(t *testing.T) {
 		rig := newJoinRig(t, "")
 		registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-		rig.roster.cfg.Envoy = registry
+		rig.useEnvoy(registry)
 		rig.join("agent-1")
 		rig.join("agent-2")
 		seen := rig.clock.Now().Add(-3 * time.Hour)
@@ -1400,7 +1400,7 @@ func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 	t.Run("a JOIN Envoy brought late bound to the meeting recording", func(t *testing.T) {
 		rig := newJoinRig(t, "")
 		registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-		rig.roster.cfg.Envoy = registry
+		rig.useEnvoy(registry)
 		rig.join("agent-2")
 		seen := rig.clock.Now().Add(-3 * time.Hour)
 		rig.envoy.gone("agent-1", seen)
@@ -1422,7 +1422,7 @@ func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 		first.join("agent-2")
 		rig := first.restart()
 		registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-		rig.roster.cfg.Envoy = registry
+		rig.useEnvoy(registry)
 		rig.clock.Advance(4 * time.Hour)
 		seen := rig.clock.Now().Add(-3 * time.Hour)
 		rig.envoy.gone("agent-1", seen)
@@ -1439,7 +1439,7 @@ func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 	t.Run("the unit restarted after the meeting ended, before any answer", func(t *testing.T) {
 		first := newJoinRig(t, "")
 		registry := &silentRegistry{joinEnvoy: first.envoy, agent: "agent-1"}
-		first.roster.cfg.Envoy = registry
+		first.useEnvoy(registry)
 		first.join("agent-1")
 		first.join("agent-2")
 		seen := first.clock.Now().Add(-3 * time.Hour)
@@ -1485,7 +1485,7 @@ func TestAJoinBoundBeforeARestartIsUnboundByTheFirstAnswerAfterIt(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			first := newJoinRig(t, "")
 			registry := &silentRegistry{joinEnvoy: first.envoy, agent: "agent-1"}
-			first.roster.cfg.Envoy = registry
+			first.useEnvoy(registry)
 			first.join("agent-1")
 			first.join("agent-2")
 			seen := first.clock.Now().Add(-3 * time.Hour)
@@ -1501,7 +1501,7 @@ func TestAJoinBoundBeforeARestartIsUnboundByTheFirstAnswerAfterIt(t *testing.T) 
 
 			rig := first.restart()
 			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 			rig.envoy.gone("agent-1", seen)
 			rig.envoy.lives("agent-2", "agent agent-2")
 			if tc.failedRead || tc.failedUnbind {
@@ -1595,9 +1595,9 @@ func TestAKeptBindingIsCheckedOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-			rig.roster.cfg.Envoy = registry
+			rig.useEnvoy(registry)
 			rig.join("agent-1")
 			rig.join("agent-2")
 			registry.silent.Store(true)
@@ -1681,7 +1681,7 @@ func TestAJoinBoundByAStaleLiveAnswerIsUnboundAfterItsMeetingEnded(t *testing.T)
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-	rig.roster.cfg.Envoy = registry
+	rig.useEnvoy(registry)
 	rig.join("agent-1")
 	rig.join("agent-2")
 	rig.round() // both answer live: the roster keeps agent-1's answer
@@ -1710,7 +1710,7 @@ func TestARejoinedAgentIsBoundWhileItsRegistryReadFails(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-	rig.roster.cfg.Envoy = registry
+	rig.useEnvoy(registry)
 	rig.join("agent-1")
 	rig.join("agent-2")
 	rig.envoy.gone("agent-1", rig.clock.Now().Add(-3*time.Hour))
@@ -1781,9 +1781,9 @@ func TestAKeptBindingIsCheckedAgainAfterAFailedStep(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
-			rig.roster.cfg.Store = store
+			rig.useStore(store)
 			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-			rig.roster.cfg.Envoy = registry
+			rig.useEnvoy(registry)
 			rig.join("agent-1")
 			rig.join("agent-2")
 			seen := rig.clock.Now().Add(-3 * time.Hour)

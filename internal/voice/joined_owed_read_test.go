@@ -75,9 +75,9 @@ func TestAFailedOwedReadHoldsTheNewerPointerBehindTheResend(t *testing.T) {
 
 			if fail {
 				store := &owedReadFails{JoinedStore: rig.rounds, meeting: "sess-1"}
-				rig.roster.cfg.Store = store
+				rig.useStore(store)
 				rig.round()
-				rig.roster.cfg.Store = rig.rounds
+				rig.useStore(rig.rounds)
 				if n := store.failed.Load(); n != 1 {
 					t.Fatalf("setup: %d owed reads failed in the round; want the one before the resend's flight write", n)
 				}

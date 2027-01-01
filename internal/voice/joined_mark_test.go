@@ -35,9 +35,9 @@ func TestAFailedMarkIsCheckedAgainAtTheNextAnswer(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	store := &failingMark{JoinedStore: rig.rounds}
-	rig.roster.cfg.Store = store
+	rig.useStore(store)
 	registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
-	rig.roster.cfg.Envoy = registry
+	rig.useEnvoy(registry)
 	rig.join("agent-1")
 	rig.join("agent-2")
 	registry.silent.Store(true)
