@@ -17,7 +17,7 @@ func TestModelTimingFind(t *testing.T) {
 	counts := map[string]int{}
 	began := time.Now()
 	for seed := 1; seed <= 600; seed++ {
-		inv, why, hist := r12Find(t, fam, seed)
+		inv, why, hist := r12Find(t, &fam, seed)
 		if inv == "" {
 			continue
 		}
@@ -30,7 +30,7 @@ func TestModelTimingFind(t *testing.T) {
 
 // r12Find runs one seed as runModelSeed does, and returns the invariant
 // it broke, why, and its steps.
-func r12Find(t *testing.T, fam modelFamily[*r12World], seed int) (inv, why string, hist []string) {
+func r12Find(t *testing.T, fam *modelFamily[*r12World], seed int) (inv, why string, hist []string) {
 	rng := rand.New(rand.NewPCG(uint64(seed), 0x6d6f64656c))
 	w := fam.setup(t, rng)
 	defer fam.done(w)
