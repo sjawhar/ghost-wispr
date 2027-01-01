@@ -23,6 +23,7 @@ import (
 	"github.com/dvonthenen/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/sqlitetest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -438,20 +439,35 @@ func TestCloseCancelsAStatusStoreItWaitsOn(t *testing.T) {
 }
 
 // firstStoreSignals is the real store, telling the test when its first store
-// starts and when it returns.
+// starts and on which goroutine, and when it returns, with what, after how
+// long.
 type firstStoreSignals struct {
 	*storage.SQLiteStore
+	first *firstStore
+	once  *sync.Once
+}
+
+type firstStore struct {
 	entered, returned chan struct{}
-	once              *sync.Once
+	goroutine         string        // set before entered closes
+	err               error         // set before returned closes
+	took              time.Duration // set before returned closes
 }
 
 func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload string) error {
 	first := false
-	s.once.Do(func() { first = true; close(s.entered) })
+	s.once.Do(func() {
+		first = true
+		s.first.goroutine = sqlitetest.GoroutineID()
+		close(s.first.entered)
+	})
+	start := time.Now()
+	err := s.SQLiteStore.StoreEvent(ctx, eventType, payload)
 	if first {
-		defer close(s.returned)
+		s.first.err, s.first.took = err, time.Since(start)
+		close(s.first.returned)
 	}
-	return s.SQLiteStore.StoreEvent(ctx, eventType, payload)
+	return err
 }
 
 // TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock fails if
@@ -459,11 +475,19 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // another connection (the sqlite3 command, a backup) holds the real
 // database's write lock. SQLite's busy handler does not heed the driver's
 // interrupt, so the cancel does not end that store: Close returns within 1 s
-// (stateCallbackStopWait), and the store ends, stored or failed, within
-// busy_timeout (5 s) of its start, with the lock held throughout.
+// (stateCallbackStopWait), and the store fails once it has slept busy_timeout
+// (5 s), with the lock held throughout. busy_timeout is a sum of the sleeps
+// the busy handler asks for, not a time on the clock, and on a busy machine
+// each sleep ends late (TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout in
+// internal/storage). So the test calls Close once the store is in the busy
+// handler, and checks that the store ends by itself, fails, and took at least
+// four fifths of busy_timeout, which only the busy handler giving up does:
+// the driver reports a store that ended after its cancel as cancelled,
+// whatever ended it. It reads busy_timeout from the store's connection.
+// storeWaitLimit ends a wait that never would.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
 	runParallel(t)
-	var storeStart time.Time
+	const busyTimeout = 5 * time.Second
 	_, host := startSwitchableDeepgram(t)
 	path := filepath.Join(t.TempDir(), "busy.db")
 	locker, err := storage.NewSQLiteStore(path)
@@ -484,9 +508,9 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	if _, err := tx.Exec(`INSERT INTO mcp_events(event_type, payload) VALUES('lock', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	store := firstStoreSignals{SQLiteStore: writer, entered: make(chan struct{}), returned: make(chan struct{}), once: &sync.Once{}}
+	first := &firstStore{entered: make(chan struct{}), returned: make(chan struct{})}
 	hub := server.NewHub()
-	hub.SetEventStore(store)
+	hub.SetEventStore(firstStoreSignals{SQLiteStore: writer, first: first, once: &sync.Once{}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rc := newLiveTranscription(ctx, fixedKey("test-key"),
@@ -495,28 +519,42 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: time.Hour, MaxReconnectBackoff: time.Hour},
 		transcriptCallback{}, newWarningsRegistry(), hub, log.Printf)
 	select {
-	case <-store.entered:
-		storeStart = time.Now()
+	case <-first.entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the status callback never reached the store")
 	}
-	select {
-	case <-store.returned:
-		t.Fatal("the store did not wait for the other connection's write lock")
-	case <-time.After(100 * time.Millisecond):
-	}
+	sqlitetest.WaitInBusyHandler(t, first.goroutine, first.returned, storeWaitLimit)
 	start := time.Now()
 	_ = rc.Close()
 	if took := time.Since(start); took > 1500*time.Millisecond {
 		t.Fatalf("Close took %v while a store waited on the write lock; its bound is 1 s", took)
 	}
 	select {
-	case <-store.returned:
-		t.Logf("the store ended %v after it started", time.Since(storeStart))
-	case <-time.After(time.Until(storeStart.Add(5*time.Second + time.Second))):
-		t.Fatalf("the store still waited %v after it started, past busy_timeout (5 s)", time.Since(storeStart))
+	case <-first.returned:
+	case <-time.After(storeWaitLimit):
+		t.Fatalf("the store still waited %v after Close: it waits for the lock, not for busy_timeout (%v)", storeWaitLimit, busyTimeout)
+	}
+	if first.err == nil {
+		t.Fatal("the store stored while the other connection held the write lock")
+	}
+	if first.took < busyTimeout*4/5 {
+		t.Fatalf("the store ended %v after it started, with %v: something other than the busy handler ended its wait", first.took, first.err)
+	}
+	t.Logf("the store ended %v after it started, with %v", first.took, first.err)
+	var timeout int
+	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(timeout) * time.Millisecond; got != busyTimeout {
+		t.Fatalf("the store's connection waits busy_timeout %v, want %v", got, busyTimeout)
 	}
 }
+
+// storeWaitLimit is how long a test waits for a store that waits on another
+// connection's write lock to end: a limit for a wait that would never end.
+// The busy handler ends it after busy_timeout (5 s) of sleep, which a busy
+// machine stretches on the clock by what each sleep loses.
+const storeWaitLimit = 60 * time.Second
 
 // TestALateConnectedNeverHidesACurrentOutage fails if a change heard of late
 // clears the "Deepgram is not connected" warning, or tells the pages

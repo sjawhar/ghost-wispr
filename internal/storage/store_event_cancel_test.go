@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/sqlitetest"
 )
 
 // TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout fails if a cancelled
@@ -14,6 +16,19 @@ import (
 // released or busy_timeout runs out. The Deepgram client's Close relies on
 // that bound for a status store still running when it returns. It also fails
 // if a store whose context lives does not wait for the lock to be released.
+//
+// busy_timeout is a sum of sleeps, not a time on the clock. SQLite's busy
+// handler (sqliteDefaultBusyCallback) adds up the sleeps it asks for, reads
+// no clock, and gives up once they reach busy_timeout. Each of its 60 or so
+// sleeps is a system call (clock_nanosleep), after which the goroutine waits
+// for a processor before it tries the lock again, so on a busy machine the
+// wait outlasts busy_timeout on the clock by what the sleeps lost. So the
+// test cancels the store once it is in the busy handler, and checks that,
+// with the lock held throughout, the store ends by itself, fails, and took at
+// least four fifths of busy_timeout, which only the busy handler giving up
+// does: the driver reports a store that ended after its cancel as cancelled,
+// whatever ended it. It reads busy_timeout from the store's connection.
+// storeWaitLimit ends a wait that never would.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
@@ -40,46 +55,77 @@ func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	}
 	busyTimeout := busyTimeoutMillis * time.Millisecond
 
-	// Cancelled while it waits, with the lock held throughout: it ends within
-	// busy_timeout of its start.
+	// Cancelled while it waits in the busy handler, with the lock held
+	// throughout: the busy handler ends the wait, after the busy_timeout of
+	// sleep it asks for.
 	release := hold()
+	defer func() { release() }()
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	start := time.Now()
-	go func() {
-		done <- writer.StoreEvent(ctx, "component_status", `{"component":"deepgram","status":"connected"}`)
-	}()
-	select {
-	case err := <-done:
-		release()
-		cancel()
-		t.Fatalf("the store did not wait for the other connection's write lock: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+	defer cancel()
+	cancelled := startStore(ctx, writer, "connected")
+	sqlitetest.WaitInBusyHandler(t, cancelled.goroutine, cancelled.returned, storeWaitLimit)
 	cancel()
 	select {
-	case err := <-done:
-		t.Logf("the cancelled store ended %v after it started, with %v", time.Since(start), err)
-	case <-time.After(busyTimeout + time.Second):
-		release()
-		t.Fatalf("a cancelled store still waited on the write lock %v after it started, past busy_timeout (%v)", time.Since(start), busyTimeout)
+	case <-cancelled.returned:
+	case <-time.After(storeWaitLimit):
+		t.Fatalf("a cancelled store still waited on the write lock %v after its cancel: it waits for the lock, not for busy_timeout (%v)", storeWaitLimit, busyTimeout)
 	}
 	release()
+	if cancelled.err == nil {
+		t.Fatal("the store stored while the other connection held the write lock")
+	}
+	if cancelled.took < busyTimeout*4/5 {
+		t.Fatalf("the cancelled store ended %v after it started, with %v: something other than the busy handler ended its wait", cancelled.took, cancelled.err)
+	}
+	t.Logf("the cancelled store ended %v after it started, with %v", cancelled.took, cancelled.err)
+	var timeout int
+	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(timeout) * time.Millisecond; got != busyTimeout {
+		t.Fatalf("the store's connection waits busy_timeout %v, want %v", got, busyTimeout)
+	}
 
 	// Not cancelled: it waits for the lock and then stores.
 	release = hold()
-	stored := make(chan error, 1)
-	go func() {
-		stored <- writer.StoreEvent(t.Context(), "component_status", `{"component":"deepgram","status":"draining"}`)
-	}()
-	time.Sleep(150 * time.Millisecond)
+	waiting := startStore(t.Context(), writer, "draining")
+	sqlitetest.WaitInBusyHandler(t, waiting.goroutine, waiting.returned, storeWaitLimit)
 	release()
 	select {
-	case err := <-stored:
-		if err != nil {
-			t.Fatalf("a store that waited for the lock failed once it was released: %v", err)
+	case <-waiting.returned:
+		if waiting.err != nil {
+			t.Fatalf("a store that waited for the lock failed once it was released: %v", waiting.err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("a store that waited for the lock did not finish within 3 s of its release")
 	}
 }
+
+// storeRun is a StoreEvent of a component status on a goroutine of its own.
+type storeRun struct {
+	goroutine string        // set before startStore returns
+	returned  chan struct{} // closed once err and took are set
+	err       error
+	took      time.Duration
+}
+
+func startStore(ctx context.Context, store *SQLiteStore, status string) *storeRun {
+	run := &storeRun{returned: make(chan struct{})}
+	started := make(chan struct{})
+	go func() {
+		defer close(run.returned)
+		run.goroutine = sqlitetest.GoroutineID()
+		close(started)
+		start := time.Now()
+		run.err = store.StoreEvent(ctx, "component_status", `{"component":"deepgram","status":"`+status+`"}`)
+		run.took = time.Since(start)
+	}()
+	<-started
+	return run
+}
+
+// storeWaitLimit is how long a test waits for a store that waits on another
+// connection's write lock to end: a limit for a wait that would never end.
+// The busy handler ends it after busy_timeout of sleep, which a busy machine
+// stretches on the clock by what each sleep loses.
+const storeWaitLimit = 60 * time.Second
