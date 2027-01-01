@@ -501,6 +501,256 @@ func TestAQuestionInTheExchangeOfADeletedRecordingIsRefused(t *testing.T) {
 	}
 }
 
+// TestNoFunctionStartsWhileItsRecordingIsDeleted fails if a function starts for a
+// recording after its delete began (HoldCalls): the store can have deleted it, and the
+// loop is told only later. The call waits. It is refused once the recording is deleted,
+// with no row and one line in the log, and it runs, late, if the delete failed. Of two
+// deletes of one recording, the end of one starts nothing while the other goes on. A
+// call that waits for its start waits for the delete too, and no delete waits for that
+// call. Controls: the delete of another recording holds no call, and its end refuses
+// none that waits for a start.
+func TestNoFunctionStartsWhileItsRecordingIsDeleted(t *testing.T) {
+	runParallel(t)
+	const (
+		deleted   = "the delete succeeds"
+		failed    = "the delete fails"
+		one       = "one of two deletes fails, the other succeeds"
+		started   = "the recording's start is told during the delete, which fails"
+		another   = "control: another recording is deleted"
+		unstarted = "control: another recording is deleted while the call waits for a start"
+	)
+	for _, lc := range lifecycles {
+		for _, when := range []string{deleted, failed, one, started, another, unstarted} {
+			t.Run(lc.name+"/"+when, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					waits, other := when == started || when == unstarted, when == another || when == unstarted
+					r := bubbleRig(t, lc.keeps, func(_ *LoopConfig, r *loopRig) {
+						if waits {
+							noSession(r)
+						}
+					})
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					synctest.Wait()
+					id := "sess-1"
+					if other {
+						id = "sess-0"
+					}
+					if waits { // the call waits for its start as the delete begins
+						c.call(t, "c1", time.Time{})
+						synctest.Wait()
+					}
+					release := r.l.HoldCalls([]string{id})
+					end := func() {}
+					if when == one {
+						end = r.l.HoldCalls([]string{id})
+					}
+					if !waits {
+						c.call(t, "c1", time.Time{})
+					}
+					synctest.Wait()
+					if when == started {
+						startSettles(r)
+						r.l.SessionStarted("sess-1", 1)
+					}
+					end()
+					synctest.Wait()
+					want := 0
+					if when == another {
+						want = 1
+					}
+					if runs := r.tools.runsNow(); len(runs) != want {
+						t.Errorf("during the delete the functions %+v ran, want %d", runs, want)
+					}
+
+					if when == deleted || when == one {
+						r.l.SessionsDeleted([]string{id})
+					}
+					release()
+					synctest.Wait()
+					if when == unstarted {
+						startSettles(r)
+						r.l.SessionStarted("sess-1", 1)
+						synctest.Wait()
+					}
+					drainRecord(t, r)
+					runs, rows, got := r.tools.runsNow(), r.rec.rows("call"), c.deliveredAnswersNow()
+					if when == deleted || when == one {
+						refused := slices.DeleteFunc(r.logsNow(), func(line string) bool { return !strings.Contains(line, refusedDeleted) })
+						if len(runs) != 0 || len(rows) != 0 || len(got) != 1 || got[0].result != Refusal(refusedDeleted) || len(refused) != 1 {
+							t.Errorf("the functions %+v ran, with the rows %+v, the answers %+v and the log %q; want one refusal that says %q, in the log too", runs, rows, got, refused, refusedDeleted)
+						}
+						return
+					}
+					if len(runs) != 1 || runs[0].SessionID != "sess-1" || len(rows) != 1 || rows[0].Status != string(tools.StatusOK) || len(got) != 1 || got[0].result.Status != tools.StatusOK {
+						t.Errorf("the functions %+v ran, with the rows %+v and the answers %+v; want the call's, of sess-1", runs, rows, got)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAHeldCallKeepsItsRowAsItsConversationCloses fails if a call that waits for a
+// delete leaves no row as its conversation closes, though the delete then fails and
+// the recording stays. Its row reads as that of a call whose function runs as the
+// conversation closes, which is the control. The held call's function does not run.
+func TestAHeldCallKeepsItsRowAsItsConversationCloses(t *testing.T) {
+	runParallel(t)
+	refused, cancelled := string(tools.StatusRefused), string(tools.StatusCancelled)
+	seconds := func(r *loopRig, n int) {
+		for range n {
+			r.clock.Advance(time.Second)
+			synctest.Wait()
+		}
+	}
+	for _, tc := range []struct {
+		name, status string
+		keeps        []bool
+		close        func(*testing.T, *loopRig, *fakeTalk)
+	}{
+		{"a pause", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.closeGate() }},
+		{"the Mute button", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.Stop("Jabra button") }},
+		{"the shutdown", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.Close() }},
+		{"the end of its recording", rowDropped, []bool{true}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.SessionEnded("sess-1") }},
+		{"its cap", rowDropped, []bool{false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { seconds(r, 190) }},
+		{"a deletion of its words", refused, []bool{false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.SegmentsDeleted("sess-1") }},
+		{"a pause, once the voice withdrew it", cancelled, []bool{true, false}, func(t *testing.T, r *loopRig, c *fakeTalk) {
+			c.deliver(TalkEvent{Kind: Cancelled, CallID: "c1"})
+			c.barrier(t)
+			r.closeGate()
+		}},
+	} {
+		for _, keeps := range tc.keeps {
+			for _, held := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/kept session %v/held %v", tc.name, keeps, held), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r := bubbleRig(t, keeps, func(_ *LoopConfig, r *loopRig) { r.tools.hold = !held })
+						c := r.wake("what is happening?")
+						c.barrier(t)
+						synctest.Wait()
+						release, want := func() {}, 1
+						if held {
+							release, want = r.l.HoldCalls([]string{"sess-1"}), 0
+						}
+						c.call(t, "c1", time.Time{})
+						synctest.Wait()
+						tc.close(t, r, c)
+						synctest.Wait()
+						if !c.isClosed() {
+							t.Error("control: the conversation is still open")
+						}
+						release() // the delete failed
+						synctest.Wait()
+						if runs := r.tools.runsNow(); len(runs) != want {
+							t.Errorf("the functions %+v ran, want %d", runs, want)
+						}
+						if rows := r.rec.rows("call"); len(rows) != 1 || rows[0].Status != tc.status || rows[0].SessionID != "sess-1" {
+							t.Errorf("the record holds the rows %+v, want the call's, %q", rows, tc.status)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestAWaitingCallHasNoneOfTheWordsThatAreDeleted fails if a call that waits, for the
+// end of a delete or for its recording's start, still has the words that its exchange
+// heard once a deletion of lines erased them. Control: with no such deletion it has them.
+func TestAWaitingCallHasNoneOfTheWordsThatAreDeleted(t *testing.T) {
+	runParallel(t)
+	for _, held := range []bool{true, false} {
+		for _, erased := range []bool{true, false} {
+			t.Run(fmt.Sprintf("waits for a delete %v, its words are deleted %v", held, erased), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, true, func(_ *LoopConfig, r *loopRig) {
+						if !held {
+							noSession(r)
+						}
+					})
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					synctest.Wait()
+					end := func() { r.l.SessionStarted("sess-1", 1) }
+					if held {
+						end = r.l.HoldCalls([]string{"sess-1"})
+					}
+					c.call(t, "c1", time.Time{})
+					synctest.Wait()
+					if runs := r.tools.runsNow(); len(runs) != 0 {
+						t.Fatalf("control: the functions %+v ran, want a call that waits", runs)
+					}
+					if !held {
+						startSettles(r)
+					}
+					if erased {
+						r.l.SegmentsDeleted("sess-1")
+					}
+					end()
+					synctest.Wait()
+					runs := r.tools.runsNow()
+					if len(runs) != 1 {
+						t.Fatalf("the functions %+v ran, want the call's", runs)
+					}
+					if got := runs[0]; erased != (got.Heard == "") || erased != got.HeardFrom.IsZero() || erased != got.HeardTo.IsZero() {
+						t.Errorf("the function got the words %q, heard from %v to %v", got.Heard, got.HeardFrom, got.HeardTo)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestADeleteWaitsForAFunctionThatTheLoopStarts fails if HoldCalls returns before a
+// function that the loop started has begun, which the delete could then overtake, or
+// if it waits for that function to end. No test can keep the goroutine of a function
+// from beginning, so the call gets a begun that the test closes.
+func TestADeleteWaitsForAFunctionThatTheLoopStarts(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, true, func(_ *LoopConfig, r *loopRig) { r.tools.hold = true })
+		c := r.wake("what is happening?")
+		c.call(t, "c1", time.Time{})
+		synctest.Wait()
+		if runs := r.tools.runsNow(); len(runs) != 1 {
+			t.Fatalf("control: the functions %+v run, want one", runs)
+		}
+		hold := func() (held chan struct{}) {
+			held = make(chan struct{})
+			go func() {
+				defer close(held)
+				r.l.HoldCalls([]string{"sess-1"})()
+			}()
+			synctest.Wait()
+			return held
+		}
+		select {
+		case <-hold():
+		default:
+			t.Error("the delete waits for the end of a function that runs")
+		}
+
+		tk, begun := r.talkOf(t, c), make(chan struct{})
+		r.l.mu.Lock()
+		tk.calls["c1"].begun = begun
+		r.l.mu.Unlock()
+		held := hold()
+		select {
+		case <-held:
+			t.Error("the delete went on before a function that the loop started had begun")
+		default:
+		}
+		close(begun)
+		<-held
+		r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+		synctest.Wait()
+		if _, got := answerStatuses(c); !slices.Equal(got, []tools.Status{tools.StatusOK}) {
+			t.Errorf("the voice got the answers %q to a function that ran over a delete that failed, want ok", got)
+		}
+	})
+}
+
 // TestACancelledCallReachesToolsCancel fails if a call the voice withdraws
 // does not reach the function set's Cancel, or its row does not read
 // cancelled.

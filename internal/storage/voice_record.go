@@ -521,15 +521,15 @@ func optionalText(text string) any {
 // SetVoiceRecordErased installs the notification sent after a segment deletion
 // commits, before subsequent file erasure or summary work can fail.
 func (s *SQLiteStore) SetVoiceRecordErased(notify func(string)) {
-	s.voiceErasedMu.Lock()
-	defer s.voiceErasedMu.Unlock()
+	s.voiceMu.Lock()
+	defer s.voiceMu.Unlock()
 	s.voiceErased = notify
 }
 
 func (s *SQLiteStore) notifyVoiceRecordErased(sessions []string) {
-	s.voiceErasedMu.RLock()
+	s.voiceMu.RLock()
 	notify := s.voiceErased
-	s.voiceErasedMu.RUnlock()
+	s.voiceMu.RUnlock()
 	if notify != nil {
 		for _, id := range sessions {
 			notify(id)

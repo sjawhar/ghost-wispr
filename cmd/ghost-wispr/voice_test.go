@@ -112,10 +112,11 @@ func (c *closingsHeard) EnabledChanged() {
 	defer c.mu.Unlock()
 	c.enabledChanges++
 }
-func (*closingsHeard) SessionsDeleted([]string) {}
-func (*closingsHeard) SegmentsDeleted(string)   {}
-func (*closingsHeard) Started()                 {}
-func (*closingsHeard) RedCheckFailed()          {}
+func (*closingsHeard) SessionsDeleted([]string)  {}
+func (*closingsHeard) HoldCalls([]string) func() { return func() {} }
+func (*closingsHeard) SegmentsDeleted(string)    {}
+func (*closingsHeard) Started()                  {}
+func (*closingsHeard) RedCheckFailed()           {}
 func (*closingsHeard) Deliver(context.Context, *envoy.Message) error {
 	return nil
 }

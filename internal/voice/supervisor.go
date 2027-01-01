@@ -265,6 +265,8 @@ type Loop struct {
 	// each with the timer that writes it (settleSaidLocked). It can be all that
 	// holds one whose conversation is gone.
 	settling map[*loopExchange]loopTimer
+	// deleting counts the deletes under way of each recorder session (HoldCalls).
+	deleting map[string]int
 
 	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
 
@@ -385,7 +387,7 @@ type loopExchange struct {
 	unsent     []loopTiming
 	unsentNote []string
 	unsentRows []loopRowItem
-	waiting    []*loopCall // calls that wait for its session
+	waiting    []*loopCall // calls that wait for its session, or for a delete of it under way
 	refused    int         // calls refused as its session never started
 }
 
@@ -396,8 +398,9 @@ type loopCall struct {
 	ex        *loopExchange
 	row       *loopRow
 	cancel    context.CancelFunc
-	settled   bool // delivered, withdrawn, refused or dropped: nothing more
-	queued    bool // accepted by the operation queue, still withdrawable
+	begun     chan struct{} // set as the loop starts its function, closed as that begins
+	settled   bool          // delivered, withdrawn, refused or dropped: nothing more
+	queued    bool          // accepted by the operation queue, still withdrawable
 	cancelled bool
 	result    tools.Result
 	read      *recordRead // the record that result lists, if it read one
@@ -605,8 +608,8 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
-		settling: map[*loopExchange]loopTimer{},
-		consent:  &consentEvent{},
+		settling: map[*loopExchange]loopTimer{}, deleting: map[string]int{},
+		consent: &consentEvent{},
 	}
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
@@ -733,17 +736,60 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 			l.writeDecidedLocked(ex)
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
+			for _, c := range ex.waiting {
+				c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
+			}
 		}
 	}
 	l.deleteTalksLocked(sessionID, refusedErased)
 }
 
+// HoldCalls is the word that a delete of sessionIDs begins. Once it returns, no
+// function starts for a call of those sessions, and each one that the loop started
+// before has begun or is cancelled, so none starts after the delete commits. The
+// delete calls release as it ends. A call that came meanwhile waits: if the sessions
+// are deleted, SessionsDeleted, which comes before release, refuses it. If not,
+// release starts it. If its conversation closes first, it does not run, and its row
+// reads as that of a call whose function the close cuts off.
+func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
+	l.mu.Lock()
+	for _, id := range sessionIDs {
+		l.deleting[id]++
+	}
+	var starting []chan struct{}
+	for _, tk := range l.talks {
+		for _, c := range tk.calls {
+			if c.begun != nil {
+				starting = append(starting, c.begun)
+			}
+		}
+	}
+	l.unlock()
+	for _, begun := range starting {
+		<-begun
+	}
+	return func() {
+		l.mu.Lock()
+		defer l.unlock()
+		for _, id := range sessionIDs {
+			if l.deleting[id]--; l.deleting[id] == 0 {
+				delete(l.deleting, id)
+			}
+		}
+		for _, tk := range l.talks {
+			for _, ex := range tk.exchanges {
+				l.bindLocked(ex)
+			}
+		}
+	}
+}
+
 // SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
 // each, and their exchanges. A call in one of those, later or waiting for the
-// start, is refused, with no row and one line in the log. An exchange can be one of
-// theirs with no word of its start to the loop yet (SessionStarted): it takes the
-// session later, deleted. An answer that waits for a start that is one of them goes
-// with it, and the log of the deletion is its trace.
+// start or the end of the delete, is refused, with no row and one line in the log.
+// An exchange can be one of theirs with no word of its start to the loop yet
+// (SessionStarted): it takes the session later, deleted. An answer that waits for a
+// start that is one of them goes with it, and the log of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
@@ -2611,7 +2657,7 @@ func (ex *loopExchange) lastSpeech() time.Time {
 
 // calling reports whether a call of ex has not settled: it runs (a write the
 // room asked for among them, which runs inside its call), waits for ex's
-// session, or its answer has not reached the voice.
+// session or for a delete of it under way, or its answer has not reached the voice.
 func (ex *loopExchange) calling() bool {
 	if ex.talk == nil {
 		return false
@@ -2849,6 +2895,10 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	if ex := l.ex; ex != nil && ex.talk == tk {
 		l.endExchangeLocked(ex, how.reason)
 	}
+	status := how.pending // of a call that has no result
+	if how.refusal != "" {
+		status = string(tools.StatusRefused)
+	}
 	var refusals []*loopCall
 	for id, c := range tk.calls {
 		if c.queued && !how.now && how.refusal == "" {
@@ -2862,17 +2912,20 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		if how.refusal != "" {
 			refusals = append(refusals, c)
 		}
-		if c.row != nil {
-			status := how.pending
-			if how.refusal != "" {
-				status = string(tools.StatusRefused)
-			}
-			l.setRowLocked(c, status)
-		}
+		l.setRowLocked(c, status)
 	}
 	tk.keptBack = nil
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
+		// The end of ex started or refused each call that waited for its session. One
+		// that waits still waits for a delete, which can fail (HoldCalls).
+		for _, c := range ex.waiting {
+			if c.cancelled {
+				l.callRowLocked(c, string(tools.StatusCancelled))
+			} else {
+				l.callRowLocked(c, status)
+			}
+		}
 		ex.waiting = nil
 		ex.finals, ex.interim = nil, ""
 	}
@@ -3162,28 +3215,30 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 
 // startCallLocked records c and runs it on the function set. With a recorder,
 // c reads the record as a wake does (recordOfCall); without one the loop writes
-// no record, and the function set reads its own store.
+// no record, and the function set reads its own store. While a delete of its session
+// is under way, c waits for the end of that (HoldCalls).
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
+	if l.deleting[ex.sessionID] > 0 {
+		ex.waiting = append(ex.waiting, c)
+		return
+	}
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
 	if l.cfg.Recorder != nil {
 		c.call.Record = l.recordOfCall(c, ex.sessionID)
 	}
-	c.row = &loopRow{}
-	status := rowRunning
 	if c.cancelled {
-		status = string(tools.StatusCancelled)
-	}
-	l.rowLocked(ex, &storage.VoiceItem{Kind: "call", At: c.call.At, Name: c.call.Name, Status: status}, c.row)
-	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", c.call.Name)
-	if c.cancelled {
+		l.callRowLocked(c, string(tools.StatusCancelled))
 		return
 	}
+	l.callRowLocked(c, rowRunning)
 	ctx, cancel := context.WithCancel(l.ctx)
 	c.cancel = cancel
-	call := c.call
+	call, begun := c.call, make(chan struct{})
+	c.begun = begun
 	l.gs.spawn(func() {
 		defer cancel()
+		close(begun)
 		r := tools.Result{Output: `{"error":"no functions"}`, Status: tools.StatusError}
 		if l.cfg.Tools != nil {
 			r = l.cfg.Tools.Run(ctx, call)
@@ -3192,6 +3247,13 @@ func (l *Loop) startCallLocked(c *loopCall) {
 		defer l.unlock()
 		l.resultLocked(c, r)
 	})
+}
+
+// callRowLocked writes c's row, which reads status, and its timing line.
+func (l *Loop) callRowLocked(c *loopCall, status string) {
+	c.row = &loopRow{}
+	l.rowLocked(c.ex, &storage.VoiceItem{Kind: "call", At: c.call.At, Name: c.call.Name, Status: status}, c.row)
+	l.exTimingLocked(c.ex, "function_call", monoclock.Now(), "name", c.call.Name)
 }
 
 // recordOfCall is c's read of the rows of recorder session sessionID

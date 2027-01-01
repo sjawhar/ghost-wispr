@@ -31,6 +31,7 @@ type voiceControl interface {
 	SessionStarted(sessionID string, seq uint64)
 	SessionEnded(sessionID string)
 	EnabledChanged()
+	HoldCalls(sessionIDs []string) (release func())
 	SessionsDeleted(sessionIDs []string)
 	SegmentsDeleted(sessionID string)
 	GateClosed(closings int)
@@ -162,6 +163,15 @@ func (l *voiceLink) SessionEnded(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SessionEnded(sessionID)
 	}
+}
+
+// HoldCalls keeps the voice from starting a function for sessionIDs while a
+// delete of them is under way, until release.
+func (l *voiceLink) HoldCalls(sessionIDs []string) (release func()) {
+	if v := l.get(); v != nil {
+		return v.HoldCalls(sessionIDs)
+	}
+	return func() {}
 }
 
 // SessionsDeleted forgets deleted sessions.
@@ -545,16 +555,17 @@ func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
 	}, nil
 }
 
-// wireVoiceSessionHooks makes every session start and end reach the voice,
-// and returns what a session delete (the API's and the GC's) calls to make it
-// forget them.
+// wireVoiceSessionHooks makes every session start and end reach the voice, and
+// every session delete in the store (the API's and the GC's).
 func wireVoiceSessionHooks(manager interface {
 	SetSessionStartedHook(func(string, uint64))
 	SetSessionEndedHook(func(string))
-}, link *voiceLink) func([]string) {
+}, store interface {
+	SetSessionDeleteHooks(hold func([]string) (release func()), deleted func([]string))
+}, link *voiceLink) {
 	manager.SetSessionStartedHook(link.SessionStarted)
 	manager.SetSessionEndedHook(link.SessionEnded)
-	return link.SessionsDeleted
+	store.SetSessionDeleteHooks(link.HoldCalls, link.SessionsDeleted)
 }
 
 // wireVoiceSegmentDeletion makes the voice forget its recent transcript after

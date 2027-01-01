@@ -57,11 +57,15 @@ func (s *sideCalls) SessionStarted(string, uint64) { s.note("SessionStarted") }
 func (s *sideCalls) SessionEnded(string)           { s.note("SessionEnded") }
 func (s *sideCalls) EnabledChanged()               { s.note("EnabledChanged") }
 func (s *sideCalls) SessionsDeleted([]string)      { s.note("SessionsDeleted") }
-func (s *sideCalls) SegmentsDeleted(string)        { s.note("SegmentsDeleted") }
-func (s *sideCalls) GateClosed(int)                { s.note("GateClosed") }
-func (s *sideCalls) Stop(string)                   { s.note("Stop") }
-func (s *sideCalls) Started()                      { s.note("Started") }
-func (s *sideCalls) RedCheckFailed()               { s.note("RedCheckFailed") }
+func (s *sideCalls) HoldCalls([]string) func() {
+	s.note("HoldCalls")
+	return func() { s.note("HoldCalls released") }
+}
+func (s *sideCalls) SegmentsDeleted(string) { s.note("SegmentsDeleted") }
+func (s *sideCalls) GateClosed(int)         { s.note("GateClosed") }
+func (s *sideCalls) Stop(string)            { s.note("Stop") }
+func (s *sideCalls) Started()               { s.note("Started") }
+func (s *sideCalls) RedCheckFailed()        { s.note("RedCheckFailed") }
 func (s *sideCalls) OnTranscript(*voice.Transcript) {
 	s.note("OnTranscript")
 }
@@ -103,13 +107,16 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "e1"}); err == nil {
 		t.Error("an Envoy message before the voice is set was taken; want it refused for a redelivery")
 	}
+	link.HoldCalls([]string{"s1"})() // no voice: nothing to hold
 	link.set(side)
 	link.GateClosed(1)
 	link.Stop("Jabra button")
 	link.EnabledChanged()
 	link.SessionStarted("s1", 1)
 	link.SessionEnded("s1")
+	release := link.HoldCalls([]string{"s1"})
 	link.SessionsDeleted([]string{"s1"})
+	release()
 	link.SegmentsDeleted("s1")
 	link.OnTranscript(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
 	link.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
@@ -119,7 +126,7 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 		t.Errorf("an Envoy message to the set voice: %v", err)
 	}
 	link.Close()
-	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
+	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "HoldCalls", "SessionsDeleted", "HoldCalls released", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
 	if got := side.got(); !slices.Equal(got, want) {
 		t.Errorf("the voice heard %v, want %v", got, want)
 	}

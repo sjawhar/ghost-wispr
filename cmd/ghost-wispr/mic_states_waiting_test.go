@@ -87,7 +87,7 @@ func TestLeavingRecordingEndsTheSessionForTheVoice(t *testing.T) {
 			var link voiceLink
 			v := &forgetting{}
 			link.set(v)
-			wireVoiceSessionHooks(r.sessions, &link)
+			wireVoiceSessionHooks(r.sessions, &sessionHookHolder{}, &link)
 			id, err := r.sessions.ManualStartSession(t.Context(), "")
 			if err != nil {
 				t.Fatal(err)
