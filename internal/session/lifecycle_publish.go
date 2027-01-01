@@ -67,7 +67,6 @@ func (m *Manager) publishLifecycle(sessionID, eventType string, isStart bool, se
 	// while holding mu so that sequence cannot race with this Add; it is
 	// counted as background work (beginBackground) under the same lock.
 	m.lifecyclePublishes.Add(1)
-	m.backgroundWork.Add(1)
 	m.backgroundRunning++
 	m.mu.Unlock()
 

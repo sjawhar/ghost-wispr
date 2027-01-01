@@ -53,7 +53,7 @@ type Manager struct {
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
-	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, and when a session start finishes
+	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
 	flushQueue                     []*takenWords     // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
@@ -83,21 +83,19 @@ type Manager struct {
 	// (RefineSession, SummarizeSession, the session-ended hook), and the app's
 	// background work on the store. Once stopped (backgroundStopped, under mu),
 	// nothing more starts. backgroundRunning, under mu, counts the work still
-	// running.
+	// running; endsDone is signalled when it falls.
 	background        context.Context
 	stopBackground    context.CancelCauseFunc
-	backgroundWork    sync.WaitGroup
 	backgroundRunning int
 	backgroundStopped bool
 
 	// endsCut ends when StopBackground stops waiting, at the latest the
 	// stored-words grace past its deadline, and with it every session end's
 	// context (EndContext). endsLive, under mu, counts the end contexts not
-	// yet cancelled; endsIdle closes when it falls to zero.
+	// yet cancelled; endsDone is signalled when it falls.
 	endsCut  context.Context
 	cutEnds  context.CancelFunc
 	endsLive int
-	endsIdle chan struct{}
 }
 
 // sessionEnd is how far an end of a session got. An end that fails leaves it
@@ -151,8 +149,6 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 	m.endsDone = sync.NewCond(&m.mu)
 	m.background, m.stopBackground = context.WithCancelCause(context.Background())
 	m.endsCut, m.cutEnds = context.WithCancel(context.Background())
-	m.endsIdle = make(chan struct{})
-	close(m.endsIdle)
 	detector.OnSessionEnd(func(silent string) {
 		if silent == "" {
 			return
@@ -419,15 +415,14 @@ func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
 
 // takenWords are the words one flush took from the buffer, for the session it
 // picked for them, until they are stored. The fields the flushes share
-// (sessionID and claimErr as set, abandoned, storing) change under m.mu; the
-// flush that stores the words reads them, and reads and stamps segments,
-// without it.
+// (sessionID and claimErr as set, abandoned) change under m.mu; the flush
+// that stores the words reads them, and reads and stamps segments, without
+// it.
 type takenWords struct {
 	segments  []transcribe.Segment
 	sessionID string
 	claimErr  error // the flush found no session for the words (claimSessionLocked)
 	abandoned bool  // the flush that took them stopped waiting: the flush that stores the words before them stores these too
-	storing   bool  // a flush is storing them: a waiting flush stores an abandoned head only when no flush does
 }
 
 // flushBuffer stores the words in the buffer in their session, after the
@@ -481,56 +476,59 @@ func (m *Manager) flushBuffer(ctx context.Context) error {
 	// The words at the head of the queue are stored next and leave it only
 	// once stored, so one flush stores at a time, in the order taken. A flush
 	// whose words are not at the head returns at its deadline and starts no
-	// store of the words ahead of it, unless their flush stopped waiting and
-	// a store panicked, so that no flush stores them.
-	var notes []func()
+	// store of the words ahead of it.
 	for m.flushQueue[0] != taken {
 		if ctx.Err() != nil {
 			taken.abandoned = true
 			m.mu.Unlock()
-			m.writeNotes(ctx, notes)
 			return nil
-		}
-		// A store that panicked leaves the words behind it whose flush
-		// stopped waiting at the head, and no flush storing them.
-		if head := m.flushQueue[0]; head.abandoned && !head.storing {
-			note, err := m.storeHeadLocked()
-			notes = append(notes, note, m.abandonedFailure(err))
-			continue
 		}
 		m.endsDone.Wait()
 	}
+	// The flush stores the words behind its own whose flush stopped waiting,
+	// also when the store of its own words panicked: no other flush would.
+	// Those flushes have returned and get no error, so a store that panics
+	// counts as a failure, and the words behind it are still stored.
+	var notes []func()
+	defer func() {
+		for len(m.flushQueue) > 0 && m.flushQueue[0].abandoned {
+			note, err := m.storeHeadRecovered()
+			notes = append(notes, note, m.abandonedFailure(err))
+		}
+		m.mu.Unlock()
+		m.writeNotes(ctx, notes)
+	}()
 	note, err := m.storeHeadLocked()
 	notes = append(notes, note)
-	for len(m.flushQueue) > 0 && m.flushQueue[0].abandoned {
-		note, failed := m.storeHeadLocked()
-		notes = append(notes, note, m.abandonedFailure(failed))
-	}
-	m.mu.Unlock()
-	m.writeNotes(ctx, notes)
 	return err
 }
 
 // storeHeadLocked stores the words at the head of flushQueue, with m.mu
-// released, then takes them off the queue, also when the store panics, so
-// the flushes behind them go on; a panic leaves m.mu released. It returns a
-// log line to write once no flush waits behind it (writeNotes), and why the
-// words were not stored.
+// released, then takes them off the queue and takes m.mu back, also when the
+// store panics, so the flushes behind them go on. It returns a log line to
+// write once no flush waits behind it (writeNotes), and why the words were
+// not stored.
 func (m *Manager) storeHeadLocked() (note func(), err error) {
 	head := m.flushQueue[0]
-	head.storing = true
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		m.flushQueue[0] = nil
 		m.flushQueue = m.flushQueue[1:]
 		m.endsDone.Broadcast()
-		if p := recover(); p != nil {
-			m.mu.Unlock()
-			panic(p)
-		}
 	}()
 	return m.storeWords(head)
+}
+
+// storeHeadRecovered is storeHeadLocked with a panic in the store returned
+// as its error.
+func (m *Manager) storeHeadRecovered() (note func(), err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("the store panicked: %v", p)
+		}
+	}()
+	return m.storeHeadLocked()
 }
 
 // abandonedFailure is the log line of words a flush stored for another flush
@@ -656,9 +654,7 @@ func (m *Manager) newSessionIDLocked(now time.Time) string {
 func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	// A session start under way settles which session is current: it may find
 	// the id it claimed taken and move past it, so words never go to that id.
-	for m.sessionStarts > 0 {
-		m.startsDone.Wait()
-	}
+	m.settleStartsLocked()
 	if m.currentSessionID != "" {
 		sessionID := m.currentSessionID
 		m.mu.Unlock()
@@ -979,7 +975,6 @@ func (m *Manager) beginBackground() bool {
 	if m.backgroundStopped {
 		return false
 	}
-	m.backgroundWork.Add(1)
 	m.backgroundRunning++
 	return true
 }
@@ -987,9 +982,9 @@ func (m *Manager) beginBackground() bool {
 // endBackground counts a piece of background work that ended.
 func (m *Manager) endBackground() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.backgroundRunning--
-	m.mu.Unlock()
-	m.backgroundWork.Done()
+	m.endsDone.Broadcast()
 }
 
 // defaultStoredWordsGrace is how long past the shutdown's deadline
@@ -1019,18 +1014,15 @@ func (m *Manager) SetStoredWordsGrace(d time.Duration) {
 // to that limit, so the caller calls cancel as soon as the end has returned.
 func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.mu.Lock()
-	if m.endsLive == 0 {
-		m.endsIdle = make(chan struct{})
-	}
 	m.endsLive++
 	m.mu.Unlock()
 	end, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(m.endsCut, cancel)
-	var once sync.Once
+	release := sync.OnceFunc(m.releaseEndContext)
 	return end, func() {
 		stop()
 		cancel()
-		once.Do(m.releaseEndContext)
+		release()
 	}
 }
 
@@ -1039,9 +1031,7 @@ func (m *Manager) releaseEndContext() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.endsLive--
-	if m.endsLive == 0 {
-		close(m.endsIdle)
-	}
+	m.endsDone.Broadcast()
 }
 
 // StopBackground cancels the work admitted through Go and Run, with
@@ -1051,16 +1041,16 @@ func (m *Manager) releaseEndContext() {
 // the stored-words grace past ctx's deadline, or past the call with no
 // deadline. It then returns ctx's error, or context.DeadlineExceeded once
 // the limit passes, also when that end finished within the limit, unless all
-// the work ended first. Before that it waits until the words flushes took are
-// stored, up to the same limit; a cancel of ctx does not end that wait. The
-// limit, or the return before it, ends every session end's context. A forced
-// end that passed its deadline left its words to the flush ahead of it. Words
-// still waiting at the limit are lost, and logged. With none running it
-// returns nil at once, even once ctx is done. No such work starts after it.
+// the work ended first. Throughout, it waits until the words flushes took,
+// before or while it waits, are stored, up to the same limit; a cancel of ctx
+// does not end that wait. The limit, or the return before it, ends every
+// session end's context. A forced end that passed its deadline left its
+// words to the flush ahead of it. Words still waiting at the limit are lost,
+// and logged. With none running it returns nil at once, even once ctx is
+// done. No such work starts after it.
 func (m *Manager) StopBackground(ctx context.Context) error {
 	m.mu.Lock()
 	m.backgroundStopped = true
-	running := m.backgroundRunning
 	grace := m.storedWordsGrace
 	m.mu.Unlock()
 	m.stopBackground(stopping.ErrStopped)
@@ -1071,55 +1061,35 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
 	context.AfterFunc(limit, m.cutEnds)
-	if err := m.waitForFlushes(limit); err != nil {
-		m.mu.Lock()
-		waiting := len(m.flushQueue)
+	m.mu.Lock()
+	if len(m.flushQueue) == 0 && m.backgroundRunning == 0 {
 		m.mu.Unlock()
-		m.logger.Error("words a flush took were not stored before the shutdown's limit; they are lost", "operation", "stop_background", "flushes", waiting, "error", err)
-		return err
-	}
-	if running == 0 {
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		m.backgroundWork.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-	}
-	m.mu.Lock()
-	idle := m.endsIdle
-	m.mu.Unlock()
-	select {
-	case <-done:
-		return nil
-	case <-idle:
-		return ctx.Err()
-	case <-limit.Done():
-		return limit.Err()
-	}
-}
-
-// waitForFlushes waits until the words every flush took are stored, or ctx
-// is done; with none waiting it returns nil at once.
-func (m *Manager) waitForFlushes(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.flushQueue) == 0 {
 		return nil
 	}
 	defer m.wakeEndsAtDeadline(ctx)()
-	for len(m.flushQueue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
+	defer m.wakeEndsAtDeadline(limit)()
+	// One wait for all of it: taken words up to the limit; the work up to
+	// ctx's deadline, and past it only while a session end's context is live.
+	// At the limit the stop returns its error, also when the cut ended the work.
+	for {
+		switch {
+		case limit.Err() != nil:
+			waiting := len(m.flushQueue)
+			m.mu.Unlock()
+			if waiting > 0 {
+				m.logger.Error("words a flush took were not stored before the shutdown's limit; they are lost", "operation", "stop_background", "flushes", waiting, "error", limit.Err())
+			}
+			return limit.Err()
+		case len(m.flushQueue) == 0 && m.backgroundRunning == 0:
+			m.mu.Unlock()
+			return nil
+		case len(m.flushQueue) > 0 || ctx.Err() == nil:
+		case m.endsLive == 0:
+			m.mu.Unlock()
+			return ctx.Err()
 		}
 		m.endsDone.Wait()
 	}
-	return nil
 }
 
 // wakeEndsAtDeadline wakes the waiters on m.endsDone once ctx is done: a
@@ -1770,9 +1740,7 @@ func (m *Manager) openWaitingSession(ctx context.Context) {
 func (m *Manager) armSilence() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for m.sessionStarts > 0 {
-		m.startsDone.Wait()
-	}
+	m.settleStartsLocked()
 	m.detector.OnUtteranceEnd(m.currentSessionID)
 }
 
@@ -1794,9 +1762,7 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	// start began meanwhile, the session asked for has ended and the current
 	// one is another, which the stop must not end.
 	begun := m.startsBegun
-	for m.sessionStarts > 0 {
-		m.startsDone.Wait()
-	}
+	m.settleStartsLocked()
 	sessionID = m.currentSessionID
 	again := m.startsBegun != begun
 	m.mu.Unlock()
@@ -1878,6 +1844,14 @@ func (m *Manager) EndTestSessions() {
 func (m *Manager) WaitForSessionStarts() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.settleStartsLocked()
+}
+
+// settleStartsLocked waits, with m.mu held, until no session start is under
+// way: a start names its candidate id before the store holds it, and may
+// move to the next id (nextSessionID), so only then is currentSessionID the
+// session's.
+func (m *Manager) settleStartsLocked() {
 	for m.sessionStarts > 0 {
 		m.startsDone.Wait()
 	}
