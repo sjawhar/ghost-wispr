@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -303,4 +304,184 @@ func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (str
 		<-s.release
 	}
 	return "title", "summary", "default", "{}", nil
+}
+
+// TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession
+// fails if a word captured before a session's recording closed, and
+// finalized after the last take of an end that came while the session's
+// start was still writing its row, is lost, or reaches the ended session.
+// Such an end, without its wait for the start, found no row to end, left
+// the recording open, and the word went on to the next session: it must
+// still go there, with a line that it came after the session's seal. The
+// end is a forced end or a stop, with no word to flush. The word, "Late", at
+// 5 s into a stream whose recording closes at 10 s, comes while the end is
+// held in a step after its last take, or once it has returned. The controls
+// get the loss line, and no session holds the word: a forced end that came
+// once the start had settled, and a stop during the start with a word to
+// flush, "Base", whose flush waits for the start before the end begins
+// (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged).
+func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hold     string // "discard", "claim", "summary" or "returned"
+		minSegs  int
+		stop     bool // a stop of the session, in place of a forced end
+		during   bool // the end comes while the start writes its row
+		buffered bool // a word waits in the buffer for the end to flush
+		moved    bool // the word goes to the next session, not lost
+	}{
+		{"control: the start settled before the end, the word during the summary", "summary", 0, false, false, false, false},
+		{"the word during the discard of a short session", "discard", 3, false, true, false, true},
+		{"the word during the refinement's claim", "claim", 0, false, true, false, true},
+		{"the word during the summary", "summary", 0, false, true, false, true},
+		{"the word once the end has returned", "returned", 0, false, true, false, true},
+		{"a stop during the start, the word during the summary", "summary", 0, true, true, false, true},
+		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true},
+		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := &heldStartStore{storeMock: newStoreMock(), startRelease: make(chan struct{}), hold: tc.hold, entered: make(chan struct{}), release: make(chan struct{})}
+					summarizer := &heldSummarizer{hold: tc.hold == "summary", entered: make(chan struct{}), release: make(chan struct{})}
+					logs := newHeldLogWriter(false)
+					recorder := &closingRecorder{recorderMock: &recorderMock{recordingPath: filepath.Join(t.TempDir(), "session.mp3")}}
+					manager := NewManager(store, recorder, summarizer, nil, NewDetector(time.Hour), tc.minSegs, warningsTo(logs))
+					defer manager.detector.OnSpeech()
+					defer func() {
+						if err := manager.StopBackground(context.Background()); err != nil {
+							t.Error(err)
+						}
+					}()
+					manager.SetBatchTranscriber(batchTranscriberMock{err: errors.New("no batch transcription in this test")})
+					manager.SetLiveStream(tenSecondStream{})
+					ids := make(chan string, 1)
+					go func() {
+						id, err := manager.ManualStartSession(context.Background(), "")
+						if err != nil {
+							t.Error(err)
+						}
+						ids <- id
+					}()
+					synctest.Wait() // the start writes its row
+					if tc.buffered {
+						if _, err := manager.MessageKept(spokenBy(t, 0, time.Second, "Base")); err != nil {
+							t.Error(err)
+						}
+					}
+					end := func() error { return manager.ForceEndSession(context.Background()) }
+					if tc.stop {
+						manager.mu.Lock()
+						current := manager.currentSessionID
+						manager.mu.Unlock()
+						end = func() error { return manager.StopSession(context.Background(), current) }
+					}
+					ended := make(chan error, 1)
+					if tc.during {
+						go func() { ended <- end() }()
+						synctest.Wait() // the end waits for the start
+						close(store.startRelease)
+					} else {
+						close(store.startRelease)
+						synctest.Wait()
+						go func() { ended <- end() }()
+					}
+					id := <-ids
+					entered := store.entered
+					switch tc.hold {
+					case "summary":
+						entered = summarizer.entered
+					case "returned":
+						if err := <-ended; err != nil {
+							t.Fatalf("the end = %v", err)
+						}
+						synctest.Wait()
+						entered = nil
+					}
+					if entered != nil {
+						<-entered
+					}
+					if _, err := manager.MessageKept(spokenBy(t, 1, 5*time.Second, "Late")); err != nil {
+						t.Error(err)
+					}
+					close(store.release)
+					close(summarizer.release)
+					if tc.hold != "returned" {
+						if err := <-ended; err != nil {
+							t.Fatalf("the end = %v", err)
+						}
+					}
+					if err := manager.UtteranceEnd(nil); err != nil {
+						t.Error(err)
+					}
+					synctest.Wait()
+					if got := segmentText(t, store.storeMock, id); strings.Contains(got, "Late") {
+						t.Errorf("the ended session holds %q: a word finalized after its last take reaches no ended session", got)
+					}
+					var next []string
+					store.mu.Lock()
+					for sid := range store.segments {
+						if sid != id {
+							next = append(next, sid)
+						}
+					}
+					store.mu.Unlock()
+					lost := "words captured before a session's recording closed were finalized after its end took its last words; they are lost"
+					moved := "words captured before a session's recording closed came after its seal, and its end came while its start was under way; they go to the next session"
+					logged := logs.text()
+					if !tc.moved {
+						if len(next) != 0 || strings.Count(logged, lost) != 1 || strings.Contains(logged, moved) {
+							t.Errorf("control: sessions other than the ended one %v, log %q; want none, and the loss line once: the end began once the start had settled, so a word after its last take is lost", next, logged)
+						}
+						return
+					}
+					if len(next) != 1 {
+						t.Fatalf("sessions other than the ended one: %v, log %q; want one, holding Late: the end came while the session's start was under way, so a word finalized after its last take goes to the next session", next, logged)
+					}
+					if got := segmentText(t, store.storeMock, next[0]); got != "Late" {
+						t.Errorf("the next session holds %q, want %q", got, "Late")
+					}
+					if strings.Count(logged, moved) != 1 || !strings.Contains(logged, "session_id="+id) || !strings.Contains(logged, "words=1") || strings.Contains(logged, lost) {
+						t.Errorf("the log holds %q, want one line %q for session %s, with words=1, and no loss line", logged, moved, id)
+					}
+				})
+			})
+		})
+	}
+}
+
+// heldStartStore is storeMock whose first CreateSession waits for
+// startRelease, and which holds one call of an end once, after the call has
+// done its work, until release: "discard" (DiscardSession) or "claim"
+// (ClaimRefinement).
+type heldStartStore struct {
+	*storeMock
+	startRelease     chan struct{}
+	startOnce        sync.Once
+	hold             string
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (s *heldStartStore) held(call string) {
+	if call == s.hold {
+		s.once.Do(func() { close(s.entered); <-s.release })
+	}
+}
+
+func (s *heldStartStore) CreateSession(id string, startedAt time.Time) error {
+	s.startOnce.Do(func() { <-s.startRelease })
+	return s.storeMock.CreateSession(id, startedAt)
+}
+
+func (s *heldStartStore) DiscardSession(id string) error {
+	err := s.storeMock.DiscardSession(id)
+	s.held("discard")
+	return err
+}
+
+func (s *heldStartStore) ClaimRefinement(id, audioPath string) (int, bool, error) {
+	generation, claimed, err := s.storeMock.ClaimRefinement(id, audioPath)
+	s.held("claim")
+	return generation, claimed, err
 }
