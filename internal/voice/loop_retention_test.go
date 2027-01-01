@@ -82,9 +82,11 @@ func reachable(r *loopRig, alive func() int) int {
 // stopped included: the test clock keeps each of those. An answer that is recorded
 // before its delivery was decided is the exception: the loop holds it until its
 // late words settled (settling) and a wake in a later recording session, which
-// forgets its notes (wakeCutsLocked). The settle timer has run by then, so that
-// case cannot see one that holds the words. The other undecided cases do: each but
-// "its limit passes" stops that timer. A hold by every timer fails all cases.
+// forgets its notes (wakeCutsLocked).
+//
+// A settle timer that holds the words fails each undecided case that stops it: all
+// but "it is recorded" and "its limit passes", where it has run before. A hold by
+// every timer of the loop fails all cases.
 func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
