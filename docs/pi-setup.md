@@ -1360,12 +1360,30 @@ at 03:30, at 03:45, and then every 15 minutes to 06:00 local time: 11 runs a nig
 `Persistent=true`, a start missed while the Pi was off runs once it is on again. A start during a
 run joins that run.
 
+The first run of the timer that installs the release, or finds it current and refreshes its
+secrets (steps 3 and 6), writes the night's local date to `/opt/ghost-wispr/update.night-done`. The
+night's later runs of the timer then print
+`ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded (/opt/ghost-wispr/update.night-done names <date>); this run reads no release`
+and end before they read the release or the recorder's status. A run that finds the recorder busy,
+holds a release or fails writes no date, so the next run of the night tries again. Only a run of
+the timer reads or writes the date. `update.sh` counts a run as the timer's when it is the run that
+`ghost-wispr-update.service` runs now (its `INVOCATION_ID` is the unit's `InvocationID`, and the
+unit is `activating`) and the unit's start (`InactiveExitTimestamp`) is at most 10 s after the
+second of the timer's last trigger (`LastTriggerUSec`, which `systemctl` shows to the second). So a
+run of `update.sh` from a shell, and a start of the unit by hand, always run and write no date,
+except a start of the unit within those 10 s of a trigger whose run already ended, which counts as
+the timer's. A timer run that started more than those 10 s after its trigger's second, as at boot
+for the network, runs as a start by hand. The `TRIGGER_UNIT` that the launcher prints cannot tell a
+timer run from a start by hand, since systemd keeps a unit's first trigger for each later start
+until a daemon-reload.
+
 The unit runs the launcher, `/opt/ghost-wispr/ghost-wispr-update-launcher.sh`, which runs
 `/opt/ghost-wispr/update.sh` under `timeout --kill-after=60s 45m`. That is the one time limit on a
 whole run: the unit sets none (`TimeoutStartSec=infinity`), and each step of `update.sh` has a
 limit of its own (`pi-secrets` 60 s, each `sudo -n` call 30 s, the read of Serve 10 s, the version
-check 120 s). `update.sh` exits 0 when it installed, found the release current, held it or found
-the recorder busy, and 10 for each failure that it found and reported, a GitHub outage included.
+check 120 s). `update.sh` exits 0 when it installed, found the release current, held it, found
+the recorder busy or found the night's update done, and 10 for each failure that it found and
+reported, a GitHub outage included.
 Any other exit code, the time limit's 124 and 137 among them, means that `update.sh` itself broke:
 the launcher then runs `/opt/ghost-wispr/update.sh.prev`, the previous release's, at once, when that
 file exists, under the same limit. The launcher counts the runs that failed in a row in
@@ -1401,9 +1419,15 @@ A run of `update.sh`:
    restarts nothing, and leaves the recorder running on the files it started with; and a rollback
    after the restarted release fails its check, which puts the files back but does not restart a
    recorder that reports a session or a call (step 6).
-2. Downloads the release's tarball, checks it against its `.sha256`, and checks each file against
-   `manifest.json` and the manifest against the release's commit. It installs nothing when one does
-   not match.
+2. Reads the latest release from GitHub's API and, before it downloads anything, finds whether the
+   release is current (step 3). A current release's tarball and `.sha256` come from
+   `/opt/ghost-wispr/deploy.verified.tar.gz` and `deploy.verified.tar.gz.sha256`, which the run
+   that installed the release kept (step 6). When that copy is missing or is not the release's, as
+   on a Pi that an older `update.sh` updated, the run downloads the two and keeps them. A release
+   that is not current is downloaded. The run checks the tarball against its `.sha256`, and each
+   file against `manifest.json` and the manifest against the release's commit. It installs nothing
+   when one does not match. Then it finds again whether the release is current, on the installed
+   files as they are now, since a person can edit or put back one of them during the download.
 3. When the release is current, prints `ghost-wispr update: already current at commit <sha>`. The
    release is current when `/opt/ghost-wispr/deploy.verified` names its commit and each installed
    file but `ghost-wispr.yaml` has the SHA-256 that `deploy.verified` lists. Then, unless step 5
@@ -1440,7 +1464,8 @@ A run of `update.sh`:
    `/api/version` to answer the release's commit and for `/api/status` to answer a status
    it can read, whose `call`, when it has one, is an object: a release whose status the update
    cannot read would stop each later run at its first status read, before it could install a fix.
-   Then it writes `deploy.verified` and prints
+   Then it writes `deploy.verified`, keeps the release's tarball and `.sha256` as
+   `deploy.verified.tar.gz` and its `.sha256` (step 2), and prints
    `ghost-wispr update: installed commit <sha> (invocation <id>)`.
    When either answer does not come, it puts back each file from its `.prev` copy, byte for byte,
    and prints `ghost-wispr update: <why>; restored the previous release`. It restarts the recorder
