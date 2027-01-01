@@ -199,9 +199,11 @@ func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
 	}
 	got := make(chan start, 4)
 	manager.SetSessionStartedHook(func(id string, seq uint64) { got <- start{id, seq} })
+	before := time.Now()
 	if err := manager.ensureSessionStarted(started); err != nil {
 		t.Fatal(err)
 	}
+	after := time.Now()
 	if err := manager.endCurrentSession(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +233,16 @@ func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
 		if id := manager.SessionOfStart(seq); id != want {
 			t.Errorf("SessionOfStart(%d) = %q, want %q", seq, id, want)
 		}
+	}
+	// And when it settled, which is not the time that names the session.
+	if at := manager.StartSettledAt(1); at.Before(before) || at.After(after) {
+		t.Errorf("StartSettledAt(1) = %v, want a time from %v to %v", at, before, after)
+	}
+	if at := manager.StartSettledAt(2); at.Before(after) {
+		t.Errorf("StartSettledAt(2) = %v, want it after the first start, %v", at, after)
+	}
+	if at := manager.StartSettledAt(3); !at.IsZero() {
+		t.Errorf("StartSettledAt(3) = %v, want none: no third start", at)
 	}
 	if id, starts := manager.SessionMark(); id != manual || starts != 2 {
 		t.Errorf("SessionMark = (%q, %d), want (%q, 2)", id, starts, manual)
@@ -265,7 +277,7 @@ func TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping(t *testing.T) {
 		}
 	}
 	manager.mu.Lock()
-	kept := len(manager.startIDs)
+	kept := len(manager.starts)
 	manager.mu.Unlock()
 	if kept != startIDsKept {
 		t.Errorf("after %d starts across the wrap the record keeps %d ids, want %d", total, kept, startIDsKept)

@@ -506,7 +506,7 @@ func (s *session) decideFragmentLocked(f *deliveryFragment, outcome voice.Outcom
 	if owner == 0 && !f.ambiguous {
 		owner = f.speech
 	}
-	s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: owner, Fragments: []string{f.key}, Outcome: outcome, At: time.Now()})
+	s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: owner, Fragments: []string{f.key}, Outcome: outcome, AtClose: s.closed, At: time.Now()})
 }
 
 // addDispositionLocked records a delta's 20 ms frames from its start, and
@@ -1869,20 +1869,19 @@ func (s *session) Answer(ctx context.Context, callID string, result tools.Result
 	}
 
 	s.mu.Lock()
+	call.answering, call.answered = false, true
 	response := s.responses[call.responseID]
 	if response == nil || response.failed {
-		call.answering = false
+		// The output went, but a failed response, or one the close cleared, is not continued.
 		s.mu.Unlock()
 		return nil
 	}
-	call.answering, call.answered = false, true
 	response.calls[callID] = true
 	continueResponse := response.terminal && s.continueLocked(response)
 	s.mu.Unlock()
 	if continueResponse {
 		if err := s.sendContext(ctx, responseCreate{Type: evResponseCreate}); err != nil {
-			s.finish(err)
-			return err
+			s.finish(err) // no error of Answer's: the output went
 		}
 	}
 	return nil

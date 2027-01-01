@@ -1247,9 +1247,13 @@ func (p *timelinePlay) feeder(first []int16) func() {
 // each error on stderr, with -product each call refused (refuse), and a close that neither the
 // run nor ctx's end asked for as a short end, with the error that came right before it, the
 // session's terminal one, such as how a lost connection closed (an earlier error the session
-// lived past is not why it ended).
+// lived past is not why it ended). At each close that an error came right before, it also names the
+// last call whose refusal went: GPT-Live's Answer gives no error once the output went, and a
+// response.create after it that fails only ends the session. The run cannot know whether that is
+// the error it got.
 func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stderr io.Writer) {
 	var last error
+	var refused string // the last call whose refusal went
 	for event := range conv.Events() {
 		if event.Kind != voice.Closed {
 			last = nil
@@ -1258,13 +1262,16 @@ func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stde
 		case voice.SpeechEnded:
 			p.rec.speechEnded()
 		case voice.Call:
-			if p.room != nil {
-				refuse(ctx, conv, &event.Call, stderr)
+			if p.room != nil && refuse(ctx, conv, &event.Call, stderr) {
+				refused = event.Call.Name
 			}
 		case voice.Err:
 			last = event.Err
 			_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: GPT-Live: %v\n", event.Err)
 		case voice.Closed:
+			if last != nil && refused != "" {
+				_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: the session ended after GPT-Live's call of %s was refused; the last error before its end: %v\n", refused, last)
+			}
 			select {
 			case <-p.stop:
 			default:

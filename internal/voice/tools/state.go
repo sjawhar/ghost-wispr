@@ -28,14 +28,20 @@ type replyPending struct {
 	EventID string `json:"event_id"`
 }
 
-func wisprState(_ context.Context, cfg *Config, call *Call) Result {
+func wisprState(ctx context.Context, cfg *Config, call *Call) Result {
 	if cfg.State == nil || cfg.Store == nil {
 		return errorResult(errors.New("wispr state is unavailable"))
 	}
 	if err := decodeArgs(call, &struct{}{}); err != nil {
 		return refusedResult("wispr_state arguments must be an object")
 	}
-	items, err := cfg.Store.VoiceItems(call.SessionID)
+	var items []storage.VoiceItem
+	var err error
+	if call.Record != nil {
+		items, err = call.Record(ctx)
+	} else {
+		items, err = cfg.Store.VoiceItems(call.SessionID)
+	}
 	if err != nil {
 		return errorResult(err)
 	}

@@ -1945,14 +1945,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
 			timing:      voiceTiming(appLogger),
-			session:     manager.SettledSession,
-			mark:        manager.SessionMark,
-			ofStart:     manager.SessionOfStart,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
 			waiting:     waitingLED{hardware},
-		}); err != nil {
+		}, manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}
