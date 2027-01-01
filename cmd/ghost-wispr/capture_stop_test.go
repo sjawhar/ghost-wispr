@@ -137,12 +137,12 @@ type heldCreateStore struct {
 	held             atomic.Bool
 }
 
-func (s *heldCreateStore) CreateSession(id string, startedAt time.Time) error {
+func (s *heldCreateStore) CreateSession(id string, startedAt time.Time, opts ...storage.CreateOption) error {
 	if s.held.CompareAndSwap(false, true) {
 		close(s.entered)
 		<-s.release
 	}
-	return s.SQLiteStore.CreateSession(id, startedAt)
+	return s.SQLiteStore.CreateSession(id, startedAt, opts...)
 }
 
 // failEndStore refuses the first session end it is asked for, after running
@@ -153,14 +153,14 @@ type failEndStore struct {
 	during  func()
 }
 
-func (s *failEndStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+func (s *failEndStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
 	if s.refused.CompareAndSwap(false, true) {
 		if s.during != nil {
 			s.during()
 		}
 		return errors.New("the store refused the end")
 	}
-	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent)
+	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent, opts...)
 }
 
 // heldFinalizer is a Deepgram client whose Finalize returns only once
