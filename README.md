@@ -1128,7 +1128,7 @@ release run; to keep the Pi on an older release, revert the change on main.
   from the release. A run that finds the release current reads its files from the copy of the
   release's tarball that the update keeps, and downloads them only when it has no such copy. Once a
   run of the timer installs the release or finds it current, the timer's later runs that night end
-  before they ask GitHub anything.
+  before they ask GitHub anything, as long as the installed files are still the verified set.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).

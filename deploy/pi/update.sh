@@ -1260,9 +1260,17 @@ nightly() {
   printf -v night '%(%F)T' "$(date +%s)"
   if started_by_timer; then timer=true; fi
   if $timer && [[ $(cat -- "$NIGHT_DONE" 2>/dev/null) == "$night" ]]; then
-    printf 'ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded (%s names %s); this run reads no release\n' \
-      "$NIGHT_DONE" "$night"
-    return 0
+    # The skip needs the set that tonight's run left. An update started by hand and cut short in
+    # its swap, or a file of the set edited since, leaves files that deploy.verified does not list:
+    # then this run reads the release and installs it again, as the timer's next run did before a
+    # night was marked. The check reads local files only.
+    if installed_set_is_verified; then
+      printf 'ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded (%s names %s); this run reads no release\n' \
+        "$NIGHT_DONE" "$night"
+      return 0
+    fi
+    printf 'ghost-wispr update: %s names tonight, but the installed files are not the set %s lists, so this run reads the release\n' \
+      "$NIGHT_DONE" "$VERIFIED"
   fi
   leave_if_busy
 

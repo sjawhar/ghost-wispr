@@ -4016,6 +4016,34 @@ expect_once 'a file edited during the download: the tarball download never edite
 edit_kept=no
 if grep -Fq '# edited on the Pi during the download' "$opt/pi.env"; then edit_kept=yes; fi
 expect_once 'a file edited during the download: pi.env kept the edit' test "$edit_kept" == no
+# Tonight's run succeeded, and then a file of the set stopped matching deploy.verified, as an update
+# started by hand and cut short in its swap leaves it (a new pi.env beside the old binary). The
+# timer's next run does not skip: it reads the release and installs it again, which puts pi.env
+# back, and tonight stays marked.
+new_pi
+install_set b
+printf '%s\n' "$first_night" >"$opt/update.night-done"
+printf '# left by a swap cut short\n' >>"$opt/pi.env"
+: >"$state/curl.log"
+: >"$state/pi-secrets.log"
+timer_start
+release=b run_update
+count_requests
+expect_run 'a marked night whose set changed' 0 \
+  "ghost-wispr update: $opt/update.night-done names tonight, but the installed files are not the set $opt/deploy.verified lists, so this run reads the release" \
+  "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_night 'a marked night whose set changed' 1 4 1
+mixed_kept=no
+if grep -Fq '# left by a swap cut short' "$opt/pi.env"; then mixed_kept=yes; fi
+expect_once 'a marked night whose set changed: pi.env kept the change' test "$mixed_kept" == no
+expect_once "a marked night whose set changed: update.night-done is $(cat -- "$opt/update.night-done" 2>/dev/null), not $first_night" \
+  cmp -s -- <(printf '%s\n' "$first_night") "$opt/update.night-done"
+# The run after it skips again: the set is the verified one once more.
+: >"$state/curl.log"
+timer_start
+release=b run_update
+expect_run 'a marked night whose set changed: the next run' 0 "$skip_line"
+expect_once "a marked night whose set changed: the next run made $(wc -l <"$state/curl.log") calls; want none" test ! -s "$state/curl.log"
 # A Pi whose kept tarball is missing, of another release, not the bytes its checksum names (the
 # update before this one kept none), or the same release's files packed again (other bytes, a valid
 # tarball of the right commit, which only the checksum tells apart): one download of the tarball and
