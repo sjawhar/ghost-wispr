@@ -18,7 +18,8 @@ import (
 // has played when the event comes. The control, both meetings' ends, leaves
 // the speaker silent.
 func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
-	const loud = 8000 // of the 9600 samples a sound gives the speaker at 48 kHz
+	const loud = 8000  // of the 9600 samples a sound gives the speaker at 48 kHz
+	const marker = 100 // the marker sound's samples, far below loud/2
 	for _, tc := range []struct {
 		event        string
 		old, current bool // whose sound the speaker plays
@@ -79,6 +80,14 @@ func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 				defer r.l.mu.Unlock()
 				return len(r.l.sounds) == 0
 			})
+			// A cut sound leaves the loop's sounds before its last write
+			// returns. A quiet marker sound begun now is mixed with
+			// whatever either sound still gives the speaker, so once the
+			// speaker played the marker alone, the counts below are final.
+			r.l.mu.Lock()
+			r.l.playWhenLocked(steadySound(marker), func(monoclock.Stamp) {}, nil, "sess-3")
+			r.l.mu.Unlock()
+			eventually(t, "the marker sound to play", func() bool { return dev.exactly(marker) >= loud })
 			old, current := dev.counts(loud / 2)
 			if (old >= loud) != tc.old || (old == 0) == tc.old {
 				t.Errorf("after %s the speaker played %d samples of the old meeting's sound, want it played %v", tc.event, old, tc.old)
@@ -127,4 +136,17 @@ func (d *signedDevice) counts(over int16) (above, below int) {
 		}
 	}
 	return above, below
+}
+
+// exactly is how many samples were v.
+func (d *signedDevice) exactly(v int16) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for _, s := range d.samples {
+		if s == v {
+			n++
+		}
+	}
+	return n
 }
