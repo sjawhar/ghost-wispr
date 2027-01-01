@@ -62,10 +62,15 @@ class Player extends AudioWorkletProcessor {
     this.q = [];
     this.off = 0; // fractional place in this.q[0]
     this.gen = 0;
-    this.played = 0; // source frames played of this.gen
+    this.played = 0; // source frames rendered of this.gen
     this.paused = false;
     this.blocks = 0;
     this.last = 0;
+    // The context's base and output latencies, in seconds, as the page
+    // reads them (a latency message); null for one the browser does not
+    // give.
+    this.base = null;
+    this.output = null;
     this.port.onmessage = (e) => {
       const m = e.data;
       if (m.type === "pcm") this.q.push(new Int16Array(m.data));
@@ -84,6 +89,11 @@ class Player extends AudioWorkletProcessor {
         this.played = 0;
         this.paused = false;
       } else if (m.type === "pause") this.paused = m.on;
+      else if (m.type === "latency") {
+        const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+        this.base = num(m.base);
+        this.output = num(m.output);
+      }
     };
   }
   sample() {
@@ -119,12 +129,18 @@ class Player extends AudioWorkletProcessor {
       this.played += Math.floor(this.off) - before;
     }
     // Every 16 blocks (about 43 ms at 48 kHz), played or not: the server
-    // counts a page that stops reporting as gone. at is the context time
-    // of this block's end, by which the worklet has given out the frames
-    // counted.
+    // counts a page that stops reporting as gone, and takes a clip as heard
+    // only once a report's now passes the audible time of its last frame.
+    // frames is the raw count of source frames rendered, which paces the
+    // server (Sol's ninth review, finding 8: a count less the output
+    // latency froze at 0 on a slow output). now is the context time of
+    // this block's end, by which the frames counted were rendered, and at
+    // when the last of them is audible: now plus the base and output
+    // latencies, each as far as the browser gives it (finding 3).
     if (++this.blocks % 16 === 0) {
-      const at = currentTime + o.length / sampleRate;
-      this.port.postMessage({ type: "played", gen: this.gen, frames: this.played, queued: this.q.length, at });
+      const now = currentTime + o.length / sampleRate;
+      const at = now + (this.base || 0) + (this.output || 0);
+      this.port.postMessage({ type: "played", gen: this.gen, frames: this.played, queued: this.q.length, now, at });
     }
     return true;
   }

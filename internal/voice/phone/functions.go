@@ -247,6 +247,9 @@ type Functions struct {
 	acts     []*act
 	nActs    int
 	proposed *act
+	// routes is each conversation's audio route generation, as its page
+	// reported it last (routeMoved); one with no route has no entry.
+	routes map[string]int64
 	// undos is each utterance of Sami's that made an undo (his spoken undo,
 	// or the voice's undo call), with when and what it did: one utterance
 	// makes one undo.
@@ -327,6 +330,7 @@ func (c *Conversation) End() {
 	f := c.f
 	f.mu.Lock()
 	delete(f.convs, c.key)
+	delete(f.routes, c.key)
 	var n *Note
 	if w := f.proposed; w != nil && w.Conv == c.key {
 		n = f.callEndedLocked(w, "the call ended before it was sent")

@@ -18,11 +18,12 @@ import (
 // with prop and judge.
 
 // propHeard takes the pending proposal of call c as heard to its end, as
-// when the program's clip of it began (Call.promptBegun) and the page
-// reported that it played whole (Call.clipHeard), and returns it, or false
-// when none waits for an answer (in at-once mode, hearing it committed
-// it). The tests that are not about the clips build calls with no speech
-// of the program's (CallConfig.Speech), which say no proposal.
+// when the page reported its audio route, the program's clip of it came up
+// to play on it (Functions.routeStart) and began (Call.promptBegun), and
+// the page reported that it played whole (Call.clipHeard), and returns it,
+// or false when none waits for an answer (in at-once mode, hearing it
+// committed it). The tests that are not about the clips build calls with
+// no speech of the program's (CallConfig.Speech), which say no proposal.
 func propHeard(t *testing.T, c *Call) (heldProposal, bool) {
 	t.Helper()
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
@@ -30,6 +31,15 @@ func propHeard(t *testing.T, c *Call) (heldProposal, bool) {
 		t.Fatal("no proposal waits")
 	}
 	if !p.heard {
+		c.mu.Lock()
+		routed := c.routed
+		c.mu.Unlock()
+		if !routed {
+			c.Route(&routeReport{InputID: "mic", Live: true})
+		}
+		if line := c.cfg.Functions.routeStart(c.fc.key, p.id); line != "" {
+			t.Fatalf("the proposal's clip came up to play on no route: %s", line)
+		}
 		c.promptBegun()
 		c.clipHeard(p.id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true})
 	}
@@ -66,7 +76,7 @@ func propVerdict(p *heldProposal, text string, start time.Duration) yesVerdict {
 		at := pageTime(start + time.Duration(i)*200*time.Millisecond)
 		words = append(words, pageWord{text: w, start: at, end: at.add(150 * time.Millisecond), ok: true})
 	}
-	return judgeYes(m, e, words, 0, true, p.verbs, p.said)
+	return judgeYes(m, e, utterance{words: words}, thresholdOf(pageRoute{}, echoFound{}), p.verbs, p.said)
 }
 
 // judgeE is the audible end the judgeYes cases answer: 2.5 s on the page
@@ -156,7 +166,7 @@ func TestJudgeYesCommitsOnlyAPlainYesPlacedPastTheMargin(t *testing.T) {
 			for _, w := range tc.said {
 				words = append(words, judgeWords(w.text, w.start, w.untied)...)
 			}
-			v := judgeYes(judgeMic(tc.speech, tc.gap), e, words, 0, true, nil, prompt)
+			v := judgeYes(judgeMic(tc.speech, tc.gap), e, utterance{words: words}, thresholdOf(pageRoute{}, echoFound{}), nil, prompt)
 			if v.kind != tc.want {
 				t.Errorf("judgeYes = %s (%s); want %s", v.kind, v.why, tc.want)
 			}
@@ -167,24 +177,39 @@ func TestJudgeYesCommitsOnlyAPlainYesPlacedPastTheMargin(t *testing.T) {
 	}
 }
 
-// TestTheMarginTakesTheReportedLatencyUpToItsCap fails if the margin a
-// plain yes must begin after E is not 300 ms and the input latency the
-// page reported, at most 300 ms of it, or 600 ms when it reported none
-// (yesMargin; Sol's eighth review, finding 1). The control: a latency of
-// 100 ms gives 400 ms.
-func TestTheMarginTakesTheReportedLatencyUpToItsCap(t *testing.T) {
-	for _, tc := range []struct {
-		latency  time.Duration
-		reported bool
-		want     time.Duration
+// TestTheThresholdTakesEachPartOfTheRule fails if the threshold a plain
+// yes must begin after E is not T = 300 ms + A + W (thresholdOf; Sol's
+// ninth review, finding 4, with the rule the coordinator decided): A the
+// larger of 300 ms, the input latency the page reported (no cap), and the
+// delay the prompt's echo shows past the reported base and output
+// latencies and 20 ms, for an echo found; W the reported output latency
+// for a Bluetooth output or one over 300 ms. The controls: a 100 ms input
+// latency and no report give 600 ms, and an echo not found adds nothing.
+func TestTheThresholdTakesEachPartOfTheRule(t *testing.T) {
+	const ms = time.Millisecond
+	cases := []struct {
+		name  string
+		route pageRoute
+		echo  echoFound
+		want  time.Duration
 	}{
-		{100 * time.Millisecond, true, 400 * time.Millisecond},
-		{500 * time.Millisecond, true, 600 * time.Millisecond},
-		{-100 * time.Millisecond, true, 300 * time.Millisecond},
-		{0, false, 600 * time.Millisecond},
-	} {
-		if got := yesMargin(tc.latency, tc.reported); got != tc.want {
-			t.Errorf("yesMargin(%v, %t) = %v; want %v", tc.latency, tc.reported, got, tc.want)
+		{"control: a 100 ms input latency", pageRoute{input: 100 * ms, inputOK: true}, echoFound{}, 600 * ms},
+		{"control: no latency reported", pageRoute{}, echoFound{}, 600 * ms},
+		{"a 500 ms input latency, past the old cap", pageRoute{input: 500 * ms, inputOK: true}, echoFound{}, 800 * ms},
+		{"a Bluetooth output of 200 ms", pageRoute{output: 200 * ms, outputOK: true, bluetooth: true}, echoFound{}, 800 * ms},
+		{"a 310 ms output", pageRoute{output: 310 * ms, outputOK: true}, echoFound{}, 910 * ms},
+		{"control: a 300 ms output, not Bluetooth", pageRoute{output: 300 * ms, outputOK: true}, echoFound{}, 600 * ms},
+		{"an echo 480 ms past the reported latencies", pageRoute{base: 10 * ms, baseOK: true, output: 40 * ms, outputOK: true},
+			echoFound{ok: true, lag: 530 * ms}, 800 * ms},
+		{"control: an echo 200 ms past them, under the floor", pageRoute{base: 10 * ms, baseOK: true, output: 40 * ms, outputOK: true},
+			echoFound{ok: true, lag: 250 * ms}, 600 * ms},
+		{"control: an echo not found", pageRoute{base: 10 * ms, baseOK: true, output: 40 * ms, outputOK: true},
+			echoFound{lag: 900 * ms, why: "no clear echo"}, 600 * ms},
+	}
+	for i := range cases {
+		tc := &cases[i]
+		if got := thresholdOf(tc.route, tc.echo); got.t != tc.want || got.t != audioWindow+got.a+got.w {
+			t.Errorf("%s: thresholdOf = %+v; want T = %v", tc.name, got, tc.want)
 		}
 	}
 }

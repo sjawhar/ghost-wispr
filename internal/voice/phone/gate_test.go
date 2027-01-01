@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,13 +26,15 @@ import (
 // the code before this round (the red control), whose call hears Sami's
 // words from the engine and stamps the microphone audio when it comes.
 //
-// The invariants they check (Sol's eighth review, findings 1, 2 and 3):
+// The invariants they check (Sol's eighth review, findings 1, 2 and 3;
+// Sol's ninth review, findings 2 and 4):
 //   - I1: a proposal is heard only when the program's own clip of it played
-//     to its end; no speech of the engine's that holds its words counts.
+//     to its end, with no speech of Sami's over it; no speech of the
+//     engine's that holds its words counts.
 //   - I2: a plain yes commits only when its first word began at or after
-//     E, the clip's audible end, plus the margin (300 ms and the input
-//     latency the page reports, up to 300 ms, or 300 ms when it reports
-//     none), and the microphone had no speech in [E - 1 s, E).
+//     E, the clip's audible end, plus the threshold (thresholdOf: 300 ms
+//     and the allowance, the larger of 300 ms and the input latency the
+//     page reports), and the microphone had no speech in [E - 1 s, E).
 
 // gateClip is how a case's proposal reaches Sami.
 type gateClip int
@@ -306,12 +309,26 @@ func (g *gateCall) committed(act string) bool {
 	return false
 }
 
-// gateMargin is how long after E a plain yes must begin (I2).
+// gateMargin is how long after E a plain yes must begin (I2): the
+// threshold for a page that reports this input latency, no output latency
+// and no echo (thresholdOf).
 func gateMargin(latency *float64) float64 {
 	if latency == nil {
 		return 0.6
 	}
-	return 0.3 + min(max(*latency, 0), 0.3)
+	return 0.3 + max(*latency, 0.3)
+}
+
+// gateOver reports whether any of spans, Sami's speech, overlaps the loud
+// audio of the clip that should end at end: the call then drops the
+// proposal, and no yes can commit it (I1; Sol's ninth review, finding 2).
+func gateOver(end float64, spans []gateSpan) bool {
+	for _, s := range spans {
+		if s.from < end && s.to > end-gateClipLen.Seconds() {
+			return true
+		}
+	}
+	return false
 }
 
 // gateWants reports whether a plain yes that began at yes may commit, with
@@ -327,13 +344,14 @@ func gateWants(end, yes float64, spans []gateSpan, latency *float64) bool {
 
 // TestAPlainYesCommitsOnlyWhenItBeganTheMarginAfterTheEnd fails if a plain
 // yes commits a heard proposal without its first word beginning at or
-// after E plus the margin with no speech in the second before E, or fails
-// to commit one that does (I2). The cases vary the yes's start against E,
-// a cough after an early yes, an echo over E, a steady delay of the
-// microphone audio from 0 to 500 ms (Sol's eighth review, finding 1: one
-// of 480 ms made a yes that overlapped the end look late), when the
-// transcript comes, and an input latency the page reports or not. The
-// controls are the cases that commit.
+// after E plus the threshold with no speech in the second before E, or
+// fails to commit one that does (I2), or if a proposal Sami spoke over is
+// heard at all (I1). The cases vary the yes's start against E, a cough
+// after an early yes, an echo over E, a steady delay of the microphone
+// audio from 0 to 500 ms (Sol's eighth review, finding 1: one of 480 ms
+// made a yes that overlapped the end look late), when the transcript
+// comes, and an input latency the page reports or not. The controls are
+// the cases that commit.
 func TestAPlainYesCommitsOnlyWhenItBeganTheMarginAfterTheEnd(t *testing.T) {
 	t.Parallel()
 	lat := func(v float64) *float64 { return &v }
@@ -366,8 +384,11 @@ func TestAPlainYesCommitsOnlyWhenItBeganTheMarginAfterTheEnd(t *testing.T) {
 		{name: "control: its transcript 2.5 s late", yes: 0.3, fromMargin: true, delay: 2500 * time.Millisecond},
 		{name: "a 250 ms input latency, a yes 450 ms after the end", yes: 0.45, latency: lat(0.25)},
 		{name: "control: a 250 ms input latency, a yes 650 ms after the end", yes: 0.65, latency: lat(0.25)},
+		{name: "a 400 ms input latency, a yes 650 ms after the end", yes: 0.65, latency: lat(0.4)},
+		{name: "control: a 400 ms input latency, a yes 800 ms after the end", yes: 0.8, latency: lat(0.4)},
 		{name: "no input latency reported, a yes 450 ms after the end", yes: 0.45},
 		{name: "control: no input latency reported, a yes 750 ms after the end", yes: 0.75},
+		{name: "speech over the clip's middle, then a yes past the margin", yes: 0.4, fromMargin: true, spans: []gateSpan{{-0.6, -0.4}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,14 +406,27 @@ func TestAPlainYesCommitsOnlyWhenItBeganTheMarginAfterTheEnd(t *testing.T) {
 				g.speak(s)
 			}
 			g.speak(gateSpan{yes, yes + 0.4})
+			over := gateOver(expected, append(slices.Clone(spans), gateSpan{yes, yes + 0.4}))
 			end, ok := gateEnd(t, g)
 			if !ok {
-				t.Fatal("the call never placed the proposal's audible end")
+				// The call dropped the proposal: only speech over its clip
+				// may (I1).
+				if !over || g.f.ActState(act) != StateDropped {
+					t.Fatalf("the call never placed the proposal's audible end (state %s, speech over the clip %t)", g.f.ActState(act), over)
+				}
+				gateAnswer(t, g, "Yes.", yes, yes+0.4, tc.delay)
+				if g.committed(act) {
+					t.Errorf("a yes at %.3f s revived the proposal dropped for speech over its clip (%v)", yes, spans)
+				}
+				return
+			}
+			if over {
+				t.Errorf("a proposal Sami spoke over (speech %v, yes at %.3f s, clip to %.3f s) was heard", spans, yes, expected)
 			}
 			gateAnswer(t, g, "Yes.", yes, yes+0.4, tc.delay)
 			want := gateWants(end, yes, spans, tc.latency)
 			if got := g.committed(act); got != want {
-				t.Errorf("a yes at E%+.3f s (E = %.3f s, margin %.0f ms, speech %v, capture %v behind) committed = %t, want %t",
+				t.Errorf("a yes at E%+.3f s (E = %.3f s, threshold %.0f ms, speech %v, capture %v behind) committed = %t, want %t",
 					yes-end, end, 1000*gateMargin(tc.latency), spans, tc.offset, got, want)
 			}
 		})

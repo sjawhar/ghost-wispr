@@ -1,11 +1,14 @@
 package phone
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 )
 
 // The prompt (round 9 of sjawhar/ghost-wispr #361, lane AB, INFRA-10431):
@@ -70,7 +73,8 @@ func (k answerKind) String() string {
 
 // pageWord is one word of the program's own speech-to-text, its start and
 // end on the page's clock; ok is false when the frames it came from have no
-// stamp (micSpeech.at), so it is tied to no time.
+// stamp (micSpeech.at), or a break of the stream lies between its start
+// and its end (micSpeech.joined), so it is tied to no time.
 type pageWord struct {
 	text       string
 	start, end pageTime
@@ -78,51 +82,49 @@ type pageWord struct {
 }
 
 // yesVerdict is judgeYes's verdict: the kind, why, the words it judged
-// (text), the start of the answer's first word after the prompt's end
-// (start, when it has one), and the margin it must begin after E.
+// (text), the start of the answer after the prompt's end (start, when it
+// has one: late), and the threshold it must begin after E (th).
 type yesVerdict struct {
-	kind   answerKind
-	why    string
-	text   string
-	start  pageTime
-	late   bool
-	margin time.Duration
+	kind  answerKind
+	why   string
+	text  string
+	start pageTime
+	late  bool
+	th    yesThreshold
 }
 
-// yesMargin is how long after the prompt's audible end a plain yes must
-// begin (invariant I2.2): audioWindow and the microphone's input latency
-// the page reported, up to inputLatencyCap, or the cap when it reported
-// none.
-func yesMargin(latency time.Duration, reported bool) time.Duration {
-	if !reported {
-		return audioWindow + inputLatencyCap
-	}
-	return audioWindow + min(max(latency, 0), inputLatencyCap)
-}
-
-// judgeYes judges words, one utterance of the program's own speech-to-text,
-// as Sami's answer to a prompt whose audible end is e, with m the call's
-// microphone and prompt the prompt's words. Words that began more than
-// micLookback before e (from e.lo) are older than the prompt's end, and
-// count for nothing; those from then to e.hi are early, and those in the
-// answerWindow after e.hi late; later ones count for nothing. Early words
-// that are a run of the prompt's own words are its echo, and are dropped.
-// A plain yes commits (answerYes) only when all of these hold (invariant
-// I2):
+// judgeYes judges u, one utterance of the program's own speech-to-text, as
+// Sami's answer to a prompt whose audible end is e, with m the call's
+// microphone, th the threshold a yes must begin after E (thresholdOf) and
+// prompt the prompt's words. Words that began more than micLookback
+// before e (from e.lo) are older than the prompt's end, and count for
+// nothing; those from then to e.hi are early. The answer is the first word
+// that began in the answerWindow after e.hi and every word after it, those
+// past the window too: the window bounds when the answer began, not what
+// it holds (Sol's ninth review, finding 5). Early words that are a run of
+// the prompt's own words are its echo, and are dropped. A plain yes
+// commits (answerYes) only when all of these hold (invariant I2):
 //   - e is placed, and every word is tied to the page's clock;
-//   - no early words remain, and the late ones are a plain yes;
-//   - its first word begins at or after e.hi and the margin (yesMargin);
+//   - the speech-to-text stream ended the utterance: one it did not end
+//     may be only the first words of his answer (Sol's ninth review,
+//     finding 6);
+//   - no early words remain, and the answer is a plain yes;
+//   - its start, the earlier of its first word's and that of the
+//     microphone's speech run that holds that word (micSpeech.runAt), is
+//     at or after e.hi and th.t; with no run that holds it, the start is
+//     the word's alone, and th.t takes wordAlign more;
 //   - the microphone has no speech run in [e.lo - micLookback, e.hi);
-//   - its frames cover [e.lo - micLookback, the yes's start] with no pause
-//     over micGap.
+//   - its frames cover [e.lo - micLookback, the end of the answer's last
+//     word] with no pause over micGap.
 //
 // Each bound errs toward no commit: e.hi is at or after E and e.lo before
-// it. A plain yes that fails one of them is unsure, which asks again; late
-// words that are no plain yes are another answer, which drops the
+// it. A plain yes that fails one of them is unsure, which asks again; an
+// answer that is no plain yes is another answer, which drops the
 // proposal; an early plain yes with nothing after it is unsure, and other
 // early words with nothing after them another answer.
-func judgeYes(m *micSpeech, e pageEnd, words []pageWord, latency time.Duration, reported bool, verbs [][]string, prompt string) yesVerdict {
-	v := yesVerdict{margin: yesMargin(latency, reported), text: joinWords(words)}
+func judgeYes(m *micSpeech, e pageEnd, u utterance, th yesThreshold, verbs [][]string, prompt string) yesVerdict {
+	words := u.words
+	v := yesVerdict{th: th, text: joinWords(words)}
 	tied := e.ok
 	for _, w := range words {
 		tied = tied && w.ok
@@ -143,21 +145,21 @@ func judgeYes(m *micSpeech, e pageEnd, words []pageWord, latency time.Duration, 
 		return v
 	}
 	from := e.lo.add(-micLookback)
-	var early, late []pageWord
-	for _, w := range words {
-		switch {
-		case w.start < from:
-		case w.start < e.hi:
+	var early, answer []pageWord
+	for i, w := range words {
+		if w.start >= e.hi && w.start < e.hi.add(answerWindow) {
+			answer = words[i:]
+			break
+		}
+		if w.start >= from && w.start < e.hi {
 			early = append(early, w)
-		case w.start < e.hi.add(answerWindow):
-			late = append(late, w)
 		}
 	}
-	earlyText, lateText := joinWords(early), joinWords(late)
+	earlyText, answerText := joinWords(early), joinWords(answer)
 	if earlyText != "" && lineEcho(earlyText, []string{prompt}) {
 		earlyText = ""
 	}
-	if len(late) == 0 {
+	if len(answer) == 0 {
 		switch {
 		case earlyText == "":
 			v.why = "no words of his after the prompt's end"
@@ -168,21 +170,29 @@ func judgeYes(m *micSpeech, e pageEnd, words []pageWord, latency time.Duration, 
 		}
 		return v
 	}
-	v.start, v.late = late[0].start, true
-	if !plainYes(lateText, verbs) {
+	v.start, v.late = answer[0].start, true
+	if on, ok := m.runAt(answer[0].start, answer[0].end); ok {
+		v.start = min(v.start, on)
+	} else {
+		v.th.align = wordAlign
+		v.th.t += wordAlign
+	}
+	if !plainYes(answerText, verbs) {
 		v.kind, v.why = answerOther, "the answer was not a plain yes"
 		return v
 	}
 	v.kind = answerUnsure
 	switch {
+	case u.unended:
+		v.why = "the speech-to-text stream ended before his utterance did, so the yes may be only its first words"
 	case earlyText != "":
 		v.why = fmt.Sprintf("words of his began before the prompt's end: %q", earlyText)
-	case v.start < e.hi.add(v.margin):
-		v.why = fmt.Sprintf("the yes began %d ms after the prompt's end, inside the %d ms margin", v.start.sub(e.hi).Milliseconds(), v.margin.Milliseconds())
+	case v.start < e.hi.add(v.th.t):
+		v.why = fmt.Sprintf("the yes began %d ms after the prompt's end, inside the %d ms threshold", v.start.sub(e.hi).Milliseconds(), v.th.t.Milliseconds())
 	case m.speechIn(from, e.hi) > 0:
 		v.why = "the microphone heard speech in the second before the prompt's end"
 	default:
-		if gap := m.gapIn(from, v.start); gap != "" {
+		if gap := m.gapIn(from, answer[len(answer)-1].end); gap != "" {
 			v.why = gap
 			return v
 		}
@@ -201,9 +211,11 @@ func joinWords(words []pageWord) string {
 }
 
 // utterance is one utterance of the program's own speech-to-text: its
-// words, placed on the page's clock where they can be.
+// words, placed on the page's clock where they can be; unended is set when
+// the stream ended with no end of the utterance (listen).
 type utterance struct {
-	words []pageWord
+	words   []pageWord
+	unended bool
 }
 
 // heldUtterance is an utterance that ended while the prompt of proposal
@@ -218,6 +230,8 @@ type heldUtterance struct {
 // speech of the engine's comes between the proposal and Sami's answer, and
 // the clip is queued on the program-line path (outcomeSay, streamed). The
 // clip that is cut, fails, or ends unheard drops the proposal (clipLost).
+// So does a page that reported no audio route by the time the clip comes
+// up to play: no yes on it can be timed (Functions.routeStart).
 //
 // A call with no speech of the program's (CallConfig.Speech: only a test's
 // that is not about the clips; the program runs with writes off when it
@@ -231,10 +245,15 @@ func (c *Call) present(id string) {
 	fns, conv := c.cfg.Functions, c.fc.key
 	c.queueLine(&outcomeSay{act: id, kind: clipProposal, line: p.sentence, stream: true,
 		skip: func() string {
-			if fns.promptWaits(conv, id, clipProposal) {
-				return ""
+			if !fns.promptWaits(conv, id, clipProposal) {
+				return "the proposal it says no longer waits for it"
 			}
-			return "the proposal it says no longer waits for it"
+			if line := fns.routeStart(conv, id); line != "" {
+				c.sendQueue()
+				go c.tell(line)
+				return "the page reported no audio route, so no yes after it can be timed"
+			}
+			return ""
 		},
 		begun:  func() { c.promptBegun(); fns.clipBegun(conv, id) },
 		heard:  func(e pageEnd) { c.clipHeard(id, clipProposal, e) },
@@ -296,15 +315,22 @@ func (c *Call) holdEngine(on bool) {
 // end, with audible end e: from then Sami's answer is judged against e,
 // with the utterances that ended while it played, and one that does not
 // come within answerWindow drops the proposal (armAnswer). In at-once mode
-// the proposal's undo time starts instead (Functions.clipHeard).
+// the proposal's undo time starts instead (Functions.clipHeard). A clip
+// whose audible end cannot be placed (no loud window, silence, no stamp)
+// was not heard: it is lost, in either mode, and no later line can stand
+// in for it (Sol's ninth review, finding 1).
 func (c *Call) clipHeard(id, kind string, e pageEnd) {
+	if !e.ok {
+		c.clipLost(id, kind, "its audible end cannot be placed on the page's clock")
+		return
+	}
 	prompt := c.cfg.Functions.clipHeard(c.fc.key, id, kind, e)
 	c.sendQueue()
 	if prompt == 0 {
 		return
 	}
 	c.armAnswer(id, prompt)
-	c.judgeHeld(id)
+	go c.judgeHeld(id)
 }
 
 // clipLost takes the prompt clip of kind for proposal id as ended before it
@@ -355,7 +381,7 @@ func (c *Call) cutStalePrompt() {
 // (judgeHeld): a yes said over the prompt is early, never lost.
 func (c *Call) onUtterance(u utterance) {
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
-	fields := map[string]any{"text": joinWords(u.words), "words": auditWords(u.words), "proposal": "none"}
+	fields := map[string]any{"text": joinWords(u.words), "words": auditWords(u.words), "proposal": "none", "unended": u.unended}
 	if ok {
 		fields["proposal"] = p.id
 	}
@@ -364,9 +390,21 @@ func (c *Call) onUtterance(u utterance) {
 		return
 	}
 	if !p.heard || p.asking {
+		if c.holdHook != nil {
+			c.holdHook()
+		}
 		c.mu.Lock()
 		c.utters = append(c.utters, heldUtterance{act: p.id, u: u})
 		c.mu.Unlock()
+		// The prompt may have been heard, and the utterances held for it
+		// judged, between the look above and the append: this one would
+		// then wait for a prompt that never comes, and a timely yes be lost
+		// (Sol's ninth review, finding 9). So it looks again once it is
+		// held, and judges what is held if the prompt was heard since;
+		// judgeHeld takes each held utterance once, under c.mu.
+		if q, ok := c.cfg.Functions.proposalOf(c.fc.key); ok && q.id == p.id && q.heard && !q.asking {
+			c.judgeHeld(p.id)
+		}
 		return
 	}
 	c.judge(&p, u)
@@ -399,19 +437,26 @@ func (c *Call) judgeHeld(id string) {
 }
 
 // judge judges utterance u as Sami's answer to the prompt of proposal p
-// (judgeYes), audits it (answer), and acts on it (decide): a yes commits
-// p, an unsure yes has the program ask again, another answer drops it.
+// (judgeYes), with the threshold its route and its prompt clip's echo give
+// (thresholdOf), audits it (answer), and acts on it (decide): a yes commits
+// p, an unsure yes has the program ask again, another answer drops it. It
+// waits until the microphone audio through echoAfter past the prompt's end
+// came, which holds the clip's echo (measureEcho), at most echoWait: a yes
+// judged without it is unsure.
 func (c *Call) judge(p *heldProposal, u utterance) {
+	echo, heard := c.echoOf(p.id, p.end)
 	c.mu.Lock()
-	latency, reported := c.inputLatency, c.latencyReported
+	route := c.route
 	c.mu.Unlock()
-	v := judgeYes(c.micRuns, p.end, u.words, latency, reported, p.verbs, p.said)
-	fields := map[string]any{"act": p.id, "prompt": p.prompt, "end_ok": p.end.ok, "end_lo": p.end.lo.sec(), "end_hi": p.end.hi.sec(),
-		"text": v.text, "words": auditWords(u.words), "verdict": v.kind.String(), "why": v.why, "margin_ms": v.margin.Milliseconds(),
-		"input_latency_ms": "none", "answer_start": "none"}
-	if reported {
-		fields["input_latency_ms"] = latency.Milliseconds()
+	v := judgeYes(c.micRuns, p.end, u, thresholdOf(route, echo), p.verbs, p.said)
+	if !heard && v.kind == answerYes {
+		v.kind, v.why = answerUnsure, "the microphone audio through a second past the prompt's end did not come"
 	}
+	fields := map[string]any{"act": p.id, "prompt": p.prompt, "end_ok": p.end.ok, "end_lo": p.end.lo.sec(), "end_hi": p.end.hi.sec(),
+		"text": v.text, "words": auditWords(u.words), "verdict": v.kind.String(), "why": v.why, "margin_ms": v.th.t.Milliseconds(),
+		"unended": u.unended, "echo": echo.ok, "answer_start": "none"}
+	v.th.put(fields)
+	putRoute(fields, &route)
 	if v.late {
 		fields["answer_start"] = v.start.sec()
 		if p.end.ok {
@@ -420,6 +465,307 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 	}
 	c.cfg.Audit.Write("", "answer", fields)
 	c.decide(p, &v)
+}
+
+// echoAfter is how long past a prompt's audible end the microphone audio
+// must have come before an answer to it is judged: the clip's echo comes
+// back within echoMaxLag of its render (measureEcho).
+const echoAfter = time.Second
+
+// echoWait bounds the wait for the microphone audio through echoAfter
+// past a prompt's end.
+const echoWait = 3 * time.Second
+
+// clipEcho is the echo measurement of the prompt clip of an act whose
+// audible end E has end as its upper bound: done is closed once the
+// microphone audio through echoAfter past E came, or echoWait passed
+// (heard false), and found is the echo then found.
+type clipEcho struct {
+	end   pageTime
+	done  chan struct{}
+	heard bool
+	found echoFound
+}
+
+// measureEcho measures the echo of prompt clip say, ref as placed by the
+// page's render stamps (echoRefOf; why when it could not be), heard with
+// audible end e: once the microphone audio through echoAfter past e came,
+// it finds the clip in it (findEcho), and audits clip_echo with the loop
+// delay, the part the page's reported latencies do not show, and the
+// threshold it gives (thresholdOf). The judge of an answer to that prompt
+// waits for it (echoOf).
+func (c *Call) measureEcho(say *outcomeSay, ref echoRef, why string, e pageEnd) {
+	ce := &clipEcho{end: e.hi, done: make(chan struct{})}
+	c.mu.Lock()
+	if c.echoes == nil {
+		c.echoes = map[string]*clipEcho{}
+	}
+	c.echoes[say.act] = ce
+	c.mu.Unlock()
+	go func() {
+		defer close(ce.done)
+		ce.heard = c.micRuns.waitThrough(c.ctx, e.hi.add(echoAfter), echoWait)
+		switch {
+		case why != "":
+			ce.found.why = why
+		case !ce.heard:
+			ce.found.why = "the microphone audio through a second past the clip's end did not come"
+		default:
+			ce.found = findEcho(ref, c.micRuns.envelope(ref.at, ref.end().add(echoMaxLag+echoHop)))
+		}
+		c.mu.Lock()
+		route := c.route
+		c.mu.Unlock()
+		th := thresholdOf(route, ce.found)
+		fields := map[string]any{"act": say.act, "kind": say.kind, "end_hi": e.hi.sec(), "echo": ce.found.ok, "lag_ms": "none",
+			"mic_db": "none", "mic_before_db": "none"}
+		if ce.found.ok {
+			fields["lag_ms"], fields["peak"], fields["peak_margin"] = ce.found.lag.Milliseconds(), ce.found.peak, ce.found.margin
+			fields["level_db"] = math.Round(ce.found.levelDB*10) / 10
+		} else {
+			fields["why"] = ce.found.why
+		}
+		if why == "" {
+			fields["mic_db"] = math.Round(medianDB(c.micRuns.envelope(ref.at, ref.end()))*10) / 10
+			fields["mic_before_db"] = math.Round(medianDB(c.micRuns.envelope(ref.at.add(-time.Second), ref.at))*10) / 10
+		}
+		th.put(fields)
+		putRoute(fields, &route)
+		c.cfg.Audit.Write("", "clip_echo", fields)
+	}()
+}
+
+// echoOf is the echo of the prompt clip of act id whose audible end is e
+// (measureEcho), once measured, and whether the microphone audio through
+// echoAfter past e came. With no measurement of that clip (only a test's
+// prompt, heard with no clip), no echo is found.
+func (c *Call) echoOf(id string, e pageEnd) (echoFound, bool) {
+	c.mu.Lock()
+	ce := c.echoes[id]
+	c.mu.Unlock()
+	if ce == nil || ce.end != e.hi {
+		return echoFound{why: "no clip of the prompt was measured"}, c.micRuns.waitThrough(c.ctx, e.hi.add(echoAfter), echoWait)
+	}
+	select {
+	case <-ce.done:
+	case <-c.ctx.Done():
+		return echoFound{why: "the call ended"}, false
+	}
+	return ce.found, ce.heard
+}
+
+// micArbitrate bounds promptCheck's wait for the microphone audio through
+// a prompt clip's end and micGap: the page sends a frame each 20 ms.
+const micArbitrate = 2 * time.Second
+
+// receiptWait bounds how long past the audible time of a clip's last frame
+// the page may take to report a time past it (Speaker.heardThrough): it
+// reports about every 43 ms.
+const receiptWait = 2 * time.Second
+
+// receiptMore is how long past its reported audible time the last frame of
+// a clip is taken to be audible when the page reported no output latency:
+// the output's delay is then in no stamp.
+const receiptMore = 300 * time.Millisecond
+
+// promptCheck decides whether Sami heard prompt clip play, pcm its audio,
+// once the page reported every frame of it rendered, and returns its
+// audible end E, or why it was not heard:
+//   - E must be placed (lineAudible; Sol's ninth review, finding 1).
+//   - The page's report that it rendered the last frame is no receipt: the
+//     frame can still wait in the output's buffer, where a hang-up loses
+//     it. The page must report a time on its clock at or past the time
+//     that frame is audible, while the call is up and with no flush since
+//     (Speaker.heardThrough; finding 3).
+//   - Sami must not have spoken over it: the microphone has no speech run,
+//     on the page's clock, in [its audible start, E], and its audio covers
+//     that span with no pause over micGap (finding 2). The engine's event
+//     that he began to speak, and its transcript, can come after the
+//     page's last report, and an event for speech before the clip can come
+//     while it plays: the stamps alone decide. So the check waits until
+//     the microphone audio through E and micGap came, at most
+//     micArbitrate, and the clip fails when it did not. A cut on such an
+//     event (overPrompt) may come first; either way the proposal drops,
+//     before any path can take it as heard.
+//
+// It then starts the measurement of the clip's echo (measureEcho).
+func (c *Call) promptCheck(ctx context.Context, play *linePlay, pcm []byte) (pageEnd, string) {
+	e := c.lineAudible(play.pb, pcm, play.lead)
+	if !e.ok {
+		return e, "its audible end cannot be placed on the page's clock"
+	}
+	play.sawAudio(pcm, true)
+	start := c.lineStartOf(play)
+	if !start.ok {
+		return e, "its audible start cannot be placed on the page's clock"
+	}
+	pos, ok := c.linePos(play.pb, int64(play.lead+len(pcm)/2-1))
+	if !ok {
+		return e, "the place of its last frame in the play order is not known"
+	}
+	c.mu.Lock()
+	more := time.Duration(0)
+	if !c.route.outputOK {
+		more = receiptMore
+	}
+	c.mu.Unlock()
+	if _, err := c.speaker.heardThrough(ctx, pos, more, receiptWait); err != nil {
+		return e, "the page did not report it audible to its end: " + err.Error()
+	}
+	if !c.micRuns.waitThrough(ctx, e.hi.add(micGap), micArbitrate) {
+		return e, "the microphone audio through its end did not come"
+	}
+	if gap := c.micRuns.gapIn(start.lo, e.hi); gap != "" {
+		return e, "the program cannot tell that Sami did not speak over it: " + gap
+	}
+	if c.micRuns.speechIn(start.lo, e.hi) > 0 {
+		return e, "Sami spoke over it"
+	}
+	ref, why := c.echoRefOf(play.pb, pcm, play.lead)
+	c.measureEcho(play.say, ref, why, e)
+	return e, ""
+}
+
+// overPrompt cuts the prompt clip playing now when the microphone shows
+// Sami speaking over it: a speech run, on the page's clock, at or after
+// the clip's audible start (Sol's ninth review, finding 2). The engine's
+// event that he began to speak, or its transcript of words of his (echo
+// or not), only asks for the check, by: either can come late, or for
+// speech before the clip. The cut flushes the page, and the proposal drops
+// ("Not sent."); when no run shows yet, promptCheck decides once the clip
+// ends.
+func (c *Call) overPrompt(by string) {
+	c.lineMu.Lock()
+	play := c.playing
+	c.lineMu.Unlock()
+	if play == nil || play.say.heard == nil {
+		return
+	}
+	start := c.lineStartOf(play)
+	if !start.ok || c.micRuns.speechIn(start.lo, pageTime(pageClockMax)) == 0 {
+		return
+	}
+	c.cfg.Audit.Write("", "prompt_barge_in", map[string]any{"act": play.say.act, "kind": play.say.kind, "by": by})
+	play.cut("Sami spoke over it")
+}
+
+// watchStall watches line play while it plays, if it is a prompt clip: it
+// places the clip's audible start as soon as the page's reports can
+// (lineStartOf), and cuts the clip when the page plays nothing of the
+// audio it holds for speakerStall (Speaker.stalled), its reports still
+// coming or not (Sol's ninth review, finding 8). The cut flushes the page,
+// and the proposal drops (clipLost) within the bound. Another line waits
+// out a hold, up to Write's own bound (speakerStuck). It returns the
+// function that ends the watch.
+func (c *Call) watchStall(play *linePlay) func() {
+	if play.say.heard == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-c.ctx.Done():
+				return
+			case <-tick.C:
+			}
+			c.lineStartOf(play)
+			if d, over := c.speaker.stalled(); over {
+				c.cfg.Audit.Write("", "line_stalled", map[string]any{"act": play.say.act, "line": play.say.line, "kind": play.say.kind, "stalled_ms": d.Milliseconds()})
+				play.cut("the page stopped playing it")
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// linePos is where, in the speaker's play order, the stream frame that
+// holds sample k of pb ends (Playback.SampleTaken, Speaker.queuedAt), and
+// whether it can tell.
+func (c *Call) linePos(pb *audio.Playback, k int64) (int64, bool) {
+	at, _, ok := pb.SampleTaken(k)
+	if !ok {
+		return 0, false
+	}
+	return c.speaker.queuedAt(at)
+}
+
+// lineStartOf is when, on the page's clock, the stream frame that holds
+// the first loud window of line play was audible (Speaker.audibleFrom),
+// kept once placed: the playback keeps the places of its last 10 s only.
+// The first loud window, not the first sample: the speaker's play order
+// counts only frames with sound, so a silent frame's place is that of the
+// sound before it, which may be the voice's, before words of Sami's the
+// clip answers. Its lo is the frame's start: speech of his from then on is
+// over the clip (promptCheck, overPrompt).
+func (c *Call) lineStartOf(play *linePlay) pageEnd {
+	play.mu.Lock()
+	defer play.mu.Unlock()
+	if !play.start.ok && play.loud >= 0 {
+		if pos, ok := c.linePos(play.pb, int64(play.lead+play.loud)); ok {
+			play.start = c.speaker.audibleFrom(pos)
+		}
+	}
+	return play.start
+}
+
+// renderedAt is when, on the page's clock, the page rendered sample k of
+// pb (linePos, Speaker.renderedAt).
+func (c *Call) renderedAt(pb *audio.Playback, k int64) (pageTime, bool) {
+	pos, ok := c.linePos(pb, k)
+	if !ok {
+		return 0, false
+	}
+	return c.speaker.renderedAt(pos)
+}
+
+// echoRefOf is clip pcm, which pb played after lead frames of silence, as
+// findEcho takes it: its level each echoHop (clipEnvelope), from the first
+// loud hop whose render the page's reports place (a playback keeps the
+// places of its last 10 s). It is placed by the render stamps, never by
+// the audible time the page adds its latencies to: the loop it measures
+// runs from the render. Only loud hops are placed, as the speaker's play
+// order counts only frames with sound (lineStartOf). A clip that did not
+// render at a steady rate (an underrun, a pause) is not placed, as its
+// hops would be out of step; why says why it is not placed, or is "".
+func (c *Call) echoRefOf(pb *audio.Playback, pcm []byte, lead int) (echoRef, string) {
+	env := clipEnvelope(pcm)
+	hop := int(echoHop * SpeakerRate / time.Second)
+	var loud []int
+	for j := range env {
+		if windowLoud(pcm, j*hop, (j+1)*hop) {
+			loud = append(loud, j)
+		}
+	}
+	if len(loud) == 0 {
+		return echoRef{}, "the clip has no loud hop to place"
+	}
+	last := loud[len(loud)-1]
+	end, ok := c.renderedAt(pb, int64(lead+last*hop))
+	if !ok {
+		return echoRef{}, "the page's reports do not place the render of the clip's end"
+	}
+	next := 0
+	for _, j := range loud {
+		if j < next {
+			continue
+		}
+		at, ok := c.renderedAt(pb, int64(lead+j*hop))
+		if !ok {
+			next = j + 25
+			continue
+		}
+		if d := end.sub(at) - time.Duration(last-j)*echoHop; d.Abs() > echoHop {
+			return echoRef{}, fmt.Sprintf("the clip did not render at a steady rate: its render took %d ms more than its length", d.Milliseconds())
+		}
+		return echoRef{at: at, env: env[j:]}, ""
+	}
+	return echoRef{}, "the page's reports do not place the render of the clip"
 }
 
 // decide acts on v, the verdict on Sami's answer to the prompt of proposal
@@ -509,10 +855,14 @@ func (c *Call) listen() {
 				words = nil
 			}
 		}
-		// The words of an utterance the stream ended in are judged as
-		// they are: each was final.
+		// The words of an utterance the stream ended in, with no end of it
+		// (the socket closed, a read failed, or the stream fell behind and
+		// was dropped: sendListen), may be only its first words: they are
+		// judged as unended, and no yes among them commits (Sol's ninth
+		// review, finding 6). The next stream counts its words from its own
+		// first frame (listenOn.base).
 		if len(words) > 0 {
-			c.onUtterance(utterance{words: words})
+			c.onUtterance(utterance{words: words, unended: true})
 		}
 		c.listenMu.Lock()
 		if c.listening == on {
@@ -526,7 +876,10 @@ func (c *Call) listen() {
 // wordAt is w, a word of stream on, on the page's clock: its start and
 // end are seconds of the stream's audio, which began with frame on.base,
 // so the frame it began in is on.base + start × 50, placed by that frame's
-// stamp and the samples into it.
+// stamp and the samples into it. It is tied to the clock only when each
+// frame from its start to its end is stamped, with no break of the stream
+// between (micSpeech.joined): the two ends of a word over a pause are no
+// one word's (Sol's ninth review, finding 6).
 func (c *Call) wordAt(on *listenOn, w ListenWord) pageWord {
 	c.listenMu.Lock()
 	base := on.base
@@ -535,18 +888,21 @@ func (c *Call) wordAt(on *listenOn, w ListenWord) pageWord {
 	if base < 0 || math.IsNaN(w.Start) || math.IsNaN(w.End) || w.Start < 0 || w.End < w.Start || w.End > pageClockMax.Seconds() {
 		return pw
 	}
+	frame := func(sec float64) int64 { return base + int64(math.Floor(sec*MicRate/micFrame)) }
 	place := func(sec float64) (pageTime, bool) {
 		k := math.Floor(sec * MicRate / micFrame)
 		return c.micRuns.at(base+int64(k), sec*MicRate-k*micFrame)
 	}
 	start, ok1 := place(w.Start)
-	end, ok2 := place(w.End)
+	last := w.End
+	end, ok2 := place(last)
 	if !ok2 {
 		// A word that ends at the end of the audio sent so far ends on the
 		// frame before.
-		end, ok2 = place(max(w.Start, w.End-1.0/MicRate))
+		last = max(w.Start, w.End-1.0/MicRate)
+		end, ok2 = place(last)
 	}
-	pw.start, pw.end, pw.ok = start, end, ok1 && ok2
+	pw.start, pw.end, pw.ok = start, end, ok1 && ok2 && c.micRuns.joined(frame(w.Start), frame(last))
 	return pw
 }
 

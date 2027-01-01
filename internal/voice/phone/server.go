@@ -203,12 +203,17 @@ type inbound struct {
 	Input  *float64 `json:"input"`
 	Output *float64 `json:"output"`
 	Base   *float64 `json:"base"`
-	// At is a play report's stamp: the page's AudioContext time at which
-	// the frames it reports played are audible (nil from a page that
-	// sends none). Stamped is a mic_format message's word that each
-	// microphone message begins with its stamp (Call.Mic).
+	// At and Now are a play report's stamps, on the page's AudioContext
+	// clock: when the last frame it reports rendered is audible, and when
+	// the page made the report (nil from a page that sends none; Report).
+	// Stamped is a mic_format message's word that each microphone message
+	// begins with its stamp (Call.Mic).
 	At      *float64 `json:"at"`
+	Now     *float64 `json:"now"`
 	Stamped bool     `json:"stamped"`
+	// Route is a route message's report of the page's audio route
+	// (Call.Route).
+	Route *routeReport `json:"route"`
 }
 
 type outbound struct {
@@ -330,7 +335,7 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 		}
 		switch m.Type {
 		case "played":
-			call.Speaker().PlayedAt(m.Gen, m.Frames, m.At)
+			call.Speaker().Report(m.Gen, m.Frames, m.At, m.Now)
 		case "mic_format":
 			call.StampMic(m.Stamped)
 		case "flushed":
@@ -341,6 +346,10 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 			call.Mute(m.On)
 		case "latency":
 			call.Latency(m.Input, m.Output, m.Base)
+		case "route":
+			if m.Route != nil {
+				call.Route(m.Route)
+			}
 		case "undo":
 			call.Undo(m.Act)
 		case "ack":

@@ -135,6 +135,11 @@ type act struct {
 	said        string
 	asking      bool
 	againCount  int
+	// route is the audio route generation of its conversation when its
+	// clip came up to play, once routed (routeStart): a yes commits it only
+	// on that route (routeMoved).
+	route  int64
+	routed bool
 	// State is StateProposed, StateDropped (with Why) or stateCommitted.
 	State, Why string
 	send       func(context.Context) error
@@ -769,17 +774,109 @@ func (f *Functions) clipBegun(conv, id string) {
 	f.mu.Unlock()
 }
 
+// routeChanged is why a proposal drops when its page's audio route changed
+// after its clip came up to play (routeMoved).
+const routeChanged = "the audio route changed after the program began to say it, so a yes to it could not be timed"
+
+// noRoute is why a proposal drops when its page reported no audio route by
+// the time its clip came up to play (routeStart).
+const noRoute = "the page reported no audio route, so a yes to it could not be timed"
+
+// routeStart takes the program's clip of proposal id of conversation conv
+// as coming up to play, on the audio route the page reported last: a yes
+// to it commits only on that route (onRouteLocked). With no route
+// reported, no yes to it can be timed (the threshold needs the route, and
+// a change of it would go unseen), so it drops unplayed, and its note
+// plays "Not sent. I cannot time a yes on this audio route." in both
+// modes (reasonRoute; Sol's ninth review, finding 4). It returns the line
+// the voice must be told, or "".
+func (f *Functions) routeStart(conv, id string) string {
+	f.mu.Lock()
+	w := f.pendingLocked(conv, id)
+	if w == nil || !w.waitsFor(clipProposal) {
+		f.mu.Unlock()
+		return ""
+	}
+	if gen, ok := f.routes[conv]; ok {
+		w.route, w.routed = gen, true
+		f.mu.Unlock()
+		return ""
+	}
+	n, line := f.routeDropLocked(w, noRoute)
+	n.Reason = reasonRoute
+	f.mu.Unlock()
+	f.note(n)
+	return line
+}
+
+// routeMoved takes a new audio route of conversation conv's page, of
+// generation gen, or the loss of its route (ok false: its microphone's
+// track is not live). A proposal whose clip came up to play on another
+// route drops (Sol's ninth review, finding 4): the threshold its yes is
+// timed by was the old route's. It returns the line the voice must be
+// told, or "".
+func (f *Functions) routeMoved(conv string, gen int64, ok bool) string {
+	f.mu.Lock()
+	if f.routes == nil {
+		f.routes = map[string]int64{}
+	}
+	if ok {
+		f.routes[conv] = gen
+	} else {
+		delete(f.routes, conv)
+	}
+	w := f.proposed
+	if w == nil || w.Conv != conv || !w.routed || f.onRouteLocked(w) {
+		f.mu.Unlock()
+		return ""
+	}
+	n, line := f.routeDropLocked(w, routeChanged)
+	f.mu.Unlock()
+	f.note(n)
+	return line
+}
+
+// onRouteLocked reports whether proposal w is on the audio route its clip
+// came up to play on (routeStart): the one its page reports now. A yes, or
+// in at-once mode the clip's end, commits it only then. f.mu is held.
+func (f *Functions) onRouteLocked(w *act) bool {
+	gen, ok := f.routes[w.Conv]
+	return w.routed && ok && gen == w.route
+}
+
+// routeDropLocked drops proposal w for why, a fault of its page's audio
+// route, and returns its note, which plays "Not sent." in both modes, and
+// the line the voice must be told. f.mu is held.
+func (f *Functions) routeDropLocked(w *act, why string) (*Note, string) {
+	n := f.dropLocked(w, why, false)
+	if n == nil {
+		n = &Note{Kind: "undone", Act: w.ID, Ask: w.AskID, Title: w.Title, Text: "the proposed " + w.Summary + " was not sent: " + why}
+	}
+	return n, "Program note: the proposed " + w.Summary + " on " + w.Title + " was dropped and nothing was sent: " + why +
+		". If Sami still wants it, make the call again: the program says its proposal itself."
+}
+
 // clipHeard takes the prompt clip of kind of proposal id of conversation
 // conv as heard to its end, with audible end e on the page's clock, and
 // returns its prompt's number, which Sami's answer must be to (answered),
 // or 0 when no answer is awaited: a clip the proposal no longer waits for
 // changes nothing, and in at-once mode the proposal's undo time starts now,
-// at its audible end, give or take the page's report.
+// at its audible end, give or take the page's report. A clip whose audible
+// end is not placed was not heard (Call.clipHeard drops its proposal), and
+// changes nothing here (Sol's ninth review, finding 1); in at-once mode a
+// proposal whose route changed since its clip came up to play drops
+// (onRouteLocked).
 func (f *Functions) clipHeard(conv, id, kind string, e pageEnd) int {
 	f.mu.Lock()
 	w := f.pendingLocked(conv, id)
-	if w == nil || !w.waitsFor(kind) {
+	if w == nil || !w.waitsFor(kind) || !e.ok {
 		f.mu.Unlock()
+		return 0
+	}
+	if f.mode == PostAtOnce && !f.onRouteLocked(w) {
+		n, _ := f.routeDropLocked(w, routeChanged)
+		f.mu.Unlock()
+		f.note(n)
 		return 0
 	}
 	w.prompt++
@@ -1015,6 +1112,14 @@ func (f *Functions) answered(conv, id string, prompt int, v *yesVerdict) answerO
 	what := w.Summary + " on " + w.Title
 	switch v.kind {
 	case answerYes:
+		// Under the lock of the commit: a route change after the yes was
+		// judged drops it here (Sol's ninth review, finding 4).
+		if !f.onRouteLocked(w) {
+			n, line := f.routeDropLocked(w, routeChanged)
+			f.mu.Unlock()
+			f.note(n)
+			return answerOut{tell: line}
+		}
 		f.proposed = nil
 		err := f.commitLocked(w, 0, "Sami's yes: "+v.text)
 		f.mu.Unlock()
