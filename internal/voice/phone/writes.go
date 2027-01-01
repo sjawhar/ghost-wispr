@@ -22,20 +22,32 @@ const writeWait = 30 * time.Second
 // were heard, and that one can be misheard.
 const signature = "(Sami, by voice)"
 
-// written is one write made.
+// written is one write the voice asked for.
 type written struct {
-	ID    string // w1, w2, … in the order made
+	ID    string // w1, w2, … in the order asked for
 	Kind  string // the function that made it
 	Title string // what it is on, or who it is to
 	Text  string
 	// comment is the id of a comment made; session and message are a
 	// message's.
 	comment, session, message string
-	undone                    bool
-	// deletes says that the write deletes: once it may have been made, a
-	// second try that finds nothing to delete says that it was.
+	// state is "" while the write is under way, and its fields above are
+	// then its own goroutine's; after that it is how the write ended.
+	state  writeState
+	undone bool
+	// deletes says that the write deletes: Dispatch makes no second answer
+	// for it from the Idempotency-Key.
 	deletes bool
 }
+
+// writeState is how a write ended.
+type writeState string
+
+const (
+	writeDone    writeState = "done"
+	writeFailed  writeState = "failed"
+	writeUnknown writeState = "unknown"
+)
 
 // undelivered is a message that Dispatch keeps and could not deliver.
 type undelivered struct{ why string }
@@ -55,6 +67,13 @@ func unclear(err error) bool {
 	return status == 0 || status >= http.StatusInternalServerError
 }
 
+// gone reports whether err, a second delete's, says that the first one was
+// made. Dispatch answers 409 for other reasons too, and then wrote nothing.
+func gone(err error) bool {
+	var h *HTTPError
+	return errors.As(err, &h) && (h.Status == http.StatusNotFound || h.Status == http.StatusGone || h.Code == "POST_DELETED")
+}
+
 // write makes a write with send and gives the voice its result: what
 // Dispatch did, or why it did nothing. The write is Sami's from the moment
 // they ask for it, so neither the engine's withdrawal of the call (Sami
@@ -63,32 +82,47 @@ func unclear(err error) bool {
 // Idempotency-Key, which Dispatch makes once. out holds what the voice
 // reads of a write made; w's id is added to it, as act.
 func (f *Functions) write(call *tools.Call, w *written, out map[string]any, send func(context.Context) error) tools.Result {
+	w.Kind = call.Name
+	f.mu.Lock()
+	w.ID = "w" + strconv.Itoa(len(f.written)+1)
+	f.written = append(f.written, w)
+	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(WithIdempotencyKey(context.Background(), uuid.NewString()), writeWait)
 	defer cancel()
 	err := send(ctx)
-	if unclear(err) {
+	unknown := unclear(err)
+	if unknown {
 		f.cfg.Audit.Write(call.ID, "send_again", map[string]any{"function": call.Name, "error": err.Error()})
 		time.Sleep(300 * time.Millisecond)
 		err = send(ctx)
-		if s := StatusOf(err); w.deletes && (s == http.StatusNotFound || s == http.StatusConflict || s == http.StatusGone) {
+		if w.deletes && gone(err) {
 			err = nil
 		}
+		// A refusal is the last word on a write under a key. It leaves open
+		// whether the first try of a delete was made.
+		unknown = unclear(err) || err != nil && w.deletes
 	}
-	w.Kind = call.Name
+	state := writeDone
+	switch {
+	case unknown:
+		state = writeUnknown
+	case err != nil:
+		state = writeFailed
+	}
+	f.mu.Lock()
+	w.state = state
+	f.mu.Unlock()
 	n := Note{Kind: "sent", Title: w.Title, Text: w.Text}
 	if err == nil {
-		f.mu.Lock()
-		w.ID = "w" + strconv.Itoa(len(f.written)+1)
-		f.written = append(f.written, w)
-		f.mu.Unlock()
 		out["done"], out["act"] = true, w.ID
+		n.Waits, _ = out["not_delivered_yet"].(string)
 		f.note(&n)
 		return jsonOut(tools.StatusOK, out)
 	}
 	status, why := tools.StatusRefused, ""
 	var h *HTTPError
 	switch {
-	case unclear(err):
+	case unknown:
 		n.Kind, status = "unknown", tools.StatusUnknown
 		why = "Dispatch gave no clear answer, so it may or may not have been made: read it back to find out. " + err.Error()
 	case errors.As(err, &h) && h.Status == http.StatusConflict && strings.Contains(h.Code, "EDIT"):
@@ -150,19 +184,15 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if err != nil {
 		return refused(err.Error())
 	}
-	// The answer is bound to the ask as Sami was told it: Dispatch refuses
-	// it if the ask was edited since. A read that runs beside this one does
-	// not count: Sami has not heard it.
-	f.mu.Lock()
-	snap, told := f.snaps[id]
-	f.mu.Unlock()
+	// The answer is bound to the ask as the voice had read it when it
+	// called: Dispatch refuses it if the ask was edited since.
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
 	if err != nil {
 		return failed(err)
 	}
 	editedAt := a.EditedAt
-	if told {
-		editedAt = snap.EditedAt
+	if told, ok := f.toldRevision(id, call.At); ok {
+		editedAt = told
 	}
 	var replaces *string
 	if a.State == "answered" && a.Answer != nil {
@@ -271,6 +301,11 @@ func (f *Functions) createIssue(_ context.Context, call *tools.Call) tools.Resul
 	})
 }
 
+// out is w as the voice reads it, to know which write undo means.
+func (w *written) out() map[string]string {
+	return map[string]string{"act": w.ID, "function": w.Kind, "on": w.Title, "what": cut(w.Text, 200)}
+}
+
 // withdrawText is what an undo tells an agent a message went to.
 const withdrawText = "Ignore my last message: I took it back."
 
@@ -285,25 +320,46 @@ func (f *Functions) undo(_ context.Context, call *tools.Call) tools.Result {
 	f.mu.Lock()
 	var w *written
 	for _, x := range slices.Backward(f.written) {
-		if act == "" && !x.undone && (x.comment != "" || x.message != "") || act != "" && x.ID == act {
+		if act == "" && x.Kind != "undo" && !x.undone || act != "" && x.ID == act {
 			w = x
 			break
 		}
 	}
-	undone := w != nil && w.undone
-	takes := w != nil && !undone && (w.comment != "" || w.message != "")
-	if takes {
-		w.undone = true // at once, so that two undos take back two writes
-	}
-	f.mu.Unlock()
+	var why string
 	switch {
 	case w == nil:
-		return refused("There is no comment or message of this voice's to take back.")
-	case undone:
-		return refused("It was already taken back.")
-	case !takes:
-		return refused("Only a comment or a message can be taken back. An answer to a question can be changed: call answer_ask again. To stop what an approval began, tell the agent.")
+		why = "There is nothing to take back."
+	case w.undone:
+		why = "It was already taken back."
+	case w.state == "":
+		why = "It is still being made. Call undo again once its result came."
+	case w.state == writeFailed:
+		why = "It was not done, so there is nothing to take back."
+	case w.state == writeUnknown:
+		why = "It is not known whether it was made. Read it back first."
+	case w.comment == "" && w.message == "":
+		why = "undo takes back only a comment or a message. To change the answer to a question, call answer_ask again. To stop what an approval began, tell the agent. Reverse anything else with the function or the Dispatch route that changes it."
+	default:
+		w.undone = true // at once, so that two undos take back two writes
 	}
+	if why != "" {
+		out := map[string]any{"done": false, "error": "Nothing was taken back. " + why}
+		if w != nil {
+			out["write"] = w.out()
+		}
+		earlier := []map[string]string{}
+		for _, x := range slices.Backward(f.written) {
+			if x != w && !x.undone && x.state == writeDone && (x.comment != "" || x.message != "") && len(earlier) < 5 {
+				earlier = append(earlier, x.out())
+			}
+		}
+		if len(earlier) > 0 {
+			out["can_be_taken_back"] = earlier
+		}
+		f.mu.Unlock()
+		return jsonOut(tools.StatusRefused, out)
+	}
+	f.mu.Unlock()
 	d := f.cfg.Dispatch
 	r := f.write(call, &written{Title: w.Title, Text: "took back: " + w.Text, deletes: w.comment != ""}, map[string]any{"took_back": w.Text, "on": w.Title}, func(ctx context.Context) error {
 		if w.comment != "" {

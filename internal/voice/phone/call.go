@@ -96,7 +96,7 @@ type Call struct {
 	dueAt     time.Time
 	asked     bool
 	notes     []*Note // what the voice is to say once it is quiet
-	telling   []*Note // the notes it was given, until Sami heard a sentence
+	telling   []*Note // the notes it was given, until Sami heard of them
 	ended     bool    // the call takes no more notes
 	saved     []voice.SeedTurn
 }
@@ -456,18 +456,24 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		frags = []string{e.Fragment}
 	}
 	c.mu.Lock()
-	if e.Outcome == voice.OutcomeConfirmed {
-		c.telling = nil
-	} else {
-		c.againLocked()
-	}
 	var texts []string
 	for _, f := range frags {
 		texts = append(texts, c.fragments[f])
 		delete(c.fragments, f)
 	}
+	text := strings.TrimSpace(strings.Join(texts, " "))
+	if e.Outcome == voice.OutcomeConfirmed {
+		// "Let me check." tells Sami nothing of a note that waits.
+		told := func(n *Note) bool {
+			n.heard += " " + text
+			return speaksOf(n.heard, n.about)
+		}
+		c.telling, c.notes = slices.DeleteFunc(c.telling, told), slices.DeleteFunc(c.notes, told)
+	} else {
+		c.againLocked()
+	}
 	c.mu.Unlock()
-	if text := strings.TrimSpace(strings.Join(texts, " ")); text != "" {
+	if text != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
 	}
 }
@@ -509,7 +515,10 @@ func (c *Call) onCall(call *tools.Call) {
 	c.runs[call.ID] = r
 	c.running++
 	c.due = ""
-	call.Heard, call.SessionID, call.At = c.heard, c.cfg.SessionID, time.Now()
+	call.Heard, call.SessionID = c.heard, c.cfg.SessionID
+	if call.At.IsZero() {
+		call.At = time.Now()
+	}
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
 	c.cfg.Functions.Go(func() {
@@ -557,11 +566,12 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 		return
 	}
 	text := r.key + " finished with: " + cut(result.Output, 1000)
-	if result.Status == tools.StatusOK && c.ctx.Err() == nil &&
-		c.tell("Sami spoke while it ran: "+text+" It is done: do not make it again.") {
-		return
+	if result.Status == tools.StatusOK && c.ctx.Err() == nil {
+		c.tell("Sami spoke while it ran: " + text + " It is done: do not make it again.")
 	}
-	c.cfg.Functions.deliver(&Note{Say: "Sami was not told how this ended. " + text + " Tell Sami in a few words."})
+	// A voice told of it says nothing by itself: the note has it speak,
+	// unless Sami hears of it first.
+	c.cfg.Functions.deliver(&Note{Say: "Sami was not told how this ended. " + text + " Do not make it again. Tell Sami in a few words.", about: text})
 }
 
 // withdraw takes the voice's word that it took call id back, which it does
@@ -585,6 +595,7 @@ func (c *Call) withdraw(id string) {
 func (c *Call) onNote(n *Note) bool {
 	if n.Kind == "agent_reply" {
 		n.Say = n.Title + " replied to Sami's message: \"" + n.Text + "\" Tell Sami in one or two sentences."
+		n.about = n.Title + " " + n.Text
 	}
 	c.mu.Lock()
 	ended := c.ended
@@ -607,7 +618,9 @@ func (c *Call) Close() {
 func (c *Call) end() {
 	c.cancel()
 	c.remove()
-	go c.drain()
+	// The Functions' Close waits for the drain, so that no write it still
+	// takes is lost when the process ends.
+	c.cfg.Functions.Go(c.drain)
 	saved := c.conv.Saved()
 	_ = c.conv.Close()
 	_ = c.out.Close()
@@ -624,7 +637,8 @@ func (c *Call) end() {
 }
 
 // drain makes the writes the voice had asked for when the call ended, and
-// takes the rest of its events so that it can close.
+// takes the rest of its events so that it can close. What says that a write
+// is the repeat of another (onCall) counts here as it did in the call.
 func (c *Call) drain() {
 	late := time.After(drainWait)
 	for {
@@ -633,7 +647,12 @@ func (c *Call) drain() {
 			if !ok {
 				return
 			}
-			if e.Kind == voice.Call && c.cfg.Functions.Writes(e.Call.Name) {
+			switch {
+			case e.Kind == voice.Heard:
+				c.onHeard(&e)
+			case e.Kind == voice.Cancelled:
+				c.withdraw(e.CallID)
+			case e.Kind == voice.Call && c.cfg.Functions.Writes(e.Call.Name):
 				c.onCall(&e.Call)
 			}
 		case <-late:

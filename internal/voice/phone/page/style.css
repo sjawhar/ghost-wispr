@@ -6,6 +6,7 @@ button:disabled { background: #444; color: #999; }
 .card { padding: 8px; margin: 4px 0; border-radius: 8px; background: #22303f; }
 .card.bad { background: #5a1d1d; }
 .card.ok { background: #1d4a2a; }
+.card.waits { background: #5a4a1d; }
 .line { padding: 4px 0; border-bottom: 1px solid #222; white-space: pre-wrap; }
 .line.heard { color: #fc6; }
 .line.call { color: #888; font-size: 14px; }

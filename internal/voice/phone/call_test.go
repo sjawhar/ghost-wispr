@@ -29,6 +29,9 @@ type fakeConv struct {
 	answers          map[string]tools.Result
 	contexts, prompt []string
 	closed           sync.Once
+	// atEnd, when set, runs as the ended call closes the conversation: an
+	// event it sends comes after the call took its last.
+	atEnd func()
 }
 
 func (c *fakeConv) Mute(bool) error { return nil }
@@ -56,7 +59,15 @@ func (c *fakeConv) HoldAudio(bool)                 {}
 func (c *fakeConv) Events() <-chan voice.TalkEvent { return c.events }
 func (c *fakeConv) Pending() int                   { return 0 }
 func (c *fakeConv) Saved() []voice.SeedTurn        { return nil }
-func (c *fakeConv) Close() error                   { c.closed.Do(func() { close(c.events) }); return nil }
+func (c *fakeConv) Close() error {
+	c.closed.Do(func() {
+		if c.atEnd != nil {
+			c.atEnd()
+		}
+		close(c.events)
+	})
+	return nil
+}
 
 func (c *fakeConv) call(id, name, args string) {
 	c.events <- voice.TalkEvent{Kind: voice.Call, CallID: id, Call: tools.Call{ID: id, Name: name, Args: json.RawMessage(args)}}
@@ -124,9 +135,15 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 
 func testCall(t *testing.T, f *Functions) (*fakeConv, *Call) {
 	t.Helper()
+	return testCallPage(t, f, func(bool, []byte) error { return nil })
+}
+
+// testCallPage is testCall with a page that takes its messages with send.
+func testCallPage(t *testing.T, f *Functions, send func(text bool, data []byte) error) (*fakeConv, *Call) {
+	t.Helper()
 	conv := &fakeConv{events: make(chan voice.TalkEvent, 16), answers: map[string]tools.Result{}}
 	c, err := StartCall(t.Context(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: f.cfg.Audit,
-		Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
+		Send: send, SessionID: "test", Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +174,7 @@ const tellWatchAgain = `{"text": "Stop the watch.", "agent": "watcher"}`
 
 // TestAWriteGoesOnWhenSamiSpeaks fails if a write is lost when Sami speaks
 // while it runs and the voice takes its call back, or if the voice is not
-// told that it was made.
+// told that it was made, or is not asked to say so.
 func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	s := newStandIn()
 	s.hold = make(chan struct{})
@@ -168,6 +185,8 @@ func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
 	conv.hear("And thanks.")
 	close(s.hold)
 	waitFor(t, "the voice to be told that the write was made", func() bool { return conv.told("do not make it again") == 1 })
+	conv.speak(1, "You're welcome.")
+	waitFor(t, "the voice to be asked to say so", func() bool { return conv.prompted("Sami was not told how this ended. tell_agent") == 1 })
 	if _, ok := conv.answered("c1"); ok {
 		t.Error("the call the voice took back was answered")
 	}
@@ -224,6 +243,88 @@ func TestAWriteOutlivesItsCall(t *testing.T) {
 	waitFor(t, "the message and the comment", func() bool { return len(s.took()) == 2 })
 	next, _ := testCall(t, f)
 	waitFor(t, "the next call to hear of it", func() bool { return next.prompted("Sami was not told how this ended. tell_agent") == 1 })
+}
+
+// TestAWriteTakenBackAsTheCallEndsIsMadeOnce fails if a write the voice
+// took back and asked for again, all after the call ended, is made twice.
+// The control: on later words it is a new order, and is made.
+func TestAWriteTakenBackAsTheCallEndsIsMadeOnce(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		s := newStandIn()
+		f := testFunctions(t, s)
+		conv, c := testCall(t, f)
+		want := 1
+		if later {
+			want = 2
+		}
+		conv.atEnd = func() {
+			const comment = `{"issue":"ISSUE-1","body":"Hi."}`
+			conv.call("c1", "comment", comment)
+			conv.events <- voice.TalkEvent{Kind: voice.Cancelled, CallID: "c1"}
+			conv.hear("And thanks.")
+			if later {
+				conv.hear("Write the same once more.")
+			}
+			conv.call("c2", "comment", comment)
+		}
+		c.Close()
+		f.Close()
+		if took := s.took(); len(took) != want {
+			t.Errorf("later words %v: Dispatch took %d comments, want %d", later, len(took), want)
+		}
+	}
+}
+
+// TestCloseWaitsForAWriteTakenLate fails if the Functions' Close returns
+// while a write the voice had asked for as the call ended is not yet made,
+// as the process then ends without it.
+func TestCloseWaitsForAWriteTakenLate(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	stalled, release := make(chan struct{}), make(chan struct{})
+	conv, c := testCallPage(t, f, func(text bool, data []byte) error {
+		if text && strings.Contains(string(data), `"type":"call"`) {
+			close(stalled)
+			<-release
+		}
+		return nil
+	})
+	conv.atEnd = func() { conv.call("c1", "comment", `{"issue":"ISSUE-1","body":"Hi."}`) }
+	c.Close()
+	<-stalled
+	closed := make(chan struct{})
+	go func() { f.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Error("Close returned with the write not made")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-closed
+	if took := s.took(); len(took) != 1 {
+		t.Errorf("Dispatch took %+v, want the comment", took)
+	}
+}
+
+// TestOtherWordsDoNotTellAReply fails if an agent's reply that the voice was
+// given to say is lost when Sami heard other words of the voice, and the
+// call ends. The control: one whose words Sami heard is not said again.
+func TestOtherWordsDoNotTellAReply(t *testing.T) {
+	for said, again := range map[string]bool{"Let me check.": true, "Watch says that the build is stopped.": false} {
+		f := testFunctions(t, newStandIn())
+		conv, c := testCall(t, f)
+		f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: "The build is stopped."})
+		waitFor(t, "the reply's prompt", func() bool { return conv.prompted("The build is stopped.") == 1 })
+		conv.speak(1, said)
+		waitFor(t, "the words' delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return !c.speaking && len(c.recent) == 1 })
+		c.Close()
+		f.mu.Lock()
+		untold := len(f.untold)
+		f.mu.Unlock()
+		if (untold == 1) != again {
+			t.Errorf("after %q the reply waits for the next call: %v, want %v", said, untold == 1, again)
+		}
+	}
 }
 
 // TestAReplySamiDidNotHearIsSaidAgain fails if an agent's reply is lost

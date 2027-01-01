@@ -23,10 +23,14 @@ type Note struct {
 	Text    string    `json:"text"`
 	Session string    `json:"session,omitempty"`
 	At      time.Time `json:"at"`
+	// Waits says, of a message sent, why its agent does not have it yet.
+	Waits string `json:"waits,omitempty"`
 	// Say, when set, is what the voice is asked to tell Sami, and tries how
-	// often it was asked.
-	Say   string `json:"-"`
-	tries int
+	// often it was asked. about is what it is on, and heard what Sami heard
+	// of the voice since: once that speaks of it, the note is told.
+	Say          string `json:"-"`
+	tries        int
+	about, heard string
 }
 
 // FunctionsConfig is what the phone's functions use.
@@ -52,9 +56,12 @@ type handler struct {
 	run      func(context.Context, *tools.Call) tools.Result
 }
 
-// askSnap is an ask as the voice last read it: what Sami was told. An
-// answer carries EditedAt, so Dispatch refuses it if the ask changed since.
-type askSnap struct{ EditedAt *string }
+// askSnap is a revision of an ask as the voice read it, at a time. An answer
+// carries EditedAt, so Dispatch refuses it if the ask changed since.
+type askSnap struct {
+	EditedAt *string
+	at       time.Time
+}
 
 // Functions is what the phone voice can call: the function set's Dispatch
 // reads and the phone's own functions, declared to the engine as one list.
@@ -70,11 +77,12 @@ type Functions struct {
 	work sync.WaitGroup
 
 	mu      sync.Mutex
-	refs    map[string]string // ask ref (a1) to ask id
-	ids     map[string]string // ask id to ref
-	snaps   map[string]askSnap
-	written []*written // every write made, oldest first
-	routes  []route    // Dispatch's routes, once read (dispatchRoutes)
+	refs    map[string]string    // ask ref (a1) to ask id
+	ids     map[string]string    // ask id to ref
+	snaps   map[string][]askSnap // by ask id, oldest first
+	titles  map[string]string    // agents' titles, by session
+	written []*written           // every write asked for, oldest first
+	routes  []route              // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
 	listen  func(*Note) bool // the live call's
@@ -85,7 +93,7 @@ type Functions struct {
 // NewFunctions returns the phone's functions.
 func NewFunctions(cfg *FunctionsConfig) *Functions {
 	f := &Functions{cfg: *cfg, handlers: map[string]handler{}, refs: map[string]string{}, ids: map[string]string{},
-		snaps: map[string]askSnap{}, seen: map[string]bool{}, logf: cfg.Logf}
+		snaps: map[string][]askSnap{}, titles: map[string]string{}, seen: map[string]bool{}, logf: cfg.Logf}
 	if f.logf == nil {
 		f.logf = logf
 	}
@@ -142,8 +150,8 @@ func (f *Functions) register() {
 		add("agent_replies", "Read the replies agents sent to the messages from this voice.", schema(``, ``), false, f.agentReplies)
 		add("create_issue", "Create a Dispatch issue as Sami, at once.",
 			schema(`"project":{"type":"string","description":"The project key, such as INFRA"},"title":{"type":"string"},"body":{"type":"string","description":"The issue's text, in markdown"},"parent":{"type":"string","description":"The key of its parent issue"}`, `"project","title","body"`), true, f.createIssue)
-		add("undo", "Take back a comment or a message this voice sent: the newest one, or the one act names. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
-			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the newest"}`, ``), true, f.undo)
+		add("undo", "Take back the last write, or the one act names, if it is a comment or a message. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
+			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the last write"}`, ``), true, f.undo)
 		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does, such as changing an issue's status, priority or assignee, or reading an agent's conversation.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
 		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first.",
@@ -363,8 +371,22 @@ func askedBy(a *Ask) string {
 	return "an agent"
 }
 
+// toldRevision is the revision of ask id that the voice had read when it
+// made a call at the time at. A read that ends later, such as one the voice
+// asked for beside the call, does not count.
+func (f *Functions) toldRevision(id string, at time.Time) (editedAt *string, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range slices.Backward(f.snaps[id]) {
+		if s.at.Before(at) {
+			return s.EditedAt, true
+		}
+	}
+	return nil, false
+}
+
 // brief is ask a as the model reads it, its question cut to questionMax,
-// and keeps the edit an answer of Sami's is bound to (askSnap).
+// and keeps the revision an answer of Sami's is bound to (toldRevision).
 func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 	b := askBrief{Ref: f.ref(a.ID), Kind: a.Kind, IssueKey: a.IssueKey, Issue: Plain(a.Title()), AskedBy: Plain(askedBy(a)), Session: a.AuthorSession(),
 		Urgency: a.Urgency, Question: cut(Plain(a.Question), questionMax), Pulls: pullsIn(a.Question)}
@@ -375,7 +397,10 @@ func (f *Functions) brief(a *Ask, questionMax int) askBrief {
 		b.Replies = len(a.Thread.Replies)
 	}
 	f.mu.Lock()
-	f.snaps[a.ID] = askSnap{a.EditedAt}
+	f.snaps[a.ID] = append(f.snaps[a.ID], askSnap{a.EditedAt, time.Now()})
+	if b.Session != "" {
+		f.titles[b.Session] = b.AskedBy
+	}
 	f.mu.Unlock()
 	return b
 }

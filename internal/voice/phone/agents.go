@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -104,7 +105,7 @@ func (f *Functions) Names(ctx context.Context) []string {
 		}
 		add(first)
 	}
-	all, err := f.cfg.Dispatch.Agents(ctx)
+	all, err := f.directory(ctx)
 	if err != nil {
 		f.logf("phone: no agents' names to listen for: %v", err)
 	}
@@ -132,7 +133,7 @@ func (f *Functions) agents(ctx context.Context, call *tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return refused("query is required")
 	}
-	all, err := f.cfg.Dispatch.Agents(ctx)
+	all, err := f.directory(ctx)
 	if err != nil {
 		return failed(err)
 	}
@@ -151,6 +152,24 @@ func (f *Functions) tellAgent(ctx context.Context, call *tools.Call) tools.Resul
 	return f.message(ctx, call, "steer")
 }
 
+// directory is every agent session, and keeps their titles.
+func (f *Functions) directory(ctx context.Context) ([]Agent, error) {
+	all, err := f.cfg.Dispatch.Agents(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range all {
+		f.titles[all[i].SessionID] = all[i].Title
+	}
+	return all, err
+}
+
+// title is the title of a session the voice has read of.
+func (f *Functions) title(session string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cmp.Or(f.titles[session], "the agent")
+}
+
 // message sends an agent a message as Sami. The agent is named by its
 // session's id, or by words that one live session's title alone matches
 // best.
@@ -163,15 +182,13 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 		return refused("agent and text are required")
 	}
 	session, text := strings.TrimSpace(args.Agent), strings.TrimSpace(args.Text)
-	isID := len(session) >= 20 && safeID(session)
-	all, err := f.cfg.Dispatch.Agents(ctx)
-	if err != nil && !isID {
-		return failed(err)
-	}
-	to := Agent{SessionID: session, Title: "the agent"}
-	if i := slices.IndexFunc(all, func(a Agent) bool { return a.SessionID == session }); i >= 0 {
-		to = all[i]
-	} else if !isID {
+	// A session's id needs no look-up: nothing holds the message back.
+	to := Agent{SessionID: session, Title: f.title(session)}
+	if len(session) < 20 || !safeID(session) {
+		all, err := f.directory(ctx)
+		if err != nil {
+			return failed(err)
+		}
 		found, matched := findAgents(all, session)
 		if live := slices.DeleteFunc(slices.Clone(found), func(a Agent) bool { return a.State != "live" }); matched && len(live) > 0 {
 			found = live
@@ -198,11 +215,11 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 		case "failed":
 			return &undelivered{cut(Plain(sent.Error), 200)}
 		case "queued":
-			out["delivery"] = "the agent is not running now; Dispatch keeps the message for it"
+			out["not_delivered_yet"] = "the agent is not running now, and Dispatch keeps the message for it"
 		case "sent", "accepted":
 			out["delivery"] = "delivered"
 		default:
-			out["delivery"] = "on its way"
+			out["not_delivered_yet"] = "it is on its way"
 		}
 		return nil
 	})

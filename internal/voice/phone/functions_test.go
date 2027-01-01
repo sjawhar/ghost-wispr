@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -122,33 +123,70 @@ func TestTheNamesAreListenedFor(t *testing.T) {
 	}
 }
 
-// TestUndoTakesBackTheNewestWords fails if undo does not delete the newest
-// comment, or tell the agent a message went to, or takes one back twice, or
-// says that an answer was taken back.
-func TestUndoTakesBackTheNewestWords(t *testing.T) {
+// TestUndoTakesBackTheLastWrite fails if undo does not delete the last
+// comment, or tell the agent a message went to, or takes one back twice.
+func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	call(t, f, "inbox", `{}`)
+	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
 	call(t, f, "tell_agent", `{"agent":"watcher","text":"Stop."}`)
 	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
-	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
-	if r := call(t, f, "undo", `{"act":"w3"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {
-		t.Errorf("undo of an answer = %+v, want how to change it", r)
-	}
 	for range 2 {
 		if r := call(t, f, "undo", `{}`); r.Status != tools.StatusOK {
 			t.Fatalf("undo = %+v", r)
 		}
 	}
 	took := s.took()
-	if len(took) != 5 || took[3].Method != http.MethodDelete || took[3].Path != "/comments/comment-2" {
+	if len(took) != 5 || took[3].Method != http.MethodDelete || took[3].Path != "/comments/comment-3" {
 		t.Fatalf("Dispatch took %+v, want the comment deleted fourth", took)
 	}
-	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-1" {
+	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-2" {
 		t.Errorf("the agent was told %+v, want the message withdrawn in its conversation", took[4].Body)
 	}
-	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusRefused {
-		t.Errorf("a third undo = %+v, want nothing left", r)
+	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {
+		t.Errorf("a third undo = %+v, want the answer named, and how to change it", r)
+	}
+}
+
+// TestUndoTakesBackNothingElse fails if undo, asked for the last write,
+// takes back an earlier one because the last was an answer, or was not
+// done, or has no known end. The control: the earlier one is named, and is
+// taken back by its act.
+func TestUndoTakesBackNothingElse(t *testing.T) {
+	for name, last := range map[string]struct {
+		call, args string
+		status     int // what Dispatch answers it, 0 for its own
+		says       string
+	}{
+		"an answer": {"answer_ask", `{"ask":"a1","option":"1"}`, 0, "answer_ask again"},
+		"a refusal": {"comment", `{"issue":"ISSUE-2","body":"Yes."}`, 403, "was not done"},
+		"no answer": {"comment", `{"issue":"ISSUE-2","body":"Yes."}`, 502, "not known"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			call(t, f, "inbox", `{}`)
+			call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+			if last.status != 0 {
+				s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(last.status); return true }
+			}
+			call(t, f, last.call, last.args)
+			s.mu.Lock()
+			s.fail = nil
+			s.mu.Unlock()
+			before := len(s.took())
+			r := call(t, f, "undo", `{}`)
+			if r.Status != tools.StatusRefused || !strings.Contains(r.Output, last.says) || !strings.Contains(r.Output, `"act":"w1"`) {
+				t.Errorf("undo = %+v, want it refused with %q, and the comment named", r, last.says)
+			}
+			if took := s.took(); len(took) != before {
+				t.Errorf("undo made %+v, want nothing", took[before:])
+			}
+			if r := call(t, f, "undo", `{"act":"w1"}`); r.Status != tools.StatusOK {
+				t.Errorf("control: undo of the comment = %+v", r)
+			}
+		})
 	}
 }
 
@@ -200,7 +238,7 @@ func TestAWriteWithNoClearAnswerIsSentOnceMore(t *testing.T) {
 // or if it is sent a second time.
 func TestAMessageNotDeliveredIsNotDone(t *testing.T) {
 	s := newStandIn()
-	s.undelivered = true
+	s.delivery = "failed"
 	r := call(t, testFunctions(t, s), "tell_agent", tellWatch)
 	if r.Status == tools.StatusOK || !strings.Contains(r.Output, `"done":false`) || !strings.Contains(r.Output, "no such session") {
 		t.Errorf("tell_agent = %+v, want it not done, and why", r)
@@ -212,22 +250,34 @@ func TestAMessageNotDeliveredIsNotDone(t *testing.T) {
 
 // TestARetriedWriteIsToldRight fails if the second try of a change has
 // another Idempotency-Key than the first, or if a delete is told as not
-// done because the second try finds the first one made.
+// done because the second try finds the first one made, or as done because
+// the second try was refused for another reason.
 func TestARetriedWriteIsToldRight(t *testing.T) {
-	for method, second := range map[string]int{http.MethodPatch: 200, http.MethodDelete: 409} {
+	for _, tc := range []struct {
+		method string
+		second int
+		code   string
+		want   tools.Status
+	}{
+		{http.MethodPatch, 200, "", tools.StatusOK},
+		{http.MethodDelete, 409, "POST_DELETED", tools.StatusOK},
+		{http.MethodDelete, 404, "COMMENT_NOT_FOUND", tools.StatusOK},
+		{http.MethodDelete, 409, "DELETE_CONTENDED", tools.StatusUnknown},
+	} {
+		method := tc.method
 		s := newStandIn()
 		var keys []string
 		s.fail = func(w http.ResponseWriter, r *http.Request) bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			keys = append(keys, r.Header.Get("Idempotency-Key"))
-			w.WriteHeader([]int{502, second}[len(keys)-1])
-			_, _ = io.WriteString(w, `{}`)
+			w.WriteHeader([]int{502, tc.second}[len(keys)-1])
+			_, _ = io.WriteString(w, `{"code":"`+tc.code+`"}`)
 			return true
 		}
 		r := call(t, testFunctions(t, s), "dispatch_api", `{"method":"`+method+`","path":"/api/v1/comments/c1","body":{"body":"Hi."}}`)
-		if r.Status != tools.StatusOK || len(keys) != 2 {
-			t.Errorf("%s = %+v after %d tries, want it done after 2", method, r, len(keys))
+		if r.Status != tc.want || len(keys) != 2 {
+			t.Errorf("%s answered %d %s = %+v after %d tries, want %s after 2", method, tc.second, tc.code, r, len(keys), tc.want)
 		}
 		if method == http.MethodPatch && (keys[0] == "" || keys[0] != keys[1]) {
 			t.Errorf("the tries of PATCH had keys %q, want one key", keys)
@@ -253,6 +303,61 @@ func TestAnAnswerKeepsToTheAskAsItWasTold(t *testing.T) {
 	}
 	if r := call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
 		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
+	}
+}
+
+// TestAReadBesideAnAnswerDoesNotCount fails if an answer takes the revision
+// of an ask that a read brought after the voice had called for the answer,
+// and before the answer ran. The control: a call made after the read does.
+func TestAReadBesideAnAnswerDoesNotCount(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	c := tools.Call{ID: "c", Name: "answer_ask", Args: json.RawMessage(`{"ask":"a1","option":"1"}`), At: time.Now()}
+	later := "2026-12-31T10:00:00Z"
+	s.asks[0].EditedAt = &later
+	call(t, f, "inbox", `{}`)
+	if r := f.Run(t.Context(), &c); r.Status == tools.StatusOK || !strings.Contains(r.Output, "changed since you read it") {
+		t.Errorf("answer_ask = %+v, want it refused: the ask changed", r)
+	}
+	if r := call(t, f, "answer_ask", string(c.Args)); r.Status != tools.StatusOK {
+		t.Errorf("control: answer_ask after the read = %+v, want it done", r)
+	}
+}
+
+// TestAMessageToASessionWaitsForNothing fails if a message to a session's
+// id is held back because the list of agents cannot be read. The control:
+// a name needs the list.
+func TestAMessageToASessionWaitsForNothing(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "agents", `{"query":"watcher"}`)
+	s.noAgents = true
+	if r := call(t, f, "tell_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"Stop."}`); r.Status != tools.StatusOK || !strings.Contains(r.Output, "WATCH") {
+		t.Errorf("tell_agent by id = %+v, want it done, to WATCH", r)
+	}
+	if r := call(t, f, "tell_agent", tellWatch); r.Status == tools.StatusOK {
+		t.Errorf("control: tell_agent by name = %+v, want it to need the list", r)
+	}
+}
+
+// TestAMessageKeptIsNotToldAsDelivered fails if the voice, or the card on
+// the page, does not say that Dispatch keeps a message its agent does not
+// have yet. The control: one that was delivered.
+func TestAMessageKeptIsNotToldAsDelivered(t *testing.T) {
+	for state, waits := range map[string]bool{"queued": true, "pending": true, "sent": false} {
+		s := newStandIn()
+		s.delivery = state
+		f := testFunctions(t, s)
+		var n *Note
+		defer f.Listen(func(x *Note) bool { n = x; return true })()
+		r := call(t, f, "tell_agent", tellWatch)
+		if r.Status != tools.StatusOK || strings.Contains(r.Output, "not_delivered_yet") != waits || strings.Contains(r.Output, `"delivery":"delivered"`) == waits {
+			t.Errorf("%s: tell_agent = %+v, want it to say that it waits: %v", state, r, waits)
+		}
+		if n == nil || (n.Waits != "") != waits {
+			t.Errorf("%s: the card is %+v, want it to say that it waits: %v", state, n, waits)
+		}
 	}
 }
 

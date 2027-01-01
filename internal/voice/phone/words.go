@@ -2,6 +2,7 @@ package phone
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -107,4 +108,25 @@ func echoShare(heard, said string) (share float64, words int) {
 		}
 	}
 	return float64(row[len(s)]) / float64(len(h)), len(h)
+}
+
+// plainWords are words that say nothing of what a sentence is on.
+var plainWords = strings.Fields("about after again agent also and any are but can check could did does for from get got had has have here hold how into its just let look may more not now okay one our out please said sami say says she should some sure tell than that the their them then there they this told was wait were what when which who will with would yes you your")
+
+// speaksOf reports whether said is on about: whether it holds two of its
+// words that say something, or the one it has.
+func speaksOf(said, about string) bool {
+	on := func(text string) []string {
+		words := strings.Fields(norm(text))
+		slices.Sort(words)
+		return slices.DeleteFunc(slices.Compact(words), func(w string) bool { return len(w) < 3 || slices.Contains(plainWords, w) })
+	}
+	words, n := on(said), 0
+	all := on(about)
+	for _, t := range all {
+		if slices.ContainsFunc(words, func(w string) bool { return sameWord(w, t) }) {
+			n++
+		}
+	}
+	return n >= min(2, len(all))
 }

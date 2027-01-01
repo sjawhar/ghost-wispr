@@ -148,7 +148,7 @@ function onMessage(m) {
     case "note": {
       const n = m.note;
       if (n.kind === "sent") {
-        card("ok", n.title + ": " + n.text);
+        card(n.waits ? "waits" : "ok", n.title + ": " + n.text + (n.waits ? " (not delivered yet: " + n.waits + ")" : ""));
         chime("ok");
       } else if (n.kind === "agent_reply") {
         card("reply", n.title + " replied: " + n.text);
