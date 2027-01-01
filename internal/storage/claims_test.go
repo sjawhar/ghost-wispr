@@ -351,7 +351,7 @@ func TestGCTakesNoRecordingFromAHeldSession(t *testing.T) {
 
 // TestAnExhaustedRetryCutOffInItsRestoreWarnsWithItsReason fails if an
 // automatic retry cut off while it restored a no_audio session's recording
-// leaves no reason and no warning (R12Reviewer D-1).
+// leaves no reason and no warning (review finding D-1).
 func TestAnExhaustedRetryCutOffInItsRestoreWarnsWithItsReason(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")
@@ -420,7 +420,7 @@ func TestTheSessionsTableGainsTheOwnerColumns(t *testing.T) {
 }
 
 // TestAStartMovesNoDeliveryState fails if a summary start moves the summary
-// version or queues Envoy again (R12Reviewer P-1): a run that stores no new
+// version or queues Envoy again (review finding P-1): a run that stores no new
 // text would send Envoy a summary it already has.
 func TestAStartMovesNoDeliveryState(t *testing.T) {
 	store := newTestSQLiteStore(t)
@@ -515,7 +515,7 @@ func TestASummaryRunningAtATitleEditKeepsTheEdit(t *testing.T) {
 
 // TestTheStructuredRepairComparesTheTextItRead fails if the repair of a raw
 // structured summary replaces a summary stored since it read, writes a
-// status, or does not queue Envoy at a higher version (R12Reviewer P-4).
+// status, or does not queue Envoy at a higher version (review finding P-4).
 func TestTheStructuredRepairComparesTheTextItRead(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "")
@@ -579,7 +579,7 @@ func TestFillEmptyTitleFillsOnlyAnEmptyTitleOfTheTextItRead(t *testing.T) {
 
 // TestDropRefinementResumeWarnsOfARetryThatCannotRun fails if a session
 // owed an automatic retry that cannot run stays owed and silent
-// (R12Reviewer P-6).
+// (review finding P-6).
 func TestDropRefinementResumeWarnsOfARetryThatCannotRun(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")

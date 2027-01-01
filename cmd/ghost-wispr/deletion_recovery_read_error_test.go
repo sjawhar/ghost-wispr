@@ -47,7 +47,7 @@ func TestADeletionRecoveryWhoseReadFailsLeavesTheDeletionToTheNextStart(t *testi
 	if got := ran(); len(got) != 0 {
 		t.Fatalf("UNKNOWN: the first start refined %v although the session could not be read", got)
 	}
-	// Which order ran (R12Reviewer D10-2): (a) the read failed before any
+	// Which order ran (review finding D10-2): (a) the read failed before any
 	// start, so the refinement attempt did not move; (b) the start ran
 	// before the failed read, and took a new attempt. In (b) the first start
 	// must commit no failure: the deletion stays owed only while the row's
@@ -84,7 +84,7 @@ func TestADeletionRecoveryWhoseReadFailsLeavesTheDeletionToTheNextStart(t *testi
 	case !slices.Equal(deletionRefinedIDs(got), []string{id}):
 		t.Errorf("the next start refined %v, want [%s] once", deletionRefinedIDs(got), id)
 	}
-	// R12Reviewer D10-3: the deletion's refinement runs as an attempt the
+	// Review finding D10-3: the deletion's refinement runs as an attempt the
 	// recovery started, whose claim still holds the session when it runs.
 	for _, c := range got {
 		if c.err != nil || !c.carried || !c.held {
@@ -142,7 +142,7 @@ func deletionRefinementRow(t *testing.T, store *storage.SQLiteStore, id string) 
 	return attempt, resume, status, reason
 }
 
-// TestADeletionRecoveryRefinesUnderItsOwnStartsClaim (R12Reviewer D10-3): the
+// TestADeletionRecoveryRefinesUnderItsOwnStartsClaim (review finding D10-3): the
 // start's recovery of a segment deletion refines the session as an attempt
 // it started, and that attempt's claim still holds the session when the
 // refinement runs. Only the deletion recovery runs here, so the refinement
@@ -218,7 +218,7 @@ func refiningManager(t *testing.T, store *storage.SQLiteStore) *session.Manager 
 
 // deletionRefineRecorder returns a refine stub that records each call (its
 // session, the recovery that called it, and the claim its context carries:
-// R12Reviewer D10-3), and ran, which returns the calls since its last call.
+// review finding D10-3), and ran, which returns the calls since its last call.
 func deletionRefineRecorder(store *storage.SQLiteStore) (refine func(context.Context, string, string, time.Time) error, ran func() []deletionRefineCall) {
 	var mu sync.Mutex
 	var refined []deletionRefineCall

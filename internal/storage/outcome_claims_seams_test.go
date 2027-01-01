@@ -258,7 +258,7 @@ func seamClaimWrites() map[string]seamClaimWrite {
 		},
 		// FailRefinement: the commit of an attempt that claimed the
 		// transcription. Its once-condition (running, or a start's mark)
-		// refuses a second failure under one claim (R12Reviewer S1-2).
+		// refuses a second failure under one claim (review finding S1-2).
 		"FailRefinement": {
 			start: func(t *testing.T, s *SQLiteStore, id string) reflect.Value {
 				return reflect.ValueOf(seamRunningRefinement(t, s, id))

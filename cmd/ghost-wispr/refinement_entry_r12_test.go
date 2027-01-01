@@ -38,7 +38,7 @@ func marksOf(t *testing.T, store *storage.SQLiteStore, id string) refinementMark
 
 // TestARetryOnAUnitThatRefinesNothingOwesNothingAfterARestart fails if a
 // person's press of Retry refinement on a unit that refines no recording
-// starts an attempt at the refinement (R12Reviewer D-3): it takes a number
+// starts an attempt at the refinement (review finding D-3): it takes a number
 // and marks the refinement owed, so the next start owes an automatic retry
 // this unit cannot run, or records a failure. The press only restores the
 // recording (plan 2.2, round 8 item 5). It runs through the app's delete
@@ -256,7 +256,7 @@ func TestAMergeThatOwesNoRefinementSummarizesAtTheMerge(t *testing.T) {
 // other than the Retry handler, whose start of an attempt at the
 // refinement is refused because another attempt's refinement runs
 // (storage.ErrRefinementRunning, decision D2), warns of a failure, records
-// one, or makes a summary (R12Reviewer D-5): the running attempt's commit
+// one, or makes a summary (review finding D-5): the running attempt's commit
 // makes the outcome and the summary. The callers are the merge hook and the
 // start's recovery of a segment deletion; the kept recording's pass is
 // TestASupersededRefinementOfAKeptRecordingLogsNoFailure's. Neither logs a

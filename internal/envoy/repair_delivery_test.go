@@ -37,7 +37,7 @@ func endedSessionForRepair(t *testing.T, store *storage.SQLiteStore, id, summary
 // (RepairStructuredSummary). Before the fix the repair's publish sent
 // nothing (it sent only a completed summary) and the sweep
 // (GetSessionsNeedingEnvoyPublish) selected only completed summaries, so the
-// row stayed pending and Envoy kept the raw text (R12Order's order cases,
+// row stayed pending and Envoy kept the raw text (the order test's cases,
 // I4: a repair after a failed summary). The control: the same summary
 // repaired under a completed status is sent.
 func TestARepairedSummaryAFailedSummaryKeptIsSentToEnvoy(t *testing.T) {

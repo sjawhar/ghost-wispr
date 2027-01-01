@@ -150,7 +150,7 @@ func (s *probeStartFault) StartRefinement(id string, opts ...storage.EndOption) 
 // probeRefinementHeldIn reports whether ctx carries a refinement claim for
 // session id (session.RefinementClaimOf), and whether that claim still holds
 // the session's refinement in store (RefinementHeld): no newer start took it
-// (R12Reviewer D10-3).
+// (review finding D10-3).
 func probeRefinementHeldIn(ctx context.Context, store *storage.SQLiteStore, id string) (carried, held bool, err error) {
 	claim, carried, err := session.RefinementClaimOf(ctx, id)
 	if err != nil || !carried {

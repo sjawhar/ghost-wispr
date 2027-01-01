@@ -77,7 +77,7 @@ func TestAFailedReadOfTheRowsIsOneWarning(t *testing.T) {
 // if a later refinement that publishes leaves it. The failure keeps the
 // row completed, so the session keeps its earlier refinement as its
 // canonical text, and it stores its reason, so the row warns that the Retry
-// failed (JoinRoster's ruling inside D3, 2027-01-01).
+// failed (the round-12 ruling inside D3, 2027-01-01).
 func TestAFailedRetryOfARefinedSessionWarnsFromItsRow(t *testing.T) {
 	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })

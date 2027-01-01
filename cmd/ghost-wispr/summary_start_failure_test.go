@@ -171,11 +171,11 @@ func failSummaryStartsOf(t *testing.T, store *storage.SQLiteStore, id string) {
 
 // TestAFailedBatchStartSendsAndWritesNothingForItsSession: a summary batch
 // job starts each session's summary before it sends it. When one session's
-// start fails with a store error (decision D5 = A, R12Reviewer D5-1),
+// start fails with a store error (decision D5 = A, review finding D5-1),
 // nothing of that session is sent to the provider, its row is unchanged, and
 // a log line or the submit's error names the session and the start's error.
 //
-// The job then stops, as at 8ee957fb (JoinRoster's ruling on the tests
+// The job then stops, as at 8ee957fb (the round-12 ruling on the tests
 // file's ledger): it sends no batch job, a session listed after the failed
 // one is not started, and the summary of each session started before it is
 // failed under its claim with the start's error. That session keeps its

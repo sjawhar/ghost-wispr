@@ -2456,7 +2456,7 @@ func (r *orderRun) checkRow(u *orderUnit, row *orderRow, when string) {
 	case storage.SummaryCompleted:
 		owedEmpty := strings.TrimSpace(row.Summary) == "" && candidate
 		// A batch job's summary keeps no revision (-1, by design); its fence
-		// is checked instead (checkBatchFence), per JoinRoster's ruling.
+		// is checked instead (checkBatchFence), per the round-12 ruling.
 		r.mu.Lock()
 		_, byBatch := r.batchClaims[summaryLabel(row.Summary)]
 		r.mu.Unlock()
@@ -2524,7 +2524,7 @@ func (r *orderRun) midState(u *orderUnit) {
 	r.checkWarnings(u, &row, "M4")
 }
 
-// checkBatchFence is I2 for a batch job's summary (JoinRoster's ruling): its
+// checkBatchFence is I2 for a batch job's summary (the round-12 ruling): its
 // write landed only while the job's claim still held the session's
 // summary_attempt, at the deletion generation the job's start read, so no
 // newer summary and no transcript change came after its start.
@@ -2713,7 +2713,7 @@ func (r *orderRun) checkReturn(ret *orderRefineReturn) {
 		}
 	case "superseded":
 		// A deletion after the claim takes no number; it fences the commit
-		// and leaves its own reason (JoinRoster's I7 ruling, group A).
+		// and leaves its own reason (the round-12 I7 ruling, group A).
 		r.mu.Lock()
 		gen, genSeen := r.refGen[ret.label]
 		r.mu.Unlock()
@@ -2928,7 +2928,7 @@ func runOrderSubtest(t *testing.T, root string, c *orderCase, oracle *orderOracl
 }
 
 // TestTheOrderBatchFenceSeesAStaleBatchWrite is the control of I2's batch
-// fence (checkBatchFence, JoinRoster's I2 ruling): a batch job's result
+// fence (checkBatchFence, the round-12 I2 ruling): a batch job's result
 // applied after a newer start took the summary must land nowhere, and the
 // fence check must see it if it lands. In the matrix a newer writer runs to
 // its end before the held older is released, so a newer claim is never still
