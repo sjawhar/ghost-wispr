@@ -350,8 +350,9 @@ func TestAMessageKeptIsNotToldAsDelivered(t *testing.T) {
 		s.delivery = state
 		f := testFunctions(t, s)
 		var n *Note
-		defer f.Listen(func(x *Note) bool { n = x; return true })()
+		remove := f.Listen(func(x *Note) bool { n = x; return true })
 		r := call(t, f, "tell_agent", tellWatch)
+		remove()
 		if r.Status != tools.StatusOK || strings.Contains(r.Output, "not_delivered_yet") != waits || strings.Contains(r.Output, `"delivery":"delivered"`) == waits {
 			t.Errorf("%s: tell_agent = %+v, want it to say that it waits: %v", state, r, waits)
 		}
