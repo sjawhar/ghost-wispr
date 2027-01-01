@@ -2885,13 +2885,17 @@ func (s *SQLiteStore) GetSessionsNeedingSync() ([]string, error) {
 	return ids, nil
 }
 
-// GetSessionsNeedingEnvoyPublish returns the ended sessions with a completed
-// summary that Envoy has not had: neither published nor skipped (a summary
-// with no text, which is not announced).
+// GetSessionsNeedingEnvoyPublish returns the ended sessions whose summary
+// Envoy has not had: neither published nor skipped (a summary with no
+// text, which is not announced). The summary is a completed one, or a
+// failed one that kept its text, as a start's repair of a kept raw summary
+// leaves it (RepairStructuredSummary); a running summary is never sent.
 func (s *SQLiteStore) GetSessionsNeedingEnvoyPublish() ([]string, error) {
 	rows, err := s.db.Query(
-		`SELECT id FROM sessions WHERE status = 'ended' AND test_session = 0 AND summary_status = ? AND envoy_publish_status NOT IN (?, ?) ORDER BY started_at ASC`,
-		SummaryCompleted,
+		`SELECT id FROM sessions WHERE status = 'ended' AND test_session = 0
+		   AND (summary_status = ? OR (summary_status = ? AND TRIM(summary) != ''))
+		   AND envoy_publish_status NOT IN (?, ?) ORDER BY started_at ASC`,
+		SummaryCompleted, SummaryFailed,
 		EnvoyPublishPublished,
 		EnvoyPublishSkipped,
 	)
