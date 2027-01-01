@@ -268,13 +268,63 @@ func TestCaptureClockKeepsTheFirstRunsRateLearnedInAMergedReport(t *testing.T) {
 	}
 }
 
+// TestCaptureClockKeepsALateRunsReportThroughAJump fails if a jump of the
+// time that the next rise agreed with, while a run of late reads is open,
+// changes the run's report: it must keep the run's whole late time and give
+// the move. The reads come late for 8 periods (looks 250 ms apart), and in the
+// fifth the capture drops 300 ms, more than the looks' window, so the rises
+// after it move the lower bound later by more than a look, and the second of
+// them agrees (period 47, in the run). The reads then keep up, and the rest
+// of the drop moves the time later in the report the catch-up opened.
+func TestCaptureClockKeepsALateRunsReportThroughAJump(t *testing.T) {
+	const ms = time.Millisecond
+	const drop = 300 * ms
+	p := newPeriodLooks()
+	for k := 1; k <= 40; k++ {
+		p.near(k)
+	}
+	farAt := func(k int, shift time.Duration) {
+		p.counted += 4000
+		p.look(periodEnd(k).Add(shift + 5*ms))
+		p.clock.Took(4000)
+		p.clock.Stamp()
+	}
+	for k := 41; k <= 48; k++ {
+		shift := time.Duration(0)
+		if k >= 45 {
+			shift = drop
+		}
+		farAt(k, shift)
+		if r, ok := p.clock.CaughtUp(); ok {
+			t.Fatalf("a report came in the run, after period %d: %+v", k, r)
+		}
+	}
+	var got []CatchUpReport
+	for k := 49; k <= 80; k++ {
+		end := periodEnd(k).Add(drop)
+		p.count(end.Add(-5*ms), end.Add(5*ms))
+		if r, ok := p.clock.CaughtUp(); ok {
+			got = append(got, r)
+		}
+	}
+	// The late time: seven far rises 250 ms apart and one 550 ms after the
+	// one before, across the drop.
+	const late = 7*250*ms + 550*ms
+	t.Logf("reports: %+v", got)
+	if len(got) != 1 || got[0].Late != late || got[0].Later <= 11*ms {
+		t.Errorf("reports %+v, want one that keeps the run's late time, %v, and gives a move later over 11ms", got, late)
+	}
+}
+
 // TestCaptureClockReportsNoShortRunThatMovedNoTime fails if a run of late
 // reads shorter than a second, whose times moved by no more than 1 ms, gives
 // a report (CaughtUp), as a look 30 ms after the look before makes while the
 // reads keep up; or if a short run whose times moved gives none: after a look
 // 200 ms after the one before, a capture that drops 100 ms moves the times
-// 100 ms later, and the report must say so; after another, a capture that
-// gains the 100 ms back steps the times back, and that report must say so.
+// 100 ms later, and the report must say so (it waits up to captureJumpWait,
+// 5 s, for a step back that a drop does not make, so the test looks for it
+// over 30 periods); after another, a capture that gains the 100 ms back
+// steps the times back, and that report must say so.
 func TestCaptureClockReportsNoShortRunThatMovedNoTime(t *testing.T) {
 	p := newPeriodLooks()
 	for k := 1; k <= 60; k++ {
@@ -290,7 +340,7 @@ func TestCaptureClockReportsNoShortRunThatMovedNoTime(t *testing.T) {
 	}
 	var last CatchUpReport
 	reports := 0
-	for k := 61; k <= 70; k++ {
+	for k := 61; k <= 90; k++ {
 		end := periodEnd(k)
 		if k == 61 {
 			p.count(end.Add(-195*time.Millisecond), end.Add(5*time.Millisecond))
@@ -306,9 +356,9 @@ func TestCaptureClockReportsNoShortRunThatMovedNoTime(t *testing.T) {
 		t.Errorf("%d reports, the last %+v, want one whose times moved later by about 100ms", reports, last)
 	}
 	last, reports = CatchUpReport{}, 0
-	for k := 71; k <= 80; k++ {
+	for k := 91; k <= 100; k++ {
 		end := periodEnd(k)
-		if k == 71 {
+		if k == 91 {
 			end = end.Add(100 * time.Millisecond)
 			p.count(end.Add(-195*time.Millisecond), end.Add(5*time.Millisecond))
 		} else {

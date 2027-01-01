@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1574,8 +1575,10 @@ func TestMicStreamJournalsEachCatchUp(t *testing.T) {
 // counts 200 ms late, the larger 129 ms. On 100 ms periods counts 100 or
 // 200 ms late, and on a stream that counts each frame, move no time. A silent
 // gap moves the time later by about the gap and steps nothing back. So
-// moved_back_ms over 11 ms on a line with late_s 0 tells the late counts from
-// a gap. The rate is not learned 50 s after the start.
+// moved_back_ms over 11 ms on a line with late_s under 1 s tells the late
+// counts from a gap; with the looks 10 ms apart, as here, late_s is 0
+// (TestMicStreamJournalsAStepBackAfterALateLookOrALongRunOfLateCounts has a
+// look 30 ms late). The rate is not learned 50 s after the start.
 func TestMicStreamJournalsAJumpWhileTheReadsKeepUp(t *testing.T) {
 	const at, ms = 200, time.Millisecond
 	// moves is what the stamps of w show from a few buffers before buffer at
@@ -1669,10 +1672,131 @@ func TestMicStreamJournalsAJumpWhileTheReadsKeepUp(t *testing.T) {
 				t.Errorf("moved_back_ms %v, want the most a buffer's time stepped back onto the end of the buffer before, %v, within 1ms", gotBack, sBack)
 			}
 			if lateCounts := c.back[1] > ms; lateCounts != (gotBack > clockBound) {
-				t.Errorf("moved_back_ms %v over %v is %v, want %v: over it on a line with late_s 0 tells late counts from a silent gap", gotBack, clockBound, gotBack > clockBound, lateCounts)
+				t.Errorf("moved_back_ms %v over %v is %v, want %v: over it on a line with late_s under 1 s tells late counts from a silent gap", gotBack, clockBound, gotBack > clockBound, lateCounts)
 			}
 			if learned, ok := a["rate_learned"].(bool); !ok || learned {
 				t.Errorf("rate_learned %v, want false: the rate is not learned 50 s after the start", a["rate_learned"])
+			}
+		})
+	}
+}
+
+// TestMicStreamJournalsAStepBackAfterALateLookOrALongRunOfLateCounts checks
+// that the journal gives the step back after periods counted late in a row,
+// on a line with late_s under 1 s, when a look comes 30 ms late near them or
+// more than two are counted late, and counts the lines. A look 30 ms late
+// that sees the first period counted on time after them closes the jump's
+// report and opens a run of late reads, which gives the step back with the
+// look's 0.03 s late. A look 30 ms late 0.75 s before two late counts, or just
+// before five, opens a run whose catch-up second ends before the step back:
+// the jump takes the report on through the step back. Six or more counted
+// late step back more than a second after the jump on 250 and 375 ms periods:
+// the report waits for the step back up to 5 s after the jump. When a look
+// 30 ms late sees the second late count, whose rise agrees with the jump, the
+// run it opens waits for the step back, and when it sees the third, the run
+// it opens waits in the report's place. Past 5 s, the step back gives no
+// line: 22 counted 100 ms late on 250 ms periods.
+func TestMicStreamJournalsAStepBackAfterALateLookOrALongRunOfLateCounts(t *testing.T) {
+	const at, ms = 200, time.Millisecond
+	p375, p100 := framesIn(375*ms), framesIn(100*ms)
+	for _, c := range []struct {
+		name  string
+		step  int
+		ahead int // the first late count is the period ending ahead periods after the frames read
+		steps int
+		late  time.Duration
+		far   int  // a look 30 ms late sees the count of the period ending far periods after the first late one's end (late itself if it is one of the late ones)
+		slow  bool // whether far is set
+		lines int
+		seen  bool // whether a line with late_s under 1 s gives the step back
+	}{
+		{"250 ms periods, two counted 50ms late, a look 30 ms late sees the next period", clockFrames, 1, 2, 50 * ms, 2, true, 2, true},
+		{"375 ms periods, two counted 100ms late, a look 30 ms late sees the next period", p375, 1, 2, 100 * ms, 2, true, 2, true},
+		{"250 ms periods, a look 30 ms late 0.75 s before two counted 50ms late", clockFrames, 5, 2, 50 * ms, -4, true, 1, true},
+		{"250 ms periods, a look 30 ms late just before five counted 50ms late", clockFrames, 2, 5, 50 * ms, -1, true, 1, true},
+		{"250 ms periods, six counted 100ms late", clockFrames, 1, 6, 100 * ms, 0, false, 1, true},
+		{"375 ms periods, six counted 100ms late", p375, 1, 6, 100 * ms, 0, false, 1, true},
+		{"100 ms periods, six counted 50ms late", p100, 1, 6, 50 * ms, 0, false, 1, true},
+		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the second", p375, 1, 6, 100 * ms, 1, true, 1, true},
+		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the second", clockFrames, 1, 8, 100 * ms, 1, true, 1, true},
+		{"375 ms periods, six counted 100ms late, a look 30 ms late sees the third", p375, 1, 6, 100 * ms, 2, true, 2, true},
+		{"250 ms periods, eight counted 100ms late, a look 30 ms late sees the third", clockFrames, 1, 8, 100 * ms, 2, true, 2, true},
+		{"250 ms periods, 20 counted 100ms late", clockFrames, 1, 20, 100 * ms, 0, false, 1, true},
+		{"250 ms periods, 22 counted 100ms late", clockFrames, 1, 22, 100 * ms, 0, false, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logged := logtest.Capture(t)
+			capture := audiotest.NewVirtualCapture(clockBase, clockRate, c.step)
+			// slowAt less 1 is the number of the one Wait that takes 30 ms, 0
+			// for none; last is the last Wait's number, and slowed says the
+			// 30 ms Wait came.
+			var slowAt, last atomic.Int64
+			var slowed atomic.Bool
+			capture.Waits = func(n int) time.Duration {
+				last.Store(int64(n))
+				if int64(n)+1 == slowAt.Load() {
+					slowed.Store(true)
+					return 30 * ms
+				}
+				return 10 * ms
+			}
+			mic := clockMic(t, capture)
+			var farAt time.Time
+			w := &clockWriter{t: t, capture: capture, n: 2 * at, hold: func(k int) time.Duration {
+				if k != at {
+					return 0
+				}
+				first := capture.CountLateRun(capture.Taken()+c.ahead*c.step, c.steps, c.late)
+				if c.slow {
+					// The looks come 10 ms apart, so Wait last+j ends j looks
+					// from now: the one that starts 10 to 20 ms before the
+					// period's end, and takes 30 ms, spans it.
+					farAt = capture.Captured(first + c.far*c.step)
+					if c.far >= 0 && c.far < c.steps {
+						farAt = farAt.Add(c.late) // a late period's count rises late
+					}
+					j := int64((farAt.Sub(capture.Now()) + 10*ms - 1) / (10 * ms))
+					slowAt.Store(last.Load() + j)
+				}
+				return 0
+			}}
+			runClock(t, mic, w)
+			var back time.Duration // the most a buffer's time stepped back from the event on
+			for k := at; k < len(w.stamps); k++ {
+				length := time.Duration(w.ends[k]-w.ends[k-1]) * time.Second / clockRate
+				back = max(back, w.stamps[k-1].Add(length).Sub(w.stamps[k]))
+			}
+			if back <= clockBound {
+				t.Fatalf("the stamps stepped back by up to %v, want over %v: the event did not make the step back", back, clockBound)
+			}
+			if c.slow != slowed.Load() {
+				t.Fatalf("a look came 30 ms late: %v, want %v (for the count at %v)", slowed.Load(), c.slow, farAt)
+			}
+			var got []logtest.Record
+			var seen time.Duration // the most moved_back_ms on a line with late_s under 1 s
+			for _, r := range logged.At(slog.LevelInfo) {
+				if !strings.HasPrefix(r.Message, "microphone reads caught up") {
+					continue
+				}
+				got = append(got, r)
+				t.Logf("journal line: %+v", r.Attrs)
+				lateS, _ := r.Attrs["late_s"].(float64)
+				moved, _ := r.Attrs["moved_back_ms"].(float64)
+				if lateS >= 1 {
+					t.Errorf("late_s %v, want under 1: no read came more than 30 ms late", lateS)
+					continue
+				}
+				seen = max(seen, time.Duration(moved*float64(ms)))
+			}
+			t.Logf("the stamps stepped back by up to %v; the journal's most moved_back_ms on a line with late_s under 1 s: %v", back, seen)
+			if len(got) != c.lines {
+				t.Errorf("%d journal lines, want %d", len(got), c.lines)
+			}
+			switch {
+			case c.seen && (seen < back-ms || seen > back+ms):
+				t.Errorf("the most moved_back_ms on a line with late_s under 1 s is %v, want the stamps' largest step back, %v, within 1ms", seen, back)
+			case !c.seen && seen > ms:
+				t.Errorf("the most moved_back_ms on a line with late_s under 1 s is %v, want at most 1ms: the report waits for the step back only 5 s after the jump", seen)
 			}
 		})
 	}
