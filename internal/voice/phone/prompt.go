@@ -938,6 +938,9 @@ func (c *Call) listen() {
 		lastEnd := -1.0 // the end of the last final word, in seconds of the stream's audio
 		pending := false
 		for r := range s.Results() {
+			if h := modelHook; h != nil {
+				h("words.listen.result")
+			}
 			switch {
 			case r.Interim:
 				pending = true

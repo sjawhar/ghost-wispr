@@ -265,6 +265,9 @@ func (f *Functions) stopUnsureLocked(conv string, call *tools.Call) tools.Result
 		case StateProposed:
 			stopped = append(stopped, stop{w, f.dropLocked(w, undoUnsureWhy, true)})
 		case StateQueued:
+			if h := modelHook; h != nil {
+				h("words.stop.undo")
+			}
 			p, err := f.queue.Undo(w.ID)
 			if err != nil {
 				continue
