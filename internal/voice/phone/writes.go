@@ -306,6 +306,27 @@ func (w *written) out() map[string]string {
 	return map[string]string{"act": w.ID, "function": w.Kind, "on": w.Title, "what": cut(w.Text, 200)}
 }
 
+// sent is the call's own record of its writes: the engine forgets the oldest
+// turns of a long call.
+func (f *Functions) sent(_ context.Context, _ *tools.Call) tools.Result {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	writes := []map[string]string{}
+	for _, w := range f.written {
+		if w.state == "" {
+			writes = append(writes, map[string]string{"act": w.ID, "function": w.Kind, "state": "still being made"})
+			continue
+		}
+		out := w.out()
+		out["state"] = string(w.state)
+		if w.undone {
+			out["state"] = "taken back"
+		}
+		writes = append(writes, out)
+	}
+	return jsonOut(tools.StatusOK, map[string]any{"writes": writes})
+}
+
 // withdrawText is what an undo tells an agent a message went to.
 const withdrawText = "Ignore my last message: I took it back."
 

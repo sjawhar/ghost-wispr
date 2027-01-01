@@ -149,6 +149,33 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	}
 }
 
+// TestSentListsEveryWrite fails if sent leaves out a write of the call, or
+// says that one was made which was refused or taken back.
+func TestSentListsEveryWrite(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	call(t, f, "inbox", `{}`)
+	call(t, f, "answer_ask", `{"ask":"a1","option":"1"}`)
+	call(t, f, "comment", `{"issue":"ISSUE-1","body":"No."}`)
+	call(t, f, "undo", `{}`)
+	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
+	call(t, f, "comment", `{"issue":"ISSUE-2","body":"Yes."}`)
+	var out struct {
+		Writes []map[string]string `json:"writes"`
+	}
+	r := call(t, f, "sent", `{}`)
+	if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, w := range out.Writes {
+		got = append(got, w["function"]+" "+w["state"])
+	}
+	if want := []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
+		t.Errorf("sent = %q, want %q", got, want)
+	}
+}
+
 // TestUndoTakesBackNothingElse fails if undo, asked for the last write,
 // takes back an earlier one because the last was an answer, or was not
 // done, or has no known end. The control: the earlier one is named, and is
