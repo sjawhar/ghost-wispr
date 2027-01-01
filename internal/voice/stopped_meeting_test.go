@@ -543,7 +543,9 @@ func (s *settleAfterRead) settleNow(t *testing.T) (byRead bool) {
 // conversation's open: each row settles the start right after one more of
 // those reads, and the last row after them all. The control settles the
 // start before the loop reads result. Once the start settled and a call of
-// the conversation ran, check judges the row.
+// the conversation ran, the loop is to have heard one wake, as a start that
+// settles while the loop reads a result is still the exchange's meeting and
+// opens no second exchange, and check judges the row.
 func settleSweep(t *testing.T, before, result string, check func(t *testing.T, id string, c *fakeTalk, run tools.Call)) {
 	const last = 16
 	for after := range last + 1 {
@@ -581,18 +583,29 @@ func settleSweep(t *testing.T, before, result string, check func(t *testing.T, i
 				t.Fatalf("the call of %s heard %q; want its wake", a.id, run.Heard)
 			}
 			check(t, a.id, c, run)
+			drainRecord(t, f.loopRig)
+			wakes := 0
+			for _, n := range f.notesNow() {
+				if strings.HasPrefix(n, EventWakeHeard+":") {
+					wakes++
+				}
+			}
+			if wakes != 1 {
+				t.Errorf("the loop heard %d wakes in %s; want 1, as the start is one meeting at every read", wakes, a.id)
+			}
 		})
 	}
 }
 
 // TestAStartThatSettlesWhileTheLoopReadsAResultKeepsItsWordsInItsExchange
 // fails if words the session manager placed in a start that has not settled
-// are lost to the call of that start's exchange when the start settles while
-// the loop reads them (settleSweep): the loop asks the manager where a
-// result's words and the exchange belong, and a start that waits at one read
-// and has settled at the next is one meeting. The result is a final of the
-// exchange's question; a second wake, said 5 s after the exchange's, which
-// the exchange hears; or the wake itself, which opens the exchange.
+// are lost to the call of that start's exchange, or open a second exchange,
+// when the start settles while the loop reads them (settleSweep): the loop
+// asks the manager where a result's words and the exchange belong, and a
+// start that waits at one read and has settled at the next is one meeting.
+// The result is a final of the exchange's question; a second wake, said 5 s
+// after the exchange's, which the exchange hears; or the wake itself, which
+// opens the exchange.
 func TestAStartThatSettlesWhileTheLoopReadsAResultKeepsItsWordsInItsExchange(t *testing.T) {
 	for _, tc := range []struct{ name, before, result, word string }{
 		{"the question's final", "Wispr, PENDING-WAKE when is", "LAST-QUESTION the budget due?", "LAST-QUESTION"},
