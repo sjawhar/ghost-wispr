@@ -544,6 +544,19 @@ func (s *SQLiteStore) DeletionsToRefine() ([]string, error) {
 	return ids, nil
 }
 
+// DeletionRecoveryOwns reports whether the start's deletion recovery owns
+// session id (deletionRecoveryOwns): whether it, and not the start's
+// summary backfill (GetSessionsForStartBackfill), makes the session's
+// summary. The recovery reads it before it makes the summary of a session
+// whose cut it could not finish.
+func (s *SQLiteStore) DeletionRecoveryOwns(id string) (bool, error) {
+	var owns bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND `+deletionRecoveryOwns+`)`, id).Scan(&owns); err != nil {
+		return false, fmt.Errorf("read whether the start's deletion recovery owns session %s: %w", id, err)
+	}
+	return owns, nil
+}
+
 // dropSupersededEvents removes, for each session in sessionIDs (the sessions
 // that held a deleted segment), the stored events the deletion supersedes:
 // its summary_ready events, whose summary is made again, and all its live

@@ -70,11 +70,13 @@ func (d *segmentDeleteRunner) recoverAtStart(ctx context.Context, source deletio
 // splice done but whose refinement or summary a stop cut off
 // (storage.DeletionsToRefine): a splice found complete is not the end of the
 // deletion, whose Drive replacement waits for both. A session whose pending
-// or lost cut it cannot finish is not refined, and it makes the summary that
-// session's deletion owes (summarizeOwedAfterDeletion): the start's summary
-// backfill leaves every session this recovery owns to it (storage's
-// GetSessionsForStartBackfill), and Drive's replacement still waits for the
-// open splice. It returns one outcome per pending span and per session it
+// or lost cut it cannot finish is not refined, and, when this recovery owns
+// it (storage's DeletionRecoveryOwns), it makes the summary that session's
+// deletion owes (summarizeOwedAfterDeletion): the start's summary backfill
+// leaves every session this recovery owns to it (storage's
+// GetSessionsForStartBackfill), and makes the summary of every other, such
+// as one whose summary failed. Drive's replacement still waits for the open
+// splice. It returns one outcome per pending span and per session it
 // refines only, so the caller owns the lifetime of each status warning.
 func (d *segmentDeleteRunner) recoverPendingSplices(ctx context.Context, source deletionRecordingSource) (outcomes []pendingSpliceOutcome, err error) {
 	audioDir := d.audioDir()
@@ -132,6 +134,16 @@ func (d *segmentDeleteRunner) recoverPendingSplices(ctx context.Context, source 
 	}
 	for _, sessionID := range unfinished {
 		if cutFinished[sessionID] {
+			continue
+		}
+		// A session this recovery does not own is the start's backfill's to
+		// summarize: a summary made here too would be its second.
+		owns, err := d.store.DeletionRecoveryOwns(sessionID)
+		if err != nil {
+			slog.Warn("the summary a segment deletion owes was not made after its cut could not be recovered: whether the start's recovery owns it could not be read", "session_id", sessionID, "error", err)
+			continue
+		}
+		if !owns {
 			continue
 		}
 		if err := d.summarizeOwedAfterDeletion(ctx, sessionID); err != nil {
@@ -263,10 +275,10 @@ func (d *segmentDeleteRunner) refineAfterDeletion(ctx context.Context, sessionID
 // summarizeOwedAfterDeletion makes session sessionID's summary, where the
 // start's summary backfill would have made it and no refinement of this
 // recovery will: the refinement's start was refused (ErrRefinementNotOwed),
-// or the recovery could not finish the session's cut. The start's backfill
-// does not list a session this recovery owns (storage's
-// GetSessionsForStartBackfill), so this is that summary's one maker at the
-// start.
+// or the recovery could not finish the session's cut, of a session it owns
+// (storage's DeletionRecoveryOwns). The start's backfill does not list a
+// session this recovery owns (storage's GetSessionsForStartBackfill), so
+// this is that summary's one maker at the start.
 //
 // A pending summary is made whatever the summaries setting. It is the
 // summary the deletion makes after its splice (DeleteRefinedSegmentAudio),
