@@ -369,15 +369,16 @@ const orderAllEnv = "GHOST_WISPR_ORDER_ALL"
 
 // orderDefaultCases is the default run's subset of the full product all, in
 // all's order: the cases orderNamedCase names, then, in each group, as few
-// more as cover every 2-way combination of the factors that some case of
-// the group has: the place (local or removed), the older kind, its held step
-// with its ending, the newer kind and the newer's result. Each pick is the
-// case, first in all's order, that covers the most combinations not yet
-// covered, so the subset is the same on every run. The full product
-// (orderAllEnv) also holds every combination of three and more factors; it
-// is run locally, and its results are the evidence the pull request's body
-// gives: under -race on a 4-CPU runner it runs far past the 10 minutes go
-// test gives the package.
+// more as hold every value of each factor that some case of the group has:
+// the place (local or removed), the older kind, its held step with its
+// ending, the newer kind and the newer's result. Each pick is the case,
+// first in all's order, that holds the most values not yet held, so the
+// subset is the same on every run. The full product (orderAllEnv) holds
+// every combination; it is run locally, and its results are the evidence
+// the pull request's body gives. Under -race on a 4-CPU runner the full
+// product runs far past the 10 minutes go test gives the package, and a
+// cover of every 2-way combination (632 cases) made the package's run 2:41
+// longer.
 func orderDefaultCases(all []orderCase) []orderCase {
 	factors := []func(orderCase) string{
 		func(c orderCase) string { return strconv.FormatBool(c.removed) },
@@ -389,16 +390,14 @@ func orderDefaultCases(all []orderCase) []orderCase {
 	index := map[string]int{}
 	combos := make([][]int, len(all))
 	for i, c := range all {
-		for a := range factors {
-			for b := a + 1; b < len(factors); b++ {
-				key := fmt.Sprintf("%s|%d=%s|%d=%s", c.group, a, factors[a](c), b, factors[b](c))
-				k, ok := index[key]
-				if !ok {
-					k = len(index)
-					index[key] = k
-				}
-				combos[i] = append(combos[i], k)
+		for a, factor := range factors {
+			key := fmt.Sprintf("%s|%d=%s", c.group, a, factor(c))
+			k, ok := index[key]
+			if !ok {
+				k = len(index)
+				index[key] = k
 			}
+			combos[i] = append(combos[i], k)
 		}
 	}
 	covered := make([]bool, len(index))
@@ -445,12 +444,13 @@ func orderDefaultCases(all []orderCase) []orderCase {
 	return out
 }
 
-// orderNamedCase says whether the default run keeps c whatever the 2-way
-// cover picks:
+// orderNamedCase says whether the default run keeps c whatever the cover
+// picks:
 //   - tests 3.10's D2 classes: an older held at the transcriber against a
-//     newer refinement start (retry, merge, recovery), local kept, retry,
-//     merge, recovery and sweep, removed retry, merge and sweep, at succeeds,
-//     fails and is-cancelled;
+//     newer Retry that succeeds (the merge and the recovery are in the
+//     cover), local kept, retry, merge, recovery and sweep, removed retry,
+//     merge and sweep, at succeeds, fails and is-cancelled: every class of
+//     the changed pairs (the pairs list) has cases here;
 //   - its 18 R8 pairs: a removed kept recording held at the summarizer
 //     against a newer refinement start;
 //   - group B: an older whose claim fails with a store error against a
@@ -464,7 +464,7 @@ func orderNamedCase(c orderCase) bool {
 	refineNewer := c.newer == orderRetry || c.newer == orderMerge || c.newer == orderRecovery
 	endings := c.ending == orderSucceeds || c.ending == orderFails || c.ending == orderCancelled
 	switch {
-	case c.group == "refine-refine" && c.at == orderAtTranscriber && refineNewer && endings:
+	case c.group == "refine-refine" && c.at == orderAtTranscriber && c.newer == orderRetry && endings && !c.newerFails:
 		if c.removed {
 			return slices.Contains([]orderKind{orderRetry, orderMerge, orderSweep}, c.older)
 		}
