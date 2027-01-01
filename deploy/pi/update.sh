@@ -12,11 +12,14 @@
 # files, which only provision.sh installs and this script only compares (the launcher, the update
 # unit and timer, and serve.conf; and provision.sh itself). manifest.json names the SHA-256 of the
 # binary and of every other file. deploy.verified records the set this script installed and saw
-# answer its commit last; the .prev copies are that set.
+# answer its commit last; the .prev copies are that set. deploy.verified.tar.gz keeps that release's
+# tarball, so a run that finds the release current downloads nothing, and update.night-done marks
+# the night on which a run of the timer installed the release or found it current, so the night's
+# later runs of the timer end before any request (dispatch://INFRA-3663).
 #
-# Exit 0: installed, already current, held, or the recorder busy. Exit 10: a failure this script
-# found and reported through fail, transient ones included. Any other exit means this script broke,
-# and the launcher runs update.sh.prev.
+# Exit 0: installed, already current, held, the recorder busy, or the night's update done. Exit 10:
+# a failure this script found and reported through fail, transient ones included. Any other exit
+# means this script broke, and the launcher runs update.sh.prev.
 set -euo pipefail
 
 self_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -65,6 +68,13 @@ readonly STATUS_URL="${GHOST_WISPR_STATUS_URL:-http://127.0.0.1:8080/api/status}
 readonly VERSION_URL="${GHOST_WISPR_VERSION_URL:-http://127.0.0.1:8080/api/version}"
 readonly BINARY="$DEPLOY_DIR/ghost-wispr"
 readonly VERIFIED="$DEPLOY_DIR/deploy.verified"
+# The tarball of the release deploy.verified names, and its checksum asset, as this script
+# downloaded and checked them (keep_tarball). A run that finds that release current reads its set
+# from them instead of downloading it.
+readonly KEPT_TARBALL="$DEPLOY_DIR/deploy.verified.tar.gz"
+# The local date of the last night on which a run that ghost-wispr-update.timer started installed the
+# release or found it current (mark_night_done). The timer's later runs that night read nothing.
+readonly NIGHT_DONE="$DEPLOY_DIR/update.night-done"
 # The record of the update.sh before the deploy set, which installed the binary alone. The first
 # install of a set removes it.
 readonly OLD_VERIFIED="$DEPLOY_DIR/ghost-wispr.verified"
@@ -382,6 +392,29 @@ check_asset() {
   want=$(awk 'NR == 1 { print $1 }' "$2") || want=''
   have=$(sum "$1") || fail "cannot read $1"
   [[ $want =~ ^[0-9a-f]{64}$ && $want == "$have" ]] || fail "the release's $3.sha256 does not match $3; nothing was installed"
+}
+
+# kept_tarball_is_release: KEPT_TARBALL and its .sha256 are the latest release's tarball and its
+# checksum asset: the tarball has the SHA-256 that the checksum names, and its manifest.json names
+# the release's commit. The checks of a download (check_asset, extract_set, check_manifest) then run
+# on them too.
+kept_tarball_is_release() {
+  local want
+  [[ -f $KEPT_TARBALL && -f $KEPT_TARBALL.sha256 ]] || return 1
+  want=$(awk 'NR == 1 { print $1 }' "$KEPT_TARBALL.sha256") || return 1
+  [[ $want =~ ^[0-9a-f]{64}$ && $(sum "$KEPT_TARBALL") == "$want" ]] || return 1
+  tar -xzOf "$KEPT_TARBALL" ghost-wispr-pi-deploy/manifest.json 2>/dev/null \
+    | jq -e --arg commit "$release_commit" '.commit == $commit' >/dev/null 2>&1
+}
+
+# keep_tarball keeps the release's tarball and checksum asset, which this run downloaded and checked,
+# as KEPT_TARBALL and its .sha256, for the runs that find the release current. The tarball goes in
+# first: a run cut short between the two leaves a pair that kept_tarball_is_release refuses, and the
+# next run downloads them again. A failure only prints a line.
+keep_tarball() {
+  durable_rename "$stage/ghost-wispr-pi-deploy.tar.gz" "$KEPT_TARBALL" \
+    && durable_rename "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" "$KEPT_TARBALL.sha256" \
+    || printf 'ghost-wispr update: could not keep the release'\''s tarball as %s, so the next run downloads it again\n' "$KEPT_TARBALL"
 }
 
 # extract_set unpacks the release's tarball into the staging directory, after it checks that each
@@ -1130,6 +1163,7 @@ install_release() {
   wait_for_commit "$release_commit" \
     || rollback "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
   write_verified || fail "the new release runs, but $VERIFIED could not be written; the next run installs it again"
+  keep_tarball
   durable_remove "$OLD_VERIFIED"
   printf 'ghost-wispr update: installed commit %s (invocation %s)\n' "$release_commit" "${INVOCATION_ID:-none}"
   print_installed_certificate
@@ -1172,9 +1206,72 @@ hold_if_bridge_rejects() {
   exit 0
 }
 
+# started_by_timer: ghost-wispr-update.timer started this run. This run is the one that
+# ghost-wispr-update.service runs now: INVOCATION_ID, which systemd gives the unit's processes, is
+# the unit's InvocationID, and the unit is activating (a oneshot unit is activating while its
+# ExecStart runs). A run from a shell has no such INVOCATION_ID, and the two timestamps below stay
+# as the timer's last run left them. Then the second of the timer's last trigger is at most 10 s
+# before the unit left inactive for this run: a start by hand finds the trigger of an earlier run. A
+# timer run that waited longer for its start, as at boot for network-online.target, counts as a
+# start by hand and runs as one. The TRIGGER_UNIT that the launcher prints cannot tell the two apart:
+# systemd keeps a unit's first activation details for each later start, one by hand too, until a
+# daemon-reload (systemd v257, src/core/unit.c, unit_start: "Older details object wins").
+started_by_timer() {
+  local trigger service line state='' invocation='' start='' trigger_us start_us
+  [[ -n ${INVOCATION_ID:-} ]] || return 1
+  # systemctl prints LastTriggerUSec in the pretty form whatever --timestamp says, in whole seconds
+  # and the local zone: in systemd 257 only a property whose name ends in Timestamp follows
+  # --timestamp (src/systemctl/systemctl-show.c, print_property; src/shared/bus-print-properties.c).
+  # TZ=UTC makes that zone UTC. The second it gives is at or before the trigger.
+  trigger=$(TZ=UTC systemctl --user show -p LastTriggerUSec --value ghost-wispr-update.timer 2>/dev/null) || return 1
+  [[ $trigger =~ ^([A-Za-z]{3}\ [0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2})\ UTC$ ]] || return 1
+  trigger="${BASH_REMATCH[1]}.000000 UTC"
+  # NAME=VALUE lines: with --value, systemctl prints the values in its own order, not this one.
+  service=$(systemctl --user show -p ActiveState -p InvocationID -p InactiveExitTimestamp --timestamp=us+utc \
+    ghost-wispr-update.service 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case $line in
+      ActiveState=*) state=${line#*=} ;;
+      InvocationID=*) invocation=${line#*=} ;;
+      InactiveExitTimestamp=*) start=${line#*=} ;;
+    esac
+  done <<<"$service"
+  [[ $state == activating && $invocation == "$INVOCATION_ID" ]] || return 1
+  trigger_us=$(timestamp_us "$trigger") && start_us=$(timestamp_us "$start") || return 1
+  ((start_us >= trigger_us && start_us - trigger_us <= 10000000))
+}
+
+# mark_night_done NIGHT writes NIGHT to NIGHT_DONE. A failure only prints a line: the timer's next
+# run that night then reads the release again.
+mark_night_done() {
+  local tmp="$DEPLOY_DIR/.update.night-done.tmp"
+  if printf '%s\n' "$1" >"$tmp" && durable_rename "$tmp" "$NIGHT_DONE"; then return 0; fi
+  # The run goes on if the temporary file cannot be removed (it can be a directory): a mark is
+  # not worth a failed run, which the launcher follows with a run of the earlier update.sh.
+  rm -f -- "$tmp" || :
+  printf 'ghost-wispr update: could not write %s, so the next run of the timer tonight reads the release again\n' "$NIGHT_DONE"
+}
+
 nightly() {
+  local night current=false kept=false timer=false
   reconcile_certificate_journal
   remove_stale_stages
+  # The night is the local date: the timer's runs, 03:30 to 06:00, fall on one date.
+  printf -v night '%(%F)T' "$(date +%s)"
+  if started_by_timer; then timer=true; fi
+  if $timer && [[ $(cat -- "$NIGHT_DONE" 2>/dev/null) == "$night" ]]; then
+    # The skip needs the set that tonight's run left. An update started by hand and cut short in
+    # its swap, or a file of the set edited since, leaves files that deploy.verified does not list:
+    # then this run reads the release and installs it again, as the timer's next run did before a
+    # night was marked. The check reads local files only.
+    if installed_set_is_verified; then
+      printf 'ghost-wispr update: a run that ghost-wispr-update.timer started tonight succeeded (%s names %s); this run reads no release\n' \
+        "$NIGHT_DONE" "$night"
+      return 0
+    fi
+    printf 'ghost-wispr update: %s names tonight, but the installed files are not the set %s lists, so this run reads the release\n' \
+      "$NIGHT_DONE" "$VERIFIED"
+  fi
   leave_if_busy
 
   release_json=$(curl --connect-timeout 5 --max-time 30 --fail --silent --show-error "$RELEASE_API") \
@@ -1186,20 +1283,37 @@ nightly() {
   asset_url binary_url ghost-wispr-linux-arm64
   asset_url binary_checksum_url ghost-wispr-linux-arm64.sha256
 
+  # A set that is current before the download can use the tarball kept when it was installed, with
+  # no download. The decision whether to install comes after the set is checked, below.
+  if release_is_current; then current=true; fi
   make_stage
-  download "$tarball_url" "$stage/ghost-wispr-pi-deploy.tar.gz" 60
-  download "$tarball_checksum_url" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" 30
+  if $current && kept_tarball_is_release; then
+    cp -- "$KEPT_TARBALL" "$stage/ghost-wispr-pi-deploy.tar.gz" \
+      || fail "could not copy the kept tarball $KEPT_TARBALL into $stage"
+    cp -- "$KEPT_TARBALL.sha256" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" \
+      || fail "could not copy the kept checksum $KEPT_TARBALL.sha256 into $stage"
+    kept=true
+  else
+    download "$tarball_url" "$stage/ghost-wispr-pi-deploy.tar.gz" 60
+    download "$tarball_checksum_url" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" 30
+  fi
   check_asset "$stage/ghost-wispr-pi-deploy.tar.gz" "$stage/ghost-wispr-pi-deploy.tar.gz.sha256" ghost-wispr-pi-deploy.tar.gz
   extract_set
   check_manifest
+  # The check runs again on the set as it is now: a person can edit a file of the set, or put an
+  # edited file back, while the tarball downloads. So a set edited in that time is installed again
+  # that night, and a set put back installs nothing and downloads no binary.
+  if release_is_current; then current=true; else current=false; fi
 
-  if release_is_current; then
+  if $current; then
+    $kept || keep_tarball
     printf 'ghost-wispr update: already current at commit %s\n' "$release_commit"
     report_drift
     activate_journald || fail "journald does not run its setting: $journald_problem"
     # A refresh installs files and restarts the recorder too: the refusal holds for it (R7).
     require_no_override
     refresh_current
+    if $timer; then mark_night_done "$night"; fi
     return 0
   fi
 
@@ -1210,6 +1324,7 @@ nightly() {
   install_release
   report_drift
   [[ -z $secrets_failure ]] || fail "$secrets_failure; .env kept its secret lines"
+  if $timer; then mark_night_done "$night"; fi
 }
 
 secrets_mode() {

@@ -21,8 +21,9 @@ import (
 )
 
 // X509CredentialFile creates an external-account credential file whose mTLS
-// security token service returns issuedToken. It configures the process trust
-// store for the fixture server and closes that server when the test ends.
+// security token service returns issuedToken. It points the process trust
+// store (SSL_CERT_FILE, SSL_CERT_DIR) at the fixture's CA alone and closes the
+// fixture server when the test ends.
 func X509CredentialFile(t *testing.T, issuedToken string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -33,6 +34,17 @@ func X509CredentialFile(t *testing.T, issuedToken string) string {
 	caPath := filepath.Join(dir, "ca.pem")
 	writeFile(t, caPath, caPEM)
 	t.Setenv("SSL_CERT_FILE", caPath)
+	// SSL_CERT_FILE alone leaves the system's certificate directories in the
+	// trust store: the first verification in a process reads and parses every
+	// certificate in them (crypto/x509's loadOnDiskRoots, hundreds on a
+	// Debian or Ubuntu machine), inside the first sign-in's TLS handshake.
+	// Under -race on a busy machine that ran past the handshake's 10 s limit,
+	// and the sign-in failed. An empty SSL_CERT_DIR leaves the fixture's CA.
+	rootsDir := filepath.Join(dir, "roots")
+	if err := os.Mkdir(rootsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_DIR", rootsDir)
 	clientCertPath := filepath.Join(dir, "client.pem")
 	writeFile(t, clientCertPath, clientCertPEM)
 	clientKeyPath := filepath.Join(dir, "client-key.pem")

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -368,6 +369,44 @@ func (r *linkRig) waitHeld() {
 	r.waitFor("the gate held for the lost link", func() bool { return r.gate.isClosed() && r.gate.isLinkHeld() })
 }
 
+// waitCallInput waits until the speaker has made n call inputs, and gives
+// the last of them; it fails at once if the speaker made more, or if the
+// call state does not play the call mix on it once the change that made it
+// is over. The state keeps a call input only once the speaker has made it,
+// in the same change (settle), so a frame sent as soon as the speaker shows
+// the input can come while the state keeps none, and play nowhere: a test
+// that then waits for that frame waits in vain, however long it waits.
+func (r *linkRig) waitCallInput(n int) *fakeCallInput {
+	r.t.Helper()
+	var in *fakeCallInput
+	r.waitFor(fmt.Sprintf("call input %d", n), func() bool {
+		r.t.Helper()
+		made := r.speaker.made()
+		if len(made) > n {
+			r.t.Fatalf("call inputs = %d, want %d", len(made), n)
+		}
+		if len(made) < n {
+			return false
+		}
+		in = made[n-1]
+		return true
+	})
+	s := r.link.state
+	s.change.Lock()
+	count := len(r.speaker.made())
+	s.mu.Lock()
+	kept := s.input == in
+	s.mu.Unlock()
+	s.change.Unlock()
+	if count != n {
+		r.t.Fatalf("call inputs once the change that made call input %d is over = %d, want %d", n, count, n)
+	}
+	if !kept {
+		r.t.Fatalf("once the change that made call input %d is over, the call state does not play the call mix on it; the call is %+v", n, r.link.State())
+	}
+	return in
+}
+
 // statusCall is GET /api/status's call object, as the Pi's own process reads
 // it (update.sh): from the loopback, with no X-Forwarded-For.
 func (r *linkRig) statusCall() map[string]any {
@@ -473,8 +512,9 @@ func (r *linkRig) liveCall() *linkBridge {
 	b := r.linkUp(linkCallAccount, []int{1}, "admitted")
 	b.send(chatCheck("passed", linkEventID))
 	r.waitState(call.CallLive)
-	// The call input is made just after the state reads live.
-	r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) == 1 })
+	// The call state makes the call input just after it reads live, and
+	// keeps it just after that.
+	r.waitCallInput(1)
 	return b
 }
 
