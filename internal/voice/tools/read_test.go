@@ -277,8 +277,8 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 			_, _ = w.Write([]byte(`{"comment":{"body":"project comment two"}}`))
 		case "/api/v1/asks/project-ask":
 			_, _ = w.Write([]byte(`{"ask":{"question":"project ask"}}`))
-		case "/api/v1/messages/reply-1":
-			_, _ = w.Write([]byte(`{"message":{"id":"message-1","body":"message root"},"replies":[{"id":"reply-1","body":"message reply"}]}`))
+		case "/api/v2/comments/reply-1":
+			_, _ = w.Write([]byte(`{"id":"reply-1","body":"message reply","reply_to":"message-1","replies":[]}`))
 		default:
 			http.NotFound(w, r)
 		}

@@ -37,8 +37,8 @@ func TestDispatchReadReadsEachReferenceKind(t *testing.T) {
 	fake.answer("/api/v1/comments/project-comment", `{"comment":{"body":"project comment text"}}`)
 	fake.answer("/api/v1/asks/issue-ask", `{"ask":{"question":"issue ask text"}}`)
 	fake.answer("/api/v1/asks/project-ask", `{"ask":{"question":"project ask text"}}`)
-	fake.answer("/api/v1/messages/message-1", `{"message":{"id":"message-1","body":"message text"},"replies":[]}`)
-	fake.answer("/api/v1/messages/reply-1", `{"message":{"id":"message-1","body":"message text"},"replies":[{"id":"reply-1","body":"reply text"}]}`)
+	fake.answer("/api/v2/comments/message-1", `{"id":"message-1","body":"message text","reply_to":null,"replies":[{"id":"reply-1","body":"reply text"}]}`)
+	fake.answer("/api/v2/comments/reply-1", `{"id":"reply-1","body":"reply text","reply_to":"message-1","replies":[]}`)
 	fake.routes["/api/v1/issues/ABC-1/artifacts/spec-v2/text"] = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("blocks") == "true" {
@@ -122,8 +122,8 @@ func TestDispatchReadDecodesWrappedBodiesAndBlockOffsets(t *testing.T) {
 	fake.answer("/api/v1/issues/ABC-1/artifacts/spec/versions/7", `{"markdown":"pin block!","blocks":[{"id":"plan","from":0,"to":10}]}`)
 	fake.answer("/api/v1/comments/comment-1", `{"comment":{"body":"comment body"}}`)
 	fake.answer("/api/v1/asks/ask-1", `{"ask":{"question":"ask question"}}`)
-	fake.answer("/api/v1/messages/message-1", `{"message":{"id":"message-1","body":"message body"},"replies":[]}`)
-	fake.answer("/api/v1/messages/reply-1", `{"message":{"id":"message-1","body":"message body"},"replies":[{"id":"reply-1","body":"reply body"}]}`)
+	fake.answer("/api/v2/comments/message-1", `{"id":"message-1","body":"message body","reply_to":null,"replies":[]}`)
+	fake.answer("/api/v2/comments/reply-1", `{"id":"reply-1","body":"reply body","reply_to":"message-1","replies":[]}`)
 
 	for _, tc := range []struct {
 		ref, want string
@@ -154,7 +154,7 @@ func TestDispatchReadAllowsUnpinnedBlocksOnRecords(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	fake.answer("/api/v1/comments/comment-1", `{"comment":{"body":"comment body"}}`)
 	fake.answer("/api/v1/asks/ask-1", `{"ask":{"question":"ask question"}}`)
-	fake.answer("/api/v1/messages/message-1", `{"message":{"id":"message-1","body":"message body"},"replies":[]}`)
+	fake.answer("/api/v2/comments/message-1", `{"id":"message-1","body":"message body","reply_to":null,"replies":[]}`)
 	fake.answer("/api/v1/comments/project-comment", `{"comment":{"body":"project comment"}}`)
 	fake.answer("/api/v1/asks/project-ask", `{"ask":{"question":"project ask"}}`)
 	for _, tc := range []struct {

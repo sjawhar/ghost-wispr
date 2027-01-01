@@ -240,7 +240,7 @@ func (c *Client) CloseIssue(ctx context.Context, key, reason string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/messages", struct {
+	if err := c.write(ctx, http.MethodPost, "/api/v2/issues/"+key+"/comments", struct {
 		Body  string     `json:"body"`
 		Actor writeActor `json:"actor"`
 	}{quotePartyAddresses(reason), actor}, nil, false); err != nil {

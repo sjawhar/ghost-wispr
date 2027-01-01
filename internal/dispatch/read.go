@@ -159,14 +159,7 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 			Options  json.RawMessage `json:"options"`
 			Answer   json.RawMessage `json:"answer"`
 		} `json:"ask"`
-		Message struct {
-			ID   string `json:"id"`
-			Body string `json:"body"`
-		} `json:"message"`
-		Replies []struct {
-			ID   string `json:"id"`
-			Body string `json:"body"`
-		} `json:"replies"`
+		Body string `json:"body"`
 	}
 	var path, text, status string
 	switch ref.kind {
@@ -175,7 +168,7 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 	case referenceAsk:
 		path = "/api/v1/asks/" + ref.id
 	case referenceMessage:
-		path = "/api/v1/messages/" + ref.id
+		path = "/api/v2/comments/" + ref.id
 	default:
 		return Item{}, refuseReference("that reference kind is not readable")
 	}
@@ -195,19 +188,7 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 			text += "\nAnswer: " + string(answer.Ask.Answer)
 		}
 	case referenceMessage:
-		if answer.Message.ID == ref.id {
-			text = answer.Message.Body
-			break
-		}
-		for _, reply := range answer.Replies {
-			if reply.ID == ref.id {
-				text = reply.Body
-				break
-			}
-		}
-		if text == "" {
-			return Item{}, refuseReference("message %q was not returned in its thread", ref.id)
-		}
+		text = answer.Body
 	}
 	return Item{Kind: string(ref.kind), Ref: ref.ref, Status: status, Text: text}, nil
 }

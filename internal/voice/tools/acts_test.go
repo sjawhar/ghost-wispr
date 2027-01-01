@@ -169,7 +169,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if r.URL.Path == "/api/v1/issues/TEST-9/messages" {
+		if r.URL.Path == "/api/v2/issues/TEST-9/comments" {
 			reason = body.Body
 			actor = body.Actor.ID
 		}
@@ -178,7 +178,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		case "POST /api/v1/issues":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v1/issues/TEST-1/comments", "POST /api/v1/issues/TEST-9/messages":
+		case "POST /api/v1/issues/TEST-1/comments", "POST /api/v2/issues/TEST-9/comments":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
@@ -220,7 +220,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		runAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i)
 	}
-	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v1/issues/TEST-9/messages POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
+	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v2/issues/TEST-9/comments POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
 	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
 		t.Fatalf("requests %v reason %q actor %q", requests, reason, actor)
 	}

@@ -20,7 +20,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 		method, path string
 		body         map[string]any
 	}
-	for _, path := range []string{"/api/v1/issues", "/api/v1/issues/ABC-1/comments", "/api/v1/issues/ABC-1/asks", "/api/v1/comments/comment-id", "/api/v1/asks/ask-id/resolve", "/api/v1/issues/ABC-1/messages", "/api/v1/issues/ABC-1/status-change"} {
+	for _, path := range []string{"/api/v1/issues", "/api/v1/issues/ABC-1/comments", "/api/v1/issues/ABC-1/asks", "/api/v1/comments/comment-id", "/api/v1/asks/ask-id/resolve", "/api/v2/issues/ABC-1/comments", "/api/v1/issues/ABC-1/status-change"} {
 		fake.routes[path] = func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -44,7 +44,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			case "/api/v1/issues/ABC-1/asks":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"ask-id","asked_of":"ada@example.test","waiting_on_person":"ada@example.test","advice":{}}`))
-			case "/api/v1/issues/ABC-1/messages":
+			case "/api/v2/issues/ABC-1/comments":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"message-id","body":"reason","advice":{}}`))
 			case "/api/v1/comments/comment-id":
@@ -90,7 +90,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 		{"POST", "/api/v1/issues/ABC-1/asks", map[string]any{"question": "question", "asked_of": "ada@example.test", "actor": actor}},
 		{"DELETE", "/api/v1/comments/comment-id", map[string]any{"actor": actor}},
 		{"POST", "/api/v1/asks/ask-id/resolve", map[string]any{"kind": "retracted", "reason": "undone in the room", "actor": actor}},
-		{"POST", "/api/v1/issues/ABC-1/messages", map[string]any{"body": "reason", "actor": actor}},
+		{"POST", "/api/v2/issues/ABC-1/comments", map[string]any{"body": "reason", "actor": actor}},
 		{"POST", "/api/v1/issues/ABC-1/status-change", map[string]any{"status": "done", "actor": actor}},
 	}
 	if !reflect.DeepEqual(requests, want) {
@@ -214,7 +214,7 @@ func TestWriteRefusalsPreserveOnlyCodeAndMapParentRefusals(t *testing.T) {
 func TestCloseDoesNotChangeStatusWhenReasonPostFails(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	fake.routes["/api/v1/issues/ABC-1/messages"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/issues/ABC-1/comments"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(403)
 		_, _ = w.Write([]byte(`{"code":"DENIED"}`))
 	}
@@ -251,7 +251,7 @@ func TestPartyAddressesStayInCodeWithExistingBackticksAndEscapes(t *testing.T) {
 func TestWriteRefusalsOnEveryRoute(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	for _, path := range []string{"/api/v1/issues/ABC-1/comments", "/api/v1/issues/ABC-1/asks", "/api/v1/comments/c", "/api/v1/asks/a/resolve", "/api/v1/issues/ABC-1/messages"} {
+	for _, path := range []string{"/api/v1/issues/ABC-1/comments", "/api/v1/issues/ABC-1/asks", "/api/v1/comments/c", "/api/v1/asks/a/resolve", "/api/v2/issues/ABC-1/comments"} {
 		fake.routes[path] = func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"code":"DENIED","error":"private room words"}`))
@@ -280,7 +280,7 @@ func TestWriteRefusalsOnEveryRoute(t *testing.T) {
 func TestCloseSurfacesStatusRefusalAfterPostingReason(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	fake.answer("/api/v1/issues/ABC-1/messages", `{}`)
+	fake.answer("/api/v2/issues/ABC-1/comments", `{}`)
 	fake.routes["/api/v1/issues/ABC-1/status-change"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte(`{"code":"PARENT_STATUS_CONFLICT"}`))
@@ -325,7 +325,7 @@ func TestCloseRefusesTheStatusWriteIfTheSessionEndsAfterTheReason(t *testing.T) 
 		}
 		return "pi"
 	})
-	fake.routes["/api/v1/issues/ABC-1/messages"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/issues/ABC-1/comments"] = func(w http.ResponseWriter, _ *http.Request) {
 		ended.Store(true)
 		_, _ = w.Write([]byte(`{}`))
 	}
