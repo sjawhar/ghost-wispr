@@ -619,6 +619,8 @@ type orderRun struct {
 	atRest, unreached   bool
 	newerBlocked        bool
 	deleteDone          bool                       // the delete writer removed its segment
+	repairWrote         bool                       // the repair newer rewrote the raw summary
+	nextPoll            func()                     // the batch poller's next poll of a job whose apply failed
 	atNewerStart        int                        // refinement_attempt as the newer writer started
 	batchClaims         map[string]orderBatchClaim // each batch job's claim, by label
 	newerDone           <-chan struct{}
@@ -1435,8 +1437,14 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 			}
 			return nil
 		}}
-		if _, err := repairStructuredSummaries(ctx, store, func(id string) { r.deliver(u, id) }); err != nil {
+		repaired, err := repairStructuredSummaries(ctx, store, func(id string) { r.deliver(u, id) })
+		if err != nil {
 			r.note("%s repair: %v", label, err)
+		}
+		if repaired > 0 {
+			r.mu.Lock()
+			r.repairWrote = true
+			r.mu.Unlock()
 		}
 	case orderDelete:
 		segments, err := u.db.GetSegments(r.id)
@@ -1524,18 +1532,49 @@ func (r *orderRun) applyBatch(ctx context.Context, u *orderUnit, name string) {
 	}
 	if _, _, err := applySummaryBatchResults(u.db, u.hub, func(id string) { r.deliver(u, id) }, name, []summary.BatchResult{result}); err != nil {
 		r.note("%s batch apply: %v", label, err)
-		// The job's session is still pending: the poller's next poll applies
-		// the result again (pollSummaryBatches).
-		if _, _, err := applySummaryBatchResults(u.db, u.hub, func(id string) { r.deliver(u, id) }, name, []summary.BatchResult{result}); err != nil {
-			r.note("%s batch apply at the next poll: %v", label, err)
+		// The job's session is still pending in its batch: the poller's next
+		// poll applies the result again (pollSummaryBatches), once the store
+		// error has passed (runNextPoll, after the fault is disarmed).
+		r.mu.Lock()
+		r.nextPoll = func() {
+			if _, _, err := applySummaryBatchResults(u.db, u.hub, func(id string) { r.deliver(u, id) }, name, []summary.BatchResult{result}); err != nil {
+				r.note("%s batch apply at the next poll: %v", label, err)
+			}
 		}
+		r.mu.Unlock()
 	}
+}
+
+// runNextPoll is the batch poller's next poll of a job whose apply a store
+// error failed, on the process that polled it. A process that exited leaves
+// the job to the next start's poll (restart).
+func (r *orderRun) runNextPoll(u *orderUnit) {
+	r.mu.Lock()
+	poll := r.nextPoll
+	r.nextPoll = nil
+	r.mu.Unlock()
+	if poll == nil || u.closed.Load() {
+		return
+	}
+	poll()
 }
 
 // settle waits until the session is at rest: nothing running, nothing held,
 // and no fake called for a moment. It returns false when that does not come
 // within 5 s.
 func (r *orderRun) settle(u *orderUnit) bool { return r.settleWithin(u, 5*time.Second) }
+
+// owedToTheNextStart reports whether row is an end's refinement that its
+// start could not take (a store error): the end's own write marked it owed
+// (seal_wait), its start took no number, and the next start's recovery owes
+// it one automatic retry (session.Manager's end, manager.go:948-954).
+// Nothing of this process runs it: the row is at rest, as I1 allows.
+func (r *orderRun) owedToTheNextStart(row orderRow) bool {
+	c := r.c
+	return c.older == orderEnd && c.at == orderAtStart && c.ending == orderStoreError &&
+		row.RefinementStatus == storage.RefinementPending && row.Resume == "seal_wait" &&
+		row.RefinementAttempt == r.before.RefinementAttempt
+}
 
 // settleWithin is settle with its own deadline.
 func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
@@ -1550,7 +1589,7 @@ func (r *orderRun) settleWithin(u *orderUnit, within time.Duration) bool {
 			last, quietSince = n, time.Now()
 		}
 		atRest := row.RefinementStatus != storage.RefinementRunning && row.SummaryStatus != storage.SummaryRunning &&
-			!slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume)
+			(!slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume) || r.owedToTheNextStart(row))
 		if atRest && time.Since(quietSince) > 20*time.Millisecond {
 			return true
 		}
@@ -1756,6 +1795,7 @@ func runOrderCase(t *testing.T, root string, c *orderCase) *orderRun {
 		r.wg(labelOlder).Wait()
 		r.settle(u)
 		r.disarmChecked()
+		r.runNextPoll(u)
 		r.runNewer(u)
 		r.waitNewer()
 		r.atRest = r.settle(u)
@@ -1822,6 +1862,7 @@ func runOrderCase(t *testing.T, root string, c *orderCase) *orderRun {
 		r.waitNewer()
 		r.settle(u)
 		r.disarmChecked()
+		r.runNextPoll(u)
 	}
 	r.atRest = r.settle(u)
 	r.final = r.mustRow(u)
@@ -2926,12 +2967,21 @@ func (o *orderOracle) compare(r *orderRun, owner, part string) {
 	}
 	exp := *want
 	r.mu.Lock()
-	deleted := r.deleteDone
+	deleted, repaired := r.deleteDone, r.repairWrote
 	r.mu.Unlock()
 	if owner == labelOlder && c.newer == orderDelete && deleted {
 		// The delete removed the untimed live line before the older refined:
 		// the older's alone run on the fixture still has it.
 		exp.Transcript = strings.Replace(exp.Transcript, "\n\nthe second live line", "", 1)
+	}
+	if owner == labelOlder && c.newer == orderRepair && repaired && summaryLabel(exp.Summary) == "(raw)" {
+		// The repair rewrote the raw summary the older found while the older
+		// ran, and wrote no status (repairStructuredSummaries): an older
+		// whose summary failed keeps the repaired text. Its alone run has no
+		// repair.
+		if _, text, _, err := parseStoredStructuredSummary(strings.TrimSpace(exp.Summary)); err == nil {
+			exp.Summary = text
+		}
 	}
 	got := outcomeOf(r.final)
 	switch part {
