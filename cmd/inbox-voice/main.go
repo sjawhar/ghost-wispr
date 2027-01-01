@@ -67,20 +67,43 @@ func list(name string) []string {
 	return out
 }
 
+// loadSetUp is the configuration at path, with its local settings. One that
+// would give another voice than its author meant is refused: the loader's
+// warnings, a misspelled key and a missing file all leave a default in place.
+func loadSetUp(path string) (*config.Config, error) {
+	cfg, warnings, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	var unset []string
+	for _, s := range []struct {
+		key string
+		set bool
+	}{{"instructions", cfg.Voice.Instructions != ""}, {"tools", len(cfg.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
+		if !s.set {
+			unset = append(unset, "voice."+s.key)
+		}
+	}
+	if len(unset) > 0 {
+		return nil, fmt.Errorf("%s does not set %s", path, strings.Join(unset, ", "))
+	}
+	if len(warnings) > 0 {
+		return nil, fmt.Errorf("%s: %s", path, strings.Join(warnings, " "))
+	}
+	if cfg.DispatchToken == "" {
+		return nil, fmt.Errorf("%s is not set: %s names it for the Dispatch token", cmp.Or(cfg.Voice.DispatchTokenEnv, config.EnvPrefix+"DISPATCH_TOKEN"), path)
+	}
+	return &cfg, nil
+}
+
 func run() error {
 	logf := log.Printf
 	path := config.PathFromEnvironment()
-	cfg, warnings, err := config.Load(path)
+	cfg, err := loadSetUp(path)
 	if err != nil {
 		return err
 	}
-	for _, w := range warnings {
-		logf("inbox-voice: %s: %s", path, w)
-	}
 	dispatchURL, token := cfg.Voice.DispatchURL, cfg.DispatchToken
-	if dispatchURL == "" || token == "" {
-		return fmt.Errorf("%s: set voice.dispatch_url, and the variable voice.dispatch_token_env names (%q) to the Dispatch token", path, cfg.Voice.DispatchTokenEnv)
-	}
 	d := phone.NewDispatch(dispatchURL, token, nil)
 	d.Assignee = cmp.Or(strings.TrimSpace(os.Getenv("INBOX_ASSIGNEE")), "me")
 	records, err := dispatch.NewClient(dispatchURL, token, nil)
@@ -115,8 +138,8 @@ func run() error {
 		return fmt.Errorf("%s: voice.tools names %s, which the program does not have", path, strings.Join(missing, ", "))
 	}
 
-	signIn := providers.New(&cfg, providers.Options{})
-	if _, err := engines.New(&cfg, signIn, nil); err != nil {
+	signIn := providers.New(cfg, providers.Options{})
+	if _, err := engines.New(cfg, signIn, nil); err != nil {
 		return err
 	}
 	engine := cfg.Voice.Engine
@@ -132,7 +155,7 @@ func run() error {
 			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			names := functions.Names(nctx)
 			cancel()
-			v, err := engines.New(&cfg, signIn, append(slices.Clone(cfg.Voice.Keyterms), names...))
+			v, err := engines.New(cfg, signIn, append(slices.Clone(cfg.Voice.Keyterms), names...))
 			if err != nil {
 				return nil, err
 			}

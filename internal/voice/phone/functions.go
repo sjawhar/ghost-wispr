@@ -172,7 +172,8 @@ func (f *Functions) register() {
 }
 
 // Only leaves the voice the functions named, and returns the names there is
-// no function for. With no name, it has them all.
+// no function for. With no name, it has them all. It comes before the first
+// call.
 func (f *Functions) Only(names []string) (missing []string) {
 	if len(names) == 0 {
 		return nil

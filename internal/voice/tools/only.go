@@ -3,7 +3,8 @@ package tools
 import "slices"
 
 // Only leaves the voice the functions named, and returns the names the set
-// has no function for. With no name, it has them all.
+// has no function for. With no name, it has them all. It comes before the
+// voice is given the set.
 func (s *Set) Only(names []string) (missing []string) {
 	if len(names) == 0 {
 		return nil
