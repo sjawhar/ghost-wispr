@@ -2032,9 +2032,9 @@ func TestResummarize(t *testing.T) {
 
 	called := make(chan resummarizeCall, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- resummarizeCall{sessionID: sessionID, preset: preset}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2094,8 +2094,8 @@ func TestResummarizeInvalidSessionID(t *testing.T) {
 	}
 
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
-			return nil
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2121,9 +2121,9 @@ func TestAPI_Resummarize_InvalidJSONReturns400(t *testing.T) {
 
 	called := make(chan struct{}, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- struct{}{}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2155,9 +2155,9 @@ func TestAPI_Resummarize_ValidRequestStill202(t *testing.T) {
 
 	called := make(chan struct{}, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- struct{}{}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {

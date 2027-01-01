@@ -25,6 +25,9 @@ import (
 var (
 	ErrDeepgramNotConfigured = errors.New("deepgram not configured")
 
+	// ErrSummariesOff is what Resummarize returns when no summarization model
+	// is configured: no summary starts.
+	ErrSummariesOff = errors.New("summarization not configured")
 	// ErrSyncNotConfigured is what RetrySync returns when Google Drive sync is off.
 	ErrSyncNotConfigured = errors.New("google drive sync is not configured")
 	// ErrDriveUnavailable is what RetrySync wraps when Google Drive did not
@@ -204,7 +207,16 @@ type ControlHooks struct {
 	UnitOnlySessions func() int
 	ActiveSession    func() (string, time.Time)
 	Presets          func() map[string]config.Preset
-	Resummarize      func(ctx context.Context, sessionID, preset string) error
+	// Resummarize starts session sessionID's summary again, with preset (""
+	// for the one the summarizer picks), as work the app's stop waits for,
+	// and returns the summary's work, which reads the text and makes the
+	// summary under the start's claim, or the start's error: ErrSummariesOff
+	// when summaries are off, stopping.ErrStopped once the stop has run,
+	// sql.ErrNoRows when the session is merged or gone, or a store error. A
+	// failed start writes nothing and calls no model. The resummarize and
+	// retry-summary routes answer with that error, or run the work after
+	// the answer (GoStoreWork).
+	Resummarize      func(ctx context.Context, sessionID, preset string) (summarize func(ctx context.Context), err error)
 	OnSessionDeleted func(sessionIDs []string) // the deleted session, then those merged into it
 	// HoldSessionAudio keeps the app's own writers off the audio files of
 	// sessionIDs (a session and those merged into it) until release is

@@ -337,7 +337,7 @@ func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
 	}
 }
 
-// TestARefinementWhoseMarkCannotBeWrittenIsFailed fails if RefineSession,
+// TestARefinementWhoseMarkCannotBeWrittenWritesNothing fails if RefineSession,
 // whose start cannot be written (storage's StartRefinement, the one statement
 // that takes the attempt's number and writes its mark), changes the
 // session's row, does not return the start's error, or calls the sealed hook
@@ -348,7 +348,7 @@ func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
 // the press gets the error (the Retry route answers with it, D2). A session
 // with an earlier deletion, whose generation is not 0 and whose refinement
 // had completed, keeps its row too.
-func TestARefinementWhoseMarkCannotBeWrittenIsFailed(t *testing.T) {
+func TestARefinementWhoseMarkCannotBeWrittenWritesNothing(t *testing.T) {
 	for _, deleted := range []bool{false, true} {
 		name := "pending"
 		if deleted {

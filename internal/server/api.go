@@ -1523,10 +1523,9 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		go func() {
-			_ = controls.Resummarize(context.Background(), sessionID, body.Preset)
-		}()
-
+		if !startSummary(w, r, controls, sessionID, body.Preset) {
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 	})
 
@@ -1542,10 +1541,9 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		go func() {
-			_ = controls.Resummarize(context.Background(), sessionID, "")
-		}()
-
+		if !startSummary(w, r, controls, sessionID, "") {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"triggered": true})
 	})
 
@@ -2457,4 +2455,32 @@ func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *Control
 		controls.OnStatusChanged(false)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// startSummary starts session sessionID's summary with preset through
+// controls.Resummarize before the route answers (decision D5): a start that
+// failed is answered with its error, and nothing is written or summarized;
+// 503 when summaries are off or the app is stopping, 404 when the session is
+// merged or gone (sql.ErrNoRows), and 500 for any other error. A summary
+// that started is made after the answer, as work the app's stop waits for
+// (GoStoreWork), and startSummary reports true.
+func startSummary(w http.ResponseWriter, r *http.Request, controls *ControlHooks, sessionID, preset string) bool {
+	summarize, err := controls.Resummarize(r.Context(), sessionID, preset)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, ErrSummariesOff), errors.Is(err, stopping.ErrStopped):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, sql.ErrNoRows):
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return false
+	}
+	if controls.GoStoreWork != nil {
+		controls.GoStoreWork(summarize)
+	} else {
+		go summarize(context.Background())
+	}
+	return true
 }

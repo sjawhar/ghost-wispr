@@ -1016,7 +1016,16 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"202": map[string]any{
-							"description": "Resummarization triggered",
+							"description": "The summary started; it is made in the background",
+						},
+						"404": map[string]any{
+							"description": "No summary started: the session is merged or gone",
+						},
+						"500": map[string]any{
+							"description": "No summary started: the store refused the start; the error says why",
+						},
+						"503": map[string]any{
+							"description": "No summary started: summarization is not configured, or the app is stopping",
 						},
 					},
 				},
@@ -1024,7 +1033,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/retry-summary": map[string]any{
 				"post": map[string]any{
 					"summary":     "Retry summary generation",
-					"description": "Retry generating summary for a session",
+					"description": "Start the session's summary again, with the preset the summarizer picks. The summary starts before the answer; it is made in the background",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -1038,7 +1047,16 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
-							"description": "Retry triggered",
+							"description": "The summary started (triggered: true)",
+						},
+						"404": map[string]any{
+							"description": "No summary started: the session is merged or gone",
+						},
+						"500": map[string]any{
+							"description": "No summary started: the store refused the start; the error says why",
+						},
+						"503": map[string]any{
+							"description": "No summary started: summarization is not configured, or the app is stopping",
 						},
 					},
 				},

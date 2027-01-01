@@ -40,7 +40,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
-	"github.com/sjawhar/ghost-wispr/internal/summary"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -1167,7 +1166,8 @@ func main() {
 	// claimed: this run polls only the job it submits itself, so left to the
 	// old job the session would stay running with nothing to end it. The
 	// backlog's summary is a new summary attempt, and the old job's result,
-	// if it is polled later, is dropped (storage's UpdateSummaryAtClaim).
+	// if it is polled later, is dropped (storage's UpdateSummary under the
+	// job's claim).
 	if ids, err := store.RecoverInterruptedSummaries(); err != nil {
 		slog.Warn("failed to recover interrupted summaries", "error", err)
 	} else if len(ids) > 0 {
@@ -1175,25 +1175,8 @@ func main() {
 	}
 
 	// Backfill sessions with empty titles.
-	emptyTitleSessions, err := store.GetSessionsWithEmptyTitles()
-	if err != nil {
-		slog.Warn("failed to query sessions with empty titles", "error", err)
-	} else if len(emptyTitleSessions) > 0 {
-		for i := range emptyTitleSessions {
-			sess := &emptyTitleSessions[i]
-			segments, _ := store.GetSegments(sess.ID)
-			var transcript string
-			for j := range segments {
-				if strings.TrimSpace(segments[j].Text) != "" {
-					transcript += segments[j].Text + "\n"
-				}
-			}
-			title := summary.GenerateTitle("", transcript, segments, sess.StartedAt)
-			if err := store.UpdateTitle(sess.ID, title); err != nil {
-				slog.Warn("failed to backfill title", "session_id", sess.ID, "error", err)
-			}
-		}
-		log.Printf("backfilled %d session(s) with empty titles", len(emptyTitleSessions))
+	if filled := backfillEmptyTitles(store); filled > 0 {
+		log.Printf("backfilled %d session(s) with empty titles", filled)
 	}
 
 	assets, err := fs.Sub(staticFiles, "static")

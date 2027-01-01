@@ -485,12 +485,12 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 				return "e"
 			},
 			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
-				sessions, _, empty, err := readBatchSummarySessions(store, []string{id})
-				if err != nil || len(sessions) != 0 || len(empty) != 1 {
-					t.Fatalf("batch input: sessions %+v, empty %v, %v; want one empty transcript", sessions, empty, err)
+				batch, err := startBatchSummaries(store, []string{id})
+				if err != nil || len(batch.sessions) != 0 || len(batch.empty) != 1 {
+					t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 				}
 				between()
-				completeEmptySummaries(store, empty)
+				completeEmptySummaries(store, batch.empty)
 			},
 		},
 	} {

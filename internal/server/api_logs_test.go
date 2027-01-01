@@ -85,9 +85,9 @@ func TestRetryEndpoints(t *testing.T) {
 	var summaryCalled, syncCalled, refinementCalled atomic.Bool
 
 	controls := &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			summaryCalled.Store(true)
-			return nil
+			return func(context.Context) {}, nil
 		},
 		RetrySync: func(ctx context.Context, sessionID string) error {
 			syncCalled.Store(true)

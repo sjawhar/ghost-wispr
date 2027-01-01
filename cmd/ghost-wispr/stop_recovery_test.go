@@ -698,7 +698,7 @@ func TestTheStopWaitsForTheSummarysEnvoyPublish(t *testing.T) {
 		}},
 		{"a requested summary", storage.SummaryCompleted, func(manager *session.Manager, store *storage.SQLiteStore, publish func(string), id string) {
 			hook := resummarizeUntilStop(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, publish)
-			go func() { _ = hook(context.Background(), id, "") }() // as the API runs it
+			go func() { _ = requestSummary(context.Background(), hook, manager.Go, id, "") }() // as the API runs it
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -754,9 +754,9 @@ func TestTheStopWaitsForARequestedSummary(t *testing.T) {
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	summarizer := &heldSummarizer{entered: make(chan struct{}), stall: 100 * time.Millisecond}
 	hook := resummarizeUntilStop(manager, store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
-	go func() { _ = hook(context.Background(), id, "minutes") }() // as the API runs it
+	go func() { _ = requestSummary(context.Background(), hook, manager.Go, id, "minutes") }() // as the API runs it
 	stopDuringSummary(t, store, manager, summarizer, id, nil)
-	if err := hook(context.Background(), id, ""); !errors.Is(err, stopping.ErrStopped) {
+	if err := requestSummary(context.Background(), hook, manager.Go, id, ""); !errors.Is(err, stopping.ErrStopped) {
 		t.Fatalf("a requested summary after the stop = %v, want %v", err, stopping.ErrStopped)
 	}
 }

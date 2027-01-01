@@ -119,3 +119,20 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 		})
 	}
 }
+
+// requestSummary runs hook, the API's resummarize (resummarizeUntilStop), as
+// the summary routes do: the start now, and then the summary's work through
+// goStoreWork, or at once on this goroutine when goStoreWork is nil. It
+// returns the start's error.
+func requestSummary(ctx context.Context, hook func(context.Context, string, string) (func(context.Context), error), goStoreWork func(func(context.Context)), id, preset string) error {
+	summarize, err := hook(ctx, id, preset)
+	if err != nil {
+		return err
+	}
+	if goStoreWork == nil {
+		summarize(ctx)
+		return nil
+	}
+	goStoreWork(summarize)
+	return nil
+}

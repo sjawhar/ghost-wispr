@@ -442,8 +442,8 @@ var sessionColumns = []string{
 	// the app stopped inside at that time (RecoverStaleSessions).
 	`closed_at TEXT NOT NULL DEFAULT ''`,
 	// Counts the starts of the session's summary, each an attempt: a summary
-	// batch job's claim (summary_batches.attempt) stores its result only
-	// while it is the session's attempt (StartSummaryLegacy, UpdateSummaryAtClaim).
+	// write stores only while its claim is the session's attempt, a batch
+	// job's claim (summary_batches.attempt) too (StartSummary, UpdateSummary).
 	// 0 for a session from before it was kept.
 	`summary_attempt INTEGER NOT NULL DEFAULT 0`,
 	// 1 for a test session (CreateTestSession), which an acceptance step
@@ -974,6 +974,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 			state TEXT NOT NULL DEFAULT 'pending',
 			provider TEXT NOT NULL DEFAULT '',
 			attempt INTEGER NOT NULL DEFAULT 0,
+			title TEXT NOT NULL DEFAULT '',
+			delivered INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (batch_name, session_id),
 			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		);
@@ -984,11 +986,18 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// The provider that took each batch job, which polls it
 		// (RecordSummaryBatch); '' for a job recorded before it was kept.
 		`provider TEXT NOT NULL DEFAULT ''`,
-		// The summary attempt each claim started (StartBatchSummaryLegacy): its
+		// The summary attempt each claim started (StartBatchSummary): its
 		// result stores only while that is the session's attempt. 0 for a
-		// claim recorded before it was kept, as every session's attempt then
-		// is, until its next start.
+		// claim recorded before it was kept, which every write refuses: the
+		// session's summary is then made by the next start's backlog.
 		`attempt INTEGER NOT NULL DEFAULT 0`,
+		// The title each claim's start read, and whether Envoy may already
+		// have had a summary of the session then (StartBatchSummary): the
+		// job's result writes the title only over it, and moves the summary
+		// version as an online summary does (UpdateSummary). '' and 0 for a
+		// claim recorded before they were kept.
+		`title TEXT NOT NULL DEFAULT ''`,
+		`delivered INTEGER NOT NULL DEFAULT 0`,
 	); err != nil {
 		return err
 	}
