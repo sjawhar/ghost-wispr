@@ -60,7 +60,11 @@ const defaultListenAddress = "127.0.0.1:8080"
 const captureStateWarningKey = "capture-state"
 
 //go:embed static/*
-var staticFiles embed.FS
+var embeddedStatic embed.FS
+
+// staticFiles holds the web app main serves, under static/. A test that
+// runs main replaces it: a build without the web app embeds no index.html.
+var staticFiles fs.FS = embeddedStatic
 
 // importRestoredDriveSession returns the Drive restore callback: it imports
 // one restored session with the recording file names its folder holds, in

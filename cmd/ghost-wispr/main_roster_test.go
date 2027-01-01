@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
@@ -44,7 +45,11 @@ import (
 func TestMainGivesItsRosterToTheVoiceAndItsLink(t *testing.T) {
 	if os.Getenv(ownProcessEnv) == t.Name() {
 		// The child: main as the unit runs it, with no argument, which is
-		// the recorder and not one of its commands.
+		// the recorder and not one of its commands. A build without the
+		// web app embeds no index.html, which main's server reads as it
+		// starts; this test reads no page, so main serves a stand-in, as
+		// the tests that build the server do.
+		staticFiles = fstest.MapFS{"static/index.html": {Data: []byte("ok")}}
 		os.Args = os.Args[:1]
 		main()
 		return
