@@ -1353,6 +1353,20 @@ func claimVerbIn(part string) bool {
 	return false
 }
 
+// claimsIn reports whether text says a write has gone out (ClaimsSent),
+// and whether it says one was made (ClaimsWrite, or sent), read whole and
+// clause by clause (claimClause): "Changes requested, and approved." says
+// two verdicts went out, though no words of a claim hold the whole of it
+// (Sol's ninth review, finding 12).
+func claimsIn(text string, labels []string) (sent, write bool) {
+	sent, write = ClaimsSent(text), ClaimsWrite(text, labels)
+	for _, part := range claimClause.Split(text, -1) {
+		sent = sent || ClaimsSent(part)
+		write = write || ClaimsWrite(part, labels)
+	}
+	return sent, sent || write
+}
+
 // askClaim is one clause of a claim: the kinds of write it names
 // (claimKinds), the verdicts (claimVerdicts), and the ask it speaks of,
 // or "" for none: then any write of its kinds and verdicts.
@@ -1362,23 +1376,23 @@ type askClaim struct {
 }
 
 // askClaims are the claims of text, one for each clause that claims a
-// write (ClaimsSent, ClaimsWrite) or, in a sentence that claims one, holds
-// a claim verb (claimVerbIn), and one for each ask that clause names. A
-// clause takes the kinds and the verdicts it names, or, when it names
-// none, those of the clause before it in its sentence, else the clause
-// after it, else the claim's. A clause that names no ask speaks of the
-// asks the clause before it in its sentence spoke of ("I requested changes
-// on the release checklist and I approved it": "it" is the checklist), and
-// with none before it of any write ("I requested changes and approved
-// it"). An ask named that no claim speaks of takes one of every kind and
-// verdict of the claim, as does a claim with no clause that claims a
-// write. Each stays a claim of its own, which a write must hold (Sol's
-// sixth review: a claim's verdicts were pooled across the asks it names,
-// so swapped verdicts passed; Sol's seventh: a comment fitted any verdict;
-// Sol's eighth: one ask's verdicts were pooled, so one sent verdict held
-// both clauses; Sol's ninth, finding 12: a clause that did not repeat its
-// ask's name was no claim, and with no ask named any verdict of the claim
-// held every clause).
+// write (ClaimsSent, ClaimsWrite) or, in a sentence that claims one
+// (claimsIn), holds a claim verb (claimVerbIn), and one for each ask that
+// clause names. A clause takes the kinds and the verdicts it names, or,
+// when it names none, those of the clause before it in its sentence, else
+// the clause after it, else the claim's. A clause that names no ask speaks
+// of the asks the clause before it in its sentence spoke of ("I requested
+// changes on the release checklist and I approved it": "it" is the
+// checklist), and with none before it of any write ("I requested changes
+// and approved it"). An ask named that no claim speaks of takes one of
+// every kind and verdict of the claim, as does a claim with no clause that
+// claims a write. Each stays a claim of its own, which a write must hold
+// (Sol's sixth review: a claim's verdicts were pooled across the asks it
+// names, so swapped verdicts passed; Sol's seventh: a comment fitted any
+// verdict; Sol's eighth: one ask's verdicts were pooled, so one sent
+// verdict held both clauses; Sol's ninth, finding 12: a clause that did
+// not repeat its ask's name was no claim, and with no ask named any
+// verdict of the claim held every clause).
 func (c *Call) askClaims(text string, named []string, labels map[string][]string) []askClaim {
 	fns := c.cfg.Functions
 	var all []string
@@ -1388,7 +1402,7 @@ func (c *Call) askClaims(text string, named []string, labels map[string][]string
 	allKinds, allVerdicts := claimKinds(text), claimVerdicts(text)
 	var out []askClaim
 	for _, sentence := range claimSentence.Split(text, -1) {
-		claims := ClaimsSent(sentence) || ClaimsWrite(sentence, all)
+		_, claims := claimsIn(sentence, all)
 		parts := claimClause.Split(sentence, -1)
 		asks := make([][]string, len(parts))
 		kinds, verdicts := make([][]string, len(parts)), make([][]string, len(parts))
@@ -1565,8 +1579,8 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	for _, l := range labels {
 		all = append(all, l...)
 	}
-	sent := ClaimsSent(text)
-	if !sent && !ClaimsWrite(text, all) {
+	sent, write := claimsIn(text, all)
+	if !write {
 		return claimFault{}
 	}
 	if len(acts) == 0 {
