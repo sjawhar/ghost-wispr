@@ -47,13 +47,15 @@ type Manager struct {
 	prevTimeout                    time.Duration
 	capturePaused                  bool                    // no session may start while true
 	sessionStarts                  int                     // session starts under way
+	startsBegun                    uint64                  // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
+	storedWordsGrace               time.Duration           // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
 	sessionSeq                     uint64                  // settled session starts so far; each start's sequence number (SessionMark)
 	starts                         map[uint64]settledStart // the last startIDsKept settled starts, by sequence number (SessionOfStart, StartSettledAt)
 	startsDone                     *sync.Cond              // signalled (with mu) when a session start finishes
 	endingSession                  bool                    // an end of the current session is under way
-	endsDone                       *sync.Cond              // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
+	endsDone                       *sync.Cond              // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
 	endsRunning                    int                     // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
-	flushesRunning                 int                     // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
+	flushQueue                     []*takenWords           // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
 	sealedSession                  string                  // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd              // how far an end of the current session that failed got
 	phaseOverride                  *Phase                  // set only by tests: the phase phaseLocked reports in place of the meeting's own, to reach a phase no state gives
@@ -62,6 +64,8 @@ type Manager struct {
 	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
 	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
 	resumes                        int                     // capture resumes so far
+	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	pausedWords                    []transcribe.Word       // words finalized during a pause that its resume found while the current session ended: they go to it (takeWordsLocked)
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -90,12 +94,27 @@ type Manager struct {
 	// (RefineSession, SummarizeSession, the session-ended hook), and the app's
 	// background work on the store. Once stopped (backgroundStopped, under mu),
 	// nothing more starts. backgroundRunning, under mu, counts the work still
-	// running.
+	// running; endsDone is signalled when it falls.
 	background        context.Context
 	stopBackground    context.CancelCauseFunc
-	backgroundWork    sync.WaitGroup
 	backgroundRunning int
 	backgroundStopped bool
+
+	// endsOver ends when StopBackground stops waiting, at the latest the
+	// stored-words grace past its deadline, and with it every session end's
+	// context (EndContext). endsCut ends when the stop's limit passes, and
+	// at the latest before the stop returns past it, and ends endsOver with
+	// it: from then the manager starts no store call (cutStore), as the
+	// store closes once the stop returns (settleEnds). A stop that returns
+	// before its limit cuts nothing: an end that goes on or begins after it,
+	// as its caller's own end of a pause, still writes. endsLive,
+	// under mu, counts the end contexts not yet cancelled; endsDone is
+	// signalled when it falls.
+	endsCut  context.Context
+	cutEnds  context.CancelFunc
+	endsOver context.Context
+	overEnds context.CancelFunc
+	endsLive int
 }
 
 // sessionEnd is how far an end of a session got. An end that fails leaves it
@@ -107,6 +126,7 @@ type sessionEnd struct {
 	saved        bool      // the recorder has saved the recording, or the end gave it up
 	saveFailures int       // attempts to save the recording that failed
 	closeStored  bool      // endedAt is in the store (SessionStore.RecordSessionClose)
+	wordsWaited  bool      // the end's last attempt passed its deadline while words flushes took were stored (StopBackground finishes it)
 }
 
 // maxRecordingSaveAttempts is how many times ending a session tries to save
@@ -132,6 +152,7 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 		l = logging.WithModule(logger[0], "session")
 	}
 
+	endsCut, cutEnds := context.WithCancel(context.Background())
 	m := &Manager{
 		store:              store,
 		recorder:           recorder,
@@ -143,21 +164,24 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 		logger:             l,
 		batchLogger:        logging.WithModule(l, "transcribe"),
 		refinementWait:     30 * time.Second,
+		storedWordsGrace:   DefaultStoredWordsGrace,
 	}
 	m.startsDone = sync.NewCond(&m.mu)
 	m.endsDone = sync.NewCond(&m.mu)
 	m.background, m.stopBackground = context.WithCancelCause(context.Background())
-	detector.OnSessionEnd(func() {
+	m.endsCut, m.cutEnds = endsCut, cutEnds
+	m.endsOver, m.overEnds = context.WithCancel(endsCut)
+	detector.OnSessionEnd(func(silent string) {
+		if silent == "" {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// The silence is the current session's: a session that opens while
-		// this end waits for another (openWaitingSession) has its own timer.
-		m.mu.Lock()
-		silent := m.currentSessionID
-		m.mu.Unlock()
-		if silent != "" {
-			_ = m.endSession(ctx, silent)
-		}
+		// The silence is the session's the timer was armed for (armSilence):
+		// a session started since, a manual one with its longer timeout, or
+		// one that opens while this end waits for another
+		// (openWaitingSession), has its own timer.
+		_ = m.endSession(ctx, silent)
 	})
 
 	return m
@@ -203,7 +227,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	if stream == nil {
 		stream = m.stream
 	}
-	kept := m.afterFloorLocked(stream, mr)
+	kept := m.keptLocked(stream, mr)
 	m.mu.Unlock()
 	if kept == nil {
 		if mr.IsFinal {
@@ -217,7 +241,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	// may have moved the floor since, and buffer a final's, in one step under
 	// m.mu, which ResumeCapture and the end also hold.
 	m.mu.Lock()
-	kept = m.afterFloorLocked(stream, kept)
+	kept = m.keptLocked(stream, kept)
 	resumes := m.resumes
 	if kept != nil && mr.IsFinal {
 		words := liveWords(kept)
@@ -273,7 +297,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 
 	var err error
 	if mr.IsFinal && mr.SpeechFinal {
-		err = m.flushBuffer()
+		err = m.flushBuffer(context.Background())
 	}
 	if _, capturing := m.capturingSince(resumes); !capturing {
 		return nil, err
@@ -420,17 +444,41 @@ func (m *Manager) releasePreroll() {
 }
 
 func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
-	if err := m.flushBuffer(); err != nil {
+	if err := m.flushBuffer(context.Background()); err != nil {
 		return err
 	}
-	m.detector.OnUtteranceEnd()
+	m.armSilence()
 	return nil
 }
 
-func (m *Manager) flushBuffer() error {
+// takenWords are the words one flush took from the buffer, for the session it
+// picked for them, until they are stored. The fields the flushes share
+// (sessionID and claimErr as set, abandoned) change under m.mu; the flush
+// that stores the words reads them, and reads and stamps segments, without
+// it.
+type takenWords struct {
+	segments  []transcribe.Segment
+	sessionID string
+	claimErr  error // the flush found no session for the words (claimSessionLocked)
+	abandoned bool  // the flush that took them stopped waiting: the flush that stores the words before them stores these too
+}
+
+// flushBuffer stores the words in the buffer in their session, after the
+// words earlier flushes took: the end of a session flushes the words spoken
+// during it into the next session (openWaitingSession) while Deepgram can end
+// another utterance, and neither holds m.mu while it stores. A flush takes
+// its words and its place in that order in one hold of m.mu, and one that
+// takes none returns at once. Once ctx ends, a flush whose words are not
+// first stops waiting and returns nil: the flush that stores the words ahead
+// of them stores them after its own, and logs a failure. A session end passes
+// its deadline, which bounds none of the store's own writes; Deepgram's
+// results pass none. The meeting's phase (phase.go), read in the same hold of
+// m.mu, decides whether the flush takes the words at all.
+func (m *Manager) flushBuffer(ctx context.Context) error {
 	// Take the words and pick their session in one step under m.mu, which
 	// PauseCapture and ResumeCapture also hold: words taken before a pause go
-	// to the session they were spoken in, or are dropped while paused, and can
+	// to the session they were spoken in, or, while paused, to a session
+	// whose end has not returned (givePausedLocked), or are dropped, and can
 	// never open a session after the resume.
 	m.mu.Lock()
 	phase := m.phaseLocked()
@@ -438,24 +486,27 @@ func (m *Manager) flushBuffer() error {
 	// phase, with no default, so a phase added later is decided here
 	// (phase.go). Each case says whether the session takes the words: a
 	// phase no case names takes none, and panics below.
-	takesWords, splitAtClose := false, false
+	takesWords := false
 	switch phase {
 	case PhaseNone, PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
-		// The words are the current session's, or they open one.
+		// The words are the current session's, or they open one, or, while
+		// capture is paused, they go to a session whose end has not returned
+		// (givePausedLocked).
 		takesWords = true
 	case PhaseEnding:
-		// Once the end has sealed the session, words stored now would land
-		// in an ended session. They stay in the buffer, and the end sorts
-		// them as it sorts the words that come after it
-		// (raiseFloorToCloseLocked, openWaitingSession). Before the seal,
-		// the session's recording may be closed already: the words captured
-		// after it wait for the next session, which this end opens
-		// (endCurrentSession), and whose recording holds them (holdPreroll).
+		// Once the end has sealed the session (its write is under way),
+		// words stored now would land in an ended session. They stay in the
+		// buffer, and the end takes those that are the session's once it
+		// has written it (endSession). Before the seal, the session's
+		// recording may be closed already: the flush takes only the words
+		// captured before it, unless capture is paused, and the words
+		// captured after it wait for the next session, which this end opens
+		// (takeWordsLocked).
 		if m.sealedSession == m.currentSessionID {
 			m.mu.Unlock()
 			return nil
 		}
-		takesWords, splitAtClose = true, !m.capturePaused
+		takesWords = true
 	case PhaseEndFailedSealed:
 		// A failed end keeps the session sealed (ResumeCapture, pull
 		// request #347): the words heard since are the next session's, and
@@ -473,13 +524,25 @@ func (m *Manager) flushBuffer() error {
 		// type was made to stop.
 		panic(fmt.Sprintf("session: no rule for the words heard in %s", phase))
 	}
-	words := m.buffer.Flush()
-	if splitAtClose {
-		var later []transcribe.Word
-		words, later = m.splitAtCloseLocked(words)
-		m.buffer.PutBack(later)
+	return m.flushLocked(ctx, "")
+}
+
+// flushLocked takes the words of a flush that may take them (flushBuffer),
+// queues them behind the words earlier flushes took, and stores them. With
+// seal set, the end of session seal, it also seals that session (endSession)
+// in the hold of m.mu that takes the words: every word the buffer holds then,
+// captured before the recording closed, goes to the session, and every word
+// after it waits in the buffer. It must be called with m.mu held and returns
+// with it released.
+func (m *Manager) flushLocked(ctx context.Context, seal string) error {
+	if m.givePausedLocked() {
+		m.mu.Unlock()
+		return nil
 	}
-	segments := transcribe.GroupWordsBySpeaker(words)
+	segments := m.takeWordsLocked()
+	if seal != "" {
+		m.sealedSession = seal
+	}
 	if len(segments) == 0 {
 		m.mu.Unlock()
 		return nil
@@ -487,41 +550,214 @@ func (m *Manager) flushBuffer() error {
 	// The words are out of the buffer but not yet stored: an end of their
 	// session waits until they are before it writes the end (endSession), so
 	// the session never ends, nor its summary starts, without them.
-	m.flushesRunning++
-	defer func() {
-		m.mu.Lock()
-		m.flushesRunning--
-		m.endsDone.Broadcast()
-		m.mu.Unlock()
-	}()
-	sessionID, err := m.claimSessionLocked(time.Now().UTC())
-	if err != nil {
-		if errors.Is(err, ErrCapturePaused) {
-			// Late results for audio sent before the pause: no session may
-			// start while paused, so they are dropped.
-			m.logger.Info("dropped transcript received while capture is paused", "operation", "flush_buffer", "segments", len(segments))
+	taken := &takenWords{segments: segments}
+	m.flushQueue = append(m.flushQueue, taken)
+	sessionID, err := m.claimTakenLocked(ctx, taken)
+	m.mu.Lock()
+	taken.sessionID, taken.claimErr = sessionID, err
+	return m.storeTakenLocked(ctx, taken)
+}
+
+// takeWordsLocked takes from the buffer the words of the current session:
+// all of them, unless the session is ending and capture is not paused; then
+// only those captured before its recording closed, and the words spoken
+// after it wait for the next session, which its end opens
+// (endCurrentSession), and whose recording holds them (holdPreroll). The
+// words a resume found while the session ended (ResumeCapture) come first.
+// It must be called with m.mu held.
+func (m *Manager) takeWordsLocked() []transcribe.Segment {
+	words := m.buffer.Flush()
+	if m.endingSession && !m.capturePaused {
+		var later []transcribe.Word
+		words, later = m.splitAtCloseLocked(words)
+		m.buffer.PutBack(later)
+	}
+	words = append(m.pausedWords, words...)
+	m.pausedWords = nil
+	return transcribe.GroupWordsBySpeaker(words)
+}
+
+// storeTakenLocked stores taken, which waits in flushQueue with its session
+// picked. It must be called with m.mu held and returns with it released.
+func (m *Manager) storeTakenLocked(ctx context.Context, taken *takenWords) error {
+	defer m.wakeEndsAtDeadline(ctx)()
+	// The words at the head of the queue are stored next and leave it only
+	// once stored, so one flush stores at a time, in the order taken. A flush
+	// whose words are not at the head returns at its deadline and starts no
+	// store of the words ahead of it.
+	for m.flushQueue[0] != taken {
+		if ctx.Err() != nil {
+			taken.abandoned = true
+			m.mu.Unlock()
 			return nil
 		}
-		return err
+		m.endsDone.Wait()
 	}
+	var notes []func()
+	defer func() {
+		notes = append(notes, m.storeAbandonedLocked()...)
+		m.mu.Unlock()
+		m.writeNotes(ctx, notes)
+	}()
+	note, err := m.storeHeadLocked()
+	notes = append(notes, note)
+	return err
+}
 
-	for i := range segments {
-		// The stamp counts as pending from the moment it is taken until the
-		// store has it: a reader that caps its range below the oldest pending
-		// stamp cannot leave this line behind, however long the insert takes
-		// (EarliestPendingAppend).
-		segments[i].Timestamp = m.beginAppend()
-		err := m.store.AppendSegment(sessionID, segments[i])
-		m.endAppend(segments[i].Timestamp)
-		if err != nil {
-			return fmt.Errorf("append segment: %w", err)
+// storeTakenRecovered is storeTakenLocked with a panic in the store returned
+// as its error, so a session end that stores its words goes on to end the
+// session. It must be called with m.mu held and returns with it released.
+func (m *Manager) storeTakenRecovered(ctx context.Context, taken *takenWords) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("the store panicked: %v", p)
+		}
+	}()
+	return m.storeTakenLocked(ctx, taken)
+}
+
+// claimTakenLocked picks the session of the words taken, which wait in
+// flushQueue (claimSessionLocked). A claim that panics, as a session start's
+// store write can, gives up their place there as a store that panics does:
+// they leave the queue unstored, and, if they were at its head, the words
+// behind them whose flush stopped waiting are stored, so the flushes behind
+// go on. It must be called with m.mu held and returns with it released.
+func (m *Manager) claimTakenLocked(ctx context.Context, taken *takenWords) (string, error) {
+	claimed := false
+	defer func() {
+		if claimed {
+			return
+		}
+		m.mu.Lock()
+		head := m.flushQueue[0] == taken
+		m.flushQueue = slices.DeleteFunc(m.flushQueue, func(queued *takenWords) bool { return queued == taken })
+		var notes []func()
+		if head {
+			notes = m.storeAbandonedLocked()
+		}
+		m.endsDone.Broadcast()
+		m.mu.Unlock()
+		m.writeNotes(ctx, notes)
+	}()
+	sessionID, err := m.claimSessionLocked(time.Now().UTC())
+	claimed = true
+	return sessionID, err
+}
+
+// storeAbandonedLocked stores, with m.mu held, the words at the head of
+// flushQueue whose flush stopped waiting, in order, and returns their log
+// lines. Only the flush whose words were at the head calls it, also when the
+// store of its words or its claim panicked: no other flush would store them.
+// Those flushes have returned and get no error, so a store that panics counts
+// as a failure, and the words behind it are still stored.
+func (m *Manager) storeAbandonedLocked() []func() {
+	var notes []func()
+	for len(m.flushQueue) > 0 && m.flushQueue[0].abandoned {
+		note, err := m.storeHeadRecovered()
+		notes = append(notes, note, m.abandonedFailure(err))
+	}
+	return notes
+}
+
+// storeHeadLocked stores the words at the head of flushQueue, with m.mu
+// released, then takes them off the queue and takes m.mu back, also when the
+// store panics, so the flushes behind them go on. It returns a log line to
+// write once no flush waits behind it (writeNotes), and why the words were
+// not stored.
+func (m *Manager) storeHeadLocked() (note func(), err error) {
+	head := m.flushQueue[0]
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.flushQueue[0] = nil
+		m.flushQueue = m.flushQueue[1:]
+		m.endsDone.Broadcast()
+	}()
+	return m.storeWords(head)
+}
+
+// storeHeadRecovered is storeHeadLocked with a panic in the store returned
+// as its error.
+func (m *Manager) storeHeadRecovered() (note func(), err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("the store panicked: %v", p)
+		}
+	}()
+	return m.storeHeadLocked()
+}
+
+// abandonedFailure is the log line of words a flush stored for another flush
+// that stopped waiting, which gets no error back: nil when they were stored.
+func (m *Manager) abandonedFailure(err error) func() {
+	if err == nil {
+		return nil
+	}
+	return func() {
+		m.logger.Warn("could not store the words of a flush whose caller stopped waiting", "operation", "flush_buffer", "error", err)
+	}
+}
+
+// writeNotes writes the log lines a flush's stores left. The log writes to
+// stdout, which can block, so the lines wait until no flush waits behind
+// them, and the flush returns once ctx ends though the writer has not taken
+// them yet.
+func (m *Manager) writeNotes(ctx context.Context, notes []func()) {
+	notes = slices.DeleteFunc(notes, func(note func()) bool { return note == nil })
+	if len(notes) == 0 {
+		return
+	}
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		for _, note := range notes {
+			note()
+		}
+	}()
+	select {
+	case <-written:
+	case <-ctx.Done():
+	}
+}
+
+// storeWords runs with the manager's lock released, so a slow database
+// write holds back no end, resume or flush that only needs the lock. It
+// returns a log line to write once no flush waits behind it (writeNotes).
+func (m *Manager) storeWords(taken *takenWords) (func(), error) {
+	if taken.claimErr != nil {
+		if errors.Is(taken.claimErr, ErrCapturePaused) {
+			// Late results for audio sent before the pause: no session may
+			// start while paused, so they are dropped.
+			segments := len(taken.segments)
+			return func() {
+				m.logger.Info("dropped transcript received while capture is paused", "operation", "flush_buffer", "segments", segments)
+			}, nil
+		}
+		return nil, taken.claimErr
+	}
+	for i := range taken.segments {
+		if err := m.appendStamped(taken.sessionID, &taken.segments[i]); err != nil {
+			return nil, fmt.Errorf("append segment: %w", err)
 		}
 
 		if m.hub != nil {
-			m.hub.BroadcastLiveTranscript(sessionID, segments[i])
+			m.hub.BroadcastLiveTranscript(taken.sessionID, taken.segments[i])
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// appendStamped stamps segment and stores it in session sessionID. The stamp
+// counts as pending from the moment it is taken until the store has it: a
+// reader that caps its range below the oldest pending stamp cannot leave
+// this line behind, however long the insert takes (EarliestPendingAppend).
+// It stops being pending also when the store panics, which a flush recovers
+// (storeHeadRecovered, storeTakenRecovered): a stamp left pending would cap
+// every reader's range for the rest of the run.
+func (m *Manager) appendStamped(sessionID string, segment *transcribe.Segment) error {
+	segment.Timestamp = m.beginAppend()
+	defer m.endAppend(segment.Timestamp)
+	return m.db().AppendSegment(sessionID, *segment)
 }
 
 // beginAppend stamps a segment flushBuffer is about to store and counts the
@@ -597,7 +833,7 @@ func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []t
 
 func (m *Manager) ForceEndSession(ctx context.Context) error {
 	// Flush any buffered words before ending — is_final=true words not yet persisted.
-	if err := m.flushBuffer(); err != nil && !errors.Is(err, ErrNoActiveSession) {
+	if err := m.flushBuffer(ctx); err != nil && !errors.Is(err, ErrNoActiveSession) {
 		// Log flush failure but don't block session end.
 		m.logger.Warn("flush buffer failed", "error", err)
 	}
@@ -623,9 +859,7 @@ func (m *Manager) newSessionIDLocked(now time.Time) string {
 func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	// A session start under way settles which session is current: it may find
 	// the id it claimed taken and move past it, so words never go to that id.
-	for m.sessionStarts > 0 {
-		m.startsDone.Wait()
-	}
+	m.settleStartsLocked()
 	if m.currentSessionID != "" {
 		sessionID := m.currentSessionID
 		m.mu.Unlock()
@@ -643,6 +877,7 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	m.currentTest = test
 	m.currentStartedAt = startedAt
 	m.sessionStarts++
+	m.startsBegun++
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
@@ -679,9 +914,9 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 // leaves a row the next start discards whatever files are on disk
 // (storage.SQLiteStore.RecoverStaleSessions), so no join is bound to it.
 func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool) (string, error) {
-	create := m.store.CreateSession
+	create := m.db().CreateSession
 	if test {
-		create = m.store.CreateTestSession
+		create = m.db().CreateTestSession
 	}
 	for attempt := 1; ; attempt++ {
 		err := create(sessionID, startedAt, storage.RecordingToStart)
@@ -697,7 +932,7 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 				// It never started: no session_started went out, so no
 				// session_ended is queued. A session whose recording never
 				// started is no meeting: it is discarded, not ended.
-				if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+				if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 					m.logger.Warn("could not retire a session whose recording never started", "operation", "start_session", "session_id", sessionID, "error", discardErr)
 				}
 				return "", fmt.Errorf("start audio recorder session: %w", err)
@@ -705,13 +940,13 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			if err != nil {
 				// The row just made names a recording no session has:
 				// retire it, so that recording stays nobody's.
-				if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+				if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 					m.logger.Warn("could not retire a session whose id a recording on disk has", "operation", "start_session", "session_id", sessionID, "error", discardErr)
 				}
 			}
 		}
 		if err == nil {
-			if markErr := m.store.RecordingStarted(sessionID); markErr != nil {
+			if markErr := m.db().RecordingStarted(sessionID); markErr != nil {
 				m.logger.Warn("could not record that the session's recording started; its end records it", "operation", "start_session", "session_id", sessionID, "error", markErr)
 			}
 			return sessionID, nil
@@ -741,22 +976,21 @@ func (m *Manager) endCurrentSession(ctx context.Context) error {
 }
 
 // endSession ends the current session, or, with want set, only session want:
-// if another session is current once any end under way is done, it ends
-// nothing and returns ErrNoActiveSession.
+// if another session is current once any end or start under way is done, it
+// ends nothing and returns ErrNoActiveSession.
 func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.mu.Lock()
-	// Another end of the session (silence timer, pause, stop) is under way: wait
-	// for it, up to ctx's deadline, instead of reporting no session while one
-	// still holds the recorder. Then this end finds the session gone, or
-	// retries one that failed.
-	if m.endingSession {
-		stop := context.AfterFunc(ctx, func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			m.endsDone.Broadcast()
-		})
-		defer stop()
-		for m.endingSession {
+	// Another end of the session (silence timer, pause, stop) is under way:
+	// wait for it, up to ctx's deadline, instead of reporting no session while
+	// one still holds the recorder. Then this end finds the session gone, or
+	// retries one that failed. A session start under way names its candidate
+	// id before the store holds it, and may move to the next id
+	// (startSession): the end waits for it too, as an end of a session the
+	// store does not hold yet fails and leaves a failed end that names no
+	// recording. Either can begin while the end waits for the other.
+	if m.endingSession || m.sessionStarts > 0 {
+		defer m.wakeEndsAtDeadline(ctx)()
+		for m.endingSession || m.sessionStarts > 0 {
 			if err := ctx.Err(); err != nil {
 				m.mu.Unlock()
 				return err
@@ -777,6 +1011,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	if end.sessionID != sessionID {
 		end = sessionEnd{sessionID: sessionID, endedAt: time.Now().UTC()}
 	}
+	end.wordsWaited = false
 	// Claim the end, so a second caller cannot end the same session again and
 	// overwrite its saved audio path. The end counts as under way until it
 	// returns, past the point where it clears the session and before it
@@ -811,7 +1046,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// recording goes on, so the retry takes the time it closes it, not this
 	// one (failedEnd keeps nothing of this attempt).
 	if !end.closeStored {
-		if err := m.store.RecordSessionClose(sessionID, endedAt); err != nil {
+		if err := m.db().RecordSessionClose(sessionID, endedAt); err != nil {
 			end = sessionEnd{}
 			return fmt.Errorf("record when the session closed: %w", err)
 		}
@@ -834,23 +1069,31 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 
 	// Seal the session: from here no flush takes words for it (flushBuffer).
-	// The flushes that took words before, a pause's or those of results that
-	// came while the recording was saved, store them before the session ends,
-	// up to ctx's deadline, so its summary has them and none lands in it
-	// after. With a publisher, the session_ended event is queued in the same
-	// write as the end: a stop that refuses its send (publishLifecycle) leaves
-	// it for the next start's sweep.
+	// The seal takes the words Deepgram finalized since the end's own flush
+	// and no utterance end flushed, as while the end waited for a session
+	// start under way or the recording was saved: those captured before the
+	// recording closed, or all of them while capture is paused, go to this
+	// session, where the floor the end raises would drop them
+	// (raiseFloorToCloseLocked), and the rest wait for the next. The flushes
+	// that took words before, and the seal's, store them before the session
+	// ends, up to ctx's deadline, so the end is written with them; an end
+	// whose deadline passes meanwhile fails, and a shutdown finishes it once
+	// they are stored (StopBackground). Words finalized while the end is
+	// written are taken once it is, below. The seal reads no phase: this end
+	// holds the session (PhaseEnding), and a failed end before it left the
+	// session unsealed. With a publisher, the session_ended event is queued
+	// in the same write as the end: a stop that refuses its send
+	// (publishLifecycle) leaves it for the next start's sweep.
 	m.mu.Lock()
-	m.sealedSession = sessionID
-	if m.flushesRunning > 0 {
-		stop := context.AfterFunc(ctx, func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			m.endsDone.Broadcast()
-		})
-		defer stop()
-		for m.flushesRunning > 0 {
+	if err := m.flushLocked(ctx, sessionID); err != nil {
+		m.logger.Warn("could not store the words finalized while the session ended", "operation", "end_session", "session_id", sessionID, "error", err)
+	}
+	m.mu.Lock()
+	if len(m.flushQueue) > 0 {
+		defer m.wakeEndsAtDeadline(ctx)()
+		for len(m.flushQueue) > 0 {
 			if err := ctx.Err(); err != nil {
+				end.wordsWaited = true
 				m.mu.Unlock()
 				return err
 			}
@@ -869,31 +1112,52 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// with nothing to run it.
 	owesRefinement := m.batchTranscriber != nil && !test && strings.TrimSpace(end.audioPath) != ""
 	m.mu.Unlock()
-	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue, storage.RefinementOwed(owesRefinement)...); err != nil {
+	if err := m.db().EndSession(sessionID, endedAt, end.audioPath, queue, storage.RefinementOwed(owesRefinement)...); err != nil {
 		return fmt.Errorf("end session: %w", err)
 	}
 
 	m.mu.Lock()
+	// The words of this session that Deepgram finalizes while the end is
+	// written, or while the end stores such words, stay in the buffer
+	// (flushBuffer): the end takes them, by the seal's rule, and stores them
+	// as a flush stores its words, until a take finds none. In that hold it ends
+	// the session and raises the floor, which would drop the words captured
+	// before the close that Deepgram finalizes later, and no session may
+	// start for those it finalizes while capture is paused. Until the end
+	// returns both go to the session instead (closeLocked,
+	// givePausedLocked): the end stores them after its segment count, so
+	// that its short-session decision counts them, and once more as its last
+	// step, and only then do they stop going to it (finishClosing). A store
+	// that fails, as every store does once the stop's limit has cut the ends
+	// (cutStore), ends the stores: the words it held and those taken after
+	// it are lost, and logged.
+	var loss lateLoss
+	m.storeLateLocked(ctx, sessionID, m.takeWordsLocked, &loss)
 	m.moveSessionLocked("")
 	m.currentStartedAt = time.Time{}
 	m.failedEnd = sessionEnd{}
 	m.endManualLocked()
 	// No word captured before the recording closed reaches a later session.
-	m.raiseFloorToCloseLocked()
+	closing := m.closeLocked(sessionID)
 	m.endingSession = false
 	m.sealedSession = ""
 	m.endsDone.Broadcast()
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
+	// Deferred first, so it runs last, once the next session has opened.
+	defer m.finishClosing(ctx, closing, &loss)
 	// The session's lines are final here: its end is in the store, and the
 	// flushes that took words for it stored them before that write (the
-	// sealed wait above). Nothing that replaces them has begun: the hook runs
-	// before the session-ended hook, before a short session is discarded and
-	// before the refinement this end starts, which waits for the hook to
+	// sealed wait above), as the end stored those it took once it wrote it
+	// (storeLateLocked above). Nothing that replaces them has begun: the hook
+	// runs before the session-ended hook, before a short session is discarded
+	// and before the refinement this end starts, which waits for the hook to
 	// report the lines sealed (awaitSessionSealed). The roster of joined
 	// agents fixes each join's last range in it, over the lines the unit
-	// stored.
+	// stored. Words from before the recording closed that Deepgram finalizes
+	// from here until the end returns are stored after the hook (the segment
+	// count below, finishClosing).
 	sealErr := m.runSessionSealedHook(sessionID)
 	// warnUnsealed logs, when the hook reported the lines unsealed, what
 	// follows on this end's path: only a refinement that waits calls the
@@ -905,18 +1169,22 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
-	defer m.openWaitingSession()
+	defer m.openWaitingSession(ctx)
 
-	// Check if session meets minimum segment threshold.
+	// Check if session meets minimum segment threshold: the segments stored,
+	// with those the end stores once the count has returned.
 	if minSegs > 0 {
-		count, err := m.store.CountSegments(sessionID)
+		count, err := m.db().CountSegments(sessionID)
+		m.mu.Lock()
+		count += m.storeLateLocked(ctx, sessionID, m.takeFor(closing), &loss)
+		m.mu.Unlock()
 		if err == nil && count < minSegs {
 			warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
 			if m.hub != nil {
 				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 			}
 			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+			if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
 			} else {
 				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
@@ -946,7 +1214,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// refinement from its own start on, and this one then writes nothing.
 	var endClaim *storage.RefinementClaim
 	if owesRefinement {
-		claim, err := m.store.StartRefinement(sessionID, storage.OwesRefinement)
+		claim, err := m.db().StartRefinement(sessionID, storage.OwesRefinement)
 		if err != nil {
 			// The end's write marked the refinement owed, so the next
 			// start's recovery owes it one automatic retry.
@@ -1021,7 +1289,6 @@ func (m *Manager) beginBackground() bool {
 	if m.backgroundStopped {
 		return false
 	}
-	m.backgroundWork.Add(1)
 	m.backgroundRunning++
 	return true
 }
@@ -1029,35 +1296,195 @@ func (m *Manager) beginBackground() bool {
 // endBackground counts a piece of background work that ended.
 func (m *Manager) endBackground() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.backgroundRunning--
-	m.mu.Unlock()
-	m.backgroundWork.Done()
+	m.endsDone.Broadcast()
+}
+
+// DefaultStoredWordsGrace is how long past the shutdown's deadline
+// StopBackground still waits for the words flushes took, and for a session
+// end under way on EndContext: a forced end's words can wait behind a slow
+// write past that deadline, as can a pause's end that waits for the stop's
+// own end. The app's shutdown deadline (30 s) and this grace, with the
+// shutdown's fixed waits, stay under systemd's stop timeout (90 s).
+const DefaultStoredWordsGrace = 30 * time.Second
+
+// SetStoredWordsGrace sets how long past its context's deadline
+// StopBackground waits for the words flushes took, and for a session end
+// under way on EndContext (DefaultStoredWordsGrace).
+func (m *Manager) SetStoredWordsGrace(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.storedWordsGrace = d
+}
+
+// EndContext returns the context of a session end that a shutdown lets
+// finish up to the stop's limit: a pause's end that begins while the stop's
+// own end runs waits for it, then finishes it if it failed. The context
+// carries ctx's values but does not end with ctx. It ends once
+// StopBackground stops waiting, at the latest the stored-words grace past its
+// context's deadline, or, made after that, shortly after it is made. Until
+// cancel is called, StopBackground waits for its work past its deadline, up
+// to that limit, so the caller calls cancel as soon as the end has returned.
+func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.endContextLocked(ctx)
+}
+
+// endContextLocked is EndContext with m.mu held.
+func (m *Manager) endContextLocked(ctx context.Context) (context.Context, context.CancelFunc) {
+	m.endsLive++
+	end, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(m.endsOver, cancel)
+	release := sync.OnceFunc(m.releaseEndContext)
+	return end, func() {
+		stop()
+		cancel()
+		release()
+	}
+}
+
+// releaseEndContext counts an end context cancelled (EndContext).
+func (m *Manager) releaseEndContext() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.endsLive--
+	m.endsDone.Broadcast()
 }
 
 // StopBackground cancels the work admitted through Go and Run, with
-// stopping.ErrStopped, and waits until it has ended or ctx is done, so that
-// the store can close under none of it. With none running it returns nil at
-// once, even once ctx is done. No such work starts after it.
+// stopping.ErrStopped, and waits for it, so that the store can close under
+// none of it. Its limit is the stored-words grace past ctx's deadline, or
+// past the call with no deadline. Up to that limit, whatever ctx does, it
+// waits until the words flushes took, before or while it waits, are stored:
+// an end that passed its deadline left its words to the flush ahead of it,
+// and an end of the current session whose deadline passed while such words
+// were stored, before the stop or while it waits, is finished once they
+// are, as a session end on EndContext, if the limit has not passed: past
+// it, the stop starts no work. It waits for the rest of the work
+// until ctx is done, then only while a session end on EndContext is under
+// way, up to the limit. It returns nil once the words are stored and all
+// the work has ended; once ctx is done and no such end is under way, ctx's
+// error, though other work still runs; and once the limit passes,
+// context.DeadlineExceeded, also when the cut at the limit ended the work.
+// Before it returns, it has ended every session end's context and, once the
+// limit has passed, also on entry, cut the store (settleEnds): past the
+// limit the manager starts no store call on any path, for an end the stop
+// let begin before it included (cutStore): the call returns an error of
+// stopping.ErrStopped, and a call under way goes on.
+// Words still waiting at the limit are lost, and logged. With nothing to
+// wait for it returns nil at once, even once ctx is done. No such work
+// starts after it.
 func (m *Manager) StopBackground(ctx context.Context) error {
 	m.mu.Lock()
 	m.backgroundStopped = true
-	running := m.backgroundRunning
+	grace := m.storedWordsGrace
 	m.mu.Unlock()
 	m.stopBackground(stopping.ErrStopped)
-	if running == 0 {
-		return nil
+	end := time.Now().Add(grace)
+	if deadline, ok := ctx.Deadline(); ok {
+		end = deadline.Add(grace)
 	}
-	done := make(chan struct{})
-	go func() {
-		m.backgroundWork.Wait()
-		close(done)
+	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+	// The limit cuts the ends as it passes, while the stop may still be
+	// waking, and the stop settles them itself before it returns: the
+	// caller closes the store then, and no store call may start after.
+	context.AfterFunc(limit, func() { m.settleEnds(limit) })
+	defer func() {
+		cancel()
+		m.settleEnds(limit)
 	}()
-	select {
-	case <-done:
+	m.mu.Lock()
+	m.finishEndWordsWaitedLocked(limit)
+	if len(m.flushQueue) == 0 && m.backgroundRunning == 0 {
+		m.mu.Unlock()
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	defer m.wakeEndsAtDeadline(ctx)()
+	defer m.wakeEndsAtDeadline(limit)()
+	// One wait for all of it: taken words up to the limit; the work up to
+	// ctx's deadline, and past it only while a session end's context is live.
+	// The limit is read first, so the stop returns its error at the limit
+	// also when the cut there ended the work before the stop woke.
+	for {
+		switch {
+		case limit.Err() != nil:
+			waiting := len(m.flushQueue)
+			m.mu.Unlock()
+			if waiting > 0 {
+				// The log writes to stdout, which can block: the stop returns
+				// at its limit whatever the writer does.
+				go m.logger.Error("words a flush took were not stored before the shutdown's limit; they are lost", "operation", "stop_background", "flushes", waiting, "error", limit.Err())
+			}
+			return limit.Err()
+		case m.finishEndWordsWaitedLocked(limit):
+			// An end queued behind a slow write fails only once it ends,
+			// which can be after the stop began.
+			continue
+		case len(m.flushQueue) == 0 && m.backgroundRunning == 0:
+			m.mu.Unlock()
+			return nil
+		case len(m.flushQueue) > 0 || ctx.Err() == nil:
+		case m.endsLive == 0:
+			m.mu.Unlock()
+			return ctx.Err()
+		}
+		m.endsDone.Wait()
+	}
+}
+
+// settleEnds ends every session end's context once the stop's limit is done
+// (StopBackground): the limit's deadline cuts the ends, so the store takes
+// no more calls (cutStore); a return before it ends only the end contexts,
+// and an end that goes on or begins after it still writes.
+func (m *Manager) settleEnds(limit context.Context) {
+	if errors.Is(context.Cause(limit), context.DeadlineExceeded) {
+		m.cutEnds()
+		return
+	}
+	m.overEnds()
+}
+
+// finishEndWordsWaitedLocked finishes an end of the current session whose
+// last attempt passed its deadline while words flushes took were stored, as
+// the shutdown's forced end does behind a slow write: once they are stored,
+// the session ends with the recording that end saved. It runs as a session
+// end on EndContext(limit), in its own goroutine, as work StopBackground
+// waits for up to limit, and reports whether it started one. Once limit has
+// passed it starts none: the store closes as the stop returns, and the next
+// start's recovery ends the session. It must be called with m.mu held.
+func (m *Manager) finishEndWordsWaitedLocked(limit context.Context) bool {
+	sessionID := m.failedEnd.sessionID
+	if limit.Err() != nil || !m.failedEnd.wordsWaited || sessionID != m.currentSessionID {
+		return false
+	}
+	// One finish per failed attempt: the finish's own end takes the failed
+	// end, and sets the mark again only if it fails so itself.
+	m.failedEnd.wordsWaited = false
+	m.backgroundRunning++
+	end, release := m.endContextLocked(limit)
+	go func() {
+		// The work ends before its end context is released: a stop that
+		// wakes between the two finds no end context and work still running.
+		defer release()
+		defer m.endBackground()
+		if err := m.endSession(end, sessionID); err != nil && !errors.Is(err, ErrNoActiveSession) {
+			m.logger.Warn("could not finish the session's end once its words were stored", "operation", "stop_background", "session_id", sessionID, "error", err)
+		}
+	}()
+	return true
+}
+
+// wakeEndsAtDeadline wakes the waiters on m.endsDone once ctx is done: a
+// wait on that condition with a deadline would otherwise see the deadline
+// only at the next signal. The caller defers the stop it returns.
+func (m *Manager) wakeEndsAtDeadline(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.endsDone.Broadcast()
+	})
 }
 
 // attemptOutcome is how an attempt at a session's refinement ended
@@ -1124,7 +1551,7 @@ func (m *Manager) attemptRefinement(ctx context.Context, sessionID, audioPath, o
 	// while this attempt still holds the row, or a store error, is a failure
 	// the commit records; a refusal because a newer attempt holds the row is
 	// that attempt's.
-	running, claimed, err := m.store.ClaimRefinement(claim, audioPath)
+	running, claimed, err := m.db().ClaimRefinement(claim, audioPath)
 	switch {
 	case errors.Is(err, storage.ErrSuperseded):
 		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement holds it, or a segment deletion changed its text", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
@@ -1179,7 +1606,7 @@ func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation str
 		m.releaseRefinementSummary(sessionID, claim)
 		return fmt.Errorf("refine session %s: %w", sessionID, ErrRefinementSuperseded)
 	case refinementPublished:
-		_, summaryClaim, err := m.store.PublishRefinement(claim, r.result.Transcript, r.result.Model, r.result.Words, r.result.Segments)
+		_, summaryClaim, err := m.db().PublishRefinement(claim, r.result.Transcript, r.result.Model, r.result.Words, r.result.Segments)
 		switch {
 		case errors.Is(err, storage.ErrSuperseded):
 			m.batchLogger.Warn("batch refinement finished after a newer attempt at the session's refinement began, or a segment deletion changed its text; that outcome stands, and this transcript is neither published nor announced", "operation", operation, "session_id", sessionID)
@@ -1199,7 +1626,7 @@ func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation str
 	}
 
 	// refinementFailed.
-	summaryClaim, summarize, err := m.store.FailRefinement(claim, r.reason)
+	summaryClaim, summarize, err := m.db().FailRefinement(claim, r.reason)
 	switch {
 	case errors.Is(err, storage.ErrSuperseded):
 		m.batchLogger.Warn("batch refinement failed after a newer attempt at the session's refinement began, or a segment deletion changed its text; that outcome stands, and this failure is neither recorded nor announced", "operation", operation, "session_id", sessionID, "error", r.err)
@@ -1243,7 +1670,7 @@ func (e *refinementFailure) Unwrap() []error {
 // is still its own and running (storage's ReleaseSummary): a summary an
 // attempt took and does not make, for a backlog of this run.
 func (m *Manager) releaseSummary(sessionID string, claim storage.SummaryClaim) {
-	released, err := m.store.ReleaseSummary(claim)
+	released, err := m.db().ReleaseSummary(claim)
 	m.logRelease(sessionID, released, err)
 }
 
@@ -1251,7 +1678,7 @@ func (m *Manager) releaseSummary(sessionID string, claim storage.SummaryClaim) {
 // when claim's refinement start took its number, for an attempt that ends
 // with no commit (storage's ReleaseRefinementSummary).
 func (m *Manager) releaseRefinementSummary(sessionID string, claim storage.RefinementClaim) {
-	released, err := m.store.ReleaseRefinementSummary(claim)
+	released, err := m.db().ReleaseRefinementSummary(claim)
 	m.logRelease(sessionID, released, err)
 }
 
@@ -1297,7 +1724,7 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
 	}
-	if test, err := m.store.TestSession(sessionID); err == nil && test {
+	if test, err := m.db().TestSession(sessionID); err == nil && test {
 		return fmt.Errorf("refine session %s: %w", sessionID, storage.ErrTestSession)
 	}
 
@@ -1311,7 +1738,7 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 			return err
 		}
 		if !carried {
-			if claim, err = m.store.StartRefinement(sessionID, storage.OwesRefinement); err != nil {
+			if claim, err = m.db().StartRefinement(sessionID, storage.OwesRefinement); err != nil {
 				return fmt.Errorf("refine session %s: start its refinement: %w", sessionID, err)
 			}
 		}
@@ -1357,7 +1784,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	if m.testSessionNotSummarized(sessionID) {
 		return nil
 	}
-	claim, err := m.store.StartSummary(sessionID, nil)
+	claim, err := m.db().StartSummary(sessionID, nil)
 	if err != nil {
 		m.logger.Error("failed to start the summary; no summary is made", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return fmt.Errorf("summarize session %s: start its summary: %w", sessionID, err)
@@ -1371,7 +1798,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 // announced (ArmTestSessions), or one the store cannot say it is not: nothing
 // of it is sent anywhere then either.
 func (m *Manager) testSessionNotSummarized(sessionID string) bool {
-	switch test, err := m.store.TestSession(sessionID); {
+	switch test, err := m.db().TestSession(sessionID); {
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		m.logger.Error("failed to read whether the session is a test session; it is not summarized", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return true
@@ -1413,7 +1840,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 	// Canonicalize the transcript (picks refined if available, else assembles
 	// streaming). The summarizer reads it with each segment's speaker label;
 	// the title fallback and search read it without.
-	transcript, labeled, read, err := m.store.CanonicalizeForSummaryAt(sessionID)
+	transcript, labeled, read, err := m.db().CanonicalizeForSummaryAt(sessionID)
 	if err != nil {
 		m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		// Terminal, so a Drive replacement waiting for this session's
@@ -1445,7 +1872,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 	}
 
 	// For title fallback, still need segments.
-	segments, err := m.store.GetSegments(sessionID)
+	segments, err := m.db().GetSegments(sessionID)
 	if err != nil {
 		m.logger.Warn("failed to get segments for title fallback", "operation", "generate_summary", "session_id", sessionID, "error", err)
 	}
@@ -1479,7 +1906,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 		return
 	}
 
-	storeErr := m.store.UpdateSummary(claim, read, storage.SummaryFields{
+	storeErr := m.db().UpdateSummary(claim, read, storage.SummaryFields{
 		Title: title, Summary: summaryText, Preset: preset, SpeakerNames: speakerNames, Model: summaryModel,
 	})
 	switch {
@@ -1522,7 +1949,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 // the Drive sync this path owes, with what the session has; nothing was
 // stored, so nothing is indexed (D8).
 func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryClaim, read storage.SummaryRead, transcript string, syncer SessionSyncer) bool {
-	if err := m.store.UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
+	if err := m.db().UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			m.logger.Warn("discarded an empty summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
 			return false
@@ -1545,7 +1972,7 @@ func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryCl
 // took it: once a newer start took the summary, or the text changed since
 // (a segment deletion), it records nothing.
 func (m *Manager) failSummary(sessionID string, claim storage.SummaryClaim, reason string) bool {
-	kept, err := m.store.FailSummary(claim, reason)
+	kept, err := m.db().FailSummary(claim, reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		m.logger.Warn("discarded a stale failed summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID, "reason", reason)
 		return false
@@ -1595,7 +2022,7 @@ func (m *Manager) endSummary(ctx context.Context, sessionID string, startedAt ti
 	}
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		_, status, err := m.store.GetRefinement(sessionID)
+		_, status, err := m.db().GetRefinement(sessionID)
 		if err != nil {
 			m.batchLogger.Warn("failed to read refinement state", "operation", "wait_refinement", "session_id", sessionID, "error", err)
 			break
@@ -1611,7 +2038,7 @@ func (m *Manager) endSummary(ctx context.Context, sessionID string, startedAt ti
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	summaryClaim, err := m.store.StartSummary(sessionID, claim)
+	summaryClaim, err := m.db().StartSummary(sessionID, claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		// The attempt committed, or a newer one holds the refinement: that
 		// commit makes the summary.
@@ -1813,7 +2240,7 @@ func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation s
 			return sealWaitEnded
 		case <-time.After(wait):
 		}
-		held, err := m.store.RefinementHeld(claim)
+		held, err := m.db().RefinementHeld(claim)
 		if err != nil {
 			// Not known to hold the refinement: no call of the hook on this
 			// step, and the next step reads the row again.
@@ -1951,7 +2378,7 @@ func (m *Manager) OnTranscriptionDisconnect() {
 
 	// Persist buffered words — flushBuffer takes m.mu itself, so it must NOT
 	// be held here.
-	if err := m.flushBuffer(); err != nil {
+	if err := m.flushBuffer(context.Background()); err != nil {
 		m.logger.Error("failed to persist buffered words on disconnect", "operation", "flush_buffer", "error", err)
 	}
 
@@ -1992,6 +2419,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 		m.detector.SetTimeout(5 * time.Minute)
 	}
 	m.sessionStarts++
+	m.startsBegun++
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
@@ -2007,7 +2435,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 
 	// Set title hint if provided.
 	if titleHint != "" {
-		if err := m.store.UpdateTitle(sessionID, titleHint); err != nil {
+		if err := m.db().UpdateTitle(sessionID, titleHint); err != nil {
 			m.logger.Warn("failed to set title hint on manual session", "operation", "manual_start", "session_id", sessionID, "error", err)
 		}
 	}
@@ -2041,35 +2469,61 @@ func (m *Manager) recordingStart(now time.Time) time.Time {
 // last one was ending, which flushBuffer left in the buffer, and starts its
 // silence timer: their utterance end came during the end, so the timer it
 // started may have run out before this session existed.
-func (m *Manager) openWaitingSession() {
+func (m *Manager) openWaitingSession(ctx context.Context) {
 	if m.buffer.Len() == 0 {
 		return
 	}
-	if err := m.flushBuffer(); err != nil {
+	if err := m.flushBuffer(ctx); err != nil {
 		m.logger.Warn("could not save the words spoken while the last session ended", "operation", "end_session", "error", err)
 	}
-	if id, _ := m.ActiveSession(); id != "" {
-		m.detector.OnUtteranceEnd()
-	}
+	m.armSilence()
+}
+
+// armSilence starts the silence timer for the current session, or for none,
+// once any session start under way has settled which session that is
+// (startSession may move it to the next id): the timer ends only that session.
+// It takes the detector's lock inside m.mu, so no session starts or ends
+// between the read and the arm.
+func (m *Manager) armSilence() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.settleStartsLocked()
+	m.detector.OnUtteranceEnd(m.currentSessionID)
 }
 
 // StopSession ends a specific session by ID. If the given sessionID does not
 // match the currently active session, returns ErrNoActiveSession. Like
 // ForceEndSession, it first saves the words Deepgram finalized that wait for
 // the end of their speech to the session: their audio is in its recording,
-// and the end drops them from the buffer.
+// and the end drops them from the buffer. A stop that comes while the
+// session's start is under way waits for the start to settle, without a
+// deadline, as the start writes to the store.
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	m.mu.Lock()
 	if m.currentSessionID != sessionID {
 		m.mu.Unlock()
 		return ErrNoActiveSession
 	}
+	// The start can find sessionID taken and move the session to another id
+	// (nextSessionID): the stop ends it under the id it settles on. If another
+	// start began meanwhile, the session asked for has ended and the current
+	// one is another, which the stop must not end.
+	begun := m.startsBegun
+	m.settleStartsLocked()
+	sessionID = m.currentSessionID
+	again := m.startsBegun != begun
 	m.mu.Unlock()
+	if sessionID == "" || again {
+		return ErrNoActiveSession
+	}
 
-	if err := m.flushBuffer(); err != nil && !errors.Is(err, ErrNoActiveSession) {
+	if err := m.flushBuffer(ctx); err != nil && !errors.Is(err, ErrNoActiveSession) {
 		m.logger.Warn("flush buffer failed", "operation", "stop_session", "session_id", sessionID, "error", err)
 	}
-	return m.endCurrentSession(ctx)
+	// Another end (the silence timer) can end this session while the flush
+	// runs, and the flushed words can then open the next one: the stop ends
+	// only the session it was asked to stop.
+	return m.endSession(ctx, sessionID)
 }
 
 // endManualLocked ends a manual session's longer silence timeout, restoring
@@ -2137,6 +2591,14 @@ func (m *Manager) EndTestSessions() {
 func (m *Manager) WaitForSessionStarts() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.settleStartsLocked()
+}
+
+// settleStartsLocked waits, with m.mu held, until no session start is under
+// way: a start names its candidate id before the store holds it, and may
+// move to the next id (nextSessionID), so only then is currentSessionID the
+// session's.
+func (m *Manager) settleStartsLocked() {
 	for m.sessionStarts > 0 {
 		m.startsDone.Wait()
 	}
@@ -2151,6 +2613,7 @@ func (m *Manager) finishSessionStart() {
 	m.mu.Lock()
 	m.sessionStarts--
 	m.startsDone.Broadcast()
+	m.endsDone.Broadcast() // an end waits for the start (endSession)
 	id, hook := m.currentSessionID, m.sessionStarted
 	var seq uint64
 	if id != "" {
@@ -2193,15 +2656,24 @@ func (m *Manager) finalizeReplied() {
 // ResumeCapture lets sessions start again after PauseCapture. It drops words
 // Deepgram finalized during the pause that no utterance end flushed: they are
 // from audio before the pause and must not open the first session after it.
-// It raises the floor to where the pause falls in the live stream's audio, so
-// the words Deepgram finalizes after the resume for audio from before the
-// pause are dropped too (afterFloorLocked). It must run before audio flows
-// again. It takes an arm (ArmTestSessions): the capture it opens is then a
-// test span. Without one, the capture is what it was before the closing: a
-// hold's release opens the same span again.
+// A session end under way takes them instead, as it takes every word
+// finalized during a pause until it returns (takeWordsLocked,
+// givePausedLocked). It raises the floor to where the pause falls in the
+// live stream's audio, so the words Deepgram finalizes after the resume for
+// audio from before the pause are dropped too (afterFloorLocked). It must
+// run before audio flows again. It takes an arm (ArmTestSessions): the
+// capture it opens is then a test span. Without one, the capture is what it
+// was before the closing: a hold's release opens the same span again.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	switch {
+	case !m.capturePaused:
+	case m.endingSession && m.currentSessionID != "":
+		m.pausedWords = append(m.pausedWords, m.buffer.Flush()...)
+	default:
+		m.givePausedLocked()
+	}
 	m.buffer.Flush()
 	if m.stream != nil {
 		m.floor = max(m.floor, m.stream.Captured())
@@ -2222,25 +2694,158 @@ func (m *Manager) ResumeCapture() {
 // stream's count less the audio the recorder has taken since, read first; it
 // is never early, as live transcription gets each chunk before the recorder.
 // A buffered word is placed by its middle, read when its result came
-// (timeCapturedLocked). It must be called with m.mu held; the recorder and
-// the live stream never take m.mu.
-func (m *Manager) raiseFloorToCloseLocked() {
+// (timeCapturedLocked). It returns the close, and the words it dropped, or
+// false when no recording has closed. It must be called with m.mu held; the
+// recorder and the live stream never take m.mu.
+func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []transcribe.Word, ok bool) {
 	if m.stream == nil || m.recorder == nil {
-		return
+		return 0, nil, false
 	}
 	since, closed := m.recorder.SinceClose()
 	if !closed {
-		return
+		return 0, nil, false
 	}
-	m.floor = max(m.floor, m.stream.Captured()-since)
+	closedAt = m.stream.Captured() - since
+	m.floor = max(m.floor, closedAt)
 	words := m.buffer.Flush()
-	kept := words[:0]
+	var kept []transcribe.Word
 	for _, word := range words {
 		if word.CapturedMid >= m.floor {
 			kept = append(kept, word)
+		} else {
+			dropped = append(dropped, word)
 		}
 	}
 	m.buffer.PutBack(kept)
+	return closedAt, dropped, true
+}
+
+// closing is a session whose end has ended it and not yet returned. The
+// words Deepgram finalizes meanwhile that were captured before its
+// recording closed, from from to at on stream's count, fall under the floor
+// the end raised; they wait in words for the end to store instead
+// (keptLocked, finishClosing), as do those it finalizes while capture is
+// paused (givePausedLocked).
+type closing struct {
+	id       string
+	stream   LiveStream
+	from, at time.Duration
+	words    []transcribe.Word
+}
+
+// take returns the words waiting for c, by speaker, and empties it. It must
+// be called with m.mu held.
+func (c *closing) take() []transcribe.Segment {
+	words := c.words
+	c.words = nil
+	return transcribe.GroupWordsBySpeaker(words)
+}
+
+// takeFor returns the take of c's end: the words waiting for c, once
+// givePausedLocked has given the latest closing those in the buffer. It
+// must be called with m.mu held.
+func (m *Manager) takeFor(c *closing) func() []transcribe.Segment {
+	return func() []transcribe.Segment {
+		m.givePausedLocked()
+		return c.take()
+	}
+}
+
+// givePausedLocked gives the words in the buffer to the session whose end
+// ended it last and has not returned, while capture is paused and no
+// session is current or starting: they are from before the pause, no
+// session may start to take them, and by the seal's rule they go to the
+// session that ends (takeWordsLocked). It reports whether there was such a
+// session. It must be called with m.mu held.
+func (m *Manager) givePausedLocked() bool {
+	if !m.capturePaused || m.currentSessionID != "" || m.sessionStarts > 0 || len(m.closings) == 0 {
+		return false
+	}
+	c := m.closings[len(m.closings)-1]
+	c.words = append(c.words, m.buffer.Flush()...)
+	return true
+}
+
+// keepLocked gives word, timed on stream, to the closing session whose
+// recording holds it, and reports whether one does. It must be called with
+// m.mu held.
+func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word) bool {
+	for _, c := range m.closings {
+		if c.stream == stream && c.from <= word.CapturedMid && word.CapturedMid < c.at {
+			c.words = append(c.words, word)
+			return true
+		}
+	}
+	return false
+}
+
+// closeLocked raises the floor to the close of session id's recording
+// (raiseFloorToCloseLocked) as its end ends it, and returns the session's
+// closing: until the end returns, the words from before that close, and
+// from after the floor it found, go to it, as do those finalized while
+// capture is paused. It must be called with m.mu held.
+func (m *Manager) closeLocked(id string) *closing {
+	c := &closing{id: id, stream: m.stream, from: m.floor}
+	m.closings = append(m.closings, c)
+	closedAt, dropped, ok := m.raiseFloorToCloseLocked()
+	if !ok || closedAt <= c.from {
+		return c
+	}
+	c.at = closedAt
+	for _, word := range dropped {
+		m.keepLocked(c.stream, word)
+	}
+	return c
+}
+
+// finishClosing is the last step of the end of c's session: it stores the
+// words from before the close that Deepgram finalized since the end ended
+// the session, until a take finds none, and in that hold stops them going
+// to it: from then the floor drops them. It logs the words the end's stores
+// lost (loss).
+func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) {
+	m.mu.Lock()
+	m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
+	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
+	m.mu.Unlock()
+	if loss.segments > 0 {
+		m.logger.Warn("could not store the words of the session finalized while it ended; they are lost", "operation", "end_session", "session_id", c.id, "segments", loss.segments, "error", loss.err)
+	}
+}
+
+// lateLoss counts the segments whose store an end began and that failed,
+// with the first error.
+type lateLoss struct {
+	segments int
+	err      error
+}
+
+// storeLateLocked stores what take returns in session id, as a flush stores
+// its words, takes again until a take finds none, and returns how many
+// segments it stored or left to the flush ahead of it. Once a store has
+// failed (loss), it stores none, and what it takes counts as lost. It must
+// be called with m.mu held, and returns with it held.
+func (m *Manager) storeLateLocked(ctx context.Context, id string, take func() []transcribe.Segment, loss *lateLoss) (stored int) {
+	for {
+		segments := take()
+		if len(segments) == 0 {
+			return stored
+		}
+		if loss.err != nil {
+			loss.segments += len(segments)
+			continue
+		}
+		late := &takenWords{segments: segments, sessionID: id}
+		m.flushQueue = append(m.flushQueue, late)
+		err := m.storeTakenRecovered(ctx, late)
+		m.mu.Lock()
+		if err != nil {
+			loss.segments += len(segments)
+			loss.err = err
+			continue
+		}
+		stored += len(segments)
+	}
 }
 
 // beforeFloorLocked reports whether the point at seconds into stream was
@@ -2265,6 +2870,7 @@ func (m *Manager) beforeFloorLocked(stream LiveStream, at float64) bool {
 // audio starts before the floor; that can drop a few words spoken after it.
 // With no stream, or no floor yet, it keeps every word. mr must have an
 // alternative. It must be called with m.mu held; the stream never takes m.mu.
+// The words it drops are lost, unless keptLocked gives them to a session.
 func (m *Manager) afterFloorLocked(stream LiveStream, mr *api.MessageResponse) *api.MessageResponse {
 	words := mr.Channel.Alternatives[0].Words
 	if len(words) == 0 {
@@ -2294,4 +2900,36 @@ func (m *Manager) afterFloorLocked(stream LiveStream, mr *api.MessageResponse) *
 	kept := *mr
 	kept.Channel.Alternatives = append([]api.Alternative{alternative}, mr.Channel.Alternatives[1:]...)
 	return &kept
+}
+
+// keptLocked is afterFloorLocked, and gives the words of a final result
+// that it drops, and that a session's end still waits for, to that session
+// (closing): words captured before its recording closed, finalized before
+// its end returns. It must be called with m.mu held.
+func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.MessageResponse {
+	kept := m.afterFloorLocked(stream, mr)
+	if kept == mr || !mr.IsFinal || len(m.closings) == 0 {
+		return kept
+	}
+	alternative := mr.Channel.Alternatives[0]
+	if len(alternative.Words) == 0 {
+		// No word timings: one word for the whole result, placed by its
+		// start, as afterFloorLocked places it.
+		at := stream.CapturedBefore(time.Duration(mr.Start * float64(time.Second)))
+		m.keepLocked(stream, transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at})
+		return kept
+	}
+	dropped := len(alternative.Words)
+	if kept != nil {
+		dropped -= len(kept.Channel.Alternatives[0].Words)
+	}
+	words := make([]transcribe.Word, 0, dropped)
+	for _, word := range alternative.Words[:dropped] {
+		words = append(words, transcribe.Word{Speaker: word.Speaker, PunctuatedWord: word.PunctuatedWord, Start: word.Start, End: word.End})
+	}
+	m.timeCapturedLocked(stream, words)
+	for _, word := range words {
+		m.keepLocked(stream, word)
+	}
+	return kept
 }

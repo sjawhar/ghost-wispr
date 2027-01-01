@@ -67,7 +67,6 @@ func (m *Manager) publishLifecycle(sessionID, eventType string, isStart bool, se
 	// while holding mu so that sequence cannot race with this Add; it is
 	// counted as background work (beginBackground) under the same lock.
 	m.lifecyclePublishes.Add(1)
-	m.backgroundWork.Add(1)
 	m.backgroundRunning++
 	m.mu.Unlock()
 
@@ -92,12 +91,7 @@ func (m *Manager) publishLifecycle(sessionID, eventType string, isStart bool, se
 // and leave that send unable to mark itself delivered.
 func (m *Manager) WaitForLifecyclePublishes(ctx context.Context) error {
 	m.mu.Lock()
-	stop := context.AfterFunc(ctx, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.endsDone.Broadcast()
-	})
-	defer stop()
+	defer m.wakeEndsAtDeadline(ctx)()
 	for m.endsRunning > 0 {
 		if err := ctx.Err(); err != nil {
 			m.mu.Unlock()

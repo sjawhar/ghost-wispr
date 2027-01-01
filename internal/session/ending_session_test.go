@@ -127,7 +127,7 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 	manager.mu.Unlock()
 	expectPhase(t, manager, "after a failed end that keeps the session sealed,", sessionID, PhaseEndFailedSealed)
 	manager.buffer.AddWords(spokenWord("a word heard after the resume"))
-	if err := manager.flushBuffer(); err != nil {
+	if err := manager.flushBuffer(context.Background()); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	if text := segmentText(t, store, sessionID); text != "" {

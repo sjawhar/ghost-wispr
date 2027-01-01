@@ -37,7 +37,7 @@ func TestAFlushInAPhaseNoCaseNamesPanicsAndStoresNothing(t *testing.T) {
 				manager.mu.Unlock()
 			}
 		}()
-		_ = manager.flushBuffer()
+		_ = manager.flushBuffer(context.Background())
 		return nil
 	}()
 	if recovered == nil {
@@ -52,7 +52,7 @@ func TestAFlushInAPhaseNoCaseNamesPanicsAndStoresNothing(t *testing.T) {
 	manager.mu.Lock()
 	manager.phaseOverride = nil
 	manager.mu.Unlock()
-	if err := manager.flushBuffer(); err != nil {
+	if err := manager.flushBuffer(context.Background()); err != nil {
 		t.Fatalf("control: flush once the phase is the meeting's own: %v", err)
 	}
 	if text := segmentText(t, store, sessionID); !strings.Contains(text, "a word heard in a phase no rule decides") {

@@ -1502,6 +1502,11 @@ func (f *fakeSessions) finalizeReply() {
 	close(f.finalized)
 }
 
+// EndContext ends with ctx: the fake's end waits for nothing.
+func (f *fakeSessions) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+
 func (f *fakeSessions) ForceEndSession(context.Context) error {
 	f.log.add("end-session")
 	f.mu.Lock()

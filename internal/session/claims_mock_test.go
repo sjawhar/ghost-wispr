@@ -29,7 +29,12 @@ var (
 )
 
 // The minter opens before any test, so no synctest bubble owns its
-// connections.
+// connections. Every call on it holds mintMu, so no goroutine waits inside
+// database/sql for its one connection: a goroutine in a synctest bubble that
+// waits there waits on a channel of its bubble, which a call outside the
+// bubble (a summary an earlier test left running) holds, and the bubble then
+// ends as a deadlock. A wait on mintMu is not one. The lock order is s.mu,
+// then mintMu.
 func init() { _, _ = mintStore() }
 
 // startedForTest starts an attempt at session id's refinement on store, as an
@@ -67,9 +72,9 @@ func (s *storeMock) mintRow(id string) (string, *storage.SQLiteStore, error) {
 		return row, store, nil
 	}
 	mintMu.Lock()
+	defer mintMu.Unlock()
 	mintSeq++
 	row := fmt.Sprintf("mint-%d", mintSeq)
-	mintMu.Unlock()
 	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := store.CreateSession(row, started); err != nil {
 		return "", nil, err
@@ -89,7 +94,9 @@ func (s *storeMock) mintSummary(id string) (storage.SummaryClaim, error) {
 	if err != nil {
 		return storage.SummaryClaim{}, err
 	}
+	mintMu.Lock()
 	claim, err := store.StartSummary(row, nil)
+	mintMu.Unlock()
 	if err != nil {
 		return storage.SummaryClaim{}, err
 	}
@@ -123,7 +130,9 @@ func (s *storeMock) StartRefinement(id string, _ ...storage.EndOption) (storage.
 	if err != nil {
 		return storage.RefinementClaim{}, err
 	}
+	mintMu.Lock()
 	claim, err := store.StartRefinement(row, storage.OwesRefinement)
+	mintMu.Unlock()
 	if err != nil {
 		return storage.RefinementClaim{}, err
 	}

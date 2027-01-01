@@ -58,6 +58,7 @@ func TestARecoveredSessionEndsWhenItsRecordingClosed(t *testing.T) {
 		store := &foreverHeldAppendStore{SQLiteStore: db, hold: make(chan struct{}), entered: make(chan struct{})}
 		recorder := audio.NewRecorder(filepath.Join(root, "audio"))
 		manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
+		manager.SetStoredWordsGrace(time.Second) // the flush outlasts the stop's deadline on purpose
 		gate := newSessionCaptureGate(t.Context(), manager, recorder, func() deepgramFinalizer { return nil }, time.Millisecond, testEndRetry, nopLogf)
 		gate.background = manager
 		id, err := manager.ManualStartSession(context.Background(), "")

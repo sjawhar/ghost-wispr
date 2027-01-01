@@ -63,7 +63,7 @@ func (m *Manager) StartRefinement(ctx context.Context, sessionID string) (contex
 	if _, carried, err := RefinementClaimOf(ctx, sessionID); err != nil || carried {
 		return ctx, err
 	}
-	claim, err := m.store.StartRefinement(sessionID, storage.RefinementOwed(m.RefinesRecordings())...)
+	claim, err := m.db().StartRefinement(sessionID, storage.RefinementOwed(m.RefinesRecordings())...)
 	if err != nil {
 		return ctx, err
 	}
