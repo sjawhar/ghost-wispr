@@ -16,6 +16,20 @@ const CaptureStepTolerance = time.Millisecond
 // audio, or began late), or a stream that counted a period late.
 const captureLook = micReadPoll
 
+// captureCountLagLeast and captureCountLagMost bound how long after its
+// capture the rate takes a frame to first show in the count, once the bounds
+// show that it can come later than at once (CaptureClock's countLag). A USB
+// card's driver adds what it captured to the count a packet of about a
+// millisecond at a time, as it hands each packet on, which can come a little
+// late; so the count shows a period that ends inside a packet only then, and
+// a look between the two is a lower bound later than the period's end.
+// captureCountLagMost stays under a look: the rate learns nothing from a
+// lower bound that moves a time later by more than a look.
+const (
+	captureCountLagLeast = time.Millisecond
+	captureCountLagMost  = 8 * time.Millisecond
+)
+
 // captureStartRises is how many rises of the count since a start may move
 // the time at once by more than a look, before a lower bound came within a
 // look of it, by as much as the start can explain: the stream's start call,
@@ -42,7 +56,8 @@ const captureRateRange = 0.005
 
 // captureRateSpread is how narrow the range of rates the bounds allow must be
 // before a CaptureClock times buffers by its middle, as a share of the
-// nominal rate: 20 ppm, so the rate is off by 10 ppm at most.
+// nominal rate: 20 ppm, so the rate is off by 10 ppm at most, while the
+// count shows each frame within the lag the rate allows (captureCountLagMost).
 const captureRateSpread = 20e-6
 
 // captureHullMost is how many bounds a CaptureClock keeps for the rate before
@@ -120,7 +135,15 @@ const captureJumpWait = 5 * time.Second
 // it; once they allow a range of no more than captureRateSpread, it is the
 // middle of that range. It stays within captureRateRange of the nominal rate.
 // Bounds that no one rate meets mean a step in the capture, and the range
-// starts again from them. A lower bound that moves a time later by more than
+// starts again from them; but if they would meet one with the lower bounds
+// captureCountLagMost earlier, they mean a count that shows frames a little
+// after their capture, as a USB card's does: the rate learns from each lower
+// bound that much earlier from then on, a lag that starts at none and
+// doubles from captureCountLagLeast, up to captureCountLagMost, each time.
+// A lower bound a millisecond late against the bounds of a few seconds
+// before moves the range hundreds of ppm past the true rate, and again after
+// each start of the range, so the lag holds across Starts, as the card
+// does. A lower bound that moves a time later by more than
 // a look is a step in the capture or a count that came late, so the rate
 // does not learn from it; after a step, the bounds that follow start the
 // range again.
@@ -228,10 +251,16 @@ type CaptureClock struct {
 	// The rates the bounds since the last Start allow: lows holds each lower
 	// bound and highs each upper one, negated, as (frames since the start,
 	// seconds since base), on their upper hulls; slowest and fastest are the
-	// most and the least seconds a frame of a line between them.
-	base             time.Time
-	lows, highs      upperHull
-	slowest, fastest float64
+	// most and the least seconds a frame of a line between them, with each
+	// lower bound countLag seconds earlier, and slowestMost and fastestMost
+	// the same with each captureCountLagMost earlier. countLag is the lag of
+	// the count the bounds have shown (captureCountLagLeast), kept across
+	// Starts.
+	base                     time.Time
+	lows, highs              upperHull
+	slowest, fastest         float64
+	slowestMost, fastestMost float64
+	countLag                 float64
 }
 
 // NewCaptureClock is a CaptureClock for a stream of rate frames a second.
@@ -695,24 +724,40 @@ func (c *CaptureClock) startRate() {
 	c.lows.clear()
 	c.highs.clear()
 	c.slowest, c.fastest = math.Inf(1), math.Inf(-1)
+	c.slowestMost, c.fastestMost = math.Inf(1), math.Inf(-1)
 }
 
 // learn narrows the rates the bounds allow by a rise's: frame xLo captured
-// after lo and frame xHi by hi seconds from base. Bounds no one rate meets
-// with the ones before start the range again.
+// after lo and frame xHi by hi seconds from base, each lower bound taken
+// countLag earlier. Bounds no one rate meets with the ones before start the
+// range again; if they would meet one with the lower bounds
+// captureCountLagMost earlier, countLag doubles first.
 func (c *CaptureClock) learn(xLo, lo, xHi, hi float64) {
+	most := captureCountLagMost.Seconds()
 	slowest, fastest := c.slowest, c.fastest
-	if s, ok := c.lows.leastSlopeTo(xHi, hi); ok {
+	slowestMost, fastestMost := c.slowestMost, c.fastestMost
+	if s, ok := c.lows.leastSlopeTo(xHi, hi+c.countLag); ok {
 		slowest = min(slowest, s)
 	}
-	if s, ok := c.highs.leastSlopeTo(xLo, -lo); ok {
+	if s, ok := c.lows.leastSlopeTo(xHi, hi+most); ok {
+		slowestMost = min(slowestMost, s)
+	}
+	if s, ok := c.highs.leastSlopeTo(xLo, c.countLag-lo); ok {
 		fastest = max(fastest, -s)
 	}
+	if s, ok := c.highs.leastSlopeTo(xLo, most-lo); ok {
+		fastestMost = max(fastestMost, -s)
+	}
 	if fastest > slowest || len(c.lows.x)+len(c.highs.x) >= captureHullMost {
+		if fastest > slowest && fastestMost <= slowestMost {
+			c.countLag = min(max(2*c.countLag, captureCountLagLeast.Seconds()), most)
+		}
 		c.startRate()
 		slowest, fastest = c.slowest, c.fastest
+		slowestMost, fastestMost = c.slowestMost, c.fastestMost
 	}
 	c.slowest, c.fastest = slowest, fastest
+	c.slowestMost, c.fastestMost = slowestMost, fastestMost
 	c.lows.add(xLo, lo)
 	c.highs.add(xHi, -hi)
 	perFrame := c.perFrame
