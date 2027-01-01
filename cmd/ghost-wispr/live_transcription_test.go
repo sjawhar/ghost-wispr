@@ -479,17 +479,19 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // interrupt, so the cancel does not end that store: Close returns within 1 s
 // (stateCallbackStopWait), and the store fails once it has slept busy_timeout
 // (5 s), with the lock held throughout. busy_timeout is a sum of the sleeps
-// the busy handler asks for, not a time on the clock, and on a busy machine
-// each sleep ends late (TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout in
-// internal/storage). So the test calls Close once the store is in the busy
-// handler, and checks that the store ends by itself and fails; that it waited
-// in the busy handler for at least four fifths of busy_timeout, from when the
-// test saw it there to its end, which only the busy handler giving up does
-// (the driver reports a store that ended after its cancel as cancelled,
-// whatever ended it); and that it took less than twice busy_timeout in all,
-// which a second wait after the first would take, as a sleep never ends
-// early. It reads busy_timeout from the store's connection. storeWaitLimit
-// ends a wait that never would.
+// the busy handler asks for, not a time on the clock: on a busy machine each
+// sleep ends late, and a sleep can also end early
+// (TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout in internal/storage).
+// So the test calls Close once the store is in the busy handler, and checks
+// that the store ends by itself and fails; that it waited in the busy handler
+// for at least four fifths of busy_timeout, from when the test saw it there
+// to its end, which only the busy handler giving up does (the driver reports
+// a store that ended after its cancel as cancelled, whatever ended it); and
+// that in all it took less than one and a half times the wait of a raw
+// INSERT on a connection of its own (sqlitetest.Reference) that waits on the
+// same lock at the same time, which a second wait after the first would
+// take. It reads busy_timeout from both connections. storeWaitLimit ends a
+// wait that never would.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
 	runParallel(t)
 	const busyTimeout = 5 * time.Second
@@ -505,6 +507,13 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 		t.Fatal(err)
 	}
 	defer func() { _ = writer.Close() }()
+	// The reference's connection is opened before the lock is taken: opening
+	// a store migrates its database, which needs the write lock.
+	other, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
 	tx, err := locker.DB().Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -528,6 +537,8 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	case <-time.After(3 * time.Second):
 		t.Fatal("the status callback never reached the store")
 	}
+	ref := sqlitetest.StartReference(other.DB(), `INSERT INTO mcp_events(event_type, payload) VALUES('reference', '{}')`)
+	sqlitetest.WaitInBusyHandler(t, ref.Goroutine, ref.Returned, storeWaitLimit)
 	seen := sqlitetest.WaitInBusyHandler(t, first.goroutine, first.returned, storeWaitLimit)
 	start := time.Now()
 	_ = rc.Close()
@@ -539,6 +550,7 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	case <-time.After(storeWaitLimit):
 		t.Fatalf("the store still waited %v after Close: it waits for the lock, not for busy_timeout (%v)", storeWaitLimit, busyTimeout)
 	}
+	one := ref.RequireOneWait(t, busyTimeout, storeWaitLimit)
 	if first.err == nil {
 		t.Fatal("the store stored while the other connection held the write lock")
 	}
@@ -548,16 +560,19 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 	if waited+sqlitetest.PollInterval < busyTimeout*4/5 {
 		t.Fatalf("the store ended %v after the test saw it in SQLite's busy handler (%v after it started), with %v: it waited there less than four fifths of busy_timeout (%v), so something other than the busy handler ended its wait", waited, first.took, first.err, busyTimeout)
 	}
-	if first.took >= 2*busyTimeout {
-		t.Fatalf("the store ended %v after it started, with %v: longer than one wait of busy_timeout (%v)", first.took, first.err, busyTimeout)
+	ratio := first.took.Seconds() / one.Seconds()
+	if first.took >= one*3/2 {
+		t.Fatalf("the store ended %v after it started, with %v: longer than one wait of busy_timeout (%v), as it took 1.5 times or more (ratio %.3f) the %v of the reference's one wait beside it", first.took, first.err, busyTimeout, ratio, one)
 	}
-	t.Logf("the store ended %v after it started and %v after the test saw it in SQLite's busy handler, with %v", first.took, waited, first.err)
-	var timeout int
-	if err := writer.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
-		t.Fatal(err)
-	}
-	if got := time.Duration(timeout) * time.Millisecond; got != busyTimeout {
-		t.Fatalf("the store's connection waits busy_timeout %v, want %v", got, busyTimeout)
+	t.Logf("the store ended %v after it started and %v after the test saw it in SQLite's busy handler, with %v; the reference's one wait beside it took %v (ratio %.3f)", first.took, waited, first.err, one, ratio)
+	for name, db := range map[string]*storage.SQLiteStore{"the store's": writer, "the reference's": other} {
+		var timeout int
+		if err := db.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Duration(timeout) * time.Millisecond; got != busyTimeout {
+			t.Fatalf("%s connection waits busy_timeout %v, want %v", name, got, busyTimeout)
+		}
 	}
 }
 

@@ -1,12 +1,69 @@
-// Package sqlitetest lets a test see a store wait in SQLite's busy handler.
+// Package sqlitetest lets a test see a store wait in SQLite's busy handler,
+// and time one such wait beside it.
 package sqlitetest
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// Reference is one statement on a connection of its own, run on a goroutine
+// of its own beside a store that waits on the same lock. Nothing around the
+// statement can try it again, so it makes exactly one wait in SQLite's busy
+// handler. The two waits run at the same time, under the same load, so a
+// busy machine stretches both alike: a test compares the store's time with
+// the reference's, not with the clock.
+type Reference struct {
+	Goroutine string        // set before StartReference returns
+	Returned  chan struct{} // closed once Err and Took are set
+	Err       error
+	Took      time.Duration
+}
+
+// StartReference runs query on db, on a goroutine of its own.
+func StartReference(db *sql.DB, query string) *Reference {
+	r := &Reference{Returned: make(chan struct{})}
+	started := make(chan struct{})
+	go func() {
+		defer close(r.Returned)
+		r.Goroutine = GoroutineID()
+		close(started)
+		start := time.Now()
+		_, r.Err = db.ExecContext(context.Background(), query)
+		r.Took = time.Since(start)
+	}()
+	<-started
+	return r
+}
+
+// RequireOneWait waits for the reference to end and returns how long it
+// took. It fails t unless the reference ended within limit with SQLite's busy
+// error, after at least four fifths of busyTimeout: one whole wait in the
+// busy handler.
+func (r *Reference) RequireOneWait(t testing.TB, busyTimeout, limit time.Duration) time.Duration {
+	t.Helper()
+	select {
+	case <-r.Returned:
+	case <-time.After(limit):
+		t.Fatalf("the reference statement still waited on the lock %v after it started", limit)
+	}
+	var busy *sqlite.Error
+	if !errors.As(r.Err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY {
+		t.Fatalf("the reference statement returned %v after %v, want SQLite's busy error", r.Err, r.Took)
+	}
+	if r.Took < busyTimeout*4/5 {
+		t.Fatalf("the reference statement failed %v after it started: less than four fifths of busy_timeout (%v), so it did not wait out busy_timeout", r.Took, busyTimeout)
+	}
+	return r.Took
+}
 
 // busyHandler is the frame of SQLite's default busy handler in modernc
 // sqlite, which sleeps while another connection holds the lock a statement
