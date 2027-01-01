@@ -98,7 +98,7 @@ func resummarizeUnder(ctx context.Context, store *storage.SQLiteStore, summarize
 		if cutOffByTheStop(ctx) {
 			return err
 		}
-		stored = failSummary(store, hub, claim, err)
+		stored = failSummary(store, hub, publish, claim, err)
 		return err
 	}
 
@@ -110,7 +110,7 @@ func resummarizeUnder(ctx context.Context, store *storage.SQLiteStore, summarize
 			slog.Warn("discarded stale summary", "session_id", sessionID, "error", err)
 			return err
 		}
-		stored = failSummary(store, hub, claim, err)
+		stored = failSummary(store, hub, publish, claim, err)
 		return err
 	}
 	stored = true
@@ -207,7 +207,7 @@ func summarizeClaimed(ctx context.Context, store *storage.SQLiteStore, summarize
 			return
 		}
 		slog.Warn("summarization failed", "session_id", id, "error", err)
-		stored = failSummary(store, hub, claim, err)
+		stored = failSummary(store, hub, publish, claim, err)
 		return
 	}
 	if err := store.UpdateSummary(claim, read, storage.SummaryFields{Title: title, Summary: summaryText, Preset: preset, SpeakerNames: speakerNames, Model: model}); err != nil {
@@ -537,10 +537,13 @@ func repairStructuredSummaries(ctx context.Context, store summaryRepairStore, pu
 // failSummary records that making the summary claim started failed, and
 // why (cause), and announces on hub (when not nil) the title and summary the
 // session keeps, its last good ones if it has them, with the reason. A
-// failed summary takes nothing away. Once a newer start took the summary,
-// or a deletion changed the text, it records nothing: the newer run's
-// status stays. It reports whether it recorded the failure.
-func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, claim storage.SummaryClaim, cause error) bool {
+// failed summary takes nothing away. Then it sends the kept summary to Envoy
+// (publish, when not nil; PublishSummaryReady sends only a summary Envoy does
+// not have): a repair that rewrote it while this summary ran queued it, and
+// a running summary is not sent. Once a newer start took the summary, or a
+// deletion changed the text, it records nothing: the newer run's status
+// stays. It reports whether it recorded the failure.
+func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, publish func(sessionID string), claim storage.SummaryClaim, cause error) bool {
 	kept, err := store.FailSummary(claim, fmt.Sprintf("summarization failed: %v", cause))
 	if errors.Is(err, sql.ErrNoRows) {
 		slog.Warn("discarded a stale failed summary: a newer attempt took the summary, or its transcript changed since it was read", "session_id", claim.SessionID(), "cause", cause)
@@ -552,6 +555,9 @@ func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, claim stora
 	}
 	if hub != nil {
 		hub.BroadcastSummaryFailed(claim.SessionID(), kept.Title, kept.Summary, kept.SummaryPreset, kept.SummaryError)
+	}
+	if publish != nil {
+		publish(claim.SessionID())
 	}
 	return true
 }

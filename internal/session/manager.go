@@ -1520,9 +1520,12 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 
 // failSummary records, under claim, that making session sessionID's summary
 // failed, and why (reason), and announces the title and summary the session
-// keeps, its last good ones if it has them, with the reason. It reports
-// whether the store took it: once a newer start took the summary, or the
-// text changed since (a segment deletion), it records nothing.
+// keeps, its last good ones if it has them, with the reason. Then it sends
+// the kept summary to Envoy (PublishSummaryReady, which sends only a summary
+// Envoy does not have): a repair that rewrote it while this summary ran
+// queued it, and a running summary is not sent. It reports whether the store
+// took it: once a newer start took the summary, or the text changed since
+// (a segment deletion), it records nothing.
 func (m *Manager) failSummary(sessionID string, claim storage.SummaryClaim, reason string) bool {
 	kept, err := m.store.FailSummary(claim, reason)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1535,6 +1538,16 @@ func (m *Manager) failSummary(sessionID string, claim storage.SummaryClaim, reas
 	}
 	if m.hub != nil {
 		m.hub.BroadcastSummaryFailed(sessionID, kept.Title, kept.Summary, kept.SummaryPreset, kept.SummaryError)
+	}
+	m.mu.Lock()
+	publisher := m.publisher
+	m.mu.Unlock()
+	if publisher != nil {
+		m.Go(func(ctx context.Context) {
+			if err := publisher.PublishSummaryReady(ctx, sessionID); err != nil {
+				m.logger.Error("envoy publish failed", "operation", "publish_summary_ready", "session_id", sessionID, "error", err)
+			}
+		})
 	}
 	return true
 }
