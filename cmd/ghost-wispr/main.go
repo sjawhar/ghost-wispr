@@ -1569,7 +1569,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	micDevice := newCaptureDevice(capture.inClosedState)
 	capture.beforeMicOpen = micDevice.prepareLightForOpen
 	capture.onMicHeld = micHeldWarning(warningRegistry)
-	capture.capturePresent = captureDevicePresent(warningRegistry, func() bool { return audio.CaptureDevicePresent(cfg.MicDevice) })
+	capture.capturePresent = captureDevicePresent(warningRegistry, func() bool { return captureDeviceExists(cfg.MicDevice) })
 	// A named microphone opens through ALSA's plug layer, so it opens at the
 	// first rate the start tries, 16000 Hz, whatever rate its card captures
 	// at; the recorder and Deepgram take the rate it opened at. Set before any
@@ -2569,6 +2569,11 @@ func streamUntilClosed(ctx context.Context, capture *captureGate, streamer micSt
 // micMissingWarningKey is the warning GET /api/status shows while no capture
 // device is present.
 const micMissingWarningKey = "microphone-missing"
+
+// captureDeviceExists is audio.CaptureDevicePresent, which looks for the
+// microphone's capture device without opening one. A test that runs main
+// replaces it: a test binary refuses the PortAudio scan a found device starts.
+var captureDeviceExists = audio.CaptureDevicePresent
 
 // captureDevicePresent is the capture gate's capturePresent: present looks for
 // a capture device without opening one, and the status warns while there is

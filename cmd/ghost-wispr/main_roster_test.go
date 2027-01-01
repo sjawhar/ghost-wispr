@@ -50,6 +50,11 @@ func TestMainGivesItsRosterToTheVoiceAndItsLink(t *testing.T) {
 		// starts; this test reads no page, so main serves a stand-in, as
 		// the tests that build the server do.
 		staticFiles = fstest.MapFS{"static/index.html": {Data: []byte("ok")}}
+		// A test binary refuses every real audio device (TestMain), and a
+		// capture device main finds starts PortAudio's scan; a machine with
+		// no /proc/asound counts as one. Main here finds none, so it records
+		// nothing and opens no device.
+		captureDeviceExists = func(string) bool { return false }
 		os.Args = os.Args[:1]
 		main()
 		return
