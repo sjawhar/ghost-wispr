@@ -593,6 +593,43 @@ func TestNoFunctionStartsWhileItsRecordingIsDeleted(t *testing.T) {
 	}
 }
 
+// TestTheEndOfADeleteLeavesTheExchangesOfOtherRecordingsAlone fails if the end of a
+// hold (HoldCalls) gives an exchange of another recording its recorder session, or
+// starts a call that waits for it: the start has settled, and the loop is not told of
+// it yet. Control: once the loop is told, the exchange has its session and the call
+// runs.
+func TestTheEndOfADeleteLeavesTheExchangesOfOtherRecordingsAlone(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, lc.keeps, func(_ *LoopConfig, r *loopRig) { noSession(r) })
+				c := r.wake("what is happening?")
+				c.barrier(t)
+				c.call(t, "c1", time.Time{})
+				synctest.Wait()
+				startSettles(r)
+				check := func(when string, wantBound bool, wantRuns int) {
+					t.Helper()
+					synctest.Wait()
+					r.l.mu.Lock()
+					bound := r.l.ex.bound
+					r.l.mu.Unlock()
+					if runs := r.tools.runsNow(); bound != wantBound || len(runs) != wantRuns {
+						t.Errorf("%s the exchange has its session: %v, and the functions %+v ran; want %v and %d", when, bound, runs, wantBound, wantRuns)
+					}
+				}
+				release := r.l.HoldCalls([]string{"sess-0"})
+				check("during the delete of another recording", false, 0)
+				release()
+				check("after the delete of another recording", false, 0)
+				r.l.SessionStarted("sess-1", 1)
+				check("control: once the loop is told of the start", true, 1)
+			})
+		})
+	}
+}
+
 // TestAHeldCallKeepsItsRowAsItsConversationCloses fails if a call that waits for a
 // delete leaves no row as its conversation closes, though the delete then fails and
 // the recording stays. Its row reads as that of a call whose function runs as the

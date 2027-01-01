@@ -774,7 +774,9 @@ func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
 		}
 		for _, tk := range l.talks {
 			for _, ex := range tk.exchanges {
-				l.bindLocked(ex)
+				if slices.Contains(sessionIDs, ex.sessionID) {
+					l.startWaitingLocked(ex) // a call waits on if another delete of its session goes on
+				}
 			}
 		}
 	}
@@ -798,7 +800,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	var waiting []*loopCall
 	forget := func(ex *loopExchange) {
 		id := ex.sessionID
-		if !ex.bound { // not one that ended with no session: after a pause, its answer's drop is still to be logged
+		if !ex.bound { // one that ended with no session is bound, and left: after a pause, its answer's drop is still to be logged
 			id = l.sessionOfExchangeLocked(ex)
 		}
 		if slices.Contains(sessionIDs, id) {
@@ -2914,13 +2916,10 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 		// The end of ex started or refused each call that waited for its session. One
-		// that waits still waits for a delete, which can fail (HoldCalls).
+		// that waits still waits for a delete, which can fail (HoldCalls). Unless the
+		// voice withdrew it, it was in tk.calls too, and is settled above.
 		for _, c := range ex.waiting {
-			if c.cancelled {
-				l.callRowLocked(c, string(tools.StatusCancelled))
-			} else {
-				l.callRowLocked(c, status)
-			}
+			l.callRowLocked(c, status)
 		}
 		ex.waiting = nil
 		ex.finals, ex.interim = nil, ""
@@ -2969,8 +2968,9 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		if ex := tk.current(); ex != nil && !ex.endedAt.IsZero() {
 			endedAt = ex.endedAt
 		}
-		// The loop holds tk in l.talks until it is gone, and the cap acts
-		// only before that.
+		// The loop holds tk in l.talks until it is gone, and the cap acts only
+		// before that: once a timer has the lock, it looks whether what it acts on
+		// is still there (#390).
 		tk.timer = l.after(max(endedAt.Add(loopExchangeCap).Sub(l.now()), 0), weakly(tk, func(tk *talk) {
 			l.mu.Lock()
 			defer l.unlock()
@@ -3223,11 +3223,10 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	if l.cfg.Recorder != nil {
 		c.call.Record = l.recordOfCall(c, ex.sessionID)
 	}
+	l.callRowLocked(c, rowRunning)
 	if c.cancelled {
-		l.callRowLocked(c, string(tools.StatusCancelled))
 		return
 	}
-	l.callRowLocked(c, rowRunning)
 	ctx, cancel := context.WithCancel(l.ctx)
 	c.cancel = cancel
 	call, begun := c.call, make(chan struct{})
@@ -3247,8 +3246,12 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	})
 }
 
-// callRowLocked writes c's row, which reads status, and its timing line.
+// callRowLocked writes c's row, which reads status, or cancelled if the voice
+// withdrew c, and its timing line.
 func (l *Loop) callRowLocked(c *loopCall, status string) {
+	if c.cancelled {
+		status = string(tools.StatusCancelled)
+	}
 	c.row = &loopRow{}
 	l.rowLocked(c.ex, &storage.VoiceItem{Kind: "call", At: c.call.At, Name: c.call.Name, Status: status}, c.row)
 	l.exTimingLocked(c.ex, "function_call", monoclock.Now(), "name", c.call.Name)
