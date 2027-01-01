@@ -537,6 +537,53 @@ func TestMicStreamKeepsTheRateThroughACountLateInABacklog(t *testing.T) {
 	}
 }
 
+// TestMicStreamKeepsTheRateThroughTwoPeriodsCountedLateInARow fails if two
+// periods in a row counted 50, 100 or 200 ms late while the reads keep up
+// (after they kept up for clockLearned, on a capture clock 100 ppm slow, as
+// fast as the system's or 100 ppm fast) move the rate the Mic times buffers
+// by more than 2 ppm, or if a phase of reads clockPhase late for 10 min that
+// begins 20 buffers later times a buffer more than a look (10 ms) and 1 ms
+// from its capture. The second late rise agrees with the first, so the time
+// takes it as a step in the capture; the rate must not learn from it (the
+// rate does not learn from a jump). Learned from, those bounds put the rate
+// 2,500 to 3,000 ppm off, and the phase ran early to the edge of the looks
+// (50 ms).
+func TestMicStreamKeepsTheRateThroughTwoPeriodsCountedLateInARow(t *testing.T) {
+	if inOwnProcess(t) {
+		return
+	}
+	for _, ppm := range []float64{-100, 0, 100} {
+		for _, late := range []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%+.0f ppm, counted %v late", ppm, late), func(t *testing.T) {
+				capture := audiotest.NewVirtualCapture(clockBase, clockRate*(1+ppm/1e6), clockFrames)
+				mic := clockMic(t, capture)
+				event := buffersIn(clockLearned) - 20
+				var before, moved float64
+				w, from, caught := phaseLateWith(t, mic, capture, clockLearned, 10*time.Minute, clockPhase, func(k int) time.Duration {
+					switch k {
+					case event - 1:
+						before = audio.MicCaptureRate(mic)
+					case event, event + 1:
+						capture.CountLate(capture.Taken()+clockFrames, late)
+					case event + 10:
+						moved = math.Abs(audio.MicCaptureRate(mic)/before-1) * 1e6
+					}
+					return 0
+				})
+				if moved > 2 {
+					t.Errorf("the rate moved %.2f ppm over the two late counts, want at most 2 ppm", moved)
+				}
+				early, lateBy := time.Duration(0), time.Duration(0)
+				for _, off := range w.offs[event:from] {
+					early, lateBy = min(early, off), max(lateBy, off)
+				}
+				t.Logf("the rate moved %.3f ppm over the two late counts; the buffers from them to the phase from %v to %v off their capture", moved, early, lateBy)
+				w.checkRange(from, caught, clockBound, clockBound)
+			})
+		}
+	}
+}
+
 // TestMicStreamTimesACountLateAtTheStartInABacklog fails if, when the
 // stream counts its first period 200 ms late and the reads then come 100 ms
 // late for 400 buffers, a buffer is timed more than a look (10 ms) and 1 ms
@@ -1513,5 +1560,128 @@ func TestMicStreamJournalsEachCatchUp(t *testing.T) {
 				t.Errorf("%d journal lines on a catch-up, want none: no run of late reads was a second long or moved a time by more than 1ms; the first: %+v", len(got), got[0].Attrs)
 			}
 		})
+	}
+}
+
+// TestMicStreamJournalsAJumpWhileTheReadsKeepUp checks the journal line that a
+// jump of the time writes while the reads keep up, with late_s 0, and counts
+// the lines: one a report, not one a buffer, and none where no time moved. The
+// line gives what the stamps show, within 1 ms. Two periods in a row counted
+// late move the time later by the lateness less a look, and the next rise, on
+// time, steps it back, which a wake word there loses: at once by as much on
+// 100 and 250 ms periods; on 375 ms periods, where more buffers are timed
+// late, by 2 ms less after counts 50 and 100 ms late, and in two steps after
+// counts 200 ms late, the larger 129 ms. On 100 ms periods counts 100 or
+// 200 ms late, and on a stream that counts each frame, move no time. A silent
+// gap moves the time later by about the gap and steps nothing back. So
+// moved_back_ms over 11 ms on a line with late_s 0 tells the late counts from
+// a gap. The rate is not learned 50 s after the start.
+func TestMicStreamJournalsAJumpWhileTheReadsKeepUp(t *testing.T) {
+	const at, ms = 200, time.Millisecond
+	// moves is what the stamps of w show from a few buffers before buffer at
+	// to the last: the most a buffer's time moved later than the end of the
+	// buffer before, and stepped back onto it.
+	moves := func(w *clockWriter) (later, back time.Duration) {
+		for k := at - 4; k < len(w.stamps); k++ {
+			length := time.Duration(w.ends[k]-w.ends[k-1]) * time.Second / clockRate
+			end := w.stamps[k-1].Add(length)
+			later = max(later, w.stamps[k].Sub(end))
+			back = max(back, end.Sub(w.stamps[k]))
+		}
+		return later, back
+	}
+	type within [2]time.Duration
+	none := within{-1, -1} // no line
+	gap := func(d time.Duration) func(capture *audiotest.VirtualCapture) {
+		return func(capture *audiotest.VirtualCapture) { capture.Drop(d) }
+	}
+	p375, p100 := framesIn(375*ms), framesIn(100*ms)
+	for _, c := range []struct {
+		name        string
+		step        int
+		event       func(capture *audiotest.VirtualCapture)
+		later, back within
+	}{
+		{"250 ms periods, two counted 50ms late", clockFrames, countedLateTwice(clockFrames, 50*ms), within{39 * ms, 41 * ms}, within{39 * ms, 41 * ms}},
+		{"250 ms periods, two counted 100ms late", clockFrames, countedLateTwice(clockFrames, 100*ms), within{89 * ms, 91 * ms}, within{89 * ms, 91 * ms}},
+		{"250 ms periods, two counted 200ms late", clockFrames, countedLateTwice(clockFrames, 200*ms), within{189 * ms, 191 * ms}, within{189 * ms, 191 * ms}},
+		{"375 ms periods, two counted 50ms late", p375, countedLateTwice(p375, 50*ms), within{39 * ms, 41 * ms}, within{37 * ms, 39 * ms}},
+		{"375 ms periods, two counted 100ms late", p375, countedLateTwice(p375, 100*ms), within{89 * ms, 91 * ms}, within{87 * ms, 89 * ms}},
+		{"375 ms periods, two counted 200ms late", p375, countedLateTwice(p375, 200*ms), within{189 * ms, 191 * ms}, within{128 * ms, 130 * ms}},
+		{"100 ms periods, two counted 50ms late", p100, countedLateTwice(p100, 50*ms), within{39 * ms, 41 * ms}, within{38 * ms, 40 * ms}},
+		{"100 ms periods, two counted 100ms late", p100, countedLateTwice(p100, 100*ms), none, none},
+		{"100 ms periods, two counted 200ms late", p100, countedLateTwice(p100, 200*ms), none, none},
+		{"each frame, two counted 50ms late", 1, countedLateTwice(1, 50*ms), none, none},
+		{"each frame, two counted 200ms late", 1, countedLateTwice(1, 200*ms), none, none},
+		{"250 ms periods, a 50ms silent gap", clockFrames, gap(50 * ms), within{39 * ms, 51 * ms}, within{0, ms}},
+		{"250 ms periods, a 300ms silent gap", clockFrames, gap(300 * ms), within{289 * ms, 301 * ms}, within{0, ms}},
+		{"375 ms periods, a 600ms silent gap", p375, gap(600 * ms), within{589 * ms, 601 * ms}, within{0, ms}},
+		{"100 ms periods, a 300ms silent gap", p100, gap(300 * ms), within{289 * ms, 301 * ms}, within{0, ms}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logged := logtest.Capture(t)
+			capture := audiotest.NewVirtualCapture(clockBase, clockRate, c.step)
+			mic := clockMic(t, capture)
+			w := &clockWriter{t: t, capture: capture, n: 2 * at, hold: func(k int) time.Duration {
+				if k == at {
+					c.event(capture)
+				}
+				return 0
+			}}
+			runClock(t, mic, w)
+			var got []logtest.Record
+			for _, r := range logged.At(slog.LevelInfo) {
+				if strings.HasPrefix(r.Message, "microphone reads caught up") {
+					got = append(got, r)
+				}
+			}
+			sLater, sBack := moves(w)
+			t.Logf("the stamps: moved later by up to %v, stepped back by up to %v", sLater, sBack)
+			if c.later == none {
+				if len(got) != 0 || sLater > ms || sBack > ms {
+					t.Errorf("%d journal lines, and the stamps moved later by up to %v and back by up to %v; want no line and no move over 1ms: %+v", len(got), sLater, sBack, got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("%d journal lines, want 1, not one a buffer: %+v", len(got), got)
+			}
+			a := got[0].Attrs
+			num := func(key string) time.Duration {
+				v, _ := a[key].(float64)
+				return time.Duration(v * float64(ms))
+			}
+			gotLater, gotBack := num("moved_later_ms"), num("moved_back_ms")
+			t.Logf("journal line: %+v", a)
+			if lateS, ok := a["late_s"].(float64); !ok || lateS != 0 {
+				t.Errorf("late_s %v, want 0: the reads kept up", a["late_s"])
+			}
+			if gotLater < c.later[0] || gotLater > c.later[1] {
+				t.Errorf("moved_later_ms %v, want from %v to %v", gotLater, c.later[0], c.later[1])
+			}
+			if gotLater < sLater-ms || gotLater > sLater+ms {
+				t.Errorf("moved_later_ms %v, want the most a buffer's time moved later than the end of the buffer before, %v, within 1ms", gotLater, sLater)
+			}
+			if gotBack < c.back[0] || gotBack > c.back[1] {
+				t.Errorf("moved_back_ms %v, want from %v to %v", gotBack, c.back[0], c.back[1])
+			}
+			if gotBack < sBack-ms || gotBack > sBack+ms {
+				t.Errorf("moved_back_ms %v, want the most a buffer's time stepped back onto the end of the buffer before, %v, within 1ms", gotBack, sBack)
+			}
+			if lateCounts := c.back[1] > ms; lateCounts != (gotBack > clockBound) {
+				t.Errorf("moved_back_ms %v over %v is %v, want %v: over it on a line with late_s 0 tells late counts from a silent gap", gotBack, clockBound, gotBack > clockBound, lateCounts)
+			}
+			if learned, ok := a["rate_learned"].(bool); !ok || learned {
+				t.Errorf("rate_learned %v, want false: the rate is not learned 50 s after the start", a["rate_learned"])
+			}
+		})
+	}
+}
+
+// countedLateTwice makes the capture, whose count rises in steps of step
+// frames, count the next two periods late by late each.
+func countedLateTwice(step int, late time.Duration) func(capture *audiotest.VirtualCapture) {
+	return func(capture *audiotest.VirtualCapture) {
+		capture.CountLateRun(capture.Taken()+step, 2, late)
 	}
 }

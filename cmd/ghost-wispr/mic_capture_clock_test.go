@@ -923,6 +923,50 @@ func TestTheVoiceLosesNoMoreThanTheLimitBeforeTheRateIsLearned(t *testing.T) {
 	}
 }
 
+// TestTheVoiceLosesNoMoreThanTheLimitWhenTwoPeriodsInARowAreCountedLate fails
+// if, with the reads keeping up, the card counts two periods in a row late by
+// 50, 100 or 200 ms each, and the voice's replay holds audio from before a
+// wake word 20, 60, 125, 180 or 230 ms into one of the buffers written at
+// and after the first late count, or loses more of the audio from it on than
+// the limit the PR states: the lateness less 10 ms on 100 and 250 ms
+// periods, less 5 ms on 375 ms periods, and none on a stream that counts each
+// frame; or if the Mic times a buffer more than a look (10 ms) and 1 ms
+// before its capture, or more than the lateness after it. The second late
+// rise agrees with the first, so the clock takes the pair as a step and
+// times the buffers late by the lateness less a look; the next rise, on time,
+// steps the time back, and a wake word in the buffer it steps back onto loses
+// that much. On 375 ms periods the chain's normal time is already up to 5 ms
+// late, inside the look, so the loss there is the lateness less about 5 ms.
+// The gate is written first, as the microphone loop writes. It pins the
+// limit: a change that loses more fails it.
+func TestTheVoiceLosesNoMoreThanTheLimitWhenTwoPeriodsInARowAreCountedLate(t *testing.T) {
+	const at = 30
+	const look = 11 * time.Millisecond
+	intos := []time.Duration{20 * time.Millisecond, 60 * time.Millisecond, 125 * time.Millisecond, 180 * time.Millisecond, 230 * time.Millisecond}
+	for _, c := range []struct {
+		name string
+		step int
+		less time.Duration // the limit is the lateness less this; all of it for none
+	}{{"each frame", 1, 0}, {"100 ms periods", 1600, 10 * time.Millisecond}, {"250 ms periods", 4000, 10 * time.Millisecond}, {"375 ms periods", 6000, 5 * time.Millisecond}} {
+		for _, late := range []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+			limit := late - c.less
+			if c.less == 0 {
+				limit = 0
+			}
+			t.Run(fmt.Sprintf("%s, two periods counted %v late, wake words in buffers %d to %d", c.name, late, at, at+4), func(t *testing.T) {
+				r := catchUp{step: c.step, buffers: at + 10, words: wakeWords([]int{at, at + 1, at + 2, at + 3, at + 4}, intos), early: look, bound: late, gateFirst: true, hold: func(k int, capture *audiotest.VirtualCapture) time.Duration {
+					if k == at {
+						capture.CountLateRun(capture.Taken()+c.step, 2, late)
+					}
+					return 0
+				}}
+				worst, lost := r.run(t, limit)
+				t.Logf("LIMIT %s, two periods counted %v late: timed at most %v from the capture, %v lost; limit %v", c.name, late, worst, lost, limit)
+			})
+		}
+	}
+}
+
 // TestTheVoiceTimesALongLateReadByTheLearnedRate fails if, after 20 min of
 // reads that keep up on 250 ms periods, the reads 200 ms late for 30 min put
 // a buffer further before its capture than the PR's Limits state, or more

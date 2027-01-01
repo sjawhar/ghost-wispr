@@ -49,9 +49,13 @@ type VirtualCapture struct {
 	// at the frames it holds came after it (AvailableToRead); zero for none.
 	started, looked time.Time
 	waits           int // Wait calls so far
-	// late holds the count back below lateFrom until lateUntil (CountLate).
+	// late holds the count back below lateFrom until lateUntil (CountLate),
+	// then below each of the lateSteps steps after it until lateBy after
+	// that step's end (CountLateRun).
 	lateFrom  int
 	lateUntil time.Time
+	lateSteps int
+	lateBy    time.Duration
 	// shown is a count a status read showed (ShowCount): the count is no
 	// less until a later step's end passes it.
 	shown int
@@ -153,7 +157,19 @@ func (c *VirtualCapture) CountLate(n int, d time.Duration) int {
 	defer c.mu.Unlock()
 	c.lateFrom = max((n+c.Step-1)/c.Step*c.Step, c.countedLocked()+c.Step)
 	c.lateUntil = c.capturedAtLocked(c.lateFrom).Add(d)
+	c.lateSteps = 0
 	return c.lateFrom
+}
+
+// CountLateRun is CountLate for steps steps in a row: the capture counts each
+// of them d after its own last frame was captured. It gives the frames
+// counted with the first.
+func (c *VirtualCapture) CountLateRun(n, steps int, d time.Duration) int {
+	from := c.CountLate(n, d)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lateSteps, c.lateBy = steps-1, d
+	return from
 }
 
 // ShowCount makes the capture count every frame it has captured, now, once:
@@ -246,7 +262,7 @@ func (c *VirtualCapture) Start() error {
 	c.started, c.looked = c.now, time.Time{}
 	c.now = c.now.Add(c.StartTakes)
 	c.runs, c.taken = []run{{at: c.now.Add(c.Delay)}}, 0
-	c.lateFrom, c.lateUntil, c.shown = 0, time.Time{}, 0
+	c.lateFrom, c.lateUntil, c.lateSteps, c.shown = 0, time.Time{}, 0, 0
 	return nil
 }
 
@@ -293,6 +309,11 @@ func (c *VirtualCapture) readLocked(p []int16) {
 // frames it captured, in whole steps.
 func (c *VirtualCapture) countedLocked() int {
 	n := c.capturedByLocked(c.packetLocked(c.now)) / c.Step * c.Step
+	for c.lateSteps > 0 && !c.now.Before(c.lateUntil) {
+		c.lateFrom += c.Step
+		c.lateUntil = c.capturedAtLocked(c.lateFrom).Add(c.lateBy)
+		c.lateSteps--
+	}
 	if n >= c.lateFrom && c.now.Before(c.lateUntil) {
 		n = c.lateFrom - c.Step
 	}
