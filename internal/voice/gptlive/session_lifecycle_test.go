@@ -74,15 +74,17 @@ func lifecycleEvent(t *testing.T, s *session, kind voice.TalkEventKind) voice.Ta
 // an error when the context ended while the output was written, as the client
 // then closes the connection (the test server gets the output all the same),
 // and none once that write ended in time and only the response.create after it
-// failed.
+// failed: in its own write, or while it waited behind another write, where no
+// write closes the connection and Answer ends the session itself.
 func TestFailedContinuationAfterAnAcceptedAnswerEndsPending(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		write int32 // the write of the answer in which the context ends
+		write int32 // the write of the answer in which the context ends; 0: as the continuation waits
 		want  error
 	}{
 		{"in the output's write", 1, context.Canceled},
 		{"in the continuation's write", 2, nil},
+		{"while the continuation waits to write", 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := discardOutput(t)
@@ -103,11 +105,21 @@ func TestFailedContinuationAfterAnAcceptedAnswerEndsPending(t *testing.T) {
 			conn.InputTranscript("terminal barrier")
 			lifecycleEvent(t, s, voice.Heard)
 			left.Store(tc.write)
-			if err := s.Answer(ctx, "call", tools.Result{Output: "accepted result"}); !errors.Is(err, tc.want) {
+			answerCtx := context.Context(ctx)
+			var held *writerHeldContext
+			if tc.write == 0 {
+				held = &writerHeldContext{Context: ctx, s: s, cancel: cancel}
+				answerCtx = held
+			}
+			err := s.Answer(answerCtx, "call", tools.Result{Output: "accepted result"})
+			if held != nil {
+				held.release()
+			}
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("Answer = %v, want %v", err, tc.want)
 			}
 			if ctx.Err() == nil {
-				t.Fatal("control: the answer's context did not end in its writes")
+				t.Fatal("control: the answer's context did not end")
 			}
 			conn.Expect(t, gptlivetest.ResponseItemCreate)
 			lifecycleEvent(t, s, voice.Closed)
@@ -118,6 +130,11 @@ func TestFailedContinuationAfterAnAcceptedAnswerEndsPending(t *testing.T) {
 			case <-conn.Done():
 			case <-time.After(time.Second):
 				t.Fatal("failed continuation left its socket open")
+			}
+			for len(conn.Events()) != 0 {
+				if event := <-conn.Events(); event.Type == gptlivetest.ResponseItemCreate {
+					t.Fatalf("the server got the output again: %s", event.Raw)
+				}
 			}
 		})
 	}
@@ -136,6 +153,32 @@ func (c *cancelAfterWrite) Write(data []byte) (int, error) {
 		c.cancel()
 	}
 	return n, err
+}
+
+// writerHeldContext ends as the answer's second write, the response.create,
+// asks for its deadline (sendContext derives its write's context from it),
+// with the session's writer held as by another write; release ends that write.
+type writerHeldContext struct {
+	context.Context
+	s      *session
+	cancel context.CancelFunc
+	asked  atomic.Int32
+	held   atomic.Bool
+}
+
+func (c *writerHeldContext) Deadline() (time.Time, bool) {
+	if c.asked.Add(1) == 2 {
+		c.s.writer <- struct{}{}
+		c.held.Store(true)
+		c.cancel()
+	}
+	return c.Context.Deadline()
+}
+
+func (c *writerHeldContext) release() {
+	if c.held.Load() {
+		<-c.s.writer
+	}
 }
 
 func TestReopenedSessionRejectsAnEarlierSpeechCallback(t *testing.T) {

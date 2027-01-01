@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -167,6 +168,19 @@ func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) 
 				}
 				if !seen["accepted"] || !seen["pending"] {
 					t.Errorf("refused calls = %v, want accepted and pending", seen)
+				}
+				// The voice turns down a second answer to a call (fakeTalk.Answer),
+				// so count every answer it was asked for.
+				asked := map[string][]tools.Status{}
+				for _, answer := range c.answersNow() {
+					asked[answer.callID] = append(asked[answer.callID], answer.result.Status)
+				}
+				wantAccepted := []tools.Status{tools.StatusRefused}
+				if started {
+					wantAccepted = []tools.Status{tools.StatusOK, tools.StatusRefused} // the close cancelled its result's Answer
+				}
+				if len(asked) != 2 || !slices.Equal(asked["accepted"], wantAccepted) || !slices.Equal(asked["pending"], []tools.Status{tools.StatusRefused}) {
+					t.Errorf("the voice was asked to answer %v, want accepted %v and pending [refused]", asked, wantAccepted)
 				}
 			})
 		}

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -12,9 +15,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // productConfig is a unit config with Dispatch and Envoy, so that its function set declares every
@@ -227,4 +233,151 @@ func TestPacingSeesAnAnswersAudioPastItsText(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestARefusalWhoseContinuationFailedIsPrinted fails if -product does not print that its refusal
+// of a call failed when GPT-Live's Answer gives no error for it: once the output went, a failed
+// response.create after it ends the session with that error, in the Err event before its close,
+// and Answer returns nil. The line must name the call, as the one for an Answer's error does. The
+// call's response is complete before the run takes the call, so the refusal's Answer sends the
+// response.create. Control: a continuation that went, and a connection lost a moment later, print
+// no such line, though the session ends with an error too.
+func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name string
+		fail bool // the write of response.create fails; else the server drops the connection after it
+	}{
+		{"the continuation's write failed", true},
+		{"control: the continuation went, and the connection was lost after it", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := gptlivetest.NewMemServer(t)
+				barrier := make(chan struct{})
+				traced := sync.OnceFunc(func() { close(barrier) })
+				v, err := gptlive.New(&gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+					Token: func(context.Context) (string, error) { return "access-token", nil },
+					Trace: func(e gptlive.TraceEvent) {
+						if strings.Contains(string(e.Event), "session.usage.updated") {
+							traced()
+						}
+					},
+					Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+						conn, err := server.Dial()(ctx, network, address)
+						if err != nil || !tc.fail {
+							return conn, err
+						}
+						return continuationFails{conn}, nil
+					}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+				defer func() { _ = out.Close() }()
+				opened := make(chan voice.Conversation, 1)
+				go func() {
+					conv, err := v.Open(t.Context(), &voice.Start{SessionID: "gptlive-timeline", Audio: make(chan audio.Frame), Out: out,
+						Functions: []tools.Function{{Name: "transcript", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)}}})
+					if err != nil {
+						t.Errorf("GPT-Live did not open: %v", err)
+					}
+					opened <- conv
+				}()
+				conn := server.Connection(t)
+				conn.Start(t)
+				conv := <-opened
+				if conv == nil {
+					t.FailNow()
+				}
+				defer func() { _ = conv.Close() }()
+				// The response is complete once the session has read the event after it, before the run
+				// takes the call: the call's answer is the last one the response waits for.
+				conn.DelegationCreated("delegation-1", "response-1")
+				conn.ResponseCreated("delegation-1", "response-1")
+				conn.FunctionCall("delegation-1", "call-1", "transcript", json.RawMessage(`{}`))
+				conn.ResponseCompleted("delegation-1")
+				conn.Send(map[string]any{"type": "session.usage.updated"})
+				select {
+				case <-barrier:
+				case <-time.After(10 * time.Second):
+					t.Fatal("control: the session did not read the event after the response's end")
+				}
+				r, err := newTimelineRecorder(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = r.close() }()
+				p := &timelinePlay{o: &timelineOptions{once: true}, rec: r, room: &timelineRoom{}, stop: make(chan struct{})}
+				var stderr strings.Builder
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					p.events(t.Context(), conv, &stderr)
+				}()
+				if item := conn.Expect(t, gptlivetest.ResponseItemCreate).Item; item.CallID != "call-1" || !strings.Contains(item.Output, timelineRefusal) {
+					t.Fatalf("control: the server got the output %+v, want the refusal of call-1", item)
+				}
+				if !tc.fail {
+					conn.Expect(t, gptlivetest.ResponseCreate)
+					time.Sleep(time.Millisecond)
+					conn.Drop()
+				}
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("control: the session's events did not end")
+				}
+				var refused, ended, failed []string
+				for line := range strings.Lines(stderr.String()) {
+					switch {
+					case strings.HasPrefix(line, "measure gptlive-timeline: refused GPT-Live's call of transcript"):
+						refused = append(refused, line)
+					case strings.HasPrefix(line, "measure gptlive-timeline: GPT-Live: "+gptlive.ErrDisconnected.Error()):
+						ended = append(ended, line)
+					case strings.HasPrefix(line, "measure gptlive-timeline: refuse GPT-Live's call of transcript: "):
+						failed = append(failed, line)
+					}
+				}
+				if len(refused) != 1 || len(ended) != 1 || tc.fail != strings.Contains(ended[0], errContinuationWrite.Error()) {
+					t.Fatalf("control: the refusal was printed %d times, and the session's end %q; want once, and one end, with %q only when that write failed:\n%s",
+						len(refused), ended, errContinuationWrite, stderr.String())
+				}
+				want := 0
+				if tc.fail {
+					want = 1
+				}
+				if len(failed) != want || want == 1 && !strings.Contains(failed[0], errContinuationWrite.Error()) {
+					t.Fatalf("the refusal's failure was printed as %q; want %d such lines, with %q:\n%s", failed, want, errContinuationWrite, stderr.String())
+				}
+			})
+		})
+	}
+}
+
+// errContinuationWrite is the failure of continuationFails's write of response.create.
+var errContinuationWrite = errors.New("the write of response.create failed")
+
+// continuationFails is a client's connection to GPT-Live's test server whose write of
+// response.create fails, with nothing written, as a lost connection's can; every other write goes.
+type continuationFails struct{ net.Conn }
+
+func (c continuationFails) Write(b []byte) (int, error) {
+	if maskedFrameHolds(b, `"type":"response.create"`) {
+		return 0, errContinuationWrite
+	}
+	return c.Conn.Write(b)
+}
+
+// maskedFrameHolds says whether b is one whole masked WebSocket frame, a client's, of a payload
+// of at most 125 bytes that holds text. The client writes such a frame in one write.
+func maskedFrameHolds(b []byte, text string) bool {
+	if len(b) < 6 || b[1]&0x80 == 0 || int(b[1]&0x7f) > 125 || len(b) != 6+int(b[1]&0x7f) {
+		return false
+	}
+	payload := make([]byte, len(b)-6)
+	for i := range payload {
+		payload[i] = b[6+i] ^ b[2+i%4]
+	}
+	return strings.Contains(string(payload), text)
 }

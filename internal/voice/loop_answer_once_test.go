@@ -3,6 +3,7 @@ package voice
 import (
 	"cmp"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,11 +17,12 @@ import (
 )
 
 // TestADeletionAnswersACallOnce fails if a call that a deletion's close
-// refuses gets a second answer, or none, or if its row does not read what the
-// voice got. The voice turns down an answer to a call while one is under way
-// or once one was delivered, as both voices do (fakeTalk.Answer). So the close
-// may refuse a call only once its result failed or never went out: a result
-// that the voice has, which the loop has not noted yet, gets no refusal, and a
+// refuses gets a second answer, or none, or if its row loses the result's
+// outcome once the answer went. The voice turns down an answer to a call
+// while one is under way or once one was delivered, as both voices do
+// (fakeTalk.Answer). So the close may refuse a call only once its result
+// failed or never went out: a result that the voice has, which the loop has
+// not noted yet, gets no refusal, and a
 // result under way that the close cancels gets the refusal once it failed. A
 // result's Answer that returns only after the close, as a voice's write that
 // its context does not end, holds a close at once for loopRefuseWait at most.
@@ -80,13 +82,12 @@ func TestADeletionAnswersACallOnce(t *testing.T) {
 						c := r.wake("what is happening?")
 						c.barrier(t)
 						tk := r.talkOf(t, c)
-						var done chan struct{} // the result's Answer returns once this is taken
-						release := func() {}
+						releaseAnswer, release := func() {}, func() {}
 						switch st.name {
 						case delivered, held:
-							done = holdAnswers(t, c, false)
+							releaseAnswer = holdAnswers(t, c, false)
 						case underWay:
-							done = holdAnswers(t, c, true)
+							releaseAnswer = holdAnswers(t, c, true)
 						case queued:
 							entered, gate := make(chan struct{}), make(chan struct{})
 							r.l.mu.Lock()
@@ -129,12 +130,7 @@ func TestADeletionAnswersACallOnce(t *testing.T) {
 								t.Errorf("the conversation was not closed %v after the deletion, its result's Answer held", loopRefuseWait)
 							}
 						}
-						if done != nil {
-							c.mu.Lock()
-							c.answerGate, c.answerDone = nil, nil // a later Answer runs through
-							c.mu.Unlock()
-							waitFor(t, done, "the result's Answer to return")
-						}
+						releaseAnswer()
 						release()
 						synctest.Wait() // the result's operation has done all it does
 						eventually(t, "the deleted conversation closed", c.isClosed)
@@ -176,7 +172,7 @@ func TestAPauseEndsADeletionsRefusals(t *testing.T) {
 				r.tools.hold = true
 				c := r.wake("what is happening?")
 				c.barrier(t)
-				done := holdAnswers(t, c, true) // the result's Answer returns once this is taken
+				releaseAnswer := holdAnswers(t, c, true)
 				c.call(t, "call-1", time.Time{})
 				r.tools.waitRun(t)
 				r.tools.release("call-1", okResult)
@@ -195,12 +191,11 @@ func TestAPauseEndsADeletionsRefusals(t *testing.T) {
 				synctest.Wait()
 				c.mu.Lock()
 				closed, closedAt := c.closed, c.closedAt
-				c.answerGate, c.answerDone = nil, nil // a later Answer runs through
 				c.mu.Unlock()
 				if !closed || closedAt.Sub(at) > 500*time.Millisecond {
 					t.Errorf("the pause closed the conversation %v, after %v; want it closed within 500ms", closed, closedAt.Sub(at))
 				}
-				waitFor(t, done, "the result's Answer to return")
+				releaseAnswer()
 				time.Sleep(loopRefuseWait) // on the bubble's clock: the close's wait is over
 				synctest.Wait()
 				if asked, got := answerStatuses(c); !slices.Equal(asked, []tools.Status{tools.StatusOK}) || len(got) != 0 {
@@ -245,9 +240,9 @@ func TestACallRepeatedAfterADeletionIsAnsweredOnce(t *testing.T) {
 				r.tools.hold = true
 				c := r.wake("what is happening?")
 				c.barrier(t)
-				var done chan struct{} // the first's Answer returns once this is taken
+				var releaseAnswer func() // set when the first's Answer is held
 				if tc.name == unnoted {
-					done = holdAnswers(t, c, false)
+					releaseAnswer = holdAnswers(t, c, false)
 				}
 				c.call(t, "call-1", time.Time{})
 				r.tools.waitRun(t)
@@ -271,10 +266,7 @@ func TestACallRepeatedAfterADeletionIsAnsweredOnce(t *testing.T) {
 						t.Error("the first call still runs after the stop: its repeat took its cancel handle")
 					}
 				case unnoted:
-					c.mu.Lock()
-					c.answerDone = nil // a later Answer runs through
-					c.mu.Unlock()
-					waitFor(t, done, "the first's Answer to return")
+					releaseAnswer()
 				case running, other:
 					r.tools.release("call-1", okResult)
 				}
@@ -295,18 +287,20 @@ func TestACallRepeatedAfterADeletionIsAnsweredOnce(t *testing.T) {
 	}
 }
 
-// TestACallRowReadsWhatTheVoiceGot fails if a close that cuts a call's answer
-// in flight leaves its row refused or dropped when the voice got the result
-// first: the voice has it, the loop has not noted it, and a pause, the voice
-// turned off or a session's cap closes the conversation then. Control: an
-// answer the close cut before it went, whose row keeps refused or dropped. No
-// close answers the call, and none waits for its answer: the conversation is
-// closed before the Answer returns, and a pause closes it within 500 ms of the
-// bubble's clock. After the loop's Close the row's late write goes nowhere, as
-// Close ended the queue of record writes: the row keeps refused. A call the
-// voice withdrew keeps cancelled, whatever its Answer returned. Each row runs
-// in a testing/synctest bubble (bubbleRig).
-func TestACallRowReadsWhatTheVoiceGot(t *testing.T) {
+// TestACloseKeepsTheOutcomeOfAnAnswerThatWent fails if a close that cuts a
+// call's answer in flight leaves its row refused or dropped although the answer
+// went: the row shows the function's outcome, and a close overwrites it only
+// for an answer that did not go. The voice has the result, the loop has not
+// noted it, and a pause, the voice turned off or a session's cap closes the
+// conversation then. Control: an answer the close cut before it went, whose
+// row keeps refused or dropped. No close answers the call, and none waits for
+// its answer: the conversation is closed before the Answer returns, and a
+// pause closes it within 500 ms of the bubble's clock. After the loop's Close
+// the row's late write goes nowhere, as Close ended the queue of record
+// writes: the row keeps refused. A call the voice withdrew keeps cancelled,
+// whatever its Answer returned. Each row runs in a testing/synctest bubble
+// (bubbleRig).
+func TestACloseKeepsTheOutcomeOfAnAnswerThatWent(t *testing.T) {
 	runParallel(t)
 	for _, ev := range []struct {
 		name         string
@@ -347,7 +341,7 @@ func TestACallRowReadsWhatTheVoiceGot(t *testing.T) {
 						c := r.wake("what is happening?")
 						c.barrier(t)
 						tk := r.talkOf(t, c)
-						done := holdAnswers(t, c, !st.delivered) // the result's Answer returns once this is taken
+						releaseAnswer := holdAnswers(t, c, !st.delivered)
 						c.call(t, "call-1", time.Time{})
 						r.tools.waitRun(t)
 						r.tools.release("call-1", tools.Result{Output: okResult.Output, Status: st.status})
@@ -363,14 +357,13 @@ func TestACallRowReadsWhatTheVoiceGot(t *testing.T) {
 						synctest.Wait()
 						c.mu.Lock()
 						closed, closedAt := c.closed, c.closedAt
-						c.answerGate, c.answerDone = nil, nil
 						c.mu.Unlock()
 						if closed != ev.closes {
 							t.Errorf("the conversation closed %v while its answer was in flight, want %v", closed, ev.closes)
 						} else if ev.name == "pause" && closedAt.Sub(at) > 500*time.Millisecond {
 							t.Errorf("the pause closed the conversation after %v, want at most 500ms", closedAt.Sub(at))
 						}
-						waitFor(t, done, "the result's Answer to return")
+						releaseAnswer()
 						synctest.Wait() // the result's operation has done all it does
 						if ev.name != "shutdown" {
 							drainRecord(t, r)
@@ -463,11 +456,12 @@ func TestALateRowWriteBringsBackNoErasedRow(t *testing.T) {
 	}
 }
 
-// holdAnswers makes each later Answer of c return only once the channel it
-// gives is taken: after the voice got the answer, or, gated, after the close
-// cancelled it before it went. A test in a testing/synctest bubble that ends
-// early leaves no Answer held, which would end the whole run.
-func holdAnswers(t *testing.T, c *fakeTalk, gated bool) chan struct{} {
+// holdAnswers makes each later Answer of c return only once release is
+// called: after the voice got the answer, or, gated, after the close cancelled
+// it before it went. release lets a later Answer run through and takes the
+// held one's return. A test in a testing/synctest bubble that ends early
+// leaves no Answer held, which would end the whole run.
+func holdAnswers(t *testing.T, c *fakeTalk, gated bool) (release func()) {
 	t.Helper()
 	done := make(chan struct{})
 	c.mu.Lock()
@@ -482,7 +476,71 @@ func holdAnswers(t *testing.T, c *fakeTalk, gated bool) chan struct{} {
 		case <-time.After(2 * loopVoiceWait): // on the bubble's clock, past a gated Answer's own time: none is held
 		}
 	})
-	return done
+	return func() {
+		t.Helper()
+		c.mu.Lock()
+		c.answerGate, c.answerDone = nil, nil
+		c.mu.Unlock()
+		waitFor(t, done, "the held Answer to return")
+	}
+}
+
+// TestAFailedAnswerKeepsTheFunctionsOutcome fails if a call's row loses its
+// function's outcome when the answer fails to reach the voice, or if no
+// journal line says that the answer failed. The row shows the outcome, as the
+// session page does for each write: a function that ran reads ok also when
+// its answer failed after it. The answer fails at the end of its own time,
+// with the voice's session open or ended meanwhile by the voice. Control: an
+// answer that went, with no such journal line. Each row runs in a
+// testing/synctest bubble (bubbleRig).
+func TestAFailedAnswerKeepsTheFunctionsOutcome(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name          string
+		fails, closes bool // the answer never goes; the voice ends its session while the answer is under way
+	}{
+		{"the answer fails", true, false},
+		{"the answer fails, the voice's session ended", true, true},
+		{"control: the answer went", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, true, nil)
+				r.tools.hold = true
+				c := r.wake("what is happening?")
+				c.barrier(t)
+				releaseAnswer := holdAnswers(t, c, tc.fails)
+				c.call(t, "call-1", time.Time{})
+				r.tools.waitRun(t)
+				r.tools.release("call-1", okResult)
+				synctest.Wait()
+				if tc.closes {
+					c.send(TalkEvent{Kind: Closed, Err: errors.New("session expired")})
+				}
+				time.Sleep(loopVoiceWait) // on the bubble's clock: the answer's own time is over
+				releaseAnswer()
+				synctest.Wait()
+				drainRecord(t, r)
+				asked, got := answerStatuses(c)
+				wantGot := []tools.Status{tools.StatusOK}
+				if tc.fails {
+					wantGot = nil
+				}
+				if !slices.Equal(asked, []tools.Status{tools.StatusOK}) || !slices.Equal(got, wantGot) {
+					t.Fatalf("control: the voice was asked to answer the call with %v and got %v, want asked [ok] and got %v", asked, got, wantGot)
+				}
+				if rows := r.rec.rows("call"); len(rows) != 1 || rows[0].Status != string(tools.StatusOK) {
+					t.Errorf("call rows = %+v, want one that reads the function's outcome, ok", rows)
+				}
+				r.mu.Lock()
+				logged := slices.ContainsFunc(r.logs, func(line string) bool { return strings.HasPrefix(line, "voice: answer a function call: ") })
+				r.mu.Unlock()
+				if logged != tc.fails {
+					t.Errorf("the journal says the answer failed: %v, want %v", logged, tc.fails)
+				}
+			})
+		})
+	}
 }
 
 // answerStatuses is the status of each answer the voice was asked, and of each
