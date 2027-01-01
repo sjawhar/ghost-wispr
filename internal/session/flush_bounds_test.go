@@ -274,19 +274,32 @@ func (s *heldCreateStore) CreateSession(id string, startedAt time.Time) error {
 // starts the next before the woken stop takes the manager's lock. With one
 // processor the stop mostly runs after that; each run counts which came
 // first, and the test fails if the next session never started first. The
-// control starts no next session: no session stays open.
+// sessions start as a person starts one (ManualStartSession), or as Deepgram
+// opens them, through a flush of their words. The control starts no next
+// session: no session stays open.
 func TestAStopThatWaitsForAStartEndsNoLaterSession(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	for _, next := range []bool{false, true} {
-		name := "control: no next session"
-		if next {
-			name = "the next session starts before the stop runs"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		next, byFlush bool
+	}{
+		{"control: no next session", false, false},
+		{"the next session starts before the stop runs", true, false},
+		{"a flush opens each session, the next before the stop runs", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			nextFirst := 0
 			for range 20 {
 				store := &heldCreateStore{storeMock: newStoreMock(), entered: make(chan struct{}), release: make(chan struct{})}
 				manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+				open := func(word string, at time.Duration) (string, error) {
+					if !c.byFlush {
+						return manager.ManualStartSession(context.Background(), "")
+					}
+					_, err := manager.MessageKept(timedResult(t, true, true, at, word))
+					id, _ := manager.ActiveSession()
+					return id, err
+				}
 				type started struct {
 					first, second string
 					endErr, err   error
@@ -294,10 +307,10 @@ func TestAStopThatWaitsForAStartEndsNoLaterSession(t *testing.T) {
 				starter := make(chan started, 1)
 				go func() {
 					var s started
-					if s.first, s.err = manager.ManualStartSession(context.Background(), ""); s.err == nil {
+					if s.first, s.err = open("Opening", 0); s.err == nil {
 						s.endErr = manager.endSession(context.Background(), s.first)
-						if next && s.endErr == nil {
-							s.second, s.err = manager.ManualStartSession(context.Background(), "")
+						if c.next && s.endErr == nil {
+							s.second, s.err = open("Next", time.Second)
 						}
 					}
 					starter <- s
@@ -333,7 +346,7 @@ func TestAStopThatWaitsForAStartEndsNoLaterSession(t *testing.T) {
 				case s.endErr != nil:
 					t.Fatal(s.endErr)
 				default:
-					if next {
+					if c.next {
 						nextFirst++
 					}
 					if active != s.second {
@@ -348,7 +361,7 @@ func TestAStopThatWaitsForAStartEndsNoLaterSession(t *testing.T) {
 					t.Error(err)
 				}
 			}
-			if next && nextFirst == 0 {
+			if c.next && nextFirst == 0 {
 				t.Fatal("precondition: in no run did the next session start before the stop ran")
 			}
 		})
@@ -578,12 +591,16 @@ func (b *lockedBuffer) String() string {
 // shutdown, run as the app runs it (stop_recovery.go: the forced end, the
 // lifecycle wait and StopBackground with the one 30 s context), closes the
 // store before the words its forced end left behind a slow write are
-// stored: they can wait past the shutdown's deadline. A write that outlasts
-// the shutdown's deadline and its grace loses the forced end's words, and
-// the loss is logged.
+// stored, or leaves the session active with no recording named once they
+// are: they can wait past the shutdown's deadline, and the forced end then
+// fails there. The limits are literal: a write done within 60 s of the
+// shutdown's start keeps the words and ends the session with its recording,
+// as main's late end did; one past 60 s loses the words, with an error and
+// the loss logged, so the shutdown ends within 60 s plus its fixed waits,
+// under systemd's 90 s stop timeout.
 func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
-	for _, write := range []time.Duration{40 * time.Second, 70 * time.Second} {
-		lost := write > 30*time.Second+defaultStoredWordsGrace
+	for _, write := range []time.Duration{40 * time.Second, 59 * time.Second, 61 * time.Second, 70 * time.Second} {
+		lost := write > 60*time.Second
 		t.Run(fmt.Sprintf("a write of %v", write), func(t *testing.T) {
 			within(t, time.Minute, func() {
 				synctest.Test(t, func(t *testing.T) {
@@ -594,7 +611,7 @@ func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
 						return 0
 					}}}
 					var log lockedBuffer
-					manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, slog.New(slog.NewTextHandler(&log, nil)))
+					manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0, slog.New(slog.NewTextHandler(&log, nil)))
 					defer manager.detector.OnSpeech()
 					id, err := manager.ManualStartSession(context.Background(), "")
 					if err != nil {
@@ -618,16 +635,23 @@ func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
 					waitErr := manager.StopBackground(shutdown)
 					store.close()
 					flushes.Wait()
+					synctest.Wait() // the loss line is written in a goroutine of its own
 					text := segmentText(t, store.storeMock, id)
 					logged := strings.Contains(log.String(), "they are lost")
+					store.mu.Lock()
+					status, audio := store.status[id], store.audio[id]
+					store.mu.Unlock()
 					if lost {
 						if strings.Contains(text, "Last") || waitErr == nil || !logged {
-							t.Errorf("past the limit: the session holds %q, the wait = %v, the loss logged %v; want the word lost, an error and the loss logged", text, waitErr, logged)
+							t.Errorf("past 60 s: the session holds %q, the wait = %v, the loss logged %v; want the word lost, an error and the loss logged", text, waitErr, logged)
 						}
 						return
 					}
 					if !strings.Contains(text, "Last") || waitErr != nil || logged {
 						t.Errorf("the session holds %q once the store closed, the wait = %v, a loss logged %v; want the forced end's word %q stored", text, waitErr, logged, "Last")
+					}
+					if status != "ended" || audio == "" {
+						t.Errorf("the session is %q with recording %q once the store closed; want it ended with its recording, as its words were stored within 60 s", status, audio)
 					}
 				})
 			})
@@ -673,9 +697,9 @@ func (s *heldPanicStore) AppendSegment(sessionID string, seg transcribe.Segment)
 
 // TestAFlushAfterAPanicStoresTheWordsLeftBehindIt fails if, once a stop's
 // own write panics (its caller recovers) while words whose flush stopped
-// waiting sit behind it, the next flush does not store those words, then its
-// own, and return: nothing else stores them, and the next flush would wait
-// forever.
+// waiting sit behind it, those words are not stored, or the next flush does
+// not store its own and return: no other flush stores them, and the next
+// flush would wait behind them forever.
 func TestAFlushAfterAPanicStoresTheWordsLeftBehindIt(t *testing.T) {
 	store := &heldPanicStore{storeMock: newStoreMock(), entered: make(chan struct{}), release: make(chan struct{})}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
@@ -725,5 +749,272 @@ func TestAFlushAfterAPanicStoresTheWordsLeftBehindIt(t *testing.T) {
 	}
 	if err := manager.StopBackground(context.Background()); err != nil {
 		t.Error(err)
+	}
+}
+
+// claimPanicStore is storeMock whose first CreateSession, when panics is
+// set, puts behind the claiming flush's words those of a flush that stopped
+// waiting (Left), then panics. A flush behind reaches that state when it
+// wakes as the start ends and gives up before the flush whose start panicked
+// has given up its place; the store makes it so every time.
+type claimPanicStore struct {
+	*storeMock
+	manager *Manager
+	panics  bool
+	creates atomic.Int32
+}
+
+func (s *claimPanicStore) CreateSession(id string, startedAt time.Time) error {
+	if s.creates.Add(1) == 1 && s.panics {
+		s.manager.mu.Lock()
+		s.manager.flushQueue = append(s.manager.flushQueue, &takenWords{segments: []transcribe.Segment{{Text: "Left"}}, sessionID: id, abandoned: true})
+		s.manager.mu.Unlock()
+		panic("the session start's write panicked")
+	}
+	return s.storeMock.CreateSession(id, startedAt)
+}
+
+// TestAClaimThatPanicsStoresTheWordsThatStoppedWaitingBehindIt fails if a
+// flush whose session start panics, at the head of the queue of words to
+// store, gives up its place there but leaves the words behind it whose flush
+// stopped waiting: no flush stores them then, and the next flush waits
+// behind them forever. The control is a start that does not panic.
+func TestAClaimThatPanicsStoresTheWordsThatStoppedWaitingBehindIt(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		name := "control: the start does not panic"
+		if panics {
+			name = "the start panics"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &claimPanicStore{storeMock: newStoreMock(), panics: panics}
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+			store.manager = manager
+			defer manager.detector.OnSpeech()
+			if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
+				t.Fatal(err)
+			}
+			flushed := make(chan any, 1)
+			go func() {
+				defer func() { flushed <- recover() }()
+				_ = manager.UtteranceEnd(nil)
+			}()
+			select {
+			case p := <-flushed:
+				if (p != nil) != panics {
+					t.Fatalf("control: the flush's caller recovered %v", p)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the flush whose start panicked did not return")
+			}
+			next := make(chan error, 1)
+			go func() {
+				_, err := manager.MessageKept(timedResult(t, true, true, 2*time.Second, "Next"))
+				next <- err
+			}()
+			select {
+			case err := <-next:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the next flush did not return within 5 s: the words left behind the flush whose start panicked wait at the head of the queue, and no flush stores them")
+			}
+			current, _ := manager.ActiveSession()
+			want := "First Next"
+			if panics {
+				want = "Left Next"
+			}
+			if text := segmentText(t, store.storeMock, current); text != want {
+				t.Fatalf("the session %s holds %q, want %q", current, text, want)
+			}
+		})
+	}
+}
+
+// wordPanicStore is storeMock whose write of the segment boom panics, once.
+type wordPanicStore struct {
+	*storeMock
+	boom     string
+	panicked atomic.Bool
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *wordPanicStore) AppendSegment(sessionID string, seg transcribe.Segment) error {
+	if seg.Text == s.boom && s.panicked.CompareAndSwap(false, true) {
+		panic("the store's write panicked")
+	}
+	return s.storeMock.AppendSegment(sessionID, seg)
+}
+
+// TestAWritePanicOnWordsLeftBehindFailsOnlyThoseWords fails if a store write
+// that panics on the words of a flush that stopped waiting, which the flush
+// ahead stores after its own, reaches that flush's caller, holds the
+// manager's lock, or keeps the words behind them from being stored: their
+// own flush has returned, so the panic counts as their failure, and is
+// logged. The control is a write that does not panic.
+func TestAWritePanicOnWordsLeftBehindFailsOnlyThoseWords(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		name := "control: the write does not panic"
+		if panics {
+			name = "the write of the first words left behind panics"
+		}
+		t.Run(name, func(t *testing.T) {
+			log := newHeldLogWriter(false)
+			store := &wordPanicStore{storeMock: newStoreMock()}
+			if panics {
+				store.boom = "Boom"
+			}
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
+			defer manager.detector.OnSpeech()
+			id, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := holdFirstAppend(store.storeMock)
+			defer release()
+			first := make(chan any, 1)
+			go func() {
+				defer func() { first <- recover() }()
+				if err := manager.UtteranceEnd(nil); err != nil {
+					t.Errorf("the first flush = %v", err)
+				}
+			}()
+			waitClosed(t, entered, "the first flush to store its words")
+			gaveUp, giveUp := context.WithCancel(context.Background())
+			giveUp()
+			for i, word := range []string{"Boom", "Left"} {
+				if _, err := manager.MessageKept(timedResult(t, true, false, time.Duration(1+i)*time.Second, word)); err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.flushBuffer(gaveUp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			select {
+			case p := <-first:
+				if p != nil {
+					t.Errorf("the flush that stored the words left behind it panicked (%v): the panic was theirs, and their flush had returned", p)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the flush that stored the words left behind it did not return")
+			}
+			want := "First Boom Left"
+			if panics {
+				want = "First Left"
+			}
+			if text := segmentText(t, store.storeMock, id); text != want {
+				t.Errorf("the session %s holds %q, want %q: the words behind the write that panicked were not stored", id, text, want)
+			}
+			if panics && !strings.Contains(log.text(), "the store panicked") {
+				t.Errorf("the log holds %q, want the failure of the words whose write panicked", log.text())
+			}
+			next := make(chan error, 1)
+			go func() {
+				_, err := manager.MessageKept(timedResult(t, true, true, 3*time.Second, "Next"))
+				next <- err
+			}()
+			if err := receive(t, next, "the next flush"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestAForcedEndPastItsDeadlineAtTheHeadStoresItsWords fails if a forced end
+// whose context has ended (a shutdown's past its deadline, or a pause's end
+// context made after the stop's cut), and whose words are first in the
+// queue of words to store, leaves them unstored: no flush is ahead of them
+// to store them later, so they would wait in the queue until the store
+// closes. The control is a context that has not ended.
+func TestAForcedEndPastItsDeadlineAtTheHeadStoresItsWords(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		name := "control: the context has not ended"
+		if expired {
+			name = "the context has ended"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+			defer manager.detector.OnSpeech()
+			id, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "Last")); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if expired {
+				cancel()
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- manager.ForceEndSession(ctx) }()
+			err = receive(t, ended, "the forced end")
+			manager.mu.Lock()
+			queued := len(manager.flushQueue)
+			manager.mu.Unlock()
+			if text := segmentText(t, store, id); text != "Last" || queued != 0 {
+				t.Errorf("the forced end returned %v; the session holds %q, and %d flushes' words wait unstored in the queue; want %q stored", err, text, queued, "Last")
+			}
+		})
+	}
+}
+
+// TestAStopReturnsAtItsLimitThoughItsLossLineWaits fails if the shutdown's
+// wait (StopBackground) stays blocked past its limit because the log writer
+// holds the line that says the words still waiting are lost: the log writes
+// to stdout, which can block, and systemd's stop timeout must not depend on
+// it. The control is a log writer that does not block.
+func TestAStopReturnsAtItsLimitThoughItsLossLineWaits(t *testing.T) {
+	for _, blocks := range []bool{false, true} {
+		name := "control: the log writer does not block"
+		if blocks {
+			name = "the log writer blocks"
+		}
+		t.Run(name, func(t *testing.T) {
+			log := newHeldLogWriter(blocks)
+			defer log.open()
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
+			defer manager.detector.OnSpeech()
+			if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "Held")); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := holdFirstAppend(store)
+			defer release()
+			flushed := make(chan error, 1)
+			go func() { flushed <- manager.UtteranceEnd(nil) }()
+			waitClosed(t, entered, "the flush's write")
+			manager.SetStoredWordsGrace(20 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			stopped := make(chan error, 1)
+			go func() { stopped <- manager.StopBackground(ctx) }()
+			waitClosed(t, log.entered, "the line that the flush's words are lost")
+			select {
+			case err := <-stopped:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("the stop = %v, want its limit's error", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("the stop is still blocked 2 s past its limit, while the log writer holds the line that the words are lost")
+			}
+			if !strings.Contains(log.text(), "they are lost") {
+				t.Errorf("control: the log holds %q, want the line that the words are lost", log.text())
+			}
+			log.open()
+			release()
+			if err := receive(t, flushed, "the flush"); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }

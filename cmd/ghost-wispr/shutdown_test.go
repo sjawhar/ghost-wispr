@@ -5,7 +5,26 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/session"
 )
+
+// TestTheShutdownEndsWithinSystemdsStopTimeout fails if the shutdown's waits
+// can add up to systemd's stop timeout, 90 s (the unit sets none), where
+// systemd kills the process and the store's last writes with it: the mic
+// loops' join, the light's off, the deadline of the store's work, the
+// session manager's stored-words grace past it, and main's last wait for the
+// authorization's count. The deadline and the grace together stay within
+// 60 s.
+func TestTheShutdownEndsWithinSystemdsStopTimeout(t *testing.T) {
+	if limit := shutdownWait + session.DefaultStoredWordsGrace; limit > 60*time.Second {
+		t.Errorf("the shutdown waits up to %v for the store's work and the words flushes took, want at most 60 s", limit)
+	}
+	const authCountWait = time.Second // main's wait for the authorization's last AUTH-COUNT
+	if total := micShutdownWait + lightShutdownWait + shutdownWait + session.DefaultStoredWordsGrace + authCountWait; total >= 90*time.Second {
+		t.Errorf("the shutdown's waits add up to %v, want under systemd's 90 s stop timeout", total)
+	}
+}
 
 // TestTheShutdownRunsItsStepsInOrder fails if main's shutdown
 // (shutdownSteps.run) runs its steps out of order: the capture gate's
