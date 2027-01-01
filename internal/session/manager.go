@@ -1161,7 +1161,7 @@ func (m *Manager) attemptRefinement(ctx context.Context, sessionID, audioPath, o
 // It returns RefineSession's error: nil for a published result,
 // ErrRefinementFailed for a recorded failure, ErrRefinementSuperseded,
 // ErrRefinementWaitEnded, or stopping.ErrStopped.
-func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation string, startedAt time.Time, claim storage.RefinementClaim, r attemptResult) error {
+func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation string, startedAt time.Time, claim storage.RefinementClaim, r attemptResult) error { //nolint:gocritic // hugeParam: the commit takes the attempt's result as a value it may replace (a publication the store refuses becomes a failure)
 	if r.running != nil {
 		claim = *r.running
 	}

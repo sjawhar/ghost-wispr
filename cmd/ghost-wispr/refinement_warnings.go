@@ -32,8 +32,8 @@ func refinementWarnings(store refinementWarningsStore, audioDir string) []string
 		return []string{"The sessions whose refinement failed could not be read; the app's log says why."}
 	}
 	warnings := make([]string, 0, len(rows))
-	for _, row := range rows {
-		warnings = append(warnings, rowRefinementWarning(row, audioDir))
+	for i := range rows {
+		warnings = append(warnings, rowRefinementWarning(&rows[i], audioDir))
 	}
 	return warnings
 }
@@ -54,7 +54,7 @@ const refinementCutOffReason = "its automatic retry was cut off"
 // the session is not refined. It then says to press Retry refinement when
 // the check Retry runs accepts the recording (refinementRecordingAvailable),
 // or why it cannot be refined again.
-func rowRefinementWarning(row storage.RefinementWarning, audioDir string) string {
+func rowRefinementWarning(row *storage.RefinementWarning, audioDir string) string {
 	id := row.Session.ID
 	reason := strings.TrimSuffix(strings.TrimSpace(row.Session.RefinementError), ".")
 	if strings.HasPrefix(reason, session.ErrRefinementModel.Error()) {

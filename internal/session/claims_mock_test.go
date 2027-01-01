@@ -244,7 +244,7 @@ func (s *storeMock) heldSummary(claim storage.SummaryClaim) (string, bool) {
 
 // UpdateSummary stores the summary under claim at read's generation, as the
 // store does.
-func (s *storeMock) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error {
+func (s *storeMock) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error { //nolint:gocritic // hugeParam: it implements the store method, which takes the fields by value
 	s.mu.Lock()
 	id, held := s.heldSummary(claim)
 	s.mu.Unlock()

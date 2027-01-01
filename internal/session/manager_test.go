@@ -202,7 +202,7 @@ func (s *storeMock) GetSegments(sessionID string) ([]transcribe.Segment, error) 
 // storeSummaryAt stores f as the session's completed summary only while
 // generation is the session's transcript generation, as the store does; the
 // caller (UpdateSummary) has checked the claim.
-func (s *storeMock) storeSummaryAt(sessionID string, f storage.SummaryFields, generation int) error {
+func (s *storeMock) storeSummaryAt(sessionID string, f storage.SummaryFields, generation int) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.summaryWriteGenerations = append(s.summaryWriteGenerations, generation)
