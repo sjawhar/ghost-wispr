@@ -307,10 +307,8 @@ func startHearingRig(t *testing.T, capture *captureGate) hearingRig {
 		output: output, tap: tap, link: &link,
 		live:    func() (voice.Voice, error) { return heard, nil },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { return "meeting" },
-		mark:    func() (string, uint64) { return "meeting", 1 },
-		red:     func() bool { return true }, notify: func(string, string) {},
-	}); err != nil {
+		red: func() bool { return true }, notify: func(string, string) {},
+	}, oneMeeting("meeting")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)

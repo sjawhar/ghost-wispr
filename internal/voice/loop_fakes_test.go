@@ -242,6 +242,8 @@ type fakeTalk struct {
 	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
 	closeGate    chan struct{} // while set, Close waits for it to close
 	contextGate  chan struct{} // while set, each Context waits for it to close, its text taken
+	pendingGate  chan struct{} // the next Pending takes it, and waits for it to close
+	askedPending chan struct{} // closed once that Pending waits
 }
 
 // fakeCall is the answer of one call the voice made. As both voices do
@@ -410,6 +412,14 @@ func (c *fakeTalk) HoldAudio(hold bool) {
 func (c *fakeTalk) Events() <-chan TalkEvent { return c.events }
 
 func (c *fakeTalk) Pending() int {
+	c.mu.Lock()
+	gate, asked := c.pendingGate, c.askedPending
+	c.pendingGate, c.askedPending = nil, nil
+	c.mu.Unlock()
+	if gate != nil {
+		close(asked)
+		<-gate
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pending
@@ -993,6 +1003,7 @@ type loopRig struct {
 	session  string
 	seq      uint64
 	starts   map[uint64]string
+	settled  map[uint64]time.Time // when each of starts settled, on clock; none for one before the test
 	start    float64
 	lines    []timingLine
 	notes    []string
@@ -1010,6 +1021,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	r := &loopRig{
 		t: t, clock: fakeclock.New(t, loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
 		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
+		settled: map[uint64]time.Time{},
 	}
 	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
@@ -1034,6 +1046,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 			return r.session, r.seq
 		},
 		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
+		StartSettledAt: func(seq uint64) time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.settled[seq] },
 		Timing:         r.timing,
 		Notify: func(kind, sessionID string) {
 			r.mu.Lock()
@@ -1223,7 +1236,7 @@ func (r *loopRig) setSession(id string) {
 	r.session = id
 	if id != "" {
 		r.seq++
-		r.starts[r.seq] = id
+		r.starts[r.seq], r.settled[r.seq] = id, r.clock.Now()
 	}
 }
 
