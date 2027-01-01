@@ -489,9 +489,9 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // a store that ended after its cancel as cancelled, whatever ended it); and
 // that in all it took less than sqlitetest.MaxRatio (1.15) times the wait of
 // a raw INSERT on a connection of its own (sqlitetest.Reference) that waits
-// on the same lock at the same time, so one more wait of 1 s, such as a
-// retry, fails. It reads busy_timeout from both connections. storeWaitLimit
-// ends a wait that never would.
+// on the same lock at the same time, so a retry fails (MaxRatio says which
+// extra time that rejects). It reads busy_timeout from both connections.
+// storeWaitLimit ends a wait that never would.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
 	runParallel(t)
 	const busyTimeout = 5 * time.Second

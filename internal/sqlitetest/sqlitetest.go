@@ -90,15 +90,16 @@ func GoroutineID() string {
 const PollInterval = 10 * time.Millisecond
 
 // MaxRatio is the most a store that makes one wait in the busy handler may
-// take, as a multiple of the Reference's one wait beside it. One more wait
-// of 1 s after a 5 s wait, whether a busy wait or a sleep, is a ratio of
-// about 1.2. A store that made one wait took 0.93 to 1.044 times the
-// reference in 192 stores (128 test runs) with no load and with 8 and 12
-// goroutines spinning in the test's process, where one wait took up to
-// 7.6 s. 1.15 is 0.106 above the largest of those and about 0.05 under
-// 1.2. The limit is relative, so load, which stretches both waits alike,
-// does not make it fail; under load the extra time it rejects grows with
-// the wait, to about 1.1 s for a 7.5 s wait.
+// take, as a multiple of the Reference's one wait beside it. It rejects an
+// extra time after that wait only when the extra time is at least 0.15 times
+// the reference's wait. So 1 s more, whether a busy wait or a sleep, fails
+// while the reference's wait is under about 6.67 s: at 5 s it is a ratio of
+// 1.2. At 7.5 s the least extra time it rejects is 1.125 s. With no load and
+// with 8 and 12 goroutines spinning in the test's process, both waits
+// stretched alike: in 128 test runs (192 stores), a store that made one wait
+// took 0.93 to 1.044 times the reference. The store's longest wait was 7.6 s
+// and the reference's 7.7 s. 1.15 is 0.106 above the largest ratio and 0.05
+// under 1.2.
 const MaxRatio = 1.15
 
 // WaitInBusyHandler returns once goroutine id is in SQLite's busy handler,

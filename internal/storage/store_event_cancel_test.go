@@ -37,8 +37,9 @@ import (
 // that ended after its cancel as cancelled, whatever ended it; and in all,
 // less than sqlitetest.MaxRatio (1.15) times the wait of a raw INSERT on a
 // connection of its own (sqlitetest.Reference) that waits on the same lock
-// at the same time, so one more wait of 1 s fails. It reads busy_timeout from
-// both connections. storeWaitLimit ends a wait that never would.
+// at the same time (MaxRatio says which extra time that rejects). It reads
+// busy_timeout from both connections. storeWaitLimit ends a wait that never
+// would.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
@@ -162,9 +163,9 @@ const referenceInsert = `INSERT INTO mcp_events(event_type, payload) VALUES('ref
 // that ended the wait, or a shorter busy_timeout, ends it sooner. The store
 // can have been in the busy handler for sqlitetest.PollInterval before seen,
 // so that much counts toward the four fifths. Anything more after the wait,
-// such as a retry, a second statement that waits, or a sleep, of 1 s or more,
-// takes the store past the limit, as both waits stretch alike under the same
-// load.
+// such as a retry, a second statement that waits, or a sleep, takes the store
+// past the limit once it is at least 0.15 times the reference's wait: 1 s
+// while that wait is under about 6.67 s (see sqlitetest.MaxRatio).
 func requireOneBusyWait(t *testing.T, what string, run *storeRun, seen time.Time, one, busyTimeout time.Duration) {
 	t.Helper()
 	waited := run.end.Sub(seen)
