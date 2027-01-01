@@ -1106,7 +1106,8 @@ func (m *Manager) releaseEndContext() {
 // an end that passed its deadline left its words to the flush ahead of it,
 // and an end of the current session whose deadline passed while such words
 // were stored, before the stop or while it waits, is finished once they
-// are, as a session end on EndContext. It waits for the rest of the work
+// are, as a session end on EndContext, if the limit has not passed: past
+// it, the stop starts no work. It waits for the rest of the work
 // until ctx is done, then only while a session end on EndContext is under
 // way, up to the limit. It returns nil once the words are stored and all
 // the work has ended; once ctx is done and no such end is under way, ctx's
@@ -1173,11 +1174,12 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 // the shutdown's forced end does behind a slow write: once they are stored,
 // the session ends with the recording that end saved. It runs as a session
 // end on EndContext(limit), in its own goroutine, as work StopBackground
-// waits for up to limit, and reports whether it started one. It must be
-// called with m.mu held.
+// waits for up to limit, and reports whether it started one. Once limit has
+// passed it starts none: the store closes as the stop returns, and the next
+// start's recovery ends the session. It must be called with m.mu held.
 func (m *Manager) finishEndWordsWaitedLocked(limit context.Context) bool {
 	sessionID := m.failedEnd.sessionID
-	if !m.failedEnd.wordsWaited || sessionID != m.currentSessionID {
+	if limit.Err() != nil || !m.failedEnd.wordsWaited || sessionID != m.currentSessionID {
 		return false
 	}
 	// One finish per failed attempt: the finish's own end takes the failed

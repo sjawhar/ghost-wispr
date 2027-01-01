@@ -599,15 +599,22 @@ func (b *lockedBuffer) String() string {
 // the loss logged, so the shutdown ends within 60 s plus its fixed waits,
 // under systemd's 90 s stop timeout. In one case the write ends while the
 // shutdown's steps before StopBackground still run, so nothing is left to
-// store when it begins, and the end that failed must still be finished.
+// store when it begins, and the end that failed must still be finished. In
+// another, StopBackground begins only past its limit, 60 s in: it must
+// start no end then, as the store closes once it returns, and the session
+// is left active for the next start's recovery.
 func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
 	for _, c := range []struct {
-		write, before time.Duration // before: from the forced end's return to StopBackground
-	}{{40 * time.Second, 0}, {59 * time.Second, 0}, {61 * time.Second, 0}, {70 * time.Second, 0}, {32 * time.Second, 5 * time.Second}} {
+		write, before time.Duration // before: from the forced end's return, 30 s in, to StopBackground
+	}{{40 * time.Second, 0}, {59 * time.Second, 0}, {61 * time.Second, 0}, {70 * time.Second, 0}, {32 * time.Second, 5 * time.Second}, {40 * time.Second, 31 * time.Second}} {
 		write := c.write
 		lost := write > 60*time.Second
+		late := 30*time.Second+c.before > 60*time.Second
 		name := fmt.Sprintf("a write of %v", write)
-		if c.before > 0 {
+		switch {
+		case late:
+			name += ", the stop beginning past its limit"
+		case c.before > 0:
 			name += ", stored before the stop begins"
 		}
 		t.Run(name, func(t *testing.T) {
@@ -659,6 +666,12 @@ func TestAShutdownStoresTheWordsAForcedEndLeftBehindASlowWrite(t *testing.T) {
 					}
 					if !strings.Contains(text, "Last") || waitErr != nil || logged {
 						t.Errorf("the session holds %q once the store closed, the wait = %v, a loss logged %v; want the forced end's word %q stored", text, waitErr, logged, "Last")
+					}
+					if late {
+						if status != "active" || audio != "" {
+							t.Errorf("the stop began past its limit, and the session is %q with recording %q once the store closed; want it left active for the next start's recovery: past its limit the stop starts no work", status, audio)
+						}
+						return
 					}
 					if status != "ended" || audio == "" {
 						t.Errorf("the session is %q with recording %q once the store closed; want it ended with its recording, as its words were stored within 60 s", status, audio)
