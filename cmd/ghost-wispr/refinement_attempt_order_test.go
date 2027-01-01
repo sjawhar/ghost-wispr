@@ -1142,7 +1142,7 @@ func (r *orderRun) open(label string) *orderUnit {
 	u.hooks = &server.ControlHooks{}
 	orderWireStoreWork(u.hooks, u.manager, db, u.runner, sum, u.hub, func(id string) { r.deliver(u, id) }, u.cfgStore)
 	wireSegmentDeletion(u.hooks, u.warnings, refused, u.runner)
-	orderTrackHooks(u.hooks, u.around)
+	orderTrackHooks(u.hooks, u.around, u.bind)
 	if u.handler, err = piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, u.hooks, "", nil, u.cfgStore); err != nil {
 		r.t.Fatal(err)
 	}
@@ -1167,6 +1167,31 @@ func (u *orderUnit) around(_ context.Context, run func(context.Context) error) e
 		ctx = withOrderLabel(context.Background(), label)
 	}
 	return run(ctx)
+}
+
+// bind is around for work a request starts now and runs later: it takes
+// the request's attempt and counts the work at once, and the function it
+// returns runs the work as that attempt and ends the count. A request whose
+// start fails calls it with nothing to run.
+func (u *orderUnit) bind() func(run func(context.Context) error) error {
+	r := u.r
+	label := *r.reqLabel.Load()
+	wg := r.wg(label)
+	wg.Add(1)
+	r.mu.Lock()
+	r.entered[label]++
+	ctx := r.ctxs[label]
+	r.mu.Unlock()
+	if ctx == nil {
+		ctx = withOrderLabel(context.Background(), label)
+	}
+	return func(run func(context.Context) error) error {
+		defer wg.Done()
+		if run == nil {
+			return nil
+		}
+		return run(ctx)
+	}
 }
 
 // recordRefine is the runner's refine (RefineSession), with what it returned
@@ -2527,29 +2552,32 @@ func TestTheOrdersThatCannotOccur(t *testing.T) {
 // TestTheOrderTestsNumbersTriggerRefusesADecrease is I5's control: the
 // trigger the order test's database file has refuses a write that moves
 // either owner number down, from any connection, and the log check sees an
-// injected decrease.
+// injected decrease. The store keeps one connection (SetMaxOpenConns(1)), so
+// the four connections are handles of their own on the same file, as another
+// process's: a TEMP trigger would bind none of them.
 func TestTheOrderTestsNumbersTriggerRefusesADecrease(t *testing.T) {
 	runParallel(t)
 	c := &orderCase{group: "i5", older: orderRetry, newer: orderRetry}
 	r := newOrderRun(t, t.TempDir(), c)
 	u := r.open(labelOlder)
 	r.fixture(u)
-	conns := make([]*sql.Conn, 4)
+	conns := make([]*sql.DB, 4)
 	for i := range conns {
-		conn, err := u.db.DB().Conn(context.Background())
+		conn, err := sql.Open("sqlite", r.dbPath+"?_pragma=busy_timeout(5000)")
 		if err != nil {
 			t.Fatal(err)
 		}
+		conn.SetMaxOpenConns(1)
 		defer func() { _ = conn.Close() }()
 		conns[i] = conn
 	}
 	for i, conn := range conns {
 		for _, column := range []string{"refinement_attempt", "summary_attempt"} {
 			high := 10 * (i + 1)
-			if _, err := conn.ExecContext(context.Background(), `UPDATE sessions SET `+column+` = ? WHERE id = ?`, high, r.id); err != nil {
+			if _, err := conn.Exec(`UPDATE sessions SET `+column+` = ? WHERE id = ?`, high, r.id); err != nil {
 				t.Fatal(err)
 			}
-			_, err := conn.ExecContext(context.Background(), `UPDATE sessions SET `+column+` = ? WHERE id = ?`, high-1, r.id)
+			_, err := conn.Exec(`UPDATE sessions SET `+column+` = ? WHERE id = ?`, high-1, r.id)
 			if err == nil || !strings.Contains(err.Error(), "order I5") {
 				t.Errorf("a decrease of %s on connection %d: err = %v, want the trigger's refusal", column, i+1, err)
 			}
@@ -2822,17 +2850,26 @@ func orderWireStoreWork(hooks *server.ControlHooks, manager *session.Manager, db
 
 // orderTrackHooks puts around each hook whose work an API request starts in
 // the background, so the test knows the attempt the work is (its label) and
-// when it ends. Step 4 adds the Retry's synchronous start (the 409) and step
-// 3 the summaries' (D5): only their background part is wrapped here.
-func orderTrackHooks(hooks *server.ControlHooks, around func(ctx context.Context, run func(context.Context) error) error) {
+// when it ends. The summaries' hook is two-phase since step 3 (D5): its start
+// runs in the request, and bind wraps only the work it returns. Step 4 makes
+// the Retry two-phase too.
+func orderTrackHooks(hooks *server.ControlHooks, around func(ctx context.Context, run func(context.Context) error) error, bind func() func(run func(context.Context) error) error) {
 	if retry := hooks.RetryRefinement; retry != nil {
 		hooks.RetryRefinement = func(ctx context.Context, sessionID string) error {
 			return around(ctx, func(ctx context.Context) error { return retry(ctx, sessionID) })
 		}
 	}
 	if resummarize := hooks.Resummarize; resummarize != nil {
-		hooks.Resummarize = func(ctx context.Context, sessionID, preset string) error {
-			return around(ctx, func(ctx context.Context) error { return resummarize(ctx, sessionID, preset) })
+		hooks.Resummarize = func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
+			bound := bind()
+			summarize, err := resummarize(ctx, sessionID, preset)
+			if err != nil || summarize == nil {
+				_ = bound(nil)
+				return summarize, err
+			}
+			return func(context.Context) {
+				_ = bound(func(ctx context.Context) error { summarize(ctx); return nil })
+			}, nil
 		}
 	}
 }
@@ -2894,38 +2931,36 @@ func orderAdoptKept(kept *keptRecordings, sess *storage.Session, saved string) {
 }
 
 // orderSubmitBatch is a summary batch job's submit of session id (the
-// submitter's start and record, newSummaryBatchSubmitter): it reports whether
-// the job took the session. Step 3: StartBatchSummary returns the claim the
-// job keeps (RecordSummaryBatch of SummaryClaim), and the read follows it.
+// submitter's start, then its read and record, newSummaryBatchSubmitter): it
+// reports whether the job took the session. The job keeps the start's claim
+// (RecordSummaryBatch), which its results are stored under.
 func orderSubmitBatch(db *storage.SQLiteStore, batchName, id string) (bool, error) {
-	_, _, read, err := db.CanonicalizeForSummaryAt(id)
-	if err != nil {
-		return false, err
-	}
-	attempt, err := db.StartBatchSummaryLegacy(id)
+	claim, err := db.StartBatchSummary(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return true, db.RecordSummaryBatch(batchName, "gemini", map[string]storage.LegacySummaryClaim{id: {Generation: read.Generation, Attempt: attempt}})
+	if _, _, _, err := db.CanonicalizeForSummaryAt(id); err != nil {
+		return true, err
+	}
+	return true, db.RecordSummaryBatch(batchName, "gemini", []storage.SummaryClaim{claim})
 }
 
 // orderRepairStore is the store of the structured-summary repair
 // (repairStructuredSummaries), with its write held: beforeWrite runs before
-// each write and fails it with its error. Step 3: the write is
-// RepairStructuredSummary.
+// each write (RepairStructuredSummary, plan S8) and fails it with its error.
 type orderRepairStore struct {
 	*storage.SQLiteStore
 	beforeWrite func() error
 }
 
-func (s orderRepairStore) UpdateSummaryAtGeneration(sessionID, title, text, status, preset, speakerNames, model string, generation int) error {
+func (s orderRepairStore) RepairStructuredSummary(id, readSummary, readTitle string, generation int, title, text, speakerNames string) (bool, error) {
 	if err := s.beforeWrite(); err != nil {
-		return err
+		return false, err
 	}
-	return s.SQLiteStore.UpdateSummaryAtGeneration(sessionID, title, text, status, preset, speakerNames, model, generation)
+	return s.SQLiteStore.RepairStructuredSummary(id, readSummary, readTitle, generation, title, text, speakerNames)
 }
 
 // orderStartRefinement is a refinement start on a unit that refines a
