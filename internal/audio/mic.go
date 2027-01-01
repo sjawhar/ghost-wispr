@@ -460,9 +460,12 @@ func logCaptureLearned(r LearnedReport) {
 // the times drift by its error alone; a move over 11 ms on the unit there
 // makes the drift the PR's Limits accept a bug to fix at once. A run shorter
 // than a second that moved no time by more than 1 ms writes no line, and runs
-// that end between two buffers share one.
+// that end between two buffers share one. A jump of the time that the next
+// rise of the count agreed with, while the reads keep up, writes one too, with
+// late_s 0: a step in the capture, as a silent gap makes, or two periods in a
+// row counted late, whose move later and step back it gives.
 func logCaptureCatchUp(r CatchUpReport) {
-	slog.Info("microphone reads caught up: they came late for late_s, up to read_late_ms after a buffer's time; from the run through the first second after it, a buffer's time moved later than the end of the one before by up to moved_later_ms (the times were early by that much), and stepped back onto it by up to moved_back_ms (the times were late, and a wake word there loses that much); rate_learned says the clock had learned its rate before the reads came late",
+	slog.Info("microphone reads caught up: they came late for late_s, up to read_late_ms after a buffer's time; from the run through the first second after it, a buffer's time moved later than the end of the one before by up to moved_later_ms (the times were early by that much), and stepped back onto it by up to moved_back_ms (the times were late, and a wake word there loses that much); rate_learned says the clock had learned its rate before the reads came late; late_s 0 says the count jumped while the reads kept up (a step in the capture, or periods in a row counted late)",
 		"late_s", r.Late.Seconds(),
 		"read_late_ms", float64(r.ReadLate.Microseconds())/1000,
 		"moved_later_ms", float64(r.Later.Microseconds())/1000,

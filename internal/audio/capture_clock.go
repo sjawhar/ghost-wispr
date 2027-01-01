@@ -348,7 +348,12 @@ func (c *CaptureClock) Look(began time.Time, available int, ended time.Time) {
 // and a look): then it overrules only the start's own time, and moves it at
 // once. The rate does not learn from a jump: it is a step in the capture, or a
 // count that came late and does not hold. After a step, the bounds that follow
-// start the range again.
+// start the range again. A jump that moves the time because the next rise
+// agreed opens a report for CaughtUp, as a catch-up does, unless a run of late
+// reads or its report is open: it covers that rise and the captureCatchUpAfter
+// after it, so the report gives the move and any step back after it (two
+// periods in a row counted late move the time later, and the next rise, on
+// time, steps it back).
 func (c *CaptureClock) rise(next int, sure bool, after time.Time, counted int, by time.Time) {
 	c.upper, c.upperAt, c.hasUpper = counted, by, true
 	c.risen++
@@ -363,6 +368,10 @@ func (c *CaptureClock) rise(next int, sure bool, after time.Time, counted int, b
 	if jumped && !c.waiting && !started {
 		c.waiting = true
 		return
+	}
+	if jumped && c.waiting && !c.running && !c.catching {
+		c.run, c.catching = CatchUpReport{Learned: c.learned}, true
+		c.catchUpTo = counted + int(math.Round(captureCatchUpAfter.Seconds()/c.nominal))
 	}
 	c.waiting = false
 	c.pinned = c.pinned || ok && after.Sub(predicted) >= -captureLook
@@ -443,7 +452,9 @@ func (c *CaptureClock) stampRun(f int, at, end time.Time) {
 // CatchUpReport is what a CaptureClock saw over a run of late reads and the
 // first captureCatchUpAfter of capture after the reads caught up
 // (CaptureClock.CaughtUp), or over each run that ended before the report was
-// taken.
+// taken. A jump of the time that the next rise agreed with, while the reads
+// keep up, gives one too: from that rise through the captureCatchUpAfter
+// after it, with Late zero.
 type CatchUpReport struct {
 	// Late is how long the reads came late: the time the rises of the count
 	// between looks further apart than two looks cover.
