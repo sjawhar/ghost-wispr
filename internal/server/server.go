@@ -272,7 +272,9 @@ type ControlHooks struct {
 	// route and the automatic merge, read it: their write leaves the merged
 	// session's refinement pending, and it says whether that refinement is
 	// owed to the next start (storage.OwesRefinement). nil refines nothing,
-	// and such a refinement stays pending with no retry owed.
+	// and such a refinement stays pending with no retry owed. Each response
+	// that carries a session reads it too (readRefinements): on a unit that
+	// does not refine, a pending refinement no attempt holds reads off.
 	RefinesRecordings       func() bool
 	EndSession              func(ctx context.Context) error
 	StartSession            func(ctx context.Context, titleHint string) (string, error)

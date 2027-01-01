@@ -109,6 +109,11 @@ func (s *apiStoreStub) GetSession(id string) (storage.Session, error) {
 	return storage.Session{}, os.ErrNotExist
 }
 
+// RefinementMarks: the stub's sessions carry no refinement mark.
+func (s *apiStoreStub) RefinementMarks(ids []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (s *apiStoreStub) GetSegments(sessionID string) ([]transcribe.Segment, error) {
 	return s.segments[sessionID], nil
 }
