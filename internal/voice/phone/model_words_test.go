@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // The Words family of the model test (round 12, invariant I3): one call
@@ -304,13 +306,62 @@ func newWordsWorld(t *testing.T, kind int, mode PostMode) *wordsWorld {
 	}
 	w.c.StampMic(true)
 	w.pg.run(w.c.Speaker())
-	waitFor(t, "the speech-to-text stream to open", func() bool {
+	w.wait("the speech-to-text stream to open", func() bool {
 		w.c.listenMu.Lock()
 		defer w.c.listenMu.Unlock()
 		return w.c.listening != nil
 	})
-	r6Inbox(t, w.conv)
+	w.conv.call("c1", "inbox", `{}`)
+	if r := w.answer("c1"); r.Status != tools.StatusOK {
+		t.Fatalf("inbox = %+v", r)
+	}
 	return w
+}
+
+// wait waits, at most 5 s, until ok. It looks each millisecond, so that a
+// sequence pays little for each wait: the long run takes 2000 of them.
+func (w *wordsWorld) wait(what string, ok func() bool) {
+	w.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			w.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// utter has the voice hear Sami say text, and waits until the call took
+// it (as propUtter does).
+func (w *wordsWorld) utter(text string) {
+	w.t.Helper()
+	heard := func() int {
+		n := 0
+		for _, e := range w.c.cfg.Audit.Events() {
+			if e.Event == "heard" && e.Fields["text"] == text {
+				n++
+			}
+		}
+		return n
+	}
+	before := heard()
+	w.conv.hear(text)
+	w.wait("the call to take "+text, func() bool { return heard() > before })
+}
+
+// answer is the call's answer to the voice's call id, once it came (as
+// fakeConv.answer waits for it).
+func (w *wordsWorld) answer(id string) tools.Result {
+	w.t.Helper()
+	var r tools.Result
+	w.wait("the answer to call "+id, func() bool {
+		w.conv.mu.Lock()
+		defer w.conv.mu.Unlock()
+		var ok bool
+		r, ok = w.conv.answers[id]
+		return ok
+	})
+	return r
 }
 
 // close ends the sequence's call.
@@ -413,11 +464,11 @@ func (w *wordsWorld) timerOf(role string) int {
 // proposes has role.
 func (w *wordsWorld) propose(role, say, fn, args string) string {
 	w.t.Helper()
-	propUtter(w.t, w.c, w.conv, say)
+	w.utter(say)
 	w.calls++
 	id := fmt.Sprint("m", w.calls)
 	w.conv.call(id, fn, args)
-	act := actOf(w.conv.answer(w.t, id))
+	act := actOf(w.answer(id))
 	if act == "" {
 		w.t.Fatalf("%s made no proposal", say)
 	}
@@ -432,7 +483,7 @@ func (w *wordsWorld) queued(role, say, fn, args string) {
 	w.t.Helper()
 	act := w.propose(role, say, fn, args)
 	propHeard(w.t, w.c)
-	waitFor(w.t, "the write to wait in its undo time", func() bool { return w.f.ActState(act) == StateQueued })
+	w.wait("the write to wait in its undo time", func() bool { return w.f.ActState(act) == StateQueued })
 }
 
 // sent reports whether the stand-in Dispatch was sent an answer on ask.
@@ -671,16 +722,17 @@ func wordsUndo(w *wordsWorld, rng *rand.Rand) string {
 		race = fmt.Sprintf(", and the %s write's due timer runs at the stop's cancel %d", other, at)
 		w.raceAt(at, other)
 	}
-	propUtter(w.t, w.c, w.conv, u.said)
+	w.utter(u.said)
 	w.calls++
 	id := fmt.Sprint("u", w.calls)
 	w.conv.call(id, "undo", args)
-	w.conv.answer(w.t, id)
+	w.answer(id)
 	w.setHook(nil)
 	// A send the timer began runs to its end.
-	r8Within(2*time.Second, func() bool {
-		return !slices.ContainsFunc(w.order, func(r string) bool { return w.f.ActState(w.acts[r]) == StateSending })
-	})
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end) &&
+		slices.ContainsFunc(w.order, func(r string) bool { return w.f.ActState(w.acts[r]) == StateSending }); {
+		time.Sleep(time.Millisecond)
+	}
 	states := make([]string, len(w.order))
 	for i, r := range w.order {
 		states[i] = r + " " + w.f.ActState(w.acts[r])
@@ -707,7 +759,7 @@ func (w *wordsWorld) raceAt(at int, role string) {
 			return
 		}
 		go w.timers.fire(i)
-		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); runtime.Gosched() {
+		for end := time.Now().Add(30 * time.Millisecond); time.Now().Before(end); runtime.Gosched() {
 			if !w.f.queue.mu.TryLock() {
 				continue
 			}
