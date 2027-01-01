@@ -118,7 +118,7 @@ func TestALeaveWaits10sForItsReason(t *testing.T) {
 		h.inCall()
 		h.b.cal = silentCalendar{}
 		asked := h.clk.Now()
-		h.b.leave(t.Context(), calendar.EndSocketFailed)
+		h.turn(func() { h.b.leave(h.ctx, calendar.EndSocketFailed) })
 		h.advance(time.Minute)
 		leaves := h.api.callsOf("Leave")
 		if len(leaves) != 1 || leaves[0].At.Sub(asked) != 10*time.Second {

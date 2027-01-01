@@ -40,7 +40,7 @@ func clockTakes(t *testing.T, limit time.Duration, do func(ctx context.Context))
 	ctx, cancel := context.WithTimeout(t.Context(), limit+time.Minute)
 	defer cancel()
 	began := time.Now()
-	do(ctx)
+	clockDo(t, limit+2*time.Minute, func() { do(ctx) }, "a call that gets no answer to end")
 	if took := time.Since(began); took != limit {
 		t.Fatalf("a call that gets no answer ended after %v; want %v", took, limit)
 	}

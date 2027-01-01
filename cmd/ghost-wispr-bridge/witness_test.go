@@ -224,9 +224,7 @@ func momentNow() moment { return moment{at: time.Now(), host: hostClock()} }
 func (m moment) after(t testing.TB, from moment, limit time.Duration) time.Duration {
 	t.Helper()
 	waited, own := m.at.Sub(from.at), busyFor(t, from.host, m.host)
-	if room := limit - waited; own <= room && m.host-from.host > room {
-		unsure(t, own, room)
-	}
+	judge(t, waited, own, m.host-from.host, limit)
 	return waited + own
 }
 
@@ -239,17 +237,29 @@ type bubbleRun struct {
 	near   atomic.Bool // and the bridge came near that one by itself
 }
 
-// unsure marks the run of t's bubble as one that says nothing of a limit. room
-// is what the bubble's clock left of that limit: own, the bridge's own time, was
-// no more than that, and with what the host took it was. More than half of room
-// is near.
-func unsure(t testing.TB, own, room time.Duration) {
-	if b, ok := bubbles.Load(t); ok {
-		b.(*bubbleRun).unsure.Store(true)
-		if own > room/2 {
-			b.(*bubbleRun).near.Store(true)
-		}
+// judge notes in the run of t's bubble what it says of a limit (unsureOf).
+func judge(t testing.TB, waited, own, host, limit time.Duration) {
+	b, ok := bubbles.Load(t)
+	if !ok {
+		return
 	}
+	unsure, near := unsureOf(waited, own, host, limit)
+	if unsure {
+		b.(*bubbleRun).unsure.Store(true)
+	}
+	if near {
+		b.(*bubbleRun).near.Store(true)
+	}
+}
+
+// unsureOf tells whether a time says nothing of its limit: the bubble's clock
+// went waited, and in the time host of the host's clock the bridge had own for
+// itself. It kept the limit with own, and would not have with host. It was near
+// the limit when own is more than half of what waited left of it.
+func unsureOf(waited, own, host, limit time.Duration) (unsure, near bool) {
+	room := limit - waited
+	unsure = own <= room && host > room
+	return unsure, unsure && own > room/2
 }
 
 // tookOver tells whether more than limit went by since from (after), and how
@@ -809,9 +819,8 @@ func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) (isUnsu
 			<-done
 			look()
 			late, at := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
-			if all, _ := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return to - from }); late < limit && all >= limit {
-				unsure(t, late, limit)
-			}
+			all, _ := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return to - from })
+			judge(t, 0, late, all, limit)
 			bubbles.Delete(t)
 			if late >= limit {
 				t.Errorf("%v into the test, its goroutines were %v behind the bubble's clock, as they computed or were in system calls for longer than it went on; want less than %v",
@@ -895,15 +904,27 @@ func TestARunThatOnlyTheHostsShareKeepsWithinALimitIsUnsure(t *testing.T) {
 	}
 }
 
-// TestARunIsNearALimitPastHalfOfItsRoom holds what near means.
-func TestARunIsNearALimitPastHalfOfItsRoom(t *testing.T) {
-	defer bubbles.Delete(t)
-	for own, want := range map[time.Duration]bool{0: false, 50: false, 51: true, 100: true} {
-		var run bubbleRun
-		bubbles.Store(t, &run)
-		unsure(t, own*time.Millisecond, 100*time.Millisecond)
-		if !run.unsure.Load() || run.near.Load() != want {
-			t.Errorf("%d ms of its own in a room of 100 ms: unsure %v, near %v; want true, %v", own, run.unsure.Load(), run.near.Load(), want)
+// TestATimeIsNearItsLimitPastHalfOfWhatItsWaitLeft holds when a time says nothing
+// of its limit, and when it is near it: what the test waits for counts for
+// neither the bridge nor the host.
+func TestATimeIsNearItsLimitPastHalfOfWhatItsWaitLeft(t *testing.T) {
+	for _, tc := range []struct {
+		waited, own, host, limit time.Duration // ms
+		unsure, near             bool
+	}{
+		{600, 140, 150, 750, false, false}, // the host's share does not matter
+		{600, 140, 151, 750, true, true},
+		{600, 76, 151, 750, true, true},
+		{600, 75, 151, 750, true, false},
+		{12000, 5, 201, 12200, true, false}, // nearly all of the limit is the wait
+		{0, 91, 181, 180, true, true},
+		{0, 90, 181, 180, true, false},
+		{600, 151, 200, 750, false, false}, // over the limit: the test fails by that
+	} {
+		unsure, near := unsureOf(tc.waited*time.Millisecond, tc.own*time.Millisecond, tc.host*time.Millisecond, tc.limit*time.Millisecond)
+		if unsure != tc.unsure || near != tc.near {
+			t.Errorf("%d ms waited, %d of its own, %d of the host's clock, limit %d: unsure %v, near %v; want %v, %v",
+				tc.waited, tc.own, tc.host, tc.limit, unsure, near, tc.unsure, tc.near)
 		}
 	}
 }

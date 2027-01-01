@@ -1168,6 +1168,25 @@ func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
 	})
 }
 
+// TestAHelloThatTheLinkRefusesIsLogged holds that the bridge says so when the
+// link drops before the bridge's loop answers its link-up, and that the next
+// link-up gets its hello.
+func TestAHelloThatTheLinkRefusesIsLogged(t *testing.T) {
+	h, _ := joinOneBot(t)
+	h.inCall()
+	up := h.link.set(true, botPiHello(botTexts()))
+	h.linkDown()
+	sent := len(h.link.sentOf(call.TypeHello))
+	h.turn(func() { h.b.onLink(h.ctx, *up) })
+	if n := botFailureLines(t, h, "LINK-SEND-FAILED type=hello"); n != 1 {
+		t.Fatalf("LINK-SEND-FAILED lines = %d, want 1; log %q", n, h.logs.messages(t))
+	}
+	h.linkUp(botPiHello(botTexts()))
+	if n := len(h.link.sentOf(call.TypeHello)) - sent; n != 1 {
+		t.Fatalf("hellos after the link came back = %d, want 1", n)
+	}
+}
+
 // TestALinksOwnAnswerIsToOneLinkUp holds that the hello with which the link
 // answered a link-up itself is given for that link-up alone: the bridge's loop
 // answers each other one.
