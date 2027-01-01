@@ -348,7 +348,9 @@
               data-testid="refinement-badge"
               title={session.refinement_status === RefinementStatus.NoAudio
                 ? noRecordingReason
-                : undefined}
+                : session.refinement_status === RefinementStatus.Off
+                  ? 'This unit does not refine recordings'
+                  : undefined}
             >
               Refine: {session.refinement_status === RefinementStatus.NoAudio
                 ? 'no recording'
@@ -567,6 +569,14 @@
   .status-badge.audio-removed {
     background: transparent;
     border: 1px dashed var(--line-strong);
+    color: var(--muted);
+  }
+
+  /* Terminal for this unit: it does not refine recordings, so nothing will
+     refine the session. */
+  .status-badge.off {
+    background: transparent;
+    border: 1px dotted var(--line-strong);
     color: var(--muted);
   }
 

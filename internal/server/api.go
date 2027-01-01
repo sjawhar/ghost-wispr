@@ -44,6 +44,11 @@ func isRecordingRestoreInProgress(err error) bool {
 type SessionStore interface {
 	GetSessionsByDate(date string, includeDiscarded bool) ([]storage.Session, error)
 	GetSession(id string) (storage.Session, error)
+	// RefinementMarks returns the refinement mark of each of ids that
+	// carries one (storage.RefinementMarkHolds): a response reads a pending
+	// refinement on a unit that does not refine recordings from it
+	// (readRefinements).
+	RefinementMarks(ids []string) (map[string]string, error)
 	GetAllEmbeddings() ([]storage.StoredEmbedding, error)
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	GetSegmentsInTimeRange(sessionID string, startTime, endTime float64) ([]transcribe.Segment, error)
@@ -590,6 +595,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list sessions: %v", err))
 			return
 		}
+		if sessions, err = readRefinements(store, controls, sessions); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list sessions: %v", err))
+			return
+		}
 
 		writeJSON(w, http.StatusOK, sessions)
 	})
@@ -635,6 +644,11 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				status = http.StatusNotFound
 			}
 			writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
+			return
+		}
+
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
 			return
 		}
 
@@ -688,6 +702,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		segments, err := store.GetSegments(sessionID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session segments: %v", err))
+			return
+		}
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
 			return
 		}
 
@@ -899,6 +917,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
 			return
 		}
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
+			return
+		}
 
 		writeJSON(w, http.StatusOK, sessionData)
 	})
@@ -962,6 +984,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 
 		merged, err := store.GetSession(newID)
 		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get merged session: %v", err))
+			return
+		}
+		if err := readRefinement(store, controls, &merged); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get merged session: %v", err))
 			return
 		}

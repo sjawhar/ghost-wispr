@@ -72,6 +72,33 @@ it('disables Delete until timed refined segments exist', () => {
   ).toHaveLength(2)
 })
 
+it('says a unit that does not refine recordings cannot delete its words, not that they are being refined', () => {
+  render(AudioPlayer, {
+    sessionId: 's1',
+    segments: segments.map((segment) => ({ ...segment, transcript_revision: 0 })),
+    session: {
+      id: 's1',
+      title: '',
+      started_at: '2026-11-12T10:00:00Z',
+      status: 'ended',
+      summary: '',
+      summary_status: SummaryStatus.Pending,
+      summary_preset: '',
+      audio_path: 'recording.mp3',
+      refinement_status: RefinementStatus.Off,
+    },
+    onDeleted: vi.fn(),
+    onNotFound: vi.fn().mockResolvedValue(false),
+  })
+  for (const button of screen.getAllByRole('button', { name: 'Delete segment' })) {
+    expect(button.hasAttribute('disabled')).toBe(true)
+  }
+  expect(
+    screen.getAllByText('This unit does not refine recordings, so these words cannot be deleted.'),
+  ).toHaveLength(2)
+  expect(screen.queryByText(/still being refined/)).toBeNull()
+})
+
 it('offers only Delete text for untimed source text', async () => {
   vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
   const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
