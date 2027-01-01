@@ -2,12 +2,15 @@ package session
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/meeting"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // Fact is one entry of the stream the manager tells the meeting voice what it
@@ -192,4 +195,174 @@ func (m *Manager) appendFactLocked(f Fact) {
 		return
 	}
 	m.meetingSink(f)
+}
+
+// placeLocked decides the owner of the words of a result the manager takes,
+// and the meeting whose exchange a wake among them opens or joins, in the
+// hold that takes them: a switch over the meeting's phase, with no default
+// (TestEveryPhaseSwitchNamesEveryPhase). Words whose meeting is not fixed yet
+// are Undecided in the current epoch, whose one fact decides them where they
+// leave the buffer. A result has at most one split point: while an end is
+// under way, the words captured before its recording closed are its
+// session's, and the words captured after wait (splitLocked). m.mu is held.
+func (m *Manager) placeLocked(words []transcribe.Word) meeting.Placement {
+	phase := m.phaseLocked()
+	switch phase {
+	case PhaseNone:
+		// The latest session ended whose end has not returned takes the
+		// words while capture is paused (givePausedLocked), and may take
+		// them once a pause comes; a start under way takes them instead.
+		if len(m.closings) == 0 || m.sessionStarts > 0 {
+			return placedAll(m.undecidedLocked(""))
+		}
+		closing := m.closings[len(m.closings)-1].id
+		if m.capturePaused {
+			return placedAll(decidedOwner(closing))
+		}
+		return placedAll(m.undecidedLocked(closing))
+	case PhaseStarting:
+		// The start may fail: only the start that settles decides.
+		return placedAll(m.undecidedLocked(""))
+	case PhaseRecording, PhaseEndFailedRecording:
+		// Every exit gives the words to the current session: a flush's
+		// claim returns it, a resume gives them to it, and an end, or a
+		// failed end's retry, takes them.
+		return placedAll(decidedOwner(m.currentSessionID))
+	case PhaseEnding:
+		ending := decidedOwner(m.currentSessionID)
+		split, closed := m.splitLocked()
+		if m.capturePaused || !closed {
+			// While paused, every exit gives the buffer to the ending
+			// session; while its recording is open, the end takes them.
+			return placedAll(ending)
+		}
+		at := len(words)
+		for i := range words {
+			if words[i].CapturedStart >= split {
+				at = i
+				break
+			}
+		}
+		if at == len(words) {
+			return placedAll(ending)
+		}
+		// A wake said while the meeting is saved is the meeting's (S1);
+		// the words after its close wait for its end's outcome or the
+		// next start.
+		return meeting.Placement{Meeting: ending, Before: ending, After: m.undecidedLocked(m.currentSessionID), Split: at}
+	case PhaseEndFailedSealed:
+		// The sealed session stores no word: they wait for the next one.
+		return meeting.Placement{Meeting: decidedOwner(m.currentSessionID), Before: m.undecidedLocked(""), After: m.undecidedLocked(""), Split: 0}
+	}
+	panic(fmt.Sprintf("session: no owner for the words heard in %s", phase))
+}
+
+// decidedOwner is the owner of words session stores.
+func decidedOwner(session string) meeting.Owner {
+	return meeting.Owner{Kind: meeting.Decided, Session: session}
+}
+
+// placedAll places every word of a result, and its wake, with owner.
+func placedAll(owner meeting.Owner) meeting.Placement {
+	return meeting.Placement{Meeting: owner, Before: owner, After: owner}
+}
+
+// undecidedLocked is an owner the one fact of the current epoch decides,
+// with the ending session that may still take the words, or "". m.mu is
+// held.
+func (m *Manager) undecidedLocked(ending string) meeting.Owner {
+	m.epochUsed = true
+	return meeting.Owner{Kind: meeting.Undecided, Session: ending, Epoch: m.epoch}
+}
+
+// splitLocked is the close the end under way splits the words at, on the
+// live stream's count: read once, in the first hold after the end's claim
+// that finds the recording closed, or set by a retry's claim; false while
+// the recording is open. Every take, placement and floor of the attempt uses
+// it, so a word is placed where it is stored. m.mu is held; the recorder and
+// the live stream never take it.
+func (m *Manager) splitLocked() (time.Duration, bool) {
+	if m.splitSet {
+		return m.split, true
+	}
+	if m.recorder == nil {
+		return 0, false
+	}
+	since, closed := m.recorder.SinceClose()
+	if !closed {
+		return 0, false
+	}
+	var captured time.Duration
+	if m.stream != nil {
+		captured = m.stream.Captured()
+	}
+	m.split, m.splitSet = captured-since, true
+	return m.split, true
+}
+
+// decideEpochLocked appends settled, with the current epoch, as the one fact
+// that decides it, and opens the next, when an Undecided owner was placed in
+// it: the words of the buffer are leaving it where settled says. m.mu is
+// held.
+func (m *Manager) decideEpochLocked(settled meeting.Settled) {
+	if !m.epochUsed {
+		return
+	}
+	settled.Epoch = m.epoch
+	m.appendFactLocked(settled)
+	m.epoch++
+	m.epochUsed = false
+}
+
+// sealedEpoch is the epoch a flush's take sealed into its words, if ok.
+type sealedEpoch struct {
+	epoch uint64
+	ok    bool
+}
+
+// sealEpochLocked seals the current epoch into words a flush takes and
+// claims a session for, when an Undecided owner was placed in it, and opens
+// the next: the claim decides it (claimSessionLocked, finishSessionStart).
+// m.mu is held.
+func (m *Manager) sealEpochLocked() sealedEpoch {
+	if !m.epochUsed {
+		return sealedEpoch{}
+	}
+	sealed := sealedEpoch{epoch: m.epoch, ok: true}
+	m.sealed = append(m.sealed, m.epoch)
+	m.epoch++
+	m.epochUsed = false
+	return sealed
+}
+
+// dropSealedLocked decides sealed, an epoch a flush sealed, as no meeting's:
+// its words are stored nowhere (a claim while paused, a failed or panicking
+// start). m.mu is held.
+func (m *Manager) dropSealedLocked(sealed sealedEpoch) {
+	if !sealed.ok {
+		return
+	}
+	if !m.unsealLocked(sealed.epoch) {
+		epochFault(m, fmt.Sprintf("epoch %d is decided twice: its words are dropped after another fact decided them", sealed.epoch))
+		return
+	}
+	m.appendFactLocked(meeting.Settled{Session: "", Epoch: sealed.epoch, Why: meeting.SettleDropped})
+}
+
+// unsealLocked takes epoch from the sealed epochs still to decide, and
+// reports whether it was one. m.mu is held.
+func (m *Manager) unsealLocked(epoch uint64) bool {
+	i := slices.Index(m.sealed, epoch)
+	if i < 0 {
+		return false
+	}
+	m.sealed = slices.Delete(m.sealed, i, i+1)
+	return true
+}
+
+// epochFault reports a broken rule of the epochs: an epoch decided twice, or
+// words stored in a session with no fact that decides them. Tests make it
+// panic; the app logs it, and the voice keeps what it got.
+var epochFault = func(m *Manager, fault string) {
+	m.logger.Error("the meeting voice was told the wrong owner of some words", "operation", "meeting_facts", "fault", fault)
 }

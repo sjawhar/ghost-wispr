@@ -1,13 +1,22 @@
 package session
 
 import (
+	"reflect"
 	"sync"
 	"testing"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 func intPtrBuf(i int) *int { return &i }
+
+// addWords adds words to buf as the manager adds a final's words, each with
+// an owner: here all of one session's, which the buffer keeps and never
+// reads.
+func addWords(buf *UtteranceBuffer, words []transcribe.Word) {
+	buf.Add(placedWords(words, placedAll(decidedOwner("20260101000000")), nil))
+}
 
 func TestBuffer_AddWords_AccumulatesWords(t *testing.T) {
 	buf := NewUtteranceBuffer()
@@ -15,7 +24,7 @@ func TestBuffer_AddWords_AccumulatesWords(t *testing.T) {
 		{Speaker: intPtrBuf(0), PunctuatedWord: "Hello", Start: 0.0, End: 0.5},
 		{Speaker: intPtrBuf(0), PunctuatedWord: "world.", Start: 0.5, End: 1.0},
 	}
-	buf.AddWords(words)
+	addWords(buf, words)
 	if buf.Len() != 2 {
 		t.Fatalf("expected Len() == 2, got %d", buf.Len())
 	}
@@ -27,7 +36,7 @@ func TestBuffer_Flush_ReturnsAllWords(t *testing.T) {
 		{Speaker: intPtrBuf(0), PunctuatedWord: "Hello", Start: 0.0, End: 0.5},
 		{Speaker: intPtrBuf(1), PunctuatedWord: "Hi", Start: 1.0, End: 1.5},
 	}
-	buf.AddWords(words)
+	addWords(buf, words)
 
 	flushed := buf.Flush()
 	if len(flushed) != 2 {
@@ -54,10 +63,10 @@ func TestBuffer_Flush_EmptyBuffer(t *testing.T) {
 
 func TestBuffer_AddWords_MultipleCallsAccumulate(t *testing.T) {
 	buf := NewUtteranceBuffer()
-	buf.AddWords([]transcribe.Word{
+	addWords(buf, []transcribe.Word{
 		{Speaker: intPtrBuf(0), PunctuatedWord: "Hello", Start: 0.0, End: 0.5},
 	})
-	buf.AddWords([]transcribe.Word{
+	addWords(buf, []transcribe.Word{
 		{Speaker: intPtrBuf(0), PunctuatedWord: "world.", Start: 0.5, End: 1.0},
 	})
 	if buf.Len() != 2 {
@@ -75,7 +84,7 @@ func TestBuffer_Words_ReturnsCopyWithoutClearing(t *testing.T) {
 		{Speaker: intPtrBuf(0), PunctuatedWord: "Hello", Start: 0.0, End: 0.5},
 		{Speaker: intPtrBuf(0), PunctuatedWord: "world.", Start: 0.5, End: 1.0},
 	}
-	buf.AddWords(words)
+	addWords(buf, words)
 
 	got := buf.Words()
 	if len(got) != 2 {
@@ -111,7 +120,7 @@ func TestBuffer_ConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buf.AddWords([]transcribe.Word{word})
+			addWords(buf, []transcribe.Word{word})
 		}()
 	}
 
@@ -138,5 +147,26 @@ func TestBuffer_ConcurrentAccess(t *testing.T) {
 	result := buf.Flush()
 	if len(result) == 0 {
 		t.Fatal("expected some words after concurrent AddWords")
+	}
+}
+
+// TestTheBufferDecidesOnlyTheWordsWhoseOwnerIsUndecided fails if Decide
+// gives a session words another session owns, leaves an undecided word
+// undecided, or loses a word's carry: a start takes the buffer's undecided
+// words for itself, a word decided before it stays where it was decided, and
+// a lost word is timed through its carry.
+func TestTheBufferDecidesOnlyTheWordsWhoseOwnerIsUndecided(t *testing.T) {
+	buf := NewUtteranceBuffer()
+	buf.Add([]heldWord{
+		{Word: transcribe.Word{PunctuatedWord: "decided"}, owner: meeting.Owner{Kind: meeting.Decided, Session: "A"}, carry: "first"},
+		{Word: transcribe.Word{PunctuatedWord: "waiting"}, owner: meeting.Owner{Kind: meeting.Undecided, Session: "A", Epoch: 3}, carry: "second"},
+	})
+	buf.Decide("B")
+	want := []heldWord{
+		{Word: transcribe.Word{PunctuatedWord: "decided"}, owner: meeting.Owner{Kind: meeting.Decided, Session: "A"}, carry: "first"},
+		{Word: transcribe.Word{PunctuatedWord: "waiting"}, owner: meeting.Owner{Kind: meeting.Decided, Session: "B"}, carry: "second"},
+	}
+	if got := buf.Flush(); !reflect.DeepEqual(got, want) {
+		t.Errorf("after Decide(B) the buffer holds %+v; want %+v", got, want)
 	}
 }

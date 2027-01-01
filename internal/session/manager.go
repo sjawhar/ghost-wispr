@@ -15,6 +15,7 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/logging"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/summary"
@@ -67,7 +68,21 @@ type Manager struct {
 	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
 	resumes                        int                     // capture resumes so far
 	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
-	pausedWords                    []transcribe.Word       // words finalized during a pause that its resume found while the current session ended: they go to it (takeWordsLocked)
+	pausedWords                    []heldWord              // words finalized during a pause that its resume gave to the current session, or to the one ending: the next take takes them (takeWordsLocked)
+
+	// The owner of a word the manager takes (placeLocked, meeting.Owner).
+	// Words whose meeting is not fixed yet are Undecided in epoch, and the
+	// one fact for that epoch decides them where they leave the buffer
+	// (decideEpochLocked): epochUsed says an Undecided owner was placed in
+	// it. A flush whose take begins a claim seals the epoch into its words
+	// (sealEpochLocked), and its claim decides it: sealed holds those
+	// epochs until then. split is the one close an end attempt splits the
+	// words at, on the live stream's count (splitLocked), once splitSet.
+	epoch     uint64
+	epochUsed bool
+	sealed    []uint64
+	split     time.Duration
+	splitSet  bool
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -167,6 +182,7 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 		batchLogger:        logging.WithModule(l, "transcribe"),
 		refinementWait:     30 * time.Second,
 		storedWordsGrace:   DefaultStoredWordsGrace,
+		epoch:              1,
 	}
 	m.startsDone = sync.NewCond(&m.mu)
 	m.endsDone = sync.NewCond(&m.mu)
@@ -196,9 +212,9 @@ func (m *Manager) Message(mr *api.MessageResponse) error {
 }
 
 // MessageKept is MessageKeptOn for a result of the live stream's current
-// socket (SetLiveStream).
+// socket (SetLiveStream), with no carry.
 func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, error) {
-	return m.MessageKeptOn(nil, mr)
+	return m.MessageKeptOn(nil, mr, nil)
 }
 
 // MessageKeptOn takes a Deepgram live result, timed in stream, the stream of
@@ -210,10 +226,14 @@ func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, er
 // to be read only; or nil when it keeps nothing. It also returns nil, and
 // shows the page nothing, when capture was paused or resumed while it took
 // mr: such words are from before the pause, and go at most to the session
-// the pause ends, never to a later one. The voice reads the result it
-// returns, so no word from before a pause, or from an ended recording, can
-// wake it.
-func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+// the pause ends, never to a later one. The meeting voice reads the result
+// through the meeting sink (SetMeetingSink): the hold that takes the words
+// places them (placeLocked) and appends the result's slot, with carry, which
+// the manager keeps, and hands the voice back with the result; the slot is
+// filled with the result this returns, or withdrawn when it returns nil, before
+// it returns, also when it panics. So no word from before a pause, or from an
+// ended recording, can wake it.
+func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
 	if mr.FromFinalize {
 		// After the words below are buffered or saved, so a waiter ending the
 		// session on this signal saves them too.
@@ -240,19 +260,27 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	m.holdPreroll(stream, heardFrom(kept, liveWords(kept)))
 
 	// Take the words: place them again, as a resume or the end of a session
-	// may have moved the floor since, and buffer a final's, in one step under
-	// m.mu, which ResumeCapture and the end also hold.
+	// may have moved the floor since, decide whose they are, and buffer a
+	// final's, in one step under m.mu, which ResumeCapture and the end also
+	// hold. The same hold puts the result in the meeting voice's stream, in
+	// its place among the facts the manager appends.
 	m.mu.Lock()
 	kept = m.keptLocked(stream, kept)
 	resumes := m.resumes
-	if kept != nil && mr.IsFinal {
+	var slot *ResultFact
+	if kept != nil {
 		words := liveWords(kept)
 		if len(words) == 0 {
 			// No word timings: one word for the whole sentence (Fix #7).
 			words = []transcribe.Word{{PunctuatedWord: strings.TrimSpace(kept.Channel.Alternatives[0].Transcript)}}
 		}
 		m.timeCapturedLocked(stream, words)
-		m.buffer.AddWords(words)
+		placement := m.placeLocked(words)
+		if mr.IsFinal {
+			m.buffer.Add(placedWords(words, placement, carry))
+		}
+		slot = newResultFact(placement, carry)
+		m.appendFactLocked(slot)
 	}
 	m.mu.Unlock()
 	if kept == nil {
@@ -261,6 +289,9 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		}
 		return nil, nil
 	}
+	// Every exit but the last hold's withdraws the result: an unfilled slot
+	// would hold up the stream for good. A claim's store write can panic.
+	defer slot.settle(nil)
 	if mr.IsFinal {
 		m.detector.OnSpeech()
 	}
@@ -301,10 +332,32 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	if mr.IsFinal && mr.SpeechFinal {
 		err = m.flushBuffer(context.Background())
 	}
-	if _, capturing := m.capturingSince(resumes); !capturing {
+	// The last hold: the result goes to the voice, unless capture paused or
+	// resumed since the take.
+	m.mu.Lock()
+	capturing := !m.capturePaused && m.resumes == resumes
+	if capturing {
+		slot.settle(kept)
+	}
+	m.mu.Unlock()
+	if !capturing {
 		return nil, err
 	}
 	return kept, err
+}
+
+// placedWords returns words, placed by placement, as the buffer holds them,
+// each with the carry of the result it came in.
+func placedWords(words []transcribe.Word, placement meeting.Placement, carry any) []heldWord {
+	held := make([]heldWord, len(words))
+	for i, word := range words {
+		owner := placement.After
+		if i < placement.Split {
+			owner = placement.Before
+		}
+		held[i] = heldWord{Word: word, owner: owner, carry: carry}
+	}
+	return held
 }
 
 // capturingSince returns the current session, and whether capture is not
@@ -332,7 +385,7 @@ func liveWords(mr *api.MessageResponse) []transcribe.Word {
 // timeCapturedLocked sets when each word was captured (Word.CapturedStart,
 // Word.CapturedMid) from its times into stream, the stream of the socket
 // that heard it, while the session takes its result, so a reconnect before
-// the word is placed (splitAtCloseLocked, raiseFloorToCloseLocked) cannot
+// the word is placed (placeLocked, raiseFloorToCloseLocked) cannot
 // read it against another socket's stream. It must be called with m.mu held;
 // the stream never takes m.mu.
 func (m *Manager) timeCapturedLocked(stream LiveStream, words []transcribe.Word) {
@@ -460,9 +513,39 @@ func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
 // it.
 type takenWords struct {
 	segments  []transcribe.Segment
+	words     [][]heldWord // the words of each segment, with their owners and carries (LostFact)
 	sessionID string
-	claimErr  error // the flush found no session for the words (claimSessionLocked)
-	abandoned bool  // the flush that took them stopped waiting: the flush that stores the words before them stores these too
+	claimErr  error       // the flush found no session for the words (claimSessionLocked)
+	abandoned bool        // the flush that took them stopped waiting: the flush that stores the words before them stores these too
+	epoch     sealedEpoch // the epoch the take sealed, which the claim decides
+	stored    int         // how many of segments the store has stored (storeWords)
+}
+
+// newTakenWords returns words, taken for session sessionID ("" while a claim
+// picks it), grouped by speaker as segments; nil for no words.
+func newTakenWords(words []heldWord, sessionID string) *takenWords {
+	if len(words) == 0 {
+		return nil
+	}
+	taken := &takenWords{sessionID: sessionID}
+	// One run of a speaker is one segment (transcribe.GroupWordsBySpeaker).
+	speaker := func(w heldWord) int {
+		if w.Speaker == nil {
+			return -1
+		}
+		return *w.Speaker
+	}
+	from := 0
+	for i := 1; i <= len(words); i++ {
+		if i < len(words) && speaker(words[i]) == speaker(words[from]) {
+			continue
+		}
+		run := words[from:i:i]
+		taken.segments = append(taken.segments, transcribe.GroupWordsBySpeaker(plainWords(run))...)
+		taken.words = append(taken.words, run)
+		from = i
+	}
+	return taken
 }
 
 // flushBuffer stores the words in the buffer in their session, after the
@@ -541,18 +624,22 @@ func (m *Manager) flushLocked(ctx context.Context, seal string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	segments := m.takeWordsLocked()
+	ending := m.endingSession
+	taken := newTakenWords(m.takeWordsLocked(), "")
 	if seal != "" {
 		m.sealedSession = seal
 	}
-	if len(segments) == 0 {
+	if taken == nil {
 		m.mu.Unlock()
 		return nil
+	}
+	if !ending {
+		// The claim picks the words' session: it decides their epoch.
+		taken.epoch = m.sealEpochLocked()
 	}
 	// The words are out of the buffer but not yet stored: an end of their
 	// session waits until they are before it writes the end (endSession), so
 	// the session never ends, nor its summary starts, without them.
-	taken := &takenWords{segments: segments}
 	m.flushQueue = append(m.flushQueue, taken)
 	sessionID, err := m.claimTakenLocked(ctx, taken)
 	m.mu.Lock()
@@ -562,21 +649,50 @@ func (m *Manager) flushLocked(ctx context.Context, seal string) error {
 
 // takeWordsLocked takes from the buffer the words of the current session:
 // all of them, unless the session is ending and capture is not paused; then
-// only those captured before its recording closed, and the words spoken
-// after it wait for the next session, which its end opens
-// (endCurrentSession), and whose recording holds them (holdPreroll). The
-// words a resume found while the session ended (ResumeCapture) come first.
-// It must be called with m.mu held.
-func (m *Manager) takeWordsLocked() []transcribe.Segment {
+// only those the placement gave it (placeLocked: those captured before its
+// recording closed), and the words spoken after it wait for the next
+// session, which its end opens (endCurrentSession), and whose recording
+// holds them (holdPreroll), unless the end fails and takes them. While
+// paused, an ending session takes every word, which decides the epoch of
+// those that waited. The words a resume gave the current session
+// (ResumeCapture) come first. It must be called with m.mu held.
+func (m *Manager) takeWordsLocked() []heldWord {
 	words := m.buffer.Flush()
-	if m.endingSession && !m.capturePaused {
-		var later []transcribe.Word
-		words, later = m.splitAtCloseLocked(words)
+	switch {
+	case m.endingSession && !m.capturePaused:
+		var later []heldWord
+		words, later = ownedBy(words, m.currentSessionID)
 		m.buffer.PutBack(later)
+	case m.endingSession:
+		m.decideEpochLocked(meeting.Settled{Session: m.currentSessionID, Why: meeting.SettlePaused})
 	}
 	words = append(m.pausedWords, words...)
 	m.pausedWords = nil
-	return transcribe.GroupWordsBySpeaker(words)
+	return words
+}
+
+// ownedBy splits words, in order, into those session owns and the rest.
+func ownedBy(words []heldWord, session string) (owned, rest []heldWord) {
+	for _, word := range words {
+		if owns(word.owner, session) {
+			owned = append(owned, word)
+		} else {
+			rest = append(rest, word)
+		}
+	}
+	return owned, rest
+}
+
+// owns reports whether owner is session's: a word still Undecided is no
+// session's yet.
+func owns(owner meeting.Owner, session string) bool {
+	switch owner.Kind {
+	case meeting.Decided:
+		return owner.Session == session
+	case meeting.Undecided:
+		return false
+	}
+	panic(fmt.Sprintf("session: a word in the buffer has no owner: %+v", owner))
 }
 
 // storeTakenLocked stores taken, which waits in flushQueue with its session
@@ -623,7 +739,8 @@ func (m *Manager) storeTakenRecovered(ctx context.Context, taken *takenWords) (e
 // store write can, gives up their place there as a store that panics does:
 // they leave the queue unstored, and, if they were at its head, the words
 // behind them whose flush stopped waiting are stored, so the flushes behind
-// go on. It must be called with m.mu held and returns with it released.
+// go on; no meeting has the words, which decides the epoch their take
+// sealed. It must be called with m.mu held and returns with it released.
 func (m *Manager) claimTakenLocked(ctx context.Context, taken *takenWords) (string, error) {
 	claimed := false
 	defer func() {
@@ -631,6 +748,7 @@ func (m *Manager) claimTakenLocked(ctx context.Context, taken *takenWords) (stri
 			return
 		}
 		m.mu.Lock()
+		m.dropSealedLocked(taken.epoch)
 		head := m.flushQueue[0] == taken
 		m.flushQueue = slices.DeleteFunc(m.flushQueue, func(queued *takenWords) bool { return queued == taken })
 		var notes []func()
@@ -641,7 +759,7 @@ func (m *Manager) claimTakenLocked(ctx context.Context, taken *takenWords) (stri
 		m.mu.Unlock()
 		m.writeNotes(ctx, notes)
 	}()
-	sessionID, err := m.claimSessionLocked(time.Now().UTC())
+	sessionID, err := m.claimSessionLocked(time.Now().UTC(), taken.epoch)
 	claimed = true
 	return sessionID, err
 }
@@ -665,17 +783,44 @@ func (m *Manager) storeAbandonedLocked() []func() {
 // released, then takes them off the queue and takes m.mu back, also when the
 // store panics, so the flushes behind them go on. It returns a log line to
 // write once no flush waits behind it (writeNotes), and why the words were
-// not stored.
+// not stored. The words of a session that a store failed to store are in no
+// meeting: the hold that takes m.mu back tells the meeting voice (LostFact).
 func (m *Manager) storeHeadLocked() (note func(), err error) {
 	head := m.flushQueue[0]
 	m.mu.Unlock()
+	returned := false
 	defer func() {
 		m.mu.Lock()
+		if !returned || err != nil {
+			m.appendLostLocked(head.sessionID, head.claimErr, head.words[min(head.stored, len(head.words)):])
+		}
 		m.flushQueue[0] = nil
 		m.flushQueue = m.flushQueue[1:]
 		m.endsDone.Broadcast()
 	}()
-	return m.storeWords(head)
+	note, err = m.storeWords(head)
+	returned = true
+	return note, err
+}
+
+// appendLostLocked tells the meeting voice that the words of segments, which
+// a store took for session sessionID and did not store, are in no meeting.
+// Words no session claimed (claimErr) are no loss: the fact that decided
+// their epoch dropped them already. m.mu is held.
+func (m *Manager) appendLostLocked(sessionID string, claimErr error, segments [][]heldWord) {
+	if claimErr != nil {
+		return
+	}
+	var words []LostWord
+	for _, segment := range segments {
+		for _, word := range segment {
+			words = append(words, LostWord{Start: word.Start, End: word.End, Carry: word.carry})
+		}
+	}
+	if len(words) == 0 {
+		return
+	}
+	m.appendFactLocked(LostFact{Session: sessionID, Words: words})
 }
 
 // storeHeadRecovered is storeHeadLocked with a panic in the store returned
@@ -741,6 +886,7 @@ func (m *Manager) storeWords(taken *takenWords) (func(), error) {
 		if err := m.appendStamped(taken.sessionID, &taken.segments[i]); err != nil {
 			return nil, fmt.Errorf("append segment: %w", err)
 		}
+		taken.stored = i + 1
 
 		if m.hub != nil {
 			m.hub.BroadcastLiveTranscript(taken.sessionID, taken.segments[i])
@@ -799,40 +945,6 @@ func (m *Manager) EarliestPendingAppend() time.Time {
 	return m.pendingAppends[0]
 }
 
-// splitAtCloseLocked splits words, in the order Deepgram heard them, into
-// those captured before the current recording closed, which its session
-// keeps (its recording holds their audio), and those captured after. A word
-// was captured before the close when it was captured longer ago than the
-// audio the recorder has taken since the close: the live stream's count of
-// all the audio captured, less the word's own place on it, read when its
-// result came (timeCapturedLocked). Without a live stream, words are taken as
-// captured now. While the recording is still open, every word is before the
-// close. It must be called with m.mu held; it reads the recorder and the live
-// stream, which never take m.mu.
-func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []transcribe.Word) {
-	if m.recorder == nil {
-		return words, nil
-	}
-	since, closed := m.recorder.SinceClose()
-	if !closed {
-		return words, nil
-	}
-	var captured time.Duration
-	if m.stream != nil {
-		captured = m.stream.Captured()
-	}
-	for i, word := range words {
-		var ago time.Duration
-		if m.stream != nil {
-			ago = max(captured-word.CapturedStart, 0)
-		}
-		if ago <= since {
-			return words[:i], words[i:]
-		}
-	}
-	return words, nil
-}
-
 func (m *Manager) ForceEndSession(ctx context.Context) error {
 	// Flush any buffered words before ending — is_final=true words not yet persisted.
 	if err := m.flushBuffer(ctx); err != nil && !errors.Is(err, ErrNoActiveSession) {
@@ -856,18 +968,26 @@ func (m *Manager) newSessionIDLocked(now time.Time) string {
 }
 
 // claimSessionLocked returns the current session, starting one at now when
-// there is none, or ErrCapturePaused while capture is paused. It must be called
-// with m.mu held and returns with it released.
-func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
+// there is none, or ErrCapturePaused while capture is paused. began is the
+// epoch the take of the words it claims for sealed: a start's Started
+// decides it (finishSessionStart), and a claim while paused drops it. It must
+// be called with m.mu held and returns with it released.
+func (m *Manager) claimSessionLocked(now time.Time, began sealedEpoch) (string, error) {
 	// A session start under way settles which session is current: it may find
 	// the id it claimed taken and move past it, so words never go to that id.
 	m.settleStartsLocked()
 	if m.currentSessionID != "" {
 		sessionID := m.currentSessionID
+		if began.ok && slices.Contains(m.sealed, began.epoch) {
+			// Only a claim that waited for a start reaches here with
+			// Undecided words, and that start's Started decided them.
+			epochFault(m, fmt.Sprintf("epoch %d is stored in %s with no fact that decides it", began.epoch, sessionID))
+		}
 		m.mu.Unlock()
 		return sessionID, nil
 	}
 	if m.capturePaused {
+		m.dropSealedLocked(began)
 		m.mu.Unlock()
 		return "", ErrCapturePaused
 	}
@@ -881,9 +1001,11 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	m.sessionStarts++
 	m.startsBegun++
 	m.mu.Unlock()
-	defer m.finishSessionStart()
+	returned := false
+	defer func() { m.finishSessionStart(began, returned) }()
 
 	sessionID, err := m.startSession(sessionID, startedAt, test)
+	returned = true
 	if err != nil {
 		m.mu.Lock()
 		m.moveSessionLocked("")
@@ -1014,6 +1136,15 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		end = sessionEnd{sessionID: sessionID, endedAt: time.Now().UTC()}
 	}
 	end.wordsWaited = false
+	if end.sessionID == sessionID && end.closeStored {
+		// A retry of an end whose recording closed already: a word
+		// captured before this claim is the session's, and a word captured
+		// after it waits for the next one (placeLocked, takeWordsLocked).
+		m.split, m.splitSet = 0, true
+		if m.stream != nil {
+			m.split = m.stream.Captured()
+		}
+	}
 	// Claim the end, so a second caller cannot end the same session again and
 	// overwrite its saved audio path. The end counts as under way until it
 	// returns, past the point where it clears the session and before it
@@ -1030,13 +1161,30 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}()
 	ended := false
 	defer func() {
-		if !ended {
-			m.mu.Lock()
-			m.failedEnd = end
-			m.endingSession = false
-			m.sealedSession = ""
-			m.endsDone.Broadcast()
+		if ended {
+			return
+		}
+		// The end failed, and the session goes on: every word the buffer
+		// holds, the words captured after the close included, is its
+		// (S4), decided in this hold and queued for it, so a retry before
+		// a flush, or the next start, cannot take them from it.
+		m.mu.Lock()
+		m.failedEnd = end
+		m.endingSession = false
+		m.sealedSession = ""
+		m.splitSet = false
+		words := append(m.pausedWords, m.buffer.Flush()...)
+		m.pausedWords = nil
+		m.decideEpochLocked(meeting.Settled{Session: sessionID, Why: meeting.SettleFailed})
+		m.endsDone.Broadcast()
+		taken := newTakenWords(words, sessionID)
+		if taken == nil {
 			m.mu.Unlock()
+			return
+		}
+		m.flushQueue = append(m.flushQueue, taken)
+		if err := m.storeTakenRecovered(ctx, taken); err != nil {
+			m.logger.Warn("could not store the words the session holds after its end failed", "operation", "end_session", "session_id", sessionID, "error", err)
 		}
 	}()
 	endedAt := end.endedAt
@@ -1143,6 +1291,10 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	closing := m.closeLocked(sessionID)
 	m.endingSession = false
 	m.sealedSession = ""
+	m.splitSet = false
+	// The meeting voice reads the end in its place among the words: every
+	// result taken before this hold is read before it.
+	m.appendFactLocked(meeting.Ended{Session: sessionID})
 	m.endsDone.Broadcast()
 	ended = true
 	minSegs := m.minSessionSegments
@@ -1195,6 +1347,9 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
 			m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
 		} else {
+			m.mu.Lock()
+			m.appendFactLocked(meeting.Deleted{Session: sessionID})
+			m.mu.Unlock()
 			m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
 		}
 		return nil
@@ -2428,9 +2583,11 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 	m.sessionStarts++
 	m.startsBegun++
 	m.mu.Unlock()
-	defer m.finishSessionStart()
+	returned := false
+	defer func() { m.finishSessionStart(sealedEpoch{}, returned) }()
 
 	sessionID, err := m.startSession(sessionID, startedAt, test)
+	returned = true
 	if err != nil {
 		m.mu.Lock()
 		m.moveSessionLocked("")
@@ -2615,8 +2772,15 @@ func (m *Manager) settleStartsLocked() {
 // its id, runs the session-started hook with it, in its own goroutine: a
 // failed start left currentSessionID empty, and runs no hook. The hook runs
 // after the start settled, so a reader (the meeting voice) sees the settled
-// session, not a candidate a taken id moved past.
-func (m *Manager) finishSessionStart() {
+// session, not a candidate a taken id moved past. In the same hold the
+// meeting voice is told of the start (meeting.Started), which decides every
+// epoch still undecided: began, the epoch of the words whose claim began the
+// start (none for a manual start), those of the claims that waited for it,
+// which return its id, and the current one; the buffer's words are its. A
+// start that failed decides began as no meeting's. A start that panicked
+// (returned false) after it named its candidate leaves began to its
+// claim's panic (claimTakenLocked).
+func (m *Manager) finishSessionStart(began sealedEpoch, returned bool) {
 	m.mu.Lock()
 	m.sessionStarts--
 	m.startsDone.Broadcast()
@@ -2634,6 +2798,21 @@ func (m *Manager) finishSessionStart() {
 		// arithmetic: before that many starts it names none, and across the
 		// counter's wrap it names the start the record must drop.
 		delete(m.starts, seq-startIDsKept)
+		epochs := m.sealed
+		m.sealed = nil
+		if began.ok && !returned {
+			epochs = slices.DeleteFunc(epochs, func(epoch uint64) bool { return epoch == began.epoch })
+			m.sealed = []uint64{began.epoch}
+		}
+		if m.epochUsed {
+			epochs = append(epochs, m.epoch)
+		}
+		m.buffer.Decide(id)
+		m.appendFactLocked(meeting.Started{Session: id, Seq: seq, SettledAt: m.nowLocked(), Epochs: epochs})
+		m.epoch++
+		m.epochUsed = false
+	} else {
+		m.dropSealedLocked(began)
 	}
 	m.mu.Unlock()
 	if hook != nil && id != "" {
@@ -2660,28 +2839,55 @@ func (m *Manager) finalizeReplied() {
 	}
 }
 
-// ResumeCapture lets sessions start again after PauseCapture. It drops words
-// Deepgram finalized during the pause that no utterance end flushed: they are
+// ResumeCapture lets sessions start again after PauseCapture. The words
+// Deepgram finalized during the pause that no utterance end flushed go where
+// the meeting's phase says: to the current session, which its end or the
+// next flush stores, or to a session end under way, which takes them as it
+// takes every word finalized during a pause until it returns
+// (takeWordsLocked, givePausedLocked). Otherwise they are dropped: they are
 // from audio before the pause and must not open the first session after it.
-// A session end under way takes them instead, as it takes every word
-// finalized during a pause until it returns (takeWordsLocked,
-// givePausedLocked). It raises the floor to where the pause falls in the
-// live stream's audio, so the words Deepgram finalizes after the resume for
-// audio from before the pause are dropped too (afterFloorLocked). It must
-// run before audio flows again. It takes an arm (ArmTestSessions): the
-// capture it opens is then a test span. Without one, the capture is what it
-// was before the closing: a hold's release opens the same span again.
+// It raises the floor to where the pause falls in the live stream's audio,
+// so the words Deepgram finalizes after the resume for audio from before the
+// pause are dropped too (afterFloorLocked). It must run before audio flows
+// again. It takes an arm (ArmTestSessions): the capture it opens is then a
+// test span. Without one, the capture is what it was before the closing: a
+// hold's release opens the same span again.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	switch {
-	case !m.capturePaused:
-	case m.endingSession && m.currentSessionID != "":
-		m.pausedWords = append(m.pausedWords, m.buffer.Flush()...)
-	default:
-		m.givePausedLocked()
+	if m.capturePaused {
+		// A switch over every phase, with no default
+		// (TestEveryPhaseSwitchNamesEveryPhase): each case says where the
+		// buffer's words go, and a phase no case names panics below.
+		phase := m.phaseLocked()
+		named := false
+		switch phase {
+		case PhaseNone:
+			// To the session whose end has not returned, if any.
+			m.givePausedLocked()
+			named = true
+		case PhaseStarting, PhaseEndFailedSealed:
+			// A start may fail, and a sealed session stores no word: the
+			// words are dropped below.
+			named = true
+		case PhaseRecording, PhaseEndFailedRecording:
+			// The current session's, as the pause's end would have stored
+			// them: the next take takes them.
+			m.pausedWords = append(m.pausedWords, m.buffer.Flush()...)
+			named = true
+		case PhaseEnding:
+			// The ending session's, which its end takes.
+			m.buffer.Decide(m.currentSessionID)
+			m.pausedWords = append(m.pausedWords, m.buffer.Flush()...)
+			m.decideEpochLocked(meeting.Settled{Session: m.currentSessionID, Why: meeting.SettlePaused})
+			named = true
+		}
+		if !named {
+			panic(fmt.Sprintf("session: no rule for the words a resume finds in %s", phase))
+		}
 	}
 	m.buffer.Flush()
+	m.decideEpochLocked(meeting.Settled{Session: "", Why: meeting.SettleDropped})
 	if m.stream != nil {
 		m.floor = max(m.floor, m.stream.Captured())
 	}
@@ -2697,25 +2903,25 @@ func (m *Manager) ResumeCapture() {
 // closed last closed, on the live stream's count, once its session's end is
 // done, and drops the words captured before it from the buffer: their audio
 // is in that recording, so no later session may hold them, and Deepgram can
-// deliver them, or keep them buffered, past the end. The close is the
-// stream's count less the audio the recorder has taken since, read first; it
-// is never early, as live transcription gets each chunk before the recorder.
-// A buffered word is placed by its middle, read when its result came
+// deliver them, or keep them buffered, past the end. The close is the end's
+// split point (splitLocked), which placed and took the words: the stream's
+// count less the audio the recorder has taken since, read once; it is never
+// early, as live transcription gets each chunk before the recorder. A
+// buffered word is placed by its middle, read when its result came
 // (timeCapturedLocked). It returns the close, and the words it dropped, or
 // false when no recording has closed. It must be called with m.mu held; the
 // recorder and the live stream never take m.mu.
-func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []transcribe.Word, ok bool) {
-	if m.stream == nil || m.recorder == nil {
+func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []heldWord, ok bool) {
+	if m.stream == nil {
 		return 0, nil, false
 	}
-	since, closed := m.recorder.SinceClose()
+	closedAt, closed := m.splitLocked()
 	if !closed {
 		return 0, nil, false
 	}
-	closedAt = m.stream.Captured() - since
 	m.floor = max(m.floor, closedAt)
 	words := m.buffer.Flush()
-	var kept []transcribe.Word
+	var kept []heldWord
 	for _, word := range words {
 		if word.CapturedMid >= m.floor {
 			kept = append(kept, word)
@@ -2737,22 +2943,22 @@ type closing struct {
 	id       string
 	stream   LiveStream
 	from, at time.Duration
-	words    []transcribe.Word
+	words    []heldWord
 }
 
-// take returns the words waiting for c, by speaker, and empties it. It must
-// be called with m.mu held.
-func (c *closing) take() []transcribe.Segment {
+// take returns the words waiting for c and empties it. It must be called
+// with m.mu held.
+func (c *closing) take() []heldWord {
 	words := c.words
 	c.words = nil
-	return transcribe.GroupWordsBySpeaker(words)
+	return words
 }
 
 // takeFor returns the take of c's end: the words waiting for c, once
 // givePausedLocked has given the latest closing those in the buffer. It
 // must be called with m.mu held.
-func (m *Manager) takeFor(c *closing) func() []transcribe.Segment {
-	return func() []transcribe.Segment {
+func (m *Manager) takeFor(c *closing) func() []heldWord {
+	return func() []heldWord {
 		m.givePausedLocked()
 		return c.take()
 	}
@@ -2762,24 +2968,27 @@ func (m *Manager) takeFor(c *closing) func() []transcribe.Segment {
 // ended it last and has not returned, while capture is paused and no
 // session is current or starting: they are from before the pause, no
 // session may start to take them, and by the seal's rule they go to the
-// session that ends (takeWordsLocked). It reports whether there was such a
-// session. It must be called with m.mu held.
+// session that ends (takeWordsLocked). The same hold tells the meeting voice
+// they are that session's. It reports whether there was such a session. It
+// must be called with m.mu held.
 func (m *Manager) givePausedLocked() bool {
 	if !m.capturePaused || m.currentSessionID != "" || m.sessionStarts > 0 || len(m.closings) == 0 {
 		return false
 	}
 	c := m.closings[len(m.closings)-1]
+	m.buffer.Decide(c.id)
 	c.words = append(c.words, m.buffer.Flush()...)
+	m.decideEpochLocked(meeting.Settled{Session: c.id, Why: meeting.SettlePaused})
 	return true
 }
 
-// keepLocked gives word, timed on stream, to the closing session whose
-// recording holds it, and reports whether one does. It must be called with
-// m.mu held.
-func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word) bool {
+// keepLocked gives word, timed on stream, with the carry of its result, to
+// the closing session whose recording holds it, and reports whether one
+// does. It must be called with m.mu held.
+func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word, carry any) bool {
 	for _, c := range m.closings {
 		if c.stream == stream && c.from <= word.CapturedMid && word.CapturedMid < c.at {
-			c.words = append(c.words, word)
+			c.words = append(c.words, heldWord{Word: word, owner: decidedOwner(c.id), carry: carry})
 			return true
 		}
 	}
@@ -2800,7 +3009,7 @@ func (m *Manager) closeLocked(id string) *closing {
 	}
 	c.at = closedAt
 	for _, word := range dropped {
-		m.keepLocked(c.stream, word)
+		m.keepLocked(c.stream, word.Word, word.carry)
 	}
 	return c
 }
@@ -2815,6 +3024,8 @@ func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss)
 	m.mu.Lock()
 	stored = m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
 	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
+	// No word goes to the session from here (givePausedLocked).
+	m.appendFactLocked(meeting.Closed{Session: c.id})
 	m.mu.Unlock()
 	if loss.segments > 0 {
 		m.logger.Warn("could not store the words of the session finalized while it ended; they are lost", "operation", "end_session", "session_id", c.id, "segments", loss.segments, "error", loss.err)
@@ -2832,28 +3043,29 @@ type lateLoss struct {
 // storeLateLocked stores what take returns in session id, as a flush stores
 // its words, takes again until a take finds none, and returns how many
 // segments it stored or left to the flush ahead of it. Once a store has
-// failed (loss), it stores none, and what it takes counts as lost. It must
-// be called with m.mu held, and returns with it held.
-func (m *Manager) storeLateLocked(ctx context.Context, id string, take func() []transcribe.Segment, loss *lateLoss) (stored int) {
+// failed (loss), it stores none, and what it takes counts as lost: the same
+// hold tells the meeting voice (LostFact). It must be called with m.mu held,
+// and returns with it held.
+func (m *Manager) storeLateLocked(ctx context.Context, id string, take func() []heldWord, loss *lateLoss) (stored int) {
 	for {
-		segments := take()
-		if len(segments) == 0 {
+		late := newTakenWords(take(), id)
+		if late == nil {
 			return stored
 		}
 		if loss.err != nil {
-			loss.segments += len(segments)
+			loss.segments += len(late.segments)
+			m.appendLostLocked(id, nil, late.words)
 			continue
 		}
-		late := &takenWords{segments: segments, sessionID: id}
 		m.flushQueue = append(m.flushQueue, late)
 		err := m.storeTakenRecovered(ctx, late)
 		m.mu.Lock()
 		if err != nil {
-			loss.segments += len(segments)
+			loss.segments += len(late.segments)
 			loss.err = err
 			continue
 		}
-		stored += len(segments)
+		stored += len(late.segments)
 	}
 }
 
@@ -2925,7 +3137,7 @@ func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.Me
 		// No word timings: one word for the whole result, placed by its
 		// start, as afterFloorLocked places it.
 		at := stream.CapturedBefore(time.Duration(mr.Start * float64(time.Second)))
-		m.keepLocked(stream, transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at})
+		m.keepLocked(stream, transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at}, nil)
 		return kept
 	}
 	dropped := len(alternative.Words)
@@ -2938,7 +3150,7 @@ func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.Me
 	}
 	m.timeCapturedLocked(stream, words)
 	for _, word := range words {
-		m.keepLocked(stream, word)
+		m.keepLocked(stream, word, nil)
 	}
 	return kept
 }

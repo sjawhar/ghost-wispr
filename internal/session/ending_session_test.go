@@ -126,7 +126,7 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 	manager.sealedSession = sessionID // what #347's ResumeCapture keeps after the failed end
 	manager.mu.Unlock()
 	expectPhase(t, manager, "after a failed end that keeps the session sealed,", sessionID, PhaseEndFailedSealed)
-	manager.buffer.AddWords(spokenWord("a word heard after the resume"))
+	plant(manager, spokenWord("a word heard after the resume"))
 	if err := manager.flushBuffer(context.Background()); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 	}
 	// This package's own readers write a bare PhaseX, which is the phase
 	// only here (phaseScope.bare): each must still be read as a switch.
-	readers := []string{"noSessionTakesWordsLocked", "flushBuffer", "String", "MeetingPhase"}
+	readers := []string{"noSessionTakesWordsLocked", "flushBuffer", "String", "MeetingPhase", "placeLocked", "ResumeCapture"}
 	var own []*ast.File
 	for _, file := range app {
 		if strings.Contains(filepath.ToSlash(phaseFile(fset, file)), "/internal/session/") {

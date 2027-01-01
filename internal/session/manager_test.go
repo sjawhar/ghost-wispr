@@ -1068,7 +1068,7 @@ func TestManager_SilenceEndOfAManualSessionRestoresTheTimeout(t *testing.T) {
 // Test helpers: start a session directly, and read the current one.
 func (m *Manager) ensureSessionStarted(now time.Time) error {
 	m.mu.Lock()
-	_, err := m.claimSessionLocked(now)
+	_, err := m.claimSessionLocked(now, sealedEpoch{})
 	return err
 }
 

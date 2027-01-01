@@ -43,11 +43,11 @@ type namedWordClock struct {
 }
 
 func (m *namedWordClock) Message(mr *api.MessageResponse) error {
-	_, err := m.MessageKeptOn(nil, mr)
+	_, err := m.MessageKeptOn(nil, mr, nil)
 	return err
 }
 
-func (m *namedWordClock) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+func (m *namedWordClock) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, _ any) (*api.MessageResponse, error) {
 	if len(mr.Channel.Alternatives) == 0 || len(mr.Channel.Alternatives[0].Words) == 0 {
 		return mr, nil
 	}

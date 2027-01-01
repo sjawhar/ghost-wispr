@@ -456,10 +456,18 @@ func TestAStartSettlesOnTheManagersClock(t *testing.T) {
 	manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
 	settled := time.Date(2031, 3, 4, 5, 6, 7, 0, time.UTC)
 	manager.SetClock(func() time.Time { return settled })
+	var started []meeting.Started
+	manager.SetMeetingSink(func(f Fact) {
+		if s, ok := f.(meeting.Started); ok {
+			started = append(started, s)
+		}
+	})
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if at := manager.StartSettledAt(1); !at.Equal(settled) {
-		t.Errorf("the start settled at %v; want %v, the manager's clock", at, settled)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if len(started) != 1 || !started[0].SettledAt.Equal(settled) {
+		t.Errorf("the voice was told of the starts %+v; want one, settled at %v, the manager's clock", started, settled)
 	}
 }

@@ -24,11 +24,12 @@ func TestAFlushInAPhaseNoCaseNamesPanicsAndStoresNothing(t *testing.T) {
 		t.Fatalf("start session: %v", err)
 	}
 	sessionID := manager.currentSession()
+	// The word is heard while the session records, and waits in the buffer.
+	plant(manager, spokenWord("a word heard in a phase no rule decides"))
 	undecided := Phase(len(phases))
 	manager.mu.Lock()
 	manager.phaseOverride = &undecided
 	manager.mu.Unlock()
-	manager.buffer.AddWords(spokenWord("a word heard in a phase no rule decides"))
 
 	recovered := func() (recovered any) {
 		defer func() {
@@ -57,5 +58,71 @@ func TestAFlushInAPhaseNoCaseNamesPanicsAndStoresNothing(t *testing.T) {
 	}
 	if text := segmentText(t, store, sessionID); !strings.Contains(text, "a word heard in a phase no rule decides") {
 		t.Errorf("control: a flush while the session records stored %q; want the word heard", text)
+	}
+}
+
+// TestATakeOrAResumeInAPhaseNoCaseNamesPanics fails if the take of a result
+// (placeLocked) or a resume, in a phase its switch does not decide, goes on
+// instead of panicking: the take would place the words with an owner no rule
+// gave, which the meeting voice keeps, and the resume would send the buffer
+// where no rule says. TestEveryPhaseSwitchNamesEveryPhase fails on such a
+// phase at build time; the panic is the second line of defence. No state of
+// the manager gives such a phase (phaseOverride). The control is the same
+// call in the meeting's own phase.
+func TestATakeOrAResumeInAPhaseNoCaseNamesPanics(t *testing.T) {
+	for _, reader := range []struct {
+		name, want string
+		run        func(t *testing.T, m *Manager)
+		unlocks    bool // the reader's own defer lets go of the lock as it panics
+	}{
+		{
+			name: "the take of a result", want: "no owner for the words heard in",
+			run: func(t *testing.T, m *Manager) { _, _ = m.MessageKept(liveResult(t, true, false, "word")) },
+		},
+		{
+			name: "a resume", want: "no rule for the words a resume finds in", unlocks: true,
+			run: func(_ *testing.T, m *Manager) {
+				m.PauseCapture()
+				m.ResumeCapture()
+			},
+		},
+	} {
+		t.Run(reader.name, func(t *testing.T) {
+			manager := NewManager(newStoreMock(), nil, nil, &hubMock{}, NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+				t.Fatalf("start session: %v", err)
+			}
+			undecided := Phase(len(phases))
+			manager.mu.Lock()
+			manager.phaseOverride = &undecided
+			manager.mu.Unlock()
+			recovered := func() (recovered any) {
+				defer func() {
+					if recovered = recover(); recovered != nil && !reader.unlocks {
+						manager.mu.Unlock()
+					}
+				}()
+				reader.run(t, manager)
+				return nil
+			}()
+			if want := fmt.Sprintf("%s %s", reader.want, undecided); recovered == nil {
+				t.Errorf("%s in %s, which no case of its switch names, did not panic", reader.name, undecided)
+			} else if !strings.Contains(fmt.Sprint(recovered), want) {
+				t.Errorf("%s in %s panicked with %q; want it to say %q", reader.name, undecided, recovered, want)
+			}
+
+			manager.mu.Lock()
+			manager.phaseOverride = nil
+			manager.mu.Unlock()
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Errorf("control: %s in the meeting's own phase panicked: %v", reader.name, p)
+					}
+				}()
+				reader.run(t, manager)
+			}()
+		})
 	}
 }
