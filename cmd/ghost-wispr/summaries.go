@@ -374,6 +374,7 @@ func resummarizeUntilStop(manager *session.Manager, store *storage.SQLiteStore, 
 			if summarizer == nil {
 				return errSummariesOff
 			}
+			beforeResummarizeStart(sessionID) // a test's hook in the callfault build; nothing in the release
 			claim, err := store.StartSummary(sessionID, nil)
 			if err != nil {
 				return err
