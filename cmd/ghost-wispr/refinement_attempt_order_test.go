@@ -646,8 +646,12 @@ type orderCode struct {
 // (MarkAudioRemoved), with the row before it.
 type orderGCMark struct {
 	before orderRow
-	marked bool
-	err    error
+	// synced is whether the Drive sync run just before the mark finished
+	// (orderFinishSync), so the row was removable but for an attempt's hold.
+	synced  bool
+	syncErr error
+	marked  bool
+	err     error
 }
 
 func newOrderRun(t *testing.T, root string, c *orderCase) *orderRun {
@@ -754,21 +758,21 @@ func (r *orderRun) see(u *orderUnit, label string, numbers map[string]int, summa
 		return
 	}
 	r.mu.Lock()
-	_, seen := numbers[label]
+	n, seen := numbers[label]
 	r.mu.Unlock()
-	if seen {
+	if seen && n != 0 {
 		return
 	}
 	row, err := readOrderRow(u.db, r.id)
 	if err != nil {
 		return
 	}
-	n := row.RefinementAttempt
+	n = row.RefinementAttempt
 	if summary {
 		n = row.SummaryAttempt
 	}
 	r.mu.Lock()
-	if _, seen := numbers[label]; !seen {
+	if old, seen := numbers[label]; !seen || old == 0 {
 		numbers[label] = n
 	}
 	r.mu.Unlock()
@@ -1447,6 +1451,11 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 			r.note("%s delete refused: %v", label, err)
 		}
 	case orderGC:
+		// The cleanup marks only a synced session, and the older's writes
+		// leave the sync pending: a Drive sync of the session finishes first,
+		// during the attempt, so the mark's refusal can come only from the
+		// attempt's hold (planner D).
+		synced, syncErr := orderFinishSync(u.db, r.id)
 		row, err := readOrderRow(u.db, r.id)
 		if err != nil {
 			r.note("%s gc: %v", label, err)
@@ -1454,7 +1463,7 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 		}
 		_, marked, err := u.db.MarkAudioRemoved(r.id, row.AudioPath, "", false, time.Now())
 		r.mu.Lock()
-		r.gcMarked = append(r.gcMarked, orderGCMark{before: row, marked: marked, err: err})
+		r.gcMarked = append(r.gcMarked, orderGCMark{before: row, synced: synced, syncErr: syncErr, marked: marked, err: err})
 		r.mu.Unlock()
 		if marked {
 			for _, entry := range recordingname.Entries(row.AudioPath) {
@@ -1691,8 +1700,9 @@ func (r *orderRun) removeRecording(db *storage.SQLiteStore) {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	if _, _, err := db.MarkAudioRemoved(r.id, row.AudioPath, "", false, time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)); err != nil {
-		r.t.Fatalf("harness: remove the recording: %v", err)
+	_, marked, err := db.MarkAudioRemoved(r.id, row.AudioPath, "", false, time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC))
+	if err != nil || !marked {
+		r.t.Fatalf("harness: remove the recording: marked=%t err=%v (row %+v)", marked, err, row)
 	}
 	if err := os.Remove(filepath.Join(r.dir, r.id+".mp3")); err != nil && !os.IsNotExist(err) {
 		r.t.Fatal(err)
@@ -2282,11 +2292,40 @@ func (r *orderRun) checkGC() {
 	marks := slices.Clone(r.gcMarked)
 	r.mu.Unlock()
 	for _, m := range marks {
+		if !m.synced {
+			r.t.Errorf("UNKNOWN: gc: the Drive sync before the disk cleanup's mark did not finish (%v), so the mark's refusal tells nothing (refinement %s, resume %q)", m.syncErr, m.before.RefinementStatus, m.before.Resume)
+			continue
+		}
+		if m.err != nil {
+			r.t.Errorf("gc: the disk cleanup's mark failed: %v", m.err)
+		}
 		held := slices.Contains([]string{"seal_wait", "restoring", "attempted"}, m.before.Resume)
 		if held && m.marked {
-			r.t.Errorf("gc: the disk cleanup took the recording of a row an attempt holds (resume %q)", m.before.Resume)
+			r.t.Errorf("gc: the disk cleanup took the recording of a row an attempt holds (refinement %s, resume %q)", m.before.RefinementStatus, m.before.Resume)
 		}
 	}
+}
+
+// orderFinishSync runs a Drive sync of session id to its end, as the sync
+// sweep's claim and mark do (ClaimSync, MarkSynced), with no upload: the
+// session reads synced. It reports whether the mark held.
+func orderFinishSync(db *storage.SQLiteStore, id string) (bool, error) {
+	row, err := readOrderRow(db, id)
+	if err != nil {
+		return false, err
+	}
+	if row.SyncStatus == storage.SyncSynced {
+		return true, nil
+	}
+	const claim = "order-gc-sync"
+	if _, claimed, err := db.ClaimSync(id, row.SyncState, claim, time.Now()); err != nil || !claimed {
+		return false, fmt.Errorf("claim the sync from %s: claimed=%t err=%v", row.SyncState, claimed, err)
+	}
+	marked, err := db.MarkSynced(id, claim, "folder-order", func(storage.Session, []transcribe.Segment) bool { return true })
+	if err != nil || !marked {
+		return false, fmt.Errorf("mark synced: marked=%t err=%v", marked, err)
+	}
+	return true, nil
 }
 
 // ---- the test
@@ -2331,7 +2370,10 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 			}()
 			if r.unreached {
 				unreached.Add(1)
-				t.Errorf("UNKNOWN: the older %s attempt never reached its %s step (%s): the order was not run", c.older, c.at, c.hold())
+				r.mu.Lock()
+				codes := slices.Clone(r.codes)
+				r.mu.Unlock()
+				t.Errorf("UNKNOWN: the older %s attempt never reached its %s step (%s): the order was not run (answers %+v)", c.older, c.at, c.hold(), codes)
 				return
 			}
 			r.checkAtRest()
