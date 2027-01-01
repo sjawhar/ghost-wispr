@@ -739,9 +739,11 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 }
 
 // SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
-// each, and the exchanges bound to them, whose later calls are refused with
-// no row. An answer that waits for a start that is one of them goes with it,
-// and the log of the deletion is its trace.
+// each, and their exchanges. A call in one of those, later or waiting for the
+// start, is refused, with no row and one line in the log. An exchange can be one of
+// theirs with no word of its start to the loop yet (SessionStarted): it takes the
+// session later, deleted. An answer that waits for a start that is one of them goes
+// with it, and the log of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
@@ -751,11 +753,18 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
+	var waiting []*loopCall
 	forget := func(ex *loopExchange) {
-		if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
+		id := ex.sessionID
+		if !ex.bound { // not one that ended with no session: after a pause, its answer's drop is still to be logged
+			id = l.sessionOfExchangeLocked(ex)
+		}
+		if slices.Contains(sessionIDs, id) {
 			ex.deleted = true
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
+			waiting = append(waiting, ex.waiting...)
+			ex.waiting = nil // or the close of its conversation starts them (bindLocked)
 		}
 	}
 	for _, tk := range l.talks {
@@ -778,6 +787,11 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		l.cancelHeldSessionLocked(id)
 		l.clearPendingAnnouncementsLocked(id)
 		l.deleteTalksLocked(id, refusedDeleted)
+	}
+	for _, c := range waiting {
+		if !c.cancelled {
+			l.refuseDeletedLocked(c)
+		}
 	}
 }
 
@@ -3103,8 +3117,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	if ex.deleted {
-		c.settled = true
-		l.answerRefusedLocked(c, refusedDeleted)
+		l.refuseDeletedLocked(c)
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
@@ -3329,6 +3342,15 @@ func (l *Loop) refuseUnboundLocked(ex *loopExchange, c *loopCall) {
 	ex.refused++
 	l.logf("voice: refused %d calls of an exchange that ended unbound: %s", ex.refused, refusedUnbound)
 	l.answerRefusedLocked(c, refusedUnbound)
+}
+
+// refuseDeletedLocked refuses c, of an exchange whose recorder session was
+// deleted: no row, so the log is its trace. If the deletion also closed c's
+// conversation, that close answers c (closeTalkLocked).
+func (l *Loop) refuseDeletedLocked(c *loopCall) {
+	c.settled = true
+	l.logf("voice: refused a call: %s", refusedDeleted)
+	l.answerRefusedLocked(c, refusedDeleted)
 }
 
 // answerRefusedLocked answers c refused, why, if its conversation is open.

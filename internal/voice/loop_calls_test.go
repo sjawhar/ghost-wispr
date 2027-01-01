@@ -1,9 +1,12 @@
 package voice
 
 import (
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -269,6 +272,173 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			}
 			c.endEvents()
 		})
+	}
+}
+
+// TestNoFunctionRunsForADeletedRecording fails if a function runs for a call whose
+// recording was deleted before the loop was told of that recording's start: a call
+// that comes after the deletion, and one that waits for the start. The start settled
+// before the deletion, so the exchange can still find it (SessionOfStart), also once
+// the notice of it comes. The voice gets one refusal, which says why, unless the
+// deletion closed it first, and none for a call it withdrew. The record gets no row,
+// also none that waited for the start, the room no answer sound, and the log one line
+// for each refused call, also where the loop was told of the start before the
+// deletion. Control: a deletion of another recording, after which the function runs.
+// Each row runs in a testing/synctest bubble (bubbleRig).
+func TestNoFunctionRunsForADeletedRecording(t *testing.T) {
+	runParallel(t)
+	const (
+		after   = "the call comes after the deletion"
+		waits   = "the call waits for the start"
+		taken   = "the call waits, and a deletion of lines took the start" // takeStartsLocked starts no call
+		told    = "the loop is told of the start before the deletion"
+		another = "control: another recording is deleted"
+	)
+	for _, lc := range lifecycles {
+		for _, when := range []string{after, waits, taken, told, another} {
+			if when == taken && !lc.keeps {
+				continue // the deletion of lines closes its session at once
+			}
+			t.Run(lc.name+"/"+when, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, func(_ *LoopConfig, r *loopRig) { noSession(r) })
+					c := r.wake("what is happening?")
+					c.barrier(t)
+					synctest.Wait()
+					call := TalkEvent{Kind: Call, Call: tools.Call{ID: "c1", Name: "dispatch_read", Args: json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`)}}
+					waiting := when != after && when != told
+					if when == waits { // the voice withdraws one call, and below it repeats the other's ID
+						withdrawn := call
+						withdrawn.Call.ID = "c0"
+						c.deliver(withdrawn)
+						c.deliver(TalkEvent{Kind: Cancelled, CallID: "c0"})
+					}
+					if waiting {
+						c.deliver(call)
+						synctest.Wait()
+					}
+					if when == waits {
+						c.deliver(call) // its refused row waits for the start too
+						synctest.Wait()
+					}
+					startSettles(r)
+					switch when {
+					case taken:
+						r.l.SegmentsDeleted("sess-1")
+					case told:
+						r.l.SessionStarted("sess-1", 1)
+					}
+					synctest.Wait()
+					r.l.mu.Lock()
+					bound := r.l.ex.bound
+					r.l.mu.Unlock()
+					if want := when == taken || when == told; bound != want || len(r.tools.runsNow()) != 0 {
+						t.Fatalf("control: before the deletion the exchange has its session %v, want %v, and %d functions ran", bound, want, len(r.tools.runsNow()))
+					}
+					r.setSession("") // the recording ended
+					gone := "sess-1"
+					if when == another {
+						gone = "sess-0"
+					}
+					r.l.SessionsDeleted([]string{gone})
+					synctest.Wait()
+					if !waiting && !c.isClosed() {
+						c.deliver(call)
+						synctest.Wait()
+					}
+					if when != another && !c.isClosed() {
+						if asked, _ := answerStatuses(c); len(asked) != 1 {
+							t.Errorf("the voice was asked to answer %d times before its exchange ended, want once", len(asked))
+						}
+					}
+					r.l.SessionStarted("sess-1", 1) // the notice comes late
+					synctest.Wait()
+					r.quietPastWork()
+					synctest.Wait()
+					drainRecord(t, r)
+
+					runs, rows := r.tools.runsNow(), r.rec.rows("call")
+					asked, got := c.answersNow(), c.deliveredAnswersNow()
+					if when == another {
+						if len(runs) != 1 || runs[0].SessionID != "sess-1" || len(rows) != 1 || len(got) != 1 || got[0].result.Status != tools.StatusOK {
+							t.Errorf("the functions %+v ran, with the rows %+v and the answers %+v; want the call's of sess-1", runs, rows, got)
+						}
+						return
+					}
+					if len(runs) != 0 {
+						t.Errorf("the functions %+v ran for a deleted recording", runs)
+					}
+					want := 1
+					if !lc.keeps && !waiting {
+						want = 0 // the deletion closed the voice before the call
+					}
+					if len(asked) != want || len(got) != want || want == 1 && (got[0].callID != "c1" || got[0].result != Refusal(refusedDeleted)) {
+						t.Errorf("the voice was asked to answer with %+v and got %+v; want %d refusal that says %q", asked, got, want, refusedDeleted)
+					}
+					if all := r.rec.all(); len(all) != 0 {
+						t.Errorf("the record holds %+v of the deleted recording", all)
+					}
+					if n := r.count("answer_ready"); n != 0 {
+						t.Errorf("%d answer sounds were queued, want none", n)
+					}
+					refused := slices.DeleteFunc(r.logsNow(), func(line string) bool { return !strings.Contains(line, refusedDeleted) })
+					if len(refused) != want {
+						t.Errorf("the log says %q, want %d line(s) that a call was refused", refused, want)
+					}
+					if !c.isClosed() {
+						t.Error("the voice that heard the deleted recording is still open after its exchange")
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestADeletionLeavesTheNextRecordingItsCallAndAnswer fails if the deletion of a
+// recording that ended takes what waits for the next one: a call of the open
+// exchange, or an answer said after its exchange. The next start settles after the
+// deletion, or before it with no word of it to the loop yet.
+func TestADeletionLeavesTheNextRecordingItsCallAndAnswer(t *testing.T) {
+	runParallel(t)
+	ended := func(r *loopRig) { r.session = "" } // sess-1, start 1, is over as the exchange opens
+	for _, settled := range []bool{false, true} {
+		start := func(r *loopRig) {
+			if settled {
+				r.setSession("sess-2")
+			}
+			r.l.SessionsDeleted([]string{"sess-1"})
+			if !settled {
+				r.setSession("sess-2")
+			}
+			r.l.SessionStarted("sess-2", 2)
+		}
+		for _, lc := range lifecycles {
+			t.Run(fmt.Sprintf("a call, %s, the next start settled %v", lc.name, settled), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, func(_ *LoopConfig, r *loopRig) { ended(r) })
+					c := r.wake("what is happening?")
+					c.call(t, "c1", time.Time{})
+					synctest.Wait()
+					start(r)
+					synctest.Wait()
+					drainRecord(t, r)
+					runs, rows := r.tools.runsNow(), r.rec.rows("call")
+					if len(runs) != 1 || runs[0].SessionID != "sess-2" || len(rows) != 1 || rows[0].SessionID != "sess-2" {
+						t.Errorf("the functions %+v ran, with the rows %+v; want the call's, of sess-2", runs, rows)
+					}
+				})
+			})
+			t.Run(fmt.Sprintf("an answer, %s, the next start settled %v", lc.name, settled), func(t *testing.T) {
+				r, rec, c := lateAnswerRig(t, lc.keeps, ended)
+				decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+				start(r)
+				drainRecord(t, r)
+				if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer}) {
+					t.Errorf("the next recording holds %q, want the answer that waited for it", held)
+				}
+				wantLost(t, r, 0)
+			})
+		}
 	}
 }
 
