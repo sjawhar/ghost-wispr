@@ -14,8 +14,8 @@
 //	GPTLIVE_URL           gptlive's socket, such as a gateway's /v1/live/sessions
 //	GPTLIVE_TOKEN_CMD     a shell command that prints gptlive's bearer token
 //	GPTLIVE_MODEL, GPTLIVE_BACKEND_MODEL  (defaults gpt-live-1.1 and gpt-6-luna)
-//	GITHUB_TOKEN_FILE     a file with the token for GitHub reads, read for each request
-//	GITHUB_TOKEN          that token itself (else `gh auth token`; none: no GitHub functions)
+//	GITHUB_TOKEN_FILE     a JSON file of account to token for GitHub reads, read for each request
+//	GITHUB_TOKEN          one token for every account (else `gh auth token`; none: no GitHub functions)
 //	GITHUB_OWNERS         comma-separated owners GitHub reads may name (none: any)
 //	GITHUB_API_URL        GitHub's API (default https://api.github.com)
 //	ALLOWED_LOGINS        comma-separated logins tailscale serve may pass in
@@ -216,17 +216,12 @@ func commandToken(cmd string) func(context.Context) (string, error) {
 	}
 }
 
-// githubToken is what gives the GitHub token, nil with none. The file that
-// GITHUB_TOKEN_FILE names is read for each request: an app's token ends after
-// an hour, and who starts the program keeps the file fresh.
-func githubToken() func() (string, error) {
+// githubToken is what gives the GitHub token for an account, nil with none.
+func githubToken() func(string) (string, error) {
 	if path := strings.TrimSpace(os.Getenv("GITHUB_TOKEN_FILE")); path != "" {
-		return func() (string, error) {
-			data, err := os.ReadFile(path) //nolint:gosec // who starts the program names the file.
-			return string(data), err
-		}
+		return phone.TokenFile(path)
 	}
-	fixed := func(t string) func() (string, error) { return func() (string, error) { return t, nil } }
+	fixed := func(t string) func(string) (string, error) { return func(string) (string, error) { return t, nil } }
 	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
 		return fixed(t)
 	}

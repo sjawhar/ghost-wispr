@@ -1,45 +1,50 @@
 package phone
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// TestEachGitHubRequestTakesTheTokenAnew fails if a request goes out with a
-// token read earlier, or with none.
-func TestEachGitHubRequestTakesTheTokenAnew(t *testing.T) {
+// TestEachGitHubRequestTakesItsAccountsToken fails if a request goes out
+// with another account's token, one read earlier, or none, or if the
+// refusal holds a token.
+func TestEachGitHubRequestTakesItsAccountsToken(t *testing.T) {
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = append(got, r.Header.Get("Authorization"))
+		got = append(got, r.URL.Path[:len("/repos/one")]+" "+r.Header.Get("Authorization"))
 		_, _ = w.Write([]byte("one line"))
 	}))
 	t.Cleanup(srv.Close)
-	token, tokenErr := "first\n", error(nil)
-	g := NewGitHub(srv.URL, func() (string, error) { return token, tokenErr }, nil, srv.Client())
-	read := func() error {
-		_, err := g.File(t.Context(), "owner/name", "README.md", "", 100)
-		return err
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	g := NewGitHub(srv.URL, TokenFile(path), nil, srv.Client())
+	read := func(file, repo, refusal string) {
+		t.Helper()
+		if file != "" {
+			if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := g.File(t.Context(), repo, "README.md", "", 100)
+		switch {
+		case refusal == "" && err != nil:
+			t.Errorf("%s with %s: %v", repo, file, err)
+		case refusal != "" && (err == nil || !strings.Contains(err.Error(), refusal) || strings.Contains(err.Error(), "secret")):
+			t.Errorf("%s with %s: %v, want %q and no token", repo, file, err, refusal)
+		}
 	}
-	if err := read(); err != nil {
-		t.Fatal(err)
-	}
-	token = "second"
-	if err := read(); err != nil {
-		t.Fatal(err)
-	}
-	token = " "
-	if err := read(); err == nil || !strings.Contains(err.Error(), "no GitHub token") {
-		t.Errorf("with an empty token: %v, want it refused", err)
-	}
-	tokenErr = errors.New("no such file")
-	if err := read(); err == nil || !strings.Contains(err.Error(), "no such file") {
-		t.Errorf("with no token: %v, want the reason", err)
-	}
-	if want := []string{"Bearer first", "Bearer second"}; !slices.Equal(got, want) {
+	read("", "one/name", "no GitHub token for the account one")
+	read(`{"one":"secret-1\n","Two":"secret-2"}`, "one/name", "")
+	read("", "two/name", "")
+	read(`{"one":"secret-3","two":" "}`, "one/name", "")
+	read("", "two/name", "for the account two: it is empty")
+	read("", "six/name", "for the account six: the token file has none")
+	read(`secret-4`, "one/name", "not a JSON object")
+	if want := []string{"/repos/one Bearer secret-1", "/repos/two Bearer secret-2", "/repos/one Bearer secret-3"}; !slices.Equal(got, want) {
 		t.Errorf("GitHub got %q, want %q", got, want)
 	}
 }
