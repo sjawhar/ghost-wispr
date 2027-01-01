@@ -19,7 +19,7 @@ import (
 // summary pending until a reload. The routes: a backlog's or a merge's
 // summary (summarizeClaimed) and a batch submit (newSummaryBatchSubmitter).
 // A write the store refused, under a claim a newer start took, announces
-// nothing: that start's run announces its own summary.
+// nothing on either route: that start's run announces its own summary.
 func TestCmdsEmptySummaryIsAnnouncedAsACompletedOne(t *testing.T) {
 	runParallel(t)
 	const id = "20261120080140"
@@ -62,6 +62,16 @@ func TestCmdsEmptySummaryIsAnnouncedAsACompletedOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			summarizeClaimed(context.Background(), store, &countingSummarizer{}, hub, publish, claim)
+		}},
+		{"a batch submit's write the store refused: a newer start took the summary", false, func(t *testing.T, store *storage.SQLiteStore, hub summaryBroadcaster, publish func(string)) {
+			batch, err := startBatchSummaries(store, []string{id})
+			if err != nil || len(batch.empty) != 1 {
+				t.Fatalf("control: the batch job's start took %d empty summaries (%v); want the session's", len(batch.empty), err)
+			}
+			if _, err := store.StartSummary(id, nil); err != nil {
+				t.Fatal(err)
+			}
+			completeEmptySummaries(store, hub, publish, batch.empty)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
