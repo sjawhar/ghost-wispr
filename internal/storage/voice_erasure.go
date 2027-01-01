@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 )
 
@@ -162,4 +163,44 @@ func recordingSource(tx *sql.Tx, merged, recording string) (string, error) {
 		}
 	}
 	return "", rows.Err()
+}
+
+// ErasedSpan is a stretch of the capture clock in which a segment deletion
+// erased a session's heard words, as the delete recorded it
+// (eraseQuestionsHeardIn): already widened by questionHeardSlack, and with a
+// zero From for no lower bound. The meeting voice drops its items of the
+// session whose words fall in one.
+type ErasedSpan = meeting.Span
+
+// VoiceErasures returns the spans in which segment deletions erased session
+// sessionID's heard words (voice_question_erasures), in the order the
+// deletions wrote them. A line delete's caller hands them to the meeting
+// voice once the delete has committed.
+func (s *SQLiteStore) VoiceErasures(sessionID string) ([]ErasedSpan, error) {
+	rows, err := s.db.Query(`SELECT heard_from, heard_to FROM voice_question_erasures WHERE session_id = ? ORDER BY rowid`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("read the erased spans of session %s: %w", sessionID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var spans []ErasedSpan
+	for rows.Next() {
+		var from, to string
+		if err := rows.Scan(&from, &to); err != nil {
+			return nil, fmt.Errorf("read an erased span of session %s: %w", sessionID, err)
+		}
+		var span ErasedSpan
+		if from != "" {
+			if span.From, err = time.Parse(voiceRecordTime, from); err != nil {
+				return nil, fmt.Errorf("read the start %q of an erased span of session %s: %w", from, sessionID, err)
+			}
+		}
+		if span.To, err = time.Parse(voiceRecordTime, to); err != nil {
+			return nil, fmt.Errorf("read the end %q of an erased span of session %s: %w", to, sessionID, err)
+		}
+		spans = append(spans, span)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the erased spans of session %s: %w", sessionID, err)
+	}
+	return spans, nil
 }
