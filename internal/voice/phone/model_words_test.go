@@ -229,6 +229,7 @@ type wordsWorld struct {
 	loud     [][2]float64  // Sami's true speech, on the page's clock
 	pushed   int64         // results given to the stream
 	received atomic.Int64  // results the listener took (words.listen.result)
+	took     chan struct{} // told when the listener takes a result
 	calls    int
 	onHook   func(point string)
 	hookMu   sync.Mutex
@@ -262,6 +263,10 @@ func (w *wordsWorld) hook(point string) {
 	w.hookMu.Unlock()
 	if point == "words.listen.result" {
 		w.received.Add(1)
+		select {
+		case w.took <- struct{}{}:
+		default:
+		}
 	}
 	if fn != nil {
 		fn(point)
@@ -280,7 +285,7 @@ func newWordsWorld(t *testing.T, kind int, mode PostMode) *wordsWorld {
 	t.Helper()
 	w := &wordsWorld{t: t, kind: kind, st: newPropStandIn(), timers: &fakeTimers{}, fired: map[int]bool{},
 		acts: map[string]string{}, pg: &wordsPage{stop: make(chan struct{}), done: make(chan struct{})},
-		lis: &wordsListen{}}
+		lis: &wordsListen{}, took: make(chan struct{}, 1)}
 	w.restore = setModelHandler("words.", w.hook)
 	w.srv = httptest.NewServer(w.st)
 	nop := func(string, ...any) {}
@@ -359,11 +364,20 @@ func (w *wordsWorld) give(msgs ...string) {
 	if s.push(ListenResult{Gap: true, LastEnd: -1000}) {
 		w.pushed++
 	}
-	waitFor(w.t, "the listener to take the results", func() bool { return w.received.Load() >= w.pushed })
+	deadline := time.After(5 * time.Second)
+	for w.received.Load() < w.pushed {
+		select {
+		case <-w.took:
+		case <-deadline:
+			w.t.Fatal("timed out waiting for the listener to take the results")
+		}
+	}
 }
 
 // settle fires each queued write's timer that is due at once (confirm
-// mode's sends), and waits until no program line plays or waits.
+// mode's sends); each send ends before its timer returns. It does not wait
+// for the program's lines, which play in real time: M2 and M4 read only
+// the writes' states and what the stand-in Dispatch holds.
 func (w *wordsWorld) settle() {
 	for {
 		w.timers.mu.Lock()
@@ -381,11 +395,6 @@ func (w *wordsWorld) settle() {
 		w.fired[due] = true
 		w.timers.fire(due)
 	}
-	waitFor(w.t, "the program's lines to play", func() bool {
-		w.c.lineMu.Lock()
-		defer w.c.lineMu.Unlock()
-		return !w.c.linePlaying && len(w.c.lines) == 0
-	})
 }
 
 // timerOf is the index of the due timer of the write of role, or -1.
@@ -698,7 +707,7 @@ func (w *wordsWorld) raceAt(at int, role string) {
 			return
 		}
 		go w.timers.fire(i)
-		for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end); runtime.Gosched() {
+		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); runtime.Gosched() {
 			if !w.f.queue.mu.TryLock() {
 				continue
 			}

@@ -1331,7 +1331,7 @@ func TestARouteChangeDropsAProposalItsYesWasTimedFor(t *testing.T) {
 			defer release()
 			tc.speak(gateSpan{yes, yes + 0.1})
 			gateAnswer(t, tc.gateCall, "Yes.", yes, yes+0.1, 0)
-			if !r8Within(3*time.Second, tc.gateCall.listen.taken) {
+			if !r8Within(3*time.Second, tc.listen.taken) {
 				t.Fatal("the call never took the yes")
 			}
 			if c.after {
