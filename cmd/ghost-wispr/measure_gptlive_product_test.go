@@ -239,7 +239,7 @@ func TestPacingSeesAnAnswersAudioPastItsText(t *testing.T) {
 // refused before a session that ended with an error, or if it says that the refusal failed. Once
 // the output went, GPT-Live's Answer gives no error: a failed response.create after it only ends
 // the session, in the refusal's Answer when the call's response is complete by then, else once it
-// is. The run cannot tell that from another error right before the end, so the line says what came
+// is. The run cannot tell that from another error before the end, so the line says what came
 // in which order, the same for each. A second call, of another response, can wait behind the
 // first: its refusal fails with an error of its own, and the first one's line must still come.
 // Control: a session that ended without an error prints no such line.
@@ -251,7 +251,7 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 		late   bool                    // the call's response completes only after its refusal's Answer returned
 		second bool                    // a second call waits behind the first
 		end    func(*gptlivetest.Conn) // ends the session when the response.create went
-		want   string                  // the error right before the session's end, "" for none
+		want   string                  // the last error before the session's end, "" for none
 	}{
 		{name: "the continuation's write failed", fail: true, want: errContinuationWrite.Error()},
 		{name: "the continuation's write failed, and a second call waits", fail: true, second: true, want: errContinuationWrite.Error()},

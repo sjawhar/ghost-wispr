@@ -39,11 +39,7 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 				if len(answers) != 1 || answers[0].callID != "accepted" || answers[0].result.Status != tools.StatusOK {
 					t.Errorf("completed deliveries = %+v, want accepted success only", answers)
 				}
-				// The voice turns down a second answer to a call (fakeTalk.Answer),
-				// so count every answer it was asked for.
-				if asked := c.answersNow(); len(asked) != 1 {
-					t.Errorf("the voice was asked to answer %+v, want accepted success once", asked)
-				}
+				c.wantAsked(t, 1)
 				rows := r.rec.rows("call")
 				if len(rows) != 2 || rows[0].Status != "ok" || rows[1].Status != rowDropped {
 					t.Errorf("close statuses = %+v, want accepted=ok pending=dropped", rows)
@@ -90,6 +86,11 @@ func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
 				drainRecord(t, r)
 				if answers := c.deliveredAnswersNow(); len(answers) != 0 {
 					t.Errorf("%s answer delivered: %+v", action.name, answers)
+				}
+				if started {
+					c.wantAsked(t, 1)
+				} else {
+					c.wantAsked(t, 0)
 				}
 				if rows := r.rec.rows("call"); len(rows) != 2 || rows[0].Status != action.status || rows[1].Status != rowDropped {
 					t.Errorf("withdrawn statuses = %+v, want accepted=%s pending=dropped", rows, action.status)

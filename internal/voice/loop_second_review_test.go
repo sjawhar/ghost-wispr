@@ -45,11 +45,7 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 			}
 			eventually(t, "old answer delivered after exchange", func() bool { return len(c.deliveredAnswersNow()) == 1 })
 			drain()
-			// The voice turns down a second answer to a call (fakeTalk.Answer),
-			// so count every answer it was asked for.
-			if asked := c.answersNow(); len(asked) != 1 {
-				t.Errorf("the voice was asked to answer %+v, want the old answer once", asked)
-			}
+			c.wantAsked(t, 1)
 		})
 	}
 }
@@ -86,6 +82,11 @@ func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
 			if got := c.deliveredAnswersNow(); len(got) != 0 {
 				t.Errorf("delivered answers after cap: %+v", got)
 			}
+			if inFlight {
+				c.wantAsked(t, 1)
+			} else {
+				c.wantAsked(t, 0)
+			}
 		})
 	}
 }
@@ -115,4 +116,5 @@ func TestPerExchangeCapInterruptsGracefulClose(t *testing.T) {
 	if got := c.deliveredAnswersNow(); len(got) != 0 {
 		t.Errorf("delivered answers after cap: %+v", got)
 	}
+	c.wantAsked(t, 0)
 }

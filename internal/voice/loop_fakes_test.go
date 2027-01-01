@@ -678,6 +678,15 @@ func (c *fakeTalk) answersNow() []fakeAnswer {
 	return slices.Clone(c.answers)
 }
 
+// wantAsked fails t unless the loop began n answers of c. Those that c took
+// (deliveredAnswersNow) cannot show a second answer to one call: c turns it down.
+func (c *fakeTalk) wantAsked(t *testing.T, n int) {
+	t.Helper()
+	if asked := c.answersNow(); len(asked) != n {
+		t.Errorf("the voice was asked to answer %+v, want %d answer(s)", asked, n)
+	}
+}
+
 func (c *fakeTalk) isHeld() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
