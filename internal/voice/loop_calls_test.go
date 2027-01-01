@@ -442,6 +442,65 @@ func TestADeletionLeavesTheNextRecordingItsCallAndAnswer(t *testing.T) {
 	}
 }
 
+// TestAQuestionInTheExchangeOfADeletedRecordingIsRefused fails if a function runs for
+// a question asked while the next recording runs, in an exchange that was open before
+// the deleted one started. The question joins that exchange, whose words are the
+// deleted recording's, so its call is refused, also where the loop hears of that
+// recording's start late. Once the exchange ends, a wake runs its function. Control:
+// another recording is deleted, and the question's function runs.
+func TestAQuestionInTheExchangeOfADeletedRecordingIsRefused(t *testing.T) {
+	runParallel(t)
+	for _, told := range []bool{true, false} {
+		for _, nextFirst := range []bool{true, false} {
+			for _, gone := range []string{"sess-1", "sess-0"} {
+				t.Run(fmt.Sprintf("told of its start %v, the next starts before the deletion %v, %s deleted", told, nextFirst, gone), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r := bubbleRig(t, true, func(_ *LoopConfig, r *loopRig) { noSession(r) })
+						c := r.wake("what is happening?")
+						c.barrier(t)
+						synctest.Wait()
+						startSettles(r)
+						if told {
+							r.l.SessionStarted("sess-1", 1)
+						}
+						r.setSession("") // the recording ended
+						if nextFirst {
+							r.setSession("sess-2")
+						}
+						r.l.SessionsDeleted([]string{gone})
+						synctest.Wait()
+						if !nextFirst {
+							r.setSession("sess-2")
+						}
+						r.l.SessionStarted("sess-2", 2)
+						r.hear("Wispr, what is next?", true)
+						c.call(t, "c1", time.Time{})
+						synctest.Wait()
+
+						runs, got := r.tools.runsNow(), c.deliveredAnswersNow()
+						if gone != "sess-1" {
+							if len(runs) != 1 || len(got) != 1 || got[0].result.Status != tools.StatusOK {
+								t.Errorf("the functions %+v ran and the voice got %+v; want the question's function", runs, got)
+							}
+							return
+						}
+						if len(runs) != 0 || len(got) != 1 || got[0].result != Refusal(refusedDeleted) {
+							t.Errorf("the functions %+v ran and the voice got %+v; want one refusal that says %q", runs, got, refusedDeleted)
+						}
+						r.quietPastWork() // the exchange ends
+						synctest.Wait()
+						r.wake("what is next?").call(t, "c2", time.Time{})
+						synctest.Wait()
+						if later := r.tools.runsNow()[len(runs):]; len(later) != 1 || later[0].SessionID != "sess-2" {
+							t.Errorf("after the exchange ended, a wake ran the functions %+v, want one of sess-2", later)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
 // TestACancelledCallReachesToolsCancel fails if a call the voice withdraws
 // does not reach the function set's Cancel, or its row does not read
 // cancelled.
