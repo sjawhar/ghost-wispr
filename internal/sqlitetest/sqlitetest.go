@@ -31,10 +31,12 @@ func GoroutineID() string {
 const PollInterval = 10 * time.Millisecond
 
 // WaitInBusyHandler returns once goroutine id is in SQLite's busy handler,
-// with the time just after the stack that showed it there was read: the
-// goroutine was in the busy handler at that time or later. It fails t if
-// returned closes first (the store ended before it waited on the lock) or if
-// limit passes.
+// with the time just after it read the stack that showed the goroutine
+// there. It sees a busy handler's frame, not which database or statement the
+// goroutine waits on; in the write-lock tests, the goroutine runs one
+// StoreEvent INSERT on the writer's database while another connection holds
+// that database's write lock. It fails t if returned closes first (the store
+// ended before it waited on the lock) or if limit passes.
 func WaitInBusyHandler(t testing.TB, id string, returned <-chan struct{}, limit time.Duration) time.Time {
 	t.Helper()
 	deadline := time.After(limit)
