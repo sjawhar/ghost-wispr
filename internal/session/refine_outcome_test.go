@@ -57,19 +57,21 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 		claimFails bool // the store's claim of the refinement fails once
 		// run refines the session on db with manager, and returns its error
 		// and what it expects of the row after it (refinementRow).
-		run func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(t *testing.T, err error, row string))
+		run func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (check func(t *testing.T, err error, row string), err error)
 	}{
-		{"published", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"published", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
-			return manager.RefineSession(context.Background(), id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(context.Background(), id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				if err != nil || !strings.HasPrefix(row, storage.RefinementCompleted+"||") {
 					t.Errorf("RefineSession = %v with the row %q; want nil and completed", err, row)
 				}
-			}
+			}, refineErr
 		}},
-		{"failed", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"failed", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			manager.SetBatchTranscriber(failingTranscriber{err: errors.New("deepgram: 400 the model is gone")})
-			return manager.RefineSession(context.Background(), id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(context.Background(), id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				sess, getErr := db.GetSession(id)
 				if getErr != nil {
 					t.Fatal(getErr)
@@ -77,11 +79,12 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 				if !errors.Is(err, ErrRefinementFailed) || sess.RefinementError == "" || !strings.Contains(err.Error(), sess.RefinementError) || sess.RefinementStatus != storage.RefinementFailed {
 					t.Errorf("RefineSession = %v with the row %q; want ErrRefinementFailed holding the stored reason, and failed", err, row)
 				}
-			}
+			}, refineErr
 		}},
-		{"failed at the claim", true, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"failed at the claim", true, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
-			return manager.RefineSession(context.Background(), id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(context.Background(), id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				sess, getErr := db.GetSession(id)
 				if getErr != nil {
 					t.Fatal(getErr)
@@ -89,9 +92,9 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 				if !errors.Is(err, ErrRefinementFailed) || !strings.Contains(sess.RefinementError, "synthetic failure of the claim's write") || !strings.Contains(err.Error(), sess.RefinementError) {
 					t.Errorf("RefineSession = %v with the row %q; want ErrRefinementFailed holding the claim's error, which the row stores", err, row)
 				}
-			}
+			}, refineErr
 		}},
-		{"superseded", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"superseded", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
 			var newer storage.RefinementClaim
 			manager.SetSessionSealedHook(func(string) error {
@@ -107,13 +110,14 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 			// returns ErrRefinementWaitEnded, not ErrRefinementSuperseded.
 			ctx, cancel := context.WithTimeout(context.Background(), owedWait)
 			defer cancel()
-			return manager.RefineSession(ctx, id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(ctx, id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				if held, heldErr := db.RefinementHeld(newer); !errors.Is(err, ErrRefinementSuperseded) || heldErr != nil || !held {
 					t.Errorf("RefineSession = %v with the row %q (newer start held %t, %v); want ErrRefinementSuperseded, the newer start holding the row", err, row, held, heldErr)
 				}
-			}
+			}, refineErr
 		}},
-		{"wait ended", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"wait ended", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -121,32 +125,35 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 				cancel()
 				return errors.New("the last ranges could not be fixed")
 			})
-			return manager.RefineSession(ctx, id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(ctx, id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				if !errors.Is(err, ErrRefinementWaitEnded) || !strings.HasPrefix(row, storage.RefinementPending+"|seal_wait|") {
 					t.Errorf("RefineSession = %v with the row %q; want ErrRefinementWaitEnded, and the refinement still owed (seal_wait)", err, row)
 				}
-			}
+			}, refineErr
 		}},
-		{"cut off", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"cut off", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			transcriber := stopWaitTranscriber{entered: make(chan struct{})}
 			manager.SetBatchTranscriber(transcriber)
 			go func() {
 				<-transcriber.entered
 				_ = manager.StopBackground(context.Background())
 			}()
-			return manager.RefineSession(context.Background(), id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(context.Background(), id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				if !errors.Is(err, stopping.ErrStopped) || !strings.HasPrefix(row, storage.RefinementRunning+"||") {
 					t.Errorf("RefineSession = %v with the row %q; want the stop's error, the refinement left running for the next start", err, row)
 				}
-			}
+			}, refineErr
 		}},
-		{"not configured", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (error, func(*testing.T, error, string)) {
+		{"not configured", false, func(t *testing.T, db *storage.SQLiteStore, manager *Manager, audio string) (func(*testing.T, error, string), error) {
 			before := refinementRow(t, db, id)
-			return manager.RefineSession(context.Background(), id, audio, time.Time{}), func(t *testing.T, err error, row string) {
+			refineErr := manager.RefineSession(context.Background(), id, audio, time.Time{})
+			return func(t *testing.T, err error, row string) {
 				if err == nil || !strings.Contains(err.Error(), "batch transcription not configured") || row != before {
 					t.Errorf("RefineSession = %v with the row %q (before %q); want the not-configured error, the row unchanged", err, row, before)
 				}
-			}
+			}, refineErr
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,7 +167,7 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 			}
 			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
-			err, check := tc.run(t, db, manager, audio)
+			check, err := tc.run(t, db, manager, audio)
 			check(t, err, refinementRow(t, db, id))
 		})
 	}

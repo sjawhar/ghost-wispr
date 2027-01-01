@@ -142,7 +142,7 @@ func TestR3StaleSummaryIsRefusedAndNotIndexed(t *testing.T) {
 		manager := NewManager(store, nil, summary, nil, nil, 0)
 		manager.SetIndexer(indexer)
 		done := make(chan struct{})
-		go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
+		go func() { _ = manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
 		waitR3(t, summary.entered, "summarizer did not start")
 		deleteR3Session(t, store, id)
 		close(summary.release)

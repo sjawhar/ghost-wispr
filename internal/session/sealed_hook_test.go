@@ -407,7 +407,7 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 				}
 				if tc.stop {
 					go func() { refined <- manager.RefineSession(context.Background(), sessionID, refine, time.Time{}) }()
-				} else if err := manager.RefineSession(context.Background(), sessionID, refine, time.Time{}); err != nil && !(tc.gone && errors.Is(err, ErrRefinementFailed)) {
+				} else if err := manager.RefineSession(context.Background(), sessionID, refine, time.Time{}); err != nil && (!tc.gone || !errors.Is(err, ErrRefinementFailed)) {
 					t.Fatalf("RefineSession: %v", err)
 				}
 			} else {
