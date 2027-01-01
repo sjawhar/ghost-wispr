@@ -494,7 +494,9 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 							r.l.SegmentsDeleted("sess-1")
 						}
 						if cv.erases {
+							drainRecord(t, r) // the control's answer is in the record
 							r.setSession("")
+							rec.eraseSession("sess-1")
 							r.l.SessionsDeleted([]string{"sess-1"})
 						}
 						close(closes)
