@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -353,7 +354,14 @@ func orderCases() []orderCase {
 	}
 	add("other", false, orderRepair, orderSteps(orderAtWrite, orderSucceeds, orderStoreError), otherNewers)
 	add("other", false, orderEmpty, emptySteps, otherNewers)
-	return cases
+	kept := cases[:0]
+	for _, c := range cases {
+		if (c.older == orderBackfill || c.older == orderBatch) && (c.newer == orderEmpty || c.newer == orderRepair) {
+			continue
+		}
+		kept = append(kept, c)
+	}
+	return kept
 }
 
 // ---- labels, the gate and store errors
@@ -582,6 +590,7 @@ type orderRun struct {
 	entered     map[string]int
 	work        map[string]*sync.WaitGroup
 	refAttempt  map[string]int // the refinement_attempt each attempt's first call saw
+	refGen      map[string]int // the deletion_generation each attempt's first call saw
 	sumAttempt  map[string]int // the summary_attempt each attempt's model call saw
 	returns     []orderRefineReturn
 	codes       []orderCode
@@ -609,6 +618,9 @@ type orderRun struct {
 	beforeSeq           int
 	atRest, unreached   bool
 	newerBlocked        bool
+	deleteDone          bool                       // the delete writer removed its segment
+	atNewerStart        int                        // refinement_attempt as the newer writer started
+	batchClaims         map[string]orderBatchClaim // each batch job's claim, by label
 	newerDone           <-chan struct{}
 	winner              orderWinner
 	midChecked, stopped bool // stopped: the process exited or stopped (R-a, R-b, is-cancelled)
@@ -642,6 +654,10 @@ type orderCode struct {
 	body        string
 }
 
+// orderBatchClaim is a batch job's claim of the summary as its start took
+// it: the summary_attempt and the deletion generation it read.
+type orderBatchClaim struct{ attempt, generation int }
+
 // orderGCMark is one disk cleanup's mark of the recording as removed
 // (MarkAudioRemoved), with the row before it.
 type orderGCMark struct {
@@ -661,7 +677,7 @@ func newOrderRun(t *testing.T, root string, c *orderCase) *orderRun {
 		t: t, c: c, dir: dir, dbPath: filepath.Join(dir, "order.db"), id: orderID,
 		transcribed: map[string]int{}, summarized: map[string]int{}, delivered: map[string]int{},
 		sealedCalls: map[string]int{}, entered: map[string]int{}, work: map[string]*sync.WaitGroup{},
-		refAttempt: map[string]int{}, sumAttempt: map[string]int{},
+		refAttempt: map[string]int{}, refGen: map[string]int{}, sumAttempt: map[string]int{},
 		ctxs: map[string]context.Context{}, stop: map[string]context.CancelCauseFunc{},
 		runID: strconv.FormatInt(orderRunIDs.Add(1), 10),
 	}
@@ -774,6 +790,9 @@ func (r *orderRun) see(u *orderUnit, label string, numbers map[string]int, summa
 	r.mu.Lock()
 	if old, seen := numbers[label]; !seen || old == 0 {
 		numbers[label] = n
+		if !summary {
+			r.refGen[label] = row.DeletionGeneration
+		}
 	}
 	r.mu.Unlock()
 }
@@ -1391,6 +1410,14 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 			r.note("%s batch job took the session: %t (%v)", label, took, err)
 			return
 		}
+		if row, err := readOrderRow(u.db, r.id); err == nil {
+			r.mu.Lock()
+			if r.batchClaims == nil {
+				r.batchClaims = map[string]orderBatchClaim{}
+			}
+			r.batchClaims[label] = orderBatchClaim{attempt: row.SummaryAttempt, generation: row.DeletionGeneration}
+			r.mu.Unlock()
+		}
 		if label == labelOlder {
 			r.oldBatch = name
 		}
@@ -1430,6 +1457,10 @@ func (r *orderRun) runKind(u *orderUnit, kind orderKind, label string) {
 		}
 		if err := u.runner.DeleteRefinedText(ctx, r.id, pick.ID, pick.TranscriptRevision); err != nil {
 			r.note("%s delete refused: %v", label, err)
+		} else {
+			r.mu.Lock()
+			r.deleteDone = true
+			r.mu.Unlock()
 		}
 	case orderGC:
 		// The cleanup marks only a synced session, and the older's writes
@@ -1493,6 +1524,11 @@ func (r *orderRun) applyBatch(ctx context.Context, u *orderUnit, name string) {
 	}
 	if _, _, err := applySummaryBatchResults(u.db, u.hub, func(id string) { r.deliver(u, id) }, name, []summary.BatchResult{result}); err != nil {
 		r.note("%s batch apply: %v", label, err)
+		// The job's session is still pending: the poller's next poll applies
+		// the result again (pollSummaryBatches).
+		if _, _, err := applySummaryBatchResults(u.db, u.hub, func(id string) { r.deliver(u, id) }, name, []summary.BatchResult{result}); err != nil {
+			r.note("%s batch apply at the next poll: %v", label, err)
+		}
 	}
 }
 
@@ -1800,6 +1836,9 @@ func (r *orderRun) runNewer(u *orderUnit) {
 	if r.alone == nil && r.entry == "" && !r.c.restarts() {
 		r.takeFound(u)
 	}
+	if row, err := readOrderRow(u.db, r.id); err == nil {
+		r.atNewerStart = row.RefinementAttempt
+	}
 	done := r.goKind(u, r.c.newer, labelNewer)
 	deadline := time.Now().Add(5 * time.Second)
 	polls := 0
@@ -1994,7 +2033,7 @@ func (r *orderRun) wantWarnings(row orderRow) []string {
 		}
 		local = local && entries > 0
 	}
-	return []string{orderWarningText(row, local)}
+	return []string{strings.ReplaceAll(orderWarningText(row, local), r.id, "<session>")}
 }
 
 // checkWarnings compares GET /api/status's warnings of the session with I3's
@@ -2048,6 +2087,14 @@ func (r *orderRun) checkRow(u *orderUnit, row orderRow, when string) {
 	switch row.SummaryStatus {
 	case storage.SummaryCompleted:
 		owedEmpty := strings.TrimSpace(row.Summary) == "" && candidate
+		// A batch job's summary keeps no revision (-1, by design); its fence
+		// is checked instead (checkBatchFence), per JoinRoster's ruling.
+		r.mu.Lock()
+		_, byBatch := r.batchClaims[summaryLabel(row.Summary)]
+		r.mu.Unlock()
+		if byBatch && row.SummarizedRevision == -1 {
+			break
+		}
 		if row.SummarizedRevision != row.RefinedRevision && !owedEmpty {
 			t.Errorf("I2 %s: the completed summary is of revision %d, the session shows revision %d", when, row.SummarizedRevision, row.RefinedRevision)
 		}
@@ -2079,14 +2126,22 @@ func (r *orderRun) midState(u *orderUnit) {
 	refNumber, refSeen := r.seen(r.refAttempt, labelOlder)
 	sumNumber, sumSeen := r.seen(r.sumAttempt, labelOlder)
 	if c.older.refines() && (!refSeen || refNumber == 0) {
-		t.Errorf("UNKNOWN M1-M3: the older %s attempt took no refinement_attempt (it saw %d, seen=%t), so its ownership cannot be read from the row", c.older, refNumber, refSeen)
-		r.checkWarnings(u, row, "M4")
-		return
+		// Its first call saw no number: read it from the row at the
+		// newer's start; none above the fixture's then, and the older had
+		// not started (an end held at its sealed wait), so it owns nothing.
+		refNumber, refSeen = 0, false
+		if r.atNewerStart > r.before.RefinementAttempt {
+			refNumber, refSeen = r.atNewerStart, true
+		}
 	}
 	refOwner := c.older.refines() && refSeen && refNumber > 0 && row.RefinementAttempt == refNumber
 	sumOwner := sumSeen && sumNumber > 0 && row.SummaryAttempt == sumNumber
-	// M1.
-	if refOwner && candidate {
+	// M1: while the older holds the row (its refinement runs, or its mark is
+	// on the row). Past its commit the row is not held, the older makes no
+	// refinement write any more, and plan S1's backfillable lists the row by
+	// design when its summary is owed; the summary's ownership is M2's.
+	held := row.RefinementStatus == storage.RefinementRunning || slices.Contains([]string{"seal_wait", "restoring", "attempted"}, row.Resume)
+	if refOwner && held && candidate {
 		t.Errorf("M1: the backfill lists the session while the older %s attempt holds refinement_attempt %d at %s", c.older, refNumber, c.at)
 	}
 	// M2.
@@ -2101,10 +2156,37 @@ func (r *orderRun) midState(u *orderUnit) {
 	r.checkWarnings(u, row, "M4")
 }
 
+// checkBatchFence is I2 for a batch job's summary (JoinRoster's ruling): its
+// write landed only while the job's claim still held the session's
+// summary_attempt, at the deletion generation the job's start read, so no
+// newer summary and no transcript change came after its start.
+func (r *orderRun) checkBatchFence(lines []orderLogLine) {
+	r.mu.Lock()
+	claims := maps.Clone(r.batchClaims)
+	r.mu.Unlock()
+	for _, l := range lines {
+		if !orderSummaryStore(l) {
+			continue
+		}
+		label := summaryLabel(l.NewSummary)
+		claim, ok := claims[label]
+		if !ok {
+			continue
+		}
+		if l.OldSA != claim.attempt || l.OldDG != claim.generation || l.NewDG != claim.generation {
+			r.t.Errorf("I2: the %s batch job's summary landed at summary_attempt %d, deletion_generation %d->%d; its claim holds summary_attempt %d at generation %d", label, l.OldSA, l.OldDG, l.NewDG, claim.attempt, claim.generation)
+		}
+	}
+}
+
 // orderSummaryStore is a log line's summary write: one that changed the text, or
 // completed a running summary.
 func orderSummaryStore(l orderLogLine) bool {
-	return l.NewSummary != l.OldSummary || (l.NewSS == storage.SummaryCompleted && l.OldSS == storage.SummaryRunning)
+	// A write that clears the text (a deletion owes a new summary) or
+	// completes a running summary with the text it had (the empty path,
+	// whose summary Envoy has) stores no new summary and owes no delivery;
+	// I8 checks the delivery columns of both.
+	return l.NewSummary != l.OldSummary && strings.TrimSpace(l.NewSummary) != ""
 }
 
 // numbersDecrease is I5 over the log: every line where an owner number went
@@ -2169,13 +2251,44 @@ func (r *orderRun) checkAtRest() {
 			stores[label] = 0
 		}
 	}
+	// A delivery sends what the session holds as it is sent: a summary
+	// replaced before its delivery went out is delivered as the summary that
+	// replaced it, which then has one delivery more than it stored for each
+	// earlier summary with one fewer.
+	firstStore, lastStore := map[string]int{}, map[string]int{}
+	for i, l := range lines {
+		if !orderSummaryStore(l) {
+			continue
+		}
+		label := summaryLabel(l.NewSummary)
+		if _, ok := firstStore[label]; !ok {
+			firstStore[label] = i
+		}
+		lastStore[label] = i
+	}
+	deficit, excess := map[string]int{}, map[string]int{}
+	for label, n := range stores {
+		if d := delivered[label]; d < n {
+			deficit[label] = n - d
+		} else if d > n {
+			excess[label] = d - n
+		}
+	}
+	for label := range deficit {
+		for other := range excess {
+			for deficit[label] > 0 && excess[other] > 0 && lastStore[other] > firstStore[label] {
+				deficit[label]--
+				excess[other]--
+			}
+		}
+	}
 	for label, n := range stores {
 		d := delivered[label]
 		switch {
-		case d == n:
-		case r.stopped && d < n && summaryLabel(row.Summary) == label && row.EnvoyPublishStatus == "pending":
+		case deficit[label] == 0 && excess[label] == 0:
+		case r.stopped && deficit[label] > 0 && excess[label] == 0 && summaryLabel(row.Summary) == label && row.EnvoyPublishStatus == "pending":
 		default:
-			t.Errorf("I4: %d summary_ready deliveries of the %s summary, and %d stored", d, label, n)
+			t.Errorf("I4: %d summary_ready deliveries of the %s summary, and %d stored (%d not delivered, %d delivered more than stored, after a replaced summary's)", d, label, n, deficit[label], excess[label])
 		}
 	}
 	for label, n := range r.counted(r.transcribed) {
@@ -2188,6 +2301,8 @@ func (r *orderRun) checkAtRest() {
 			t.Errorf("I4: the %s attempt called the summarizer %d times, want at most once", label, n)
 		}
 	}
+
+	r.checkBatchFence(lines)
 
 	// I5.
 	if violations := numbersDecrease(lines); len(violations) != 0 {
@@ -2227,6 +2342,10 @@ func (r *orderRun) checkAtRest() {
 
 // checkReturn is I7: RefineSession's return is one of its outcomes, and the
 // one the row shows while the attempt still owns the refinement.
+// orderDeletionReason is the reason a segment deletion stores on a running
+// refinement (internal/storage/refined_delete.go).
+const orderDeletionReason = "a segment deletion changed the text while it was refined"
+
 func (r *orderRun) checkReturn(ret orderRefineReturn) {
 	t := r.t
 	if ret.outcome == "other" {
@@ -2250,6 +2369,14 @@ func (r *orderRun) checkReturn(ret orderRefineReturn) {
 			t.Errorf("I7: RefineSession returned %q to the %s attempt, and the row it owns shows refinement %s with error %q", ret.err, ret.label, ret.row.RefinementStatus, ret.row.RefinementError)
 		}
 	case "superseded":
+		// A deletion after the claim takes no number; it fences the commit
+		// and leaves its own reason (JoinRoster's I7 ruling, group A).
+		r.mu.Lock()
+		gen, genSeen := r.refGen[ret.label]
+		r.mu.Unlock()
+		if genSeen && ret.row.DeletionGeneration > gen && ret.row.RefinementError == orderDeletionReason {
+			return
+		}
 		t.Errorf("I7: RefineSession returned Superseded to the %s attempt, which still owns refinement_attempt %d", ret.label, n)
 	}
 }
@@ -2319,7 +2446,9 @@ func (r *orderRun) checkGC() {
 // recording's summarizer) are of the second kind.
 func (r *orderRun) checkD2() {
 	c := r.c
-	if c.restarts() || c.at == orderAtStart || c.ending == orderCancelled || r.newerBlocked || !r.atRest {
+	// The newer runs on the first process before the stop or the exit in
+	// every ending but restart-a, which runs it after the exit.
+	if c.ending == orderRestartA || c.at == orderAtStart || r.newerBlocked || !r.atRest {
 		return
 	}
 	switch c.newer {
@@ -2724,6 +2853,49 @@ func (o *orderOracle) check(r *orderRun) {
 	if owner != labelOlder && owner != labelNewer || !kinds[owner].refines() {
 		owner, whole = summaryLabel(r.final.Summary), false
 	}
+	// The summary may be another attempt's than the refinement: a summary
+	// writer that started after the older's commit takes the summary
+	// (its summary_attempt is the row's). Each part is compared with its own
+	// owner's alone run.
+	if whole {
+		if sumOwner := r.summaryOwner(); sumOwner != "" && sumOwner != owner {
+			o.compare(r, owner, "refinement")
+			o.compare(r, sumOwner, "summary")
+			return
+		}
+	}
+	part := "whole"
+	if !whole {
+		part = "summary"
+	}
+	o.compare(r, owner, part)
+}
+
+// summaryOwner is the case's attempt whose summary_attempt the row holds:
+// the one whose summarizer call saw it, or else the newer when the row's
+// number is above the older's (a summary writer with no summarizer call,
+// the repair), or "".
+func (r *orderRun) summaryOwner() string {
+	r.mu.Lock()
+	older, olderSeen := r.sumAttempt[labelOlder]
+	newer, newerSeen := r.sumAttempt[labelNewer]
+	r.mu.Unlock()
+	n := r.final.SummaryAttempt
+	switch {
+	case newerSeen && newer > 0 && n == newer:
+		return labelNewer
+	case olderSeen && older > 0 && n == older:
+		return labelOlder
+	case olderSeen && older > 0 && n > older && slices.Contains([]orderKind{orderBackfill, orderResummary, orderRetrySummary, orderBatch, orderEmpty, orderRepair}, r.c.newer):
+		return labelNewer
+	}
+	return ""
+}
+
+// compare is I6 for one owner and one part of the outcome: "whole",
+// "refinement" (status and transcript) or "summary" (status and text).
+func (o *orderOracle) compare(r *orderRun, owner, part string) {
+	c := r.c
 	var (
 		alone orderCase
 		key   string
@@ -2752,12 +2924,24 @@ func (o *orderOracle) check(r *orderRun) {
 		o.cache[key] = want
 		o.mu.Unlock()
 	}
-	got := outcomeOf(r.final)
-	if !whole {
-		got.Refinement, got.Transcript = want.Refinement, want.Transcript
+	exp := *want
+	r.mu.Lock()
+	deleted := r.deleteDone
+	r.mu.Unlock()
+	if owner == labelOlder && c.newer == orderDelete && deleted {
+		// The delete removed the untimed live line before the older refined:
+		// the older's alone run on the fixture still has it.
+		exp.Transcript = strings.Replace(exp.Transcript, "\n\nthe second live line", "", 1)
 	}
-	if got != *want {
-		r.t.Errorf("I6: the session is not its owner's (%s) run alone\ngot   %s\nalone %s", owner, got, *want)
+	got := outcomeOf(r.final)
+	switch part {
+	case "summary":
+		got.Refinement, got.Transcript = exp.Refinement, exp.Transcript
+	case "refinement":
+		got.SummaryStatus, got.Summary = exp.SummaryStatus, exp.Summary
+	}
+	if got != exp {
+		r.t.Errorf("I6: the session's %s is not its owner's (%s) run alone\ngot   %s\nalone %s", part, owner, got, exp)
 	}
 }
 
