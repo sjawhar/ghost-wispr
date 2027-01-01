@@ -435,6 +435,101 @@ func TestNoFlushStartsAStoreCallOnceTheStopsLimitHasCutTheEnds(t *testing.T) {
 	}
 }
 
+// TestAStopThatReturnsPastItsLimitHasCutTheStore fails if StopBackground
+// returns past its limit before the cut of the ends has run: its caller
+// closes the store then, and an end that begins at once must start no store
+// call. The test holds every cut of the ends until it has seen whether the
+// stop returned. The limit is the 30 s grace past the stop's deadline. It
+// has passed when the stop begins, once with nothing to wait for and once
+// with work to wait for, or it passes 1 s into the stop's wait for work and
+// a session end. The control's stop returns before its limit, and cuts
+// nothing: an end after it still writes.
+func TestAStopThatReturnsPastItsLimitHasCutTheStore(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		deadline      time.Duration // before the stop begins; 0 for none
+		work, waiting bool
+	}{
+		{"control: the stop returns before its limit", 0, false, false},
+		{"the limit passed before the stop, with nothing to wait for", 31 * time.Second, false, false},
+		{"the limit passed before the stop, with work to wait for", 31 * time.Second, true, false},
+		{"the limit passes while the stop waits", 29 * time.Second, true, true},
+	} {
+		expired := c.deadline > 0
+		t.Run(c.name, func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := &cutCallStore{Store: newStoreMock()}
+					manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+					defer manager.detector.OnSpeech()
+					gate := make(chan struct{})
+					cut := manager.cutEnds
+					manager.cutEnds = func() {
+						<-gate
+						cut()
+					}
+					if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
+						t.Fatal(err)
+					}
+					release := make(chan struct{})
+					defer close(release)
+					if c.work {
+						manager.Go(func(context.Context) { <-release })
+						// A live session end holds the stop to its limit once its
+						// deadline has passed.
+						_, releaseEnd := manager.EndContext(context.Background())
+						defer releaseEnd()
+					}
+					ctx := context.Background()
+					if expired {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-c.deadline))
+						defer cancel()
+					}
+					stopped := make(chan error, 1)
+					go func() { stopped <- manager.StopBackground(ctx) }()
+					if c.waiting {
+						time.Sleep(2 * time.Second)
+					}
+					synctest.Wait()
+					var stopErr error
+					returnedUncut := false
+					select {
+					case stopErr = <-stopped:
+						returnedUncut = true
+					default:
+					}
+					close(gate)
+					if !returnedUncut {
+						stopErr = <-stopped
+					}
+					if expired && returnedUncut {
+						t.Errorf("the stop returned %v past its limit before the cut of the ends had run; want it to return once the cut has run", stopErr)
+					}
+					if !expired && !returnedUncut {
+						t.Errorf("control: the stop, which returns %v before its limit, waited for a cut of the ends; want it to cut nothing", stopErr)
+					}
+					returned, markReturned := context.WithCancel(context.Background())
+					store.watch(returned)
+					markReturned()
+					if _, err := manager.MessageKept(liveResult(t, true, false, "Tail")); err != nil {
+						t.Fatal(err)
+					}
+					endErr := manager.ForceEndSession(context.Background())
+					synctest.Wait()
+					calls := store.afterCut()
+					if expired && (len(calls) > 0 || !errors.Is(endErr, stopping.ErrStopped)) {
+						t.Errorf("the stop returned %v past its limit, and an end begun at once started %v and returned %v; want no store call once the stop has returned past its limit, and an error of stopping.ErrStopped", stopErr, calls, endErr)
+					}
+					if !expired && (endErr != nil || len(calls) == 0 || calls[len(calls)-1] != "end session") {
+						t.Errorf("control: after a stop that returned %v before its limit, an end started %v and returned %v; want the session ended, and nil", stopErr, calls, endErr)
+					}
+				})
+			})
+		})
+	}
+}
+
 // cutCallStore is a Store that notes each call it gets once cut has ended:
 // a call the manager started after the stop's limit cut the ends.
 type cutCallStore struct {

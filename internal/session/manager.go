@@ -92,10 +92,11 @@ type Manager struct {
 	// endsOver ends when StopBackground stops waiting, at the latest the
 	// stored-words grace past its deadline, and with it every session end's
 	// context (EndContext). endsCut ends when the stop's limit passes, and
-	// ends endsOver with it: from then the manager starts no store call
-	// (cutStore), as the store closes once the stop returns. A stop that
-	// returns before its limit cuts nothing: an end that goes on or begins
-	// after it, as its caller's own end of a pause, still writes. endsLive,
+	// at the latest before the stop returns past it, and ends endsOver with
+	// it: from then the manager starts no store call (cutStore), as the
+	// store closes once the stop returns (settleEnds). A stop that returns
+	// before its limit cuts nothing: an end that goes on or begins after it,
+	// as its caller's own end of a pause, still writes. endsLive,
 	// under mu, counts the end contexts not yet cancelled; endsDone is
 	// signalled when it falls.
 	endsCut  context.Context
@@ -1178,10 +1179,11 @@ func (m *Manager) releaseEndContext() {
 // the work has ended; once ctx is done and no such end is under way, ctx's
 // error, though other work still runs; and once the limit passes,
 // context.DeadlineExceeded, also when the cut at the limit ended the work.
-// The limit, or the return before it, ends every session end's context.
-// Past the limit the manager starts no store call on any path, for an end
-// the stop let begin before it included (cutStore): the call returns an
-// error of stopping.ErrStopped, and a call under way goes on.
+// Before it returns, it has ended every session end's context and, once the
+// limit has passed, also on entry, cut the store (settleEnds): past the
+// limit the manager starts no store call on any path, for an end the stop
+// let begin before it included (cutStore): the call returns an error of
+// stopping.ErrStopped, and a call under way goes on.
 // Words still waiting at the limit are lost, and logged. With nothing to
 // wait for it returns nil at once, even once ctx is done. No such work
 // starts after it.
@@ -1196,16 +1198,14 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 		end = deadline.Add(grace)
 	}
 	limit, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
-	defer cancel()
-	context.AfterFunc(limit, func() {
-		// Past the limit no end writes; a return before it ends only the
-		// end contexts.
-		if errors.Is(context.Cause(limit), context.DeadlineExceeded) {
-			m.cutEnds()
-			return
-		}
-		m.overEnds()
-	})
+	// The limit cuts the ends as it passes, while the stop may still be
+	// waking, and the stop settles them itself before it returns: the
+	// caller closes the store then, and no store call may start after.
+	context.AfterFunc(limit, func() { m.settleEnds(limit) })
+	defer func() {
+		cancel()
+		m.settleEnds(limit)
+	}()
 	m.mu.Lock()
 	m.finishEndWordsWaitedLocked(limit)
 	if len(m.flushQueue) == 0 && m.backgroundRunning == 0 {
@@ -1243,6 +1243,18 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 		}
 		m.endsDone.Wait()
 	}
+}
+
+// settleEnds ends every session end's context once the stop's limit is done
+// (StopBackground): the limit's deadline cuts the ends, so the store takes
+// no more calls (cutStore); a return before it ends only the end contexts,
+// and an end that goes on or begins after it still writes.
+func (m *Manager) settleEnds(limit context.Context) {
+	if errors.Is(context.Cause(limit), context.DeadlineExceeded) {
+		m.cutEnds()
+		return
+	}
+	m.overEnds()
 }
 
 // finishEndWordsWaitedLocked finishes an end of the current session whose
