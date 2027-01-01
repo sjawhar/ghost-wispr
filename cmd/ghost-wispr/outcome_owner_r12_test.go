@@ -52,10 +52,12 @@ func (s *sol2HeldResumes) RefinementResumes() (pending, exhausted []string, err 
 }
 
 // R2. A refinement whose automatic retry a stop cut off is exhausted, and
-// warns. The start reads the exhausted retries; a Retry then succeeds before
-// the start acts on what it read. The session is refined, so /api/status
-// must not tell of it. The control is the exhausted session with no Retry,
-// which still warns.
+// warns. The start reads the exhausted retries; /api/status is read while
+// the session warns; a Retry then succeeds before the start acts on what it
+// read. The session is refined, so /api/status must not tell of it, neither
+// before the start acts nor after: a warning list kept from a read made
+// while the session warned (the start's, or the page's first) would. The
+// control is the exhausted session with no Retry, which still warns.
 func TestSol2ExhaustedWarningCannotLandAfterSuccessfulRetry(t *testing.T) {
 	exhausted := func(t *testing.T) *supersededRefinement {
 		t.Helper()
@@ -97,11 +99,16 @@ func TestSol2ExhaustedWarningCannotLandAfterSuccessfulRetry(t *testing.T) {
 		}
 		t.Cleanup(release)
 		rtEntered(t, "the start's read of the retries it owes", store.read)
+		warned := probeStatusWarnings(s.db, w)
+		t.Logf("exhausted, before the Retry: /api/status=%q", warned)
+		if len(warningsNaming(warned, s.id)) == 0 {
+			t.Fatalf("control: before the Retry the exhausted session does not warn on /api/status=%q", warned)
+		}
 		if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
 			t.Fatal(err)
 		}
 		if got := probeStatusWarnings(s.db, w); len(got) != 0 {
-			t.Fatalf("control: after the successful Retry /api/status=%q", got)
+			t.Errorf("FAULT: after the successful Retry, before the start acts on its read, /api/status=%q", got)
 		}
 		release()
 		status, text := s.refinement(t)
