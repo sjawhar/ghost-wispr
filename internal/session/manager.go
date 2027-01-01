@@ -1124,11 +1124,11 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// the session and raises the floor, which would drop the words captured
 	// before the close that Deepgram finalizes later, and no session may
 	// start for those it finalizes while capture is paused. Until the end
-	// returns both go to the session instead (closeLocked,
-	// givePausedLocked): the end stores them after its segment count, so
-	// that its short-session decision counts them, and once more as its last
-	// step, and only then do they stop going to it (finishClosing). A store
-	// that fails, as every store does once the stop's limit has cut the ends
+	// seals the session both go to the session instead (closeLocked,
+	// givePausedLocked): the end stores them at its last take, after its
+	// segment count's read, so that its short-session decision counts them,
+	// and only then do they stop going to it (finishClosing). A store that
+	// fails, as every store does once the stop's limit has cut the ends
 	// (cutStore), ends the stores: the words it held and those taken after
 	// it are lost, and logged.
 	var loss lateLoss
@@ -1145,19 +1145,38 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
-	// Deferred first, so it runs last, once the next session has opened.
-	defer m.finishClosing(ctx, closing, &loss)
-	// The session's lines are final here: its end is in the store, and the
+	// Words spoken after the recording closed waited in the buffer
+	// (flushBuffer): they open the next session once this one has ended.
+	defer m.openWaitingSession(ctx)
+
+	// From here the end runs, in this order: the segment count's read, the
+	// session-ended broadcast, the last take (the seal), the sealed hook, the
+	// short-session decision, then the discard, the refinement and the
+	// summary. No step that removes or replaces the session's lines, and no
+	// decision on their count, precedes the hook, and the hook follows the
+	// last word stored in the session.
+	//
+	// The minimum segment threshold counts the segments stored, with those
+	// the last take stores once the count has returned.
+	count, countErr := 0, error(nil)
+	if minSegs > 0 {
+		count, countErr = m.db().CountSegments(sessionID)
+	}
+	if m.hub != nil {
+		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
+	}
+	// The last take seals the session: every word from before the recording
+	// closed that Deepgram finalized by now is stored in it, and from here
+	// the floor drops them.
+	count += m.finishClosing(ctx, closing, &loss)
+	// The session's lines are final here: its end is in the store, the
 	// flushes that took words for it stored them before that write (the
-	// sealed wait above), as the end stored those it took once it wrote it
-	// (storeLateLocked above). Nothing that replaces them has begun: the hook
-	// runs before the session-ended hook, before a short session is discarded
-	// and before the refinement this end starts, which waits for the hook to
-	// report the lines sealed (awaitSessionSealed). The roster of joined
-	// agents fixes each join's last range in it, over the lines the unit
-	// stored. Words from before the recording closed that Deepgram finalizes
-	// from here until the end returns are stored after the hook (the segment
-	// count below, finishClosing).
+	// sealed wait above), and the end stored those it took since, up to its
+	// last take. Nothing that replaces them has begun: the hook runs before
+	// the session-ended hook, before a short session is discarded and before
+	// the refinement this end starts, which waits for the hook to report the
+	// lines sealed (awaitSessionSealed). The roster of joined agents fixes
+	// each join's last range in it, over the lines the unit stored.
 	sealErr := m.runSessionSealedHook(sessionID)
 	// warnUnsealed logs, when the hook reported the lines unsealed, what
 	// follows on this end's path: only a refinement that waits calls the
@@ -1167,35 +1186,18 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			m.logger.Warn("the session's lines are not sealed for everything that counts them; "+follows, "operation", "end_session", "session_id", sessionID, "error", sealErr)
 		}
 	}
-	// Words spoken after the recording closed waited in the buffer
-	// (flushBuffer): they open the next session once this one has ended.
-	defer m.openWaitingSession(ctx)
 
-	// Check if session meets minimum segment threshold: the segments stored,
-	// with those the end stores once the count has returned.
-	if minSegs > 0 {
-		count, err := m.db().CountSegments(sessionID)
-		m.mu.Lock()
-		count += m.storeLateLocked(ctx, sessionID, m.takeFor(closing), &loss)
-		m.mu.Unlock()
-		if err == nil && count < minSegs {
-			warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
-			if m.hub != nil {
-				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-			}
-			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
-				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
-			} else {
-				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
-			}
-			return nil
+	if minSegs > 0 && countErr == nil && count < minSegs {
+		warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
+		m.publishSessionEnded(sessionID, test)
+		if discardErr := m.db().DiscardSession(sessionID); discardErr != nil {
+			m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
+		} else {
+			m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
 		}
+		return nil
 	}
 
-	if m.hub != nil {
-		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-	}
 	m.publishSessionEnded(sessionID, test)
 	if test {
 		// A test session's words never leave the unit (ArmTestSessions): no
@@ -2138,15 +2140,18 @@ func (m *Manager) SetMinSessionSegments(n int) {
 }
 
 // SetSessionSealedHook runs f on the manager's own end path, after the
-// session's last flush has committed and BEFORE anything that replaces its
-// lines can start. f must not touch the network.
+// session's last flush has committed and the end's last take has stored
+// every word the session keeps (finishClosing), and BEFORE anything that
+// replaces or removes its lines can start. f must not touch the network.
 //
 // The end calls f itself, with no lock of the manager held, and waits for it,
 // as does a stop that waits for the ends under way
 // (WaitForLifecyclePublishes): f must write the store and nothing else. A
-// send in it holds the meeting's end for as long as the far side takes, with
-// the recording already closed and the next session's words waiting in the
-// buffer, so what f learns is sent by the work that follows it.
+// send in it holds the meeting's end for as long as the far side takes: the
+// ended session's short-session decision, its discard, and the starts of its
+// refinement and summary wait for it, and so do the words of the next
+// session in the buffer, which open it once the end returns. So what f
+// learns is sent by the work that follows it.
 //
 // f reports whether what it must do with the session's lines before they
 // are replaced is done. The end calls f once. While f reports an error, a
@@ -2798,19 +2803,21 @@ func (m *Manager) closeLocked(id string) *closing {
 	return c
 }
 
-// finishClosing is the last step of the end of c's session: it stores the
-// words from before the close that Deepgram finalized since the end ended
-// the session, until a take finds none, and in that hold stops them going
-// to it: from then the floor drops them. It logs the words the end's stores
-// lost (loss).
-func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) {
+// finishClosing is the last take of the end of c's session, which seals it:
+// it stores the words from before the close that Deepgram finalized since
+// the end ended the session, until a take finds none, and in that hold stops
+// them going to it: from then the floor drops them. It logs the words the
+// end's stores lost (loss), and returns how many segments it stored or left
+// to the flush ahead of it (storeLateLocked).
+func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) (stored int) {
 	m.mu.Lock()
-	m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
+	stored = m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
 	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
 	m.mu.Unlock()
 	if loss.segments > 0 {
 		m.logger.Warn("could not store the words of the session finalized while it ended; they are lost", "operation", "end_session", "session_id", c.id, "segments", loss.segments, "error", loss.err)
 	}
+	return stored
 }
 
 // lateLoss counts the segments whose store an end began and that failed,

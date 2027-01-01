@@ -30,8 +30,10 @@ import (
 // whose end makes fewer than k calls: its words come once the end has
 // returned, and it checks that the sweep reached the return. A session
 // needs one segment to be kept, or, in the short case, three: the end's
-// decision must count Pre when Pre was finalized before it, during the
-// segment count included. In the paused shapes, run k pauses capture
+// decision must count Pre when Pre was finalized before its last take,
+// during the segment count included. The discard follows that last take,
+// which seals the session: Pre finalized after the discard reaches no
+// session. In the paused shapes, run k pauses capture
 // instead, and finalizes Pre, then "Paused" and "Held", both captured after
 // the close, with an utterance end between them; no session may start, so
 // all three are the ending session's, and Held, which no utterance end
@@ -167,19 +169,23 @@ func sweepEndAt(t *testing.T, minSegs int, pause sweepPause, k int) (returned bo
 				return
 			}
 			after := calls[k-1]
+			want := "ended"
+			if after == "discard session" {
+				// The discard follows the end's last take, which seals the
+				// session: a word from before the close finalized after it
+				// reaches no session, and the session stays discarded.
+				// Before it, the end's decision counts Pre, which the last
+				// take stored, and keeps the session.
+				want, wantEnding = "discarded", "Base Mid"
+			}
 			if ending != wantEnding {
 				t.Errorf("after the end's call %d, %q, of %v: the ending session holds %q, want %q: a word captured before its recording closed, or finalized while capture was paused, and finalized before its end returned must reach it, once, after the words before it", k, after, calls, ending, wantEnding)
 			}
 			if nextText != wantNext {
 				t.Errorf("after the end's call %d, %q, of %v: the next session is %q, holding %q, want a next session holding %q: a word captured after the recording closed, with capture not paused, must reach it, once", k, after, calls, next, nextText, wantNext)
 			}
-			counted := slices.Index(calls, "count segments")
-			want := "ended"
-			if minSegs > 1 && (counted < 0 || k > counted+1) {
-				want = "discarded"
-			}
 			if status != want {
-				t.Errorf("after the end's call %d, %q, of %v: the session is %q, want %q: the end decides on the segments stored, with a word finalized before the decision, during the count included", k, after, calls, status, want)
+				t.Errorf("after the end's call %d, %q, of %v: the session is %q, want %q: the end decides on the segments stored, with a word finalized before its last take, during the count included", k, after, calls, status, want)
 			}
 			manager.detector.OnSpeech()
 			if err := manager.StopBackground(context.Background()); err != nil {
