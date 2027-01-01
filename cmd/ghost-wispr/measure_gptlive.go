@@ -1263,7 +1263,10 @@ func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stde
 			p.rec.speechEnded()
 		case voice.Call:
 			if p.room != nil {
-				refused, went = event.Call.Name, refuse(ctx, conv, &event.Call, stderr)
+				// A refusal that fails leaves these: the one before it can be why the session ended.
+				if at := refuse(ctx, conv, &event.Call, stderr); !at.IsZero() {
+					refused, went = event.Call.Name, at
+				}
 			}
 		case voice.Err:
 			last = event.Err

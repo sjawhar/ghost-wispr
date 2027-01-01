@@ -240,16 +240,20 @@ func TestPacingSeesAnAnswersAudioPastItsText(t *testing.T) {
 // response.create after it ends the session with that error, in the Err event before its close,
 // and Answer returns nil. The line must name the call, as the one for an Answer's error does. The
 // call's response is complete before the run takes the call, so the refusal's Answer sends the
-// response.create. Control: a continuation that went, and a connection lost a moment later, print
-// no such line, though the session ends with an error too.
+// response.create. A second call, of another response, can wait behind it: its refusal then fails
+// with an error of its own, and the first one's line must still come. Control: a continuation that
+// went, and a connection lost a moment later, print no such line, though the session ends with an
+// error too.
 func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
-		name string
-		fail bool // the write of response.create fails; else the server drops the connection after it
+		name   string
+		fail   bool // the write of response.create fails; else the server drops the connection after it
+		second bool // a second call waits behind the first
 	}{
-		{"the continuation's write failed", true},
-		{"control: the continuation went, and the connection was lost after it", false},
+		{"the continuation's write failed", true, false},
+		{"the continuation's write failed, and a second call waits", true, true},
+		{"control: the continuation went, and the connection was lost after it", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -277,8 +281,9 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 				defer func() { _ = out.Close() }()
 				opened := make(chan voice.Conversation, 1)
 				go func() {
+					params := json.RawMessage(`{"type":"object","properties":{}}`)
 					conv, err := v.Open(t.Context(), &voice.Start{SessionID: "gptlive-timeline", Audio: make(chan audio.Frame), Out: out,
-						Functions: []tools.Function{{Name: "transcript", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)}}})
+						Functions: []tools.Function{{Name: "transcript", Parameters: params}, {Name: "dispatch_read", Parameters: params}}})
 					if err != nil {
 						t.Errorf("GPT-Live did not open: %v", err)
 					}
@@ -297,6 +302,11 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 				conn.ResponseCreated("delegation-1", "response-1")
 				conn.FunctionCall("delegation-1", "call-1", "transcript", json.RawMessage(`{}`))
 				conn.ResponseCompleted("delegation-1")
+				if tc.second {
+					conn.DelegationCreated("delegation-2", "response-2")
+					conn.ResponseCreated("delegation-2", "response-2")
+					conn.FunctionCall("delegation-2", "call-2", "dispatch_read", json.RawMessage(`{}`))
+				}
 				conn.Send(map[string]any{"type": "session.usage.updated"})
 				select {
 				case <-barrier:
@@ -328,7 +338,7 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("control: the session's events did not end")
 				}
-				var refused, ended, failed []string
+				var refused, ended, failed, second []string
 				for line := range strings.Lines(stderr.String()) {
 					switch {
 					case strings.HasPrefix(line, "measure gptlive-timeline: refused GPT-Live's call of transcript"):
@@ -337,7 +347,12 @@ func TestARefusalWhoseContinuationFailedIsPrinted(t *testing.T) {
 						ended = append(ended, line)
 					case strings.HasPrefix(line, "measure gptlive-timeline: refuse GPT-Live's call of transcript: "):
 						failed = append(failed, line)
+					case strings.HasPrefix(line, "measure gptlive-timeline: refuse GPT-Live's call of dispatch_read: "):
+						second = append(second, line)
 					}
+				}
+				if tc.second != (len(second) == 1) {
+					t.Fatalf("control: the second call's refusal failed in the lines %q, want one: %v\n%s", second, tc.second, stderr.String())
 				}
 				if len(refused) != 1 || len(ended) != 1 || tc.fail != strings.Contains(ended[0], errContinuationWrite.Error()) {
 					t.Fatalf("control: the refusal was printed %d times, and the session's end %q; want once, and one end, with %q only when that write failed:\n%s",
