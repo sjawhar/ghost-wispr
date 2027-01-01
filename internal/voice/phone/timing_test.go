@@ -1299,7 +1299,6 @@ func TestARouteChangeDropsAProposalItsYesWasTimedFor(t *testing.T) {
 			t.Parallel()
 			tc := timingStart(t, &timingSetup{mode: c.mode, route: true, outcomes: outMade(t)})
 			act := tc.propose()
-			a := tc.f.cfg.Audit
 			loud := tc.loudAt()
 			if c.during {
 				tc.sleepUntil(loud + 0.5)
@@ -1322,21 +1321,17 @@ func TestARouteChangeDropsAProposalItsYesWasTimedFor(t *testing.T) {
 			// microphone audio past the end (promptCheck), so a yes said
 			// then is held, and judged as the clip is heard. The microphone
 			// audio is held back from before a second past the end, which
-			// both the heard check and the judge wait for.
+			// the heard check, the listener and the judge all wait for: the
+			// listener hands the yes over only once the stream covered the
+			// audio after it (Call.listenStream; Sol's eleventh review,
+			// finding 6). So the yes came once the listener took its words.
 			end := loud + gateClipLen.Seconds()
 			yes := end + 0.65
 			release := tc.mc.hold(end + 0.9)
 			defer release()
 			tc.speak(gateSpan{yes, yes + 0.1})
 			gateAnswer(t, tc.gateCall, "Yes.", yes, yes+0.1, 0)
-			if !r8Within(3*time.Second, func() bool {
-				for _, e := range a.Events() {
-					if e.Event == "listened" && e.Fields["text"] == "Yes." {
-						return true
-					}
-				}
-				return false
-			}) {
+			if !r8Within(3*time.Second, tc.gateCall.listen.taken) {
 				t.Fatal("the call never took the yes")
 			}
 			if c.after {

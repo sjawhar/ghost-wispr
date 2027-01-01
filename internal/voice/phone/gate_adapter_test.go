@@ -204,6 +204,16 @@ func (l *gateListen) say(t *testing.T, text string, from, to float64) {
 	s.results <- r
 }
 
+// taken reports whether the listener took every result given to the
+// newest stream. With the microphone held, no coverage report comes after
+// the words given, so the listener took them once none is left.
+func (l *gateListen) taken() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := len(l.streams)
+	return n > 0 && len(l.streams[n-1].results) == 0
+}
+
 // gateStream is one stream of the fake speech-to-text.
 type gateStream struct {
 	g       *gateCall

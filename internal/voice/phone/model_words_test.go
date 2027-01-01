@@ -766,9 +766,12 @@ func wordsM4(w *wordsWorld) string {
 	return ""
 }
 
-// wordsPinned are seeds that broke an invariant on the round 12 base, one
-// or more for each finding (see the round 12 report): they run first.
-var wordsPinned = []int{}
+// wordsPinned are seeds that broke an invariant on the round 12 base, and
+// run first: 2 broke M2 (Sol's eleventh review, finding 6: a yes with a
+// sound the stream never gave, in its own speech run, was sent), and 3
+// broke M4 (finding 7: a due timer sent a write between two cancels of an
+// undo's stop).
+var wordsPinned = []int{2, 3}
 
 // TestModelWords runs the Words family: the pinned seeds, then 200 more.
 func TestModelWords(t *testing.T) {
