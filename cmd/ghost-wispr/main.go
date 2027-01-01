@@ -1262,7 +1262,7 @@ func main() {
 	envoyCredential := newEnvoyCredential(&cfg, store, appLogger)
 	envoyEvents := &envoyPublishing{store: store, manager: manager, warnings: warningRegistry, hubClient: envoyPublishHTTP(envoyCredential)}
 	publishSummaryReady := envoyEvents.publishSummaryReady
-	submitSummaryBatch := newSummaryBatchSubmitter(store, hub, summaries, cfgStore)
+	submitSummaryBatch := newSummaryBatchSubmitter(store, hub, summaries, cfgStore, publishSummaryReady)
 	pollSummaryBatch := newSummaryBatchPoller(store, hub, summaries, cfgStore, publishSummaryReady)
 
 	// The kept recordings pass saves the raw recordings of sessions that

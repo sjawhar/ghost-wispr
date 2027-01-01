@@ -56,7 +56,7 @@ func newBatchClaimUnit(t *testing.T) *batchClaimUnit {
 // submit sends the session's summary as batch job batches/b-1.
 func (u *batchClaimUnit) submit(t *testing.T) string {
 	t.Helper()
-	batch, count, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held)(t.Context(), []string{"session"})
+	batch, count, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held, nil)(t.Context(), []string{"session"})
 	if err != nil || batch != "batches/b-1" || count != 1 {
 		t.Fatalf("the batch submit = %q, %d sessions, %v; want batches/b-1 holding the session", batch, count, err)
 	}

@@ -217,7 +217,7 @@ func TestAFailedBatchStartSendsAndWritesNothingForItsSession(t *testing.T) {
 			hub := &recordingBroadcaster{}
 			before, firstBefore, laterBefore := summaryRow(t, store, failing), summaryRow(t, store, first), summaryRow(t, store, later)
 			firstCols := batchStartColumns(t, store, first)
-			batch, count, err := newSummaryBatchSubmitter(store, hub, summaries, held)(t.Context(), []string{first, failing, later})
+			batch, count, err := newSummaryBatchSubmitter(store, hub, summaries, held, nil)(t.Context(), []string{first, failing, later})
 			after, firstAfter, laterAfter := summaryRow(t, store, failing), summaryRow(t, store, first), summaryRow(t, store, later)
 			bodies := sent()
 			sentFirst, sentFailing, sentLater := false, false, false

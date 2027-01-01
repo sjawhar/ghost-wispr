@@ -86,9 +86,9 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 			syncTo(t, store, id, storage.SyncStateSynced, "folder-1", 0, "")
 
 			hub := &recordingBroadcaster{}
-			published := false
+			published := 0
 			cause := errors.New("summarize: model unavailable (503)")
-			err = resummarize(context.Background(), store, failingSummarizer{err: cause}, hub, func(string) { published = true }, id, preset)
+			err = resummarize(context.Background(), store, failingSummarizer{err: cause}, hub, func(string) { published++ }, id, preset)
 			if !errors.Is(err, cause) {
 				t.Errorf("resummarize: %v, want %v", err, cause)
 			}
@@ -108,8 +108,11 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 			if sess.SyncState != storage.SyncStateSynced {
 				t.Errorf("sync state %q, want %q: its documents did not change", sess.SyncState, storage.SyncStateSynced)
 			}
-			if published {
-				t.Error("a failed summary was published")
+			// The failure hands the summary it keeps to the publisher once,
+			// which sends it only if Envoy does not have it (here it never
+			// had it): a failure makes no new summary to announce.
+			if published != 1 {
+				t.Errorf("the failure handed the kept summary to the publisher %d times, want once", published)
 			}
 			hub.mu.Lock()
 			defer hub.mu.Unlock()
