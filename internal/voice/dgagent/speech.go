@@ -60,9 +60,18 @@ type speech struct {
 	// a plain hold's own CancelPlaybacks ended its Playback, so what of it
 	// was written and did not settle is held. session.mu.
 	dropped, heldOnly, heldCut bool
-	// sealed says its AgentAudioDone came: received is all of its audio.
-	// session.mu.
+	// sealed says its AgentAudioDone came, or that of a reply that
+	// continued it (cont): received is all of its audio. session.mu.
 	sealed bool
+	// cont is the reply a call's answer began while this one was under
+	// way, before its AgentAudioDone and not dropped (newReplyLocked);
+	// prev is the link back, on cont.
+	// Deepgram sends the rest of a turn's words and audio after the call,
+	// and one AgentAudioDone for the whole turn, which seals both
+	// (audioDone). The audio of this reply's words may be in cont's
+	// samples, so its words take the worst outcome of it and the replies
+	// that continue it (chainOutcome). session.mu.
+	cont, prev *speech
 	// unknown says the room's cut of a reply still under way, or Close, came
 	// before it was decided: it is unknown, whatever played. session.mu.
 	unknown  bool
@@ -130,11 +139,21 @@ func (s *session) replyLocked() *speech {
 }
 
 // newReplyLocked begins a reply of its own, which takes the agent's audio
-// and words from now on: a call's answer. The reply under way keeps its
-// record, and its own AgentAudioDone alone seals it. s.mu is held.
+// and words from now on: a call's answer. A reply still under way, which
+// has had no AgentAudioDone, is continued by it (speech.cont): its own
+// AgentAudioDone does not come, and the one that seals the new reply seals
+// it too. A reply a hold, a failure or the backlog dropped plays nothing
+// more and is not continued: no AgentAudioDone seals it, and the session's
+// end decides it, as it does any reply cut before its AgentAudioDone
+// (decision 8). s.mu is held.
 func (s *session) newReplyLocked() *speech {
+	prev := s.current
 	s.current, s.newWords, s.newAudio = nil, false, false
-	return s.replyLocked()
+	sp := s.replyLocked()
+	if prev != nil && !prev.sealed && !prev.dropped {
+		prev.cont, sp.prev = sp, prev
+	}
+	return sp
 }
 
 // agentAudio takes one binary message of the agent's speech: it counts for

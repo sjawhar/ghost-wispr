@@ -86,8 +86,9 @@ type session struct {
 	warnedRate bool
 	// newWords and newAudio say the agent's next words and next audio begin
 	// a reply of their own: a call's answer went to Deepgram, which begins
-	// one once it has the result. Neither applies while the room's cut
-	// stands: what comes then is the cut reply's.
+	// one once it has the result. A reply still under way then is continued
+	// by it (newReplyLocked, speech.cont). Neither applies while the room's
+	// cut stands: what comes then is the cut reply's.
 	newWords, newAudio bool
 	// answerSent is closed when the answers being sent (answersInFlight)
 	// have all returned; nil while none is. The agent's words and audio wait
@@ -271,7 +272,7 @@ func (s *session) Answer(ctx context.Context, callID string, r tools.Result) err
 	// answer does not seal it. A reply whose AgentAudioDone came before the
 	// answer has had its words: the agent's next words belong to it no
 	// longer (textFloor), while those of a reply still under way may still
-	// come.
+	// come, and the reply the answer begins continues it (newReplyLocked).
 	prior := answerBoundary{newWords: s.newWords, newAudio: s.newAudio, last: s.last, textFloor: s.textFloor}
 	turns, sent := s.turns, s.answersSent
 	s.newWords, s.newAudio = true, true
@@ -625,10 +626,11 @@ func (s *session) heard(text string) {
 // said takes words of the agent's: those of the reply whose audio comes
 // now, else the late words of the reply that ended last, else the first of
 // a reply whose audio has not come; after a call's answer, the first of a
-// reply of their own (newWords). While the room's cut stands they are the
-// cut reply's. Each is a fragment of its own, reported at once (Said) and
-// decided with its possible owners (deliverLocked): the words of a decided
-// reply take its outcome at once. Answered calls note them.
+// reply of their own (newWords), which continues a reply still under way
+// (newReplyLocked). While the room's cut stands they are the cut reply's.
+// Each is a fragment of its own, reported at once (Said) and decided with
+// its possible owners (deliverLocked): the words of a decided reply take
+// its outcome at once. Answered calls note them.
 func (s *session) said(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -663,14 +665,19 @@ func (s *session) said(text string) {
 
 // audioDone takes Deepgram's AgentAudioDone: the reply's audio has all
 // come, which seals what it received, and the answered calls' answers have
-// no more audio.
+// no more audio. Deepgram sends one for a whole turn, a call's answer in it
+// or not (INFRA-10431's live call of 2026-12-31), so it also seals each
+// reply the one under way continues (speech.prev), none of which had an
+// AgentAudioDone before the answer's reply began.
 func (s *session) audioDone() {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cut = false
 	if sp := s.current; sp != nil {
-		sp.sealed = true
+		for r := sp; r != nil && !r.sealed; r = r.prev {
+			r.sealed = true
+		}
 		s.current, s.last = nil, sp
 		if !s.ended {
 			s.decideAllLocked()
@@ -699,7 +706,11 @@ func later(a, b time.Time) time.Time {
 // have no alignment to its samples), after those whose audio has all
 // settled are confirmed; a sealed reply is confirmed only if each of its
 // samples still settles, past the cut's Cancel. Nothing restores either.
+// Then it emits UserSpeechStarted with the time Deepgram's message came:
+// after the Delivered of each fragment the cut settled, and before the
+// turn's Heard, so the phone can tell a turn begun after a reply ended.
 func (s *session) userSpoke() {
+	now := time.Now()
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
@@ -714,6 +725,7 @@ func (s *session) userSpoke() {
 	stopped := s.dropAllLocked(false)
 	s.mu.Unlock()
 	s.stopSpeeches(stopped, false)
+	s.emit(&voice.TalkEvent{Kind: voice.UserSpeechStarted, At: now})
 }
 
 // callRequested takes one client-side function of a FunctionCallRequest: a
