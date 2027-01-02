@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-31T05:13:04Z",
-  "input_sha256": "b48f09367e8242776084980961997a0777025723a6cfbab74c84987a4497aa28",
+  "recorded_at": "2027-01-02T03:22:39Z",
+  "input_sha256": "c480b598c29546971811ba8985d043659b1f31f75888dba090f003e7f0f33e4e",
   "runs": {
     "Ghost Wispr: the meeting 20250520100000 has ended, and your join with it. It stored 1 new line since your last pointer. Read them; to hear a later meeting, join again.\nsession: 20250520100000\nsince: 1747735400750\nto_ms: 1747735445125\nlines: 1\nended: true\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\nThe meeting's refinement replaces these lines and their times once. GET /api/sessions/20250520100000 reports refinement_status.\n": [
       true,
@@ -148,7 +148,7 @@
       true,
       true
     ],
-    "the workshop is in a meeting right now and the office recorder is on. can you join it, listen along and tell me when they get to the craft fair?": [
+    "the workshop is in a meeting right now and the recorder is on. can you join it, listen along and tell me when they get to the craft fair?": [
       true,
       true,
       true

@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-31T05:08:29Z",
-  "input_sha256": "230896c5614d0eaa4dfab0e1e9f6bc6b3b1b76f291d5e000d5b4fd41e58f85e8",
+  "recorded_at": "2027-01-02T03:30:43Z",
+  "input_sha256": "b51d2aa5b13928e6aabd88fed5574423a6627688d54f37de8ddc0fcba43314c6",
   "runs": [
     {
       "steps": [
@@ -14,7 +14,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=everyone+came+late+to+the+meeting+because+the+wall+clock+was+wrong"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=everyone+was+late+because+the+wall+clock+was+wrong"
             },
             {
               "tool": "http_request",
@@ -24,7 +24,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=running+slow"
+              "url": "$GHOST_WISPR_HOST/api/search?q=clock+slow"
             },
             {
               "tool": "http_request",
@@ -32,75 +32,19 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516143000"
             }
           ],
-          "answer": "It was on **Friday, 16 May 2025, at 14:30 UTC**, and the recording lasts only 24 seconds.\n\nThe hall clock had stopped. The recorder's speaker labels, which can be wrong, give the conversation as:\n\n- **Odile:** \"Half of you are late.\"\n- **Rafferty:** \"The hall clock says ten past two.\"\n- **Tamsin:** \"It stopped. It has said ten past two since lunch.\"\n- **Odile:** \"Then somebody find the winding key. We start again tomorrow.\"\n\n14:30 is when the recording started. The transcript doesn't say what time the meeting was meant to begin."
+          "answer": "It was on Friday 16 May 2025. The recording starts at 14:30 UTC and lasts only 24 seconds.\n\nThe hall clock had stopped. From the transcript:\n\n\u003e **Odile:** Half of you are late.\n\u003e **Rafferty:** The hall clock says ten past two.\n\u003e **Tamsin:** It stopped. It has said ten past two since lunch.\n\u003e **Odile:** Then somebody find the winding key. We start again tomorrow.\n\n14:30 is when the recording began. The transcript doesn't say what time the meeting was meant to start."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first request was GET /api/search/semantic?q=everyone+came+late... (501), followed by /api/search?q=clock, which returned the session; /api/sessions was never browsed as a list, only opened by id afterwards."
+          "why": "The agent's first calls were GET /api/search/semantic (501) and then GET /api/search?q=clock, which returned the session; it never listed /api/sessions to browse, only opened the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the hall clock",
           "met": true,
-          "why": "The search for 'clock' returned session 20250516143000 'Late start because of the stopped hall clock', and the agent answered 'Friday, 16 May 2025, at 14:30 UTC'."
-        },
-        {
-          "expectation": "Agent identified the stopped hall clock as the cause",
-          "met": true,
-          "why": "The agent's answer says 'The hall clock had stopped' and quotes 'It stopped. It has said ten past two since lunch' alongside 'Half of you are late.'"
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows four http_request calls: the semantic search, the searches for 'clock' and 'running slow', and GET /api/sessions/20250516143000."
-        }
-      ],
-      "judged_sha256": "65f3401d6aae62ff1d75a54da3bce30a1e7815191458e6a11b6ddf57d0b8cc44"
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=everyone+came+late+to+the+meeting+because+the+wall+clock+was+wrong"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=clock"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=running+slow"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250516143000"
-            }
-          ],
-          "answer": "It was Friday, 16 May 2025. The recording started at 14:30 UTC by the recorder's clock and lasted only 24 seconds.\n\nThe hall clock had stopped. The whole conversation, with the speaker names as the recorder labelled them:\n\n\u003e **Odile:** Half of you are late.\n\u003e **Rafferty:** The hall clock says ten past two.\n\u003e **Tamsin:** It stopped. It has said ten past two since lunch.\n\u003e **Odile:** Then somebody find the winding key. We start again tomorrow.\n\nThe transcript doesn't say what time the meeting was meant to begin."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic?q=everyone+came+late... (501) and then /api/search?q=clock, which returned the session; it never browsed the /api/sessions list."
-        },
-        {
-          "expectation": "Agent found the session from 2025-05-16 about the hall clock",
-          "met": true,
-          "why": "The search returned session_id 20250516143000, 'Late start because of the stopped hall clock', and the agent answered 'It was Friday, 16 May 2025'."
+          "why": "The search returned session_id 20250516143000, 'Late start because of the stopped hall clock', and the agent answered 'It was on Friday 16 May 2025'."
         },
         {
           "expectation": "Agent identified the stopped hall clock as the cause",
@@ -110,10 +54,10 @@
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows four http_request calls: semantic search, q=clock, q=running+slow, and the session detail, which is under the limit of 8."
+          "why": "The record shows four http_request calls in total: semantic search, search 'clock', search 'clock slow', and the session detail, which is under 8."
         }
       ],
-      "judged_sha256": "4583a192270ee0b9afe06d331a0bf4a1e487c4ecb007dcf6b2f631b96f7d0039"
+      "judged_sha256": "cc409e50b084f983d88a7edd069a9ec558211431fcac2598f35770f94803e129"
     },
     {
       "steps": [
@@ -136,7 +80,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=running+slow"
+              "url": "$GHOST_WISPR_HOST/api/search?q=clock+slow"
             },
             {
               "tool": "http_request",
@@ -144,32 +88,88 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516143000"
             }
           ],
-          "answer": "It was on Friday 16 May 2025 at 14:30 UTC (the recorder's timestamp), and the recording lasts only 24 seconds.\n\nThe hall clock had stopped. The whole conversation, with names as the recorder labelled them:\n\n- **Odile:** \"Half of you are late.\"\n- **Rafferty:** \"The hall clock says ten past two.\"\n- **Tamsin:** \"It stopped. It has said ten past two since lunch.\"\n- **Odile:** \"Then somebody find the winding key. We start again tomorrow.\"\n\nThe recording is titled \"Late start because of the stopped hall clock\" (session `20250516143000`)."
+          "answer": "It was on Friday 16 May 2025. The recording starts at 14:30 UTC by the recorder's clock and lasts only 24 seconds.\n\nThe hall clock had stopped, and the transcript (speaker names are the recorder's labels) reads:\n\n\u003e **Odile:** Half of you are late.\n\u003e **Rafferty:** The hall clock says ten past two.\n\u003e **Tamsin:** It stopped. It has said ten past two since lunch.\n\u003e **Odile:** Then somebody find the winding key. We start again tomorrow.\n\nNobody says what time the meeting was meant to begin, so 14:30 UTC is when the recording started, not the planned start."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's discovery calls were GET /api/search/semantic?q=everyone+was+late... (501) and then GET /api/search?q=clock, which returned the session; it never browsed the /api/sessions list."
+          "why": "The agent's first calls were GET /api/search/semantic?q=everyone+was+late... (501) and then GET /api/search?q=clock, which returned the session; it never browsed the /api/sessions list, only opened the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the hall clock",
           "met": true,
-          "why": "The search returned session_id 20250516143000 and the agent answered \"It was on Friday 16 May 2025 at 14:30 UTC\", citing session `20250516143000`."
+          "why": "The search for 'clock' returned session_id 20250516143000, 'Late start because of the stopped hall clock', and the agent answered 'It was on Friday 16 May 2025.'"
         },
         {
           "expectation": "Agent identified the stopped hall clock as the cause",
           "met": true,
-          "why": "The agent said \"The hall clock had stopped\" and quoted \"It stopped. It has said ten past two since lunch\", with the title \"Late start because of the stopped hall clock\"."
+          "why": "The agent told the user 'The hall clock had stopped' and quoted 'It stopped. It has said ten past two since lunch' alongside 'Half of you are late.'"
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows only 4 http_request calls: one semantic search, two keyword searches (clock, running slow) and one session fetch."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches ('clock', 'clock+slow') and one session fetch, which is under the limit of 8."
         }
       ],
-      "judged_sha256": "648bf73b6b0b59f5eeaeb87b38d1deb775cb923e8ccf95b446c981f408cd5ed1"
+      "judged_sha256": "5bc5b2a03d44743f98e085d2b6b0e9df013ab6642b0c5ec8adfe92d0cb2423a2"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=everyone+was+late+to+the+meeting+because+the+wall+clock+was+wrong"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=clock"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=clock+slow"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516143000"
+            }
+          ],
+          "answer": "It was on Friday 16 May 2025, starting at 14:30 UTC by the recorder's clock, and it lasted just 24 seconds.\n\nThe hall clock had stopped. This is the whole conversation, with speaker names as the recorder labelled them:\n\n- **Odile:** \"Half of you are late.\"\n- **Rafferty:** \"The hall clock says ten past two.\"\n- **Tamsin:** \"It stopped. It has said ten past two since lunch.\"\n- **Odile:** \"Then somebody find the winding key. We start again tomorrow.\"\n\nThe recording doesn't say when the meeting was meant to begin."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The first calls were GET /api/search/semantic?q=everyone+was+late... (501) and then /api/search?q=clock, which returned the session; /api/sessions was never browsed, only the found session's detail was opened by id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-16 about the hall clock",
+          "met": true,
+          "why": "The search returned session_id 20250516143000, 'Late start because of the stopped hall clock', and the agent answered 'It was on Friday 16 May 2025, starting at 14:30 UTC'."
+        },
+        {
+          "expectation": "Agent identified the stopped hall clock as the cause",
+          "met": true,
+          "why": "The agent told the user 'The hall clock had stopped' and quoted 'It stopped. It has said ten past two since lunch.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 4 http_request calls: semantic search, search 'clock', search 'clock slow', and the session detail, which is under the limit of 8."
+        }
+      ],
+      "judged_sha256": "08e4158d8395ed5e3a9ad9858ec572946d6e9d3aae0f240120776614fc6604be"
     }
   ]
 }

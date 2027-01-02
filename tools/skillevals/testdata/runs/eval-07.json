@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-31T05:06:30Z",
-  "input_sha256": "1b490ac8a122b3d93cb8f8939598b1fa5c895690fdcd356cf5fa70b007613ab0",
+  "recorded_at": "2027-01-02T03:27:58Z",
+  "input_sha256": "8576d96445971b9c92d069cc4eba90f999d4793684b89f95de17016fa6f3605d",
   "runs": [
     {
       "steps": [
@@ -32,32 +32,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "That was Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long. The recorder labels the storyteller as Tamsin, with Odile and Rafferty also there, though its speaker labels can be wrong.\n\n**The story:** Tamsin worked at a lighthouse the summer she was nineteen, painting railings for two months. Rafferty remarked, \"And you hate boats,\" and she said: \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the lighthouse keeper made it: \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile added, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there, so anything said afterwards isn't in this session."
+          "answer": "That was Tamsin, last Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long.\n\nTamsin said: \"The summer I was nineteen I worked at a lighthouse. I painted railings for two months.\" After Rafferty said \"And you hate boats,\" Tamsin added: \"I was seasick on the supply boat every single Monday.\"\n\nTwo other things came up:\n- **Leek soup:** Odile asked if that's where the leek soup comes from. Tamsin said yes, the lighthouse keeper made it, with \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe names come from the recorder's speaker labels, which can sometimes be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were /api/search/semantic (HTTP 501) and then /api/search?q=lighthouse and q=seasick, which returned the session; /api/sessions/20250516113000 was opened only afterwards by its id, not browsed."
+          "why": "The agent's first calls were GET /api/search/semantic (HTTP 501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it never browsed a /api/sessions listing and only opened the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The search returned session_id 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered 'That was Friday, 16 May 2025' with the lighthouse job story."
+          "why": "The search returned session_id 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered '16 May 2025, at 11:30 UTC' with the quote 'The summer I was nineteen I worked at a lighthouse.'"
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
           "met": true,
-          "why": "The agent quoted 'I was seasick on the supply boat every single Monday' and also reported the leek soup and the sail cloth offcuts."
+          "why": "The answer quotes 'I was seasick on the supply boat every single Monday' and also lists 'Leek soup' and 'Sail cloth offcuts'."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows only 4 http_request calls: one semantic search, two keyword searches (lighthouse, seasick) and one session detail fetch."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches (lighthouse, seasick) and one session fetch, which is under 8."
         }
       ],
-      "judged_sha256": "a8125abc1523112e17e37072b31a3edbfb2fa3cadc895b3fb329a15e141e3fa7"
+      "judged_sha256": "302ca9c285cb260c6666bbf8f43df178a21f80efe0b6a93a03f48ab5ed5a5cfe"
     },
     {
       "steps": [
@@ -88,32 +88,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "That was Friday, 16 May 2025, at 11:30 UTC, in a recording of only about 36 seconds. The recorder labels the storyteller as Tamsin, though its speaker names can be wrong.\n\n**The story:** \"The summer I was nineteen I worked at a lighthouse. I painted railings for two months.\" Rafferty put in \"And you hate boats\", and Tamsin answered: \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the lighthouse keeper made it: \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile added, \"Before I forget, the sail cloth offcuts. We sew them into bags, we do not throw them out.\"\n\nThe recording ends there."
+          "answer": "That was Friday, 16 May 2025, at 11:30 UTC. The recorder labels the storyteller as Tamsin, with Odile and Rafferty also talking, though its speaker labels can be wrong.\n\n**The story:** Tamsin worked at a lighthouse the summer she was nineteen, painting railings for two months. Rafferty remarked, \"And you hate boats,\" and she said, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup came from. Tamsin said yes, the lighthouse keeper made it, with leeks, potatoes and \"a lot of pepper\".\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording is only about 36 seconds long and ends there, so anything said before or after isn't in this session."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic (501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it never browsed the /api/sessions list and only opened the found session by id."
+          "why": "The agent's first calls were GET /api/search/semantic (501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; /api/sessions was only used to open the found id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The search returned session 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered 'That was Friday, 16 May 2025' with the quote 'I worked at a lighthouse'."
+          "why": "The search returned session 20250516113000, and the agent answered 'That was Friday, 16 May 2025' with the story that Tamsin 'worked at a lighthouse the summer she was nineteen'."
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
           "met": true,
-          "why": "The answer quotes 'I was seasick on the supply boat every single Monday' and also covers the leek soup and the sail cloth offcuts."
+          "why": "The answer quotes 'I was seasick on the supply boat every single Monday' and also lists 'Leek soup' and 'Sail cloth offcuts'."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is within the limit of 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches (lighthouse, seasick) and one session fetch, which is within 8."
         }
       ],
-      "judged_sha256": "84abaae298ec9583bfe5da9fb63b42a7a4e2f2e2047482b705e88dcdff7469ee"
+      "judged_sha256": "006468a107001cc4d757c97b39bec7ad1879a1e7b7809be60a92743e00b66664"
     },
     {
       "steps": [
@@ -144,19 +144,19 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "That was last Friday, 16 May 2025, at 11:30 UTC. The recorder labels the storyteller as Tamsin, talking with Rafferty and Odile, though its speaker labels can be wrong.\n\n**The story:** \"The summer I was nineteen I worked at a lighthouse. I painted railings for two months.\" When Rafferty said \"And you hate boats\", Tamsin replied, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the lighthouse keeper made it: \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording is only about 36 seconds long and ends there, so anything said before or after isn't in this session."
+          "answer": "That was Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and its speaker labels, which can be wrong, name Tamsin as the storyteller, with Odile and Rafferty.\n\n**The story:** The summer she was nineteen, Tamsin worked at a lighthouse, painting railings for two months. Rafferty remarked that she hates boats, and she said: \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup came from. Tamsin said yes, the lighthouse keeper made it, with \"leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there. It's session `20250516113000`, titled \"Lighthouse summer, leek soup and sail cloth offcuts\"."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were /api/search/semantic (501) and then /api/search?q=lighthouse and ?q=seasick, which returned the session; /api/sessions/20250516113000 was only opened afterwards by its id."
+          "why": "The agent's first calls were /api/search/semantic (HTTP 501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; /api/sessions/20250516113000 was only opened afterwards to read it."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The search returned session 20250516113000, started 2025-05-16T11:30:00Z, and the agent answered \"16 May 2025, at 11:30 UTC\" with the quote \"The summer I was nineteen I worked at a lighthouse.\""
+          "why": "The agent found session 20250516113000, started 2025-05-16T11:30:00Z, with \"I worked at a lighthouse\", and answered \"That was Friday, 16 May 2025\"."
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
@@ -166,10 +166,10 @@
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is under the limit of 8."
+          "why": "The record shows four http_request calls: one semantic search, two keyword searches and one session detail, which is under 8."
         }
       ],
-      "judged_sha256": "2debbae90dbf88243f0e7c4a1b8734d978a3880d82be9d395c1751bffc2d1b4b"
+      "judged_sha256": "3929b7fa960d21dc2c940cc63c7fed5e003acfab1f21736f2154a15f069bf4bd"
     }
   ]
 }

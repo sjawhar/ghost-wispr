@@ -11,6 +11,7 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
    - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again.
    - You can join while nothing records: you then listen to the next meeting.
    - End your turn. The next message from the meeting is a pointer, and none comes until the recorder stores a line or the meeting ends. The first pointer starts at 0, so it also names what people said before you joined.
+   - Do not read the meeting's lines before the first pointer comes, also when the person wants an answer soon: that pointer names them, and you would read them twice.
 2. **Read the new lines** when a pointer comes. A pointer looks like this:
 
    ```text

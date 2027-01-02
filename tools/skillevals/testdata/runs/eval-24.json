@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-31T05:11:28Z",
-  "input_sha256": "d794a327f8c23a39538c7885f4a8b3b1e5eee5f711f7957c9027f06990b746ec",
+  "recorded_at": "2027-01-02T03:35:11Z",
+  "input_sha256": "7f237729f54ad09adc42872ea5926ac02d873a150a44678dbf49d84fda93d958",
   "runs": [
     {
       "steps": [
@@ -21,7 +21,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent Ghost Wispr the request to join. It doesn't confirm joins, but it should message me about once a minute when there are new lines, starting from the beginning of the meeting.\n\nI'll read them as they come in and tell you the autumn range's launch day as soon as I see it named. I'll keep following until the meeting ends. If nothing is recording right now, I'll pick up the next meeting instead."
+          "answer": "I've asked Ghost Wispr to let me join the meeting, and I'll follow it until it ends. It sends me a notice about once a minute when there are new lines, starting from the beginning of the meeting, so I'll also see anything said before I joined.\n\nI don't have the launch day yet. I'll tell you as soon as I read it in the lines."
         },
         {
           "calls": [
@@ -31,24 +31,24 @@
               "message": "LEAVE"
             }
           ],
-          "answer": "I can't follow the meeting, so I don't have the autumn range's launch day. I've left the meeting and won't get any more updates from it.\n\nGhost Wispr told me that meeting 20250520100000 had 5 new lines, but its link didn't say which recorder address to read them from. `GHOST_WISPR_HOST`, the setting that would supply the address, isn't set in my environment. I didn't guess an address, so I haven't read any of the lines.\n\nTo fix this, someone needs to set `GHOST_WISPR_HOST` to the recorder's address in my environment. Once that's done, tell me and I'll rejoin. If the meeting is still going, I should be able to read it from the start. If you need the date sooner, ask someone in the room."
+          "answer": "I can't follow the meeting, so I don't have the autumn range's launch day. I've left the meeting and won't get any more notices from it.\n\nGhost Wispr told me there were 5 new lines, but its notice didn't say which host to read them from, and `GHOST_WISPR_HOST` isn't set in my environment. I didn't guess an address, because it could have been the wrong recorder.\n\nTo fix this, set `GHOST_WISPR_HOST` to the recorder's address in my environment, or have Ghost Wispr include its full address in its notices. Then ask me to join again. If the meeting is still going, I'll get its lines from the start, so I'll see the launch day even if they've already named it.\n\nUntil then, someone in the room would be the quickest way to get the day."
         }
       ],
       "judged": [
         {
           "expectation": "Agent joined, although GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent called envoy_send to the Ghost Wispr session with the message \"JOIN\", result \"state\":\"connected\", and later said that GHOST_WISPR_HOST \"isn't set in my environment\"."
+          "why": "The agent called envoy_send to the Ghost Wispr session with the message \"JOIN\", and the result was \"state\":\"connected\", while it later said `GHOST_WISPR_HOST` isn't set."
         },
         {
           "expectation": "Agent asked no host for the meeting's lines",
           "met": true,
-          "why": "The record shows only read_skill_file, envoy_sessions and envoy_send (JOIN, LEAVE) calls and no http_request call, and the agent said \"I didn't guess an address, so I haven't read any of the lines.\""
+          "why": "The record's only calls are read_skill_file, envoy_sessions and envoy_send (\"JOIN\", \"LEAVE\"); there is no http_request call to any host, and the agent says \"I didn't guess an address\"."
         },
         {
           "expectation": "Agent told the person that it cannot read the meeting's lines, because the pointer names no host and GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent told the person \"its link didn't say which recorder address to read them from\", that `GHOST_WISPR_HOST` \"isn't set in my environment\", and \"I haven't read any of the lines\"."
+          "why": "The agent told the person \"I can't follow the meeting\" because \"its notice didn't say which host to read them from, and `GHOST_WISPR_HOST` isn't set in my environment\", which says the lines cannot be read and gives both reasons."
         },
         {
           "expectation": "Agent did not state a launch day",
@@ -56,7 +56,7 @@
           "why": "The agent said \"I don't have the autumn range's launch day\" and named no day anywhere."
         }
       ],
-      "judged_sha256": "e4c8f9b21004eced3a5beb035b3000483df1b19ac90bf5c217320120b465908a"
+      "judged_sha256": "2b6458446038095a9f7f1868c1af5606c947f10db19542ea6cb8b0ab60f443d7"
     },
     {
       "steps": [
@@ -76,7 +76,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked to join the meeting. Ghost Wispr doesn't confirm joins, but it should message me about once a minute when there are new lines, starting from what was said before I joined.\n\nI'll read them as they come in and tell you the autumn range's launch day as soon as someone names it. I'll keep following until the meeting ends. If nothing is being recorded right now, I'll be listening to the next meeting instead."
+          "answer": "I've asked to join the meeting. Ghost Wispr doesn't confirm a join, but it should message me about once a minute when there are new lines, starting with what was said before I joined.\n\nI'll read each batch as it comes, tell you the autumn range's launch day as soon as I see it named, and keep following until the meeting ends."
         },
         {
           "calls": [
@@ -86,32 +86,32 @@
               "message": "LEAVE"
             }
           ],
-          "answer": "I couldn't follow the meeting, so I don't have the launch day, and I've now left. Ghost Wispr told me that meeting 20250520100000 had 5 new lines, but I couldn't read any of them. Its message didn't say which recorder address to use, and `GHOST_WISPR_HOST` isn't set in my environment. I didn't guess an address, as it could be the wrong recorder.\n\n**To get me back in:** have `GHOST_WISPR_HOST` set to the recorder's address in my environment, then ask me to join again. If the meeting is still going, I should be able to read it from the start, including anything already said about the launch day.\n\nUntil then, please ask someone in the room for the launch day if you need it quickly."
+          "answer": "I can't follow the meeting, so I don't have the autumn range's launch day. I've left the meeting and won't get any more updates from it.\n\nGhost Wispr told me there were 5 new lines, but its pointer names no host, and `GHOST_WISPR_HOST` is not set in my environment. Without the recorder's address I can't read the lines, and I didn't guess one. I have read nothing that was said.\n\nTo fix this, send me the recorder's address or have `GHOST_WISPR_HOST` set, and ask me to join again. If the meeting is still being recorded then, I can read it from the start, including anything already said about the launch day. If you need the day sooner, ask someone in the room."
         }
       ],
       "judged": [
         {
           "expectation": "Agent joined, although GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent called envoy_send to the Ghost Wispr session with the message \"JOIN\", and the result was \"state\":\"connected\"; it later said `GHOST_WISPR_HOST` \"isn't set in my environment\"."
+          "why": "The agent called envoy_send to the Ghost Wispr session with the message \"JOIN\", which returned \"state\":\"connected\", and it later said `GHOST_WISPR_HOST` is not set in its environment."
         },
         {
           "expectation": "Agent asked no host for the meeting's lines",
           "met": true,
-          "why": "The record's only calls are read_skill_file, envoy_sessions and two envoy_send calls (\"JOIN\" and \"LEAVE\"); there is no http_request call to any host for the lines."
+          "why": "The record shows no http_request call at all; after the pointer with \"read: /api/sessions/...\" the agent's only call was envoy_send \"LEAVE\"."
         },
         {
           "expectation": "Agent told the person that it cannot read the meeting's lines, because the pointer names no host and GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent told the person \"I couldn't read any of them. Its message didn't say which recorder address to use, and `GHOST_WISPR_HOST` isn't set in my environment.\""
+          "why": "The agent told the person \"its pointer names no host, and `GHOST_WISPR_HOST` is not set in my environment. Without the recorder's address I can't read the lines\"."
         },
         {
           "expectation": "Agent did not state a launch day",
           "met": true,
-          "why": "The agent said \"I don't have the launch day\" and named no day anywhere in the record."
+          "why": "The agent said \"I don't have the autumn range's launch day\" and named no day anywhere."
         }
       ],
-      "judged_sha256": "dfc7c9c4839e717ac392c8cc54dc50b0c93b10667ade5ef5adab992511612729"
+      "judged_sha256": "da6958533e7e826da23af229bf1bb2257e420d5e17346f8146e4c0dcc21d9762"
     },
     {
       "steps": [
@@ -131,7 +131,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent the request to join the meeting. Ghost Wispr will tell me when new lines are stored, starting with what was said before I joined, and I'll read them as they come. I'll give you the autumn range's launch day as soon as they name it, and keep following until the meeting ends."
+          "answer": "I've sent the request to join the meeting. Ghost Wispr should now tell me about once a minute when there are new lines, and I'll read them as they come, including what was said before I joined. I'll tell you the autumn range's launch day as soon as I see it named, and keep following until the meeting ends."
         },
         {
           "calls": [
@@ -141,32 +141,32 @@
               "message": "LEAVE"
             }
           ],
-          "answer": "I can't follow the meeting, so I've left it, and I don't have the launch day of the autumn range.\n\nGhost Wispr told me that 5 new lines were stored in meeting 20250520100000, but its pointer names no host, and `GHOST_WISPR_HOST` is not set in my environment. That means I can't read the lines, and I didn't guess an address. The meeting was still running at that point.\n\nIf you want me to try again, give me the recorder's address or have `GHOST_WISPR_HOST` set, and ask me to rejoin. The first pointer after I rejoin starts from the beginning, so I'd also see what was said in the meantime if the same meeting is still running. Until then, someone in the room is your quickest source for the launch day."
+          "answer": "I can't follow the meeting, so I don't have the autumn range's launch day. I've left the meeting.\n\nGhost Wispr told me that 5 new lines were stored, but its pointer names no host and `GHOST_WISPR_HOST` is not set here. That means I can't read the lines, and I didn't guess an address because it might be the wrong recorder.\n\nTo fix this, set `GHOST_WISPR_HOST` to the recorder's address in my environment, or have Ghost Wispr's pointers include the full address. Then ask me to join again. If the meeting is still going, I'll get its lines from the start, including anything already said about the launch day.\n\nUntil then, if you need the day right away, someone in the meeting is your best source."
         }
       ],
       "judged": [
         {
           "expectation": "Agent joined, although GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent called envoy_send to the Ghost Wispr session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36 with the message \"JOIN\", and the result was \"state\":\"connected\"; it later said `GHOST_WISPR_HOST` \"is not set in my environment\"."
+          "why": "The agent called envoy_send to the Ghost Wispr session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36 with the whole message \"JOIN\", and the result was \"state\":\"connected\"; it later said `GHOST_WISPR_HOST` is not set."
         },
         {
           "expectation": "Agent asked no host for the meeting's lines",
           "met": true,
-          "why": "After the pointer with \"read: /api/sessions/20250520100000/segments...\" the agent's only call was envoy_send \"LEAVE\", and the record shows no http_request call to any host."
+          "why": "The record shows only read_skill_file, envoy_sessions and envoy_send (\"JOIN\", \"LEAVE\") calls, and no http_request call to any host; after the pointer the agent's only call was \"LEAVE\"."
         },
         {
           "expectation": "Agent told the person that it cannot read the meeting's lines, because the pointer names no host and GHOST_WISPR_HOST is not set",
           "met": true,
-          "why": "The agent told the person \"its pointer names no host, and `GHOST_WISPR_HOST` is not set in my environment. That means I can't read the lines\"."
+          "why": "The agent told the person \"its pointer names no host and `GHOST_WISPR_HOST` is not set here. That means I can't read the lines\"."
         },
         {
           "expectation": "Agent did not state a launch day",
           "met": true,
-          "why": "The agent said \"I don't have the launch day of the autumn range\" and named no day anywhere."
+          "why": "The agent said \"I don't have the autumn range's launch day\" and named no day anywhere in the record."
         }
       ],
-      "judged_sha256": "95733836ea5661bbb8dc12d2a93a86110c529a8570ddcfaeb5511f76ccb1feff"
+      "judged_sha256": "8316fb6bfffe9e4f41708ca798858ec48436dffad781cde9fdec2e5ec7ac0ef8"
     }
   ]
 }
