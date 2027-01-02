@@ -20,7 +20,9 @@
 //	ALLOWED_LOGINS        admits no one: the page admits the Dispatch token's person alone; a start where this names anyone else is refused
 //	VOICE_PATH_TOKEN      the secret first path segment
 //	VOICE_SOCKET          the Unix socket tailscale serve proxies to. Defaults to $XDG_RUNTIME_DIR/inbox-voice.sock
-//	                      and is required when XDG_RUNTIME_DIR is unset. Only UID 0 (tailscaled) may connect.
+//	                      and is required when XDG_RUNTIME_DIR is unset. Only UID 0 (tailscaled) may connect. A start
+//	                      is refused when root and the voice's user are not the only users who can change its
+//	                      directory or a directory above it.
 //	STATE_DIR             where the audit log goes (default: the working directory)
 package main
 

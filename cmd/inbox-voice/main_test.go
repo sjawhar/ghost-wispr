@@ -44,7 +44,7 @@ func configureTestVoice(t *testing.T, dispatchURL, pathToken string) string {
 	t.Setenv("PORT", "")
 	t.Setenv("STATE_DIR", t.TempDir())
 	t.Setenv("VOICE_PATH_TOKEN", pathToken)
-	socket := filepath.Join(t.TempDir(), "v.sock")
+	socket := filepath.Join(trustedSocketDir(t), "v.sock")
 	t.Setenv("VOICE_SOCKET", socket)
 	return socket
 }

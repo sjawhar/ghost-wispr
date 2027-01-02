@@ -93,12 +93,12 @@ func TestTheServerComparesTheLoginExactly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for login, want := range map[string]int{
-		"kim@example.com":      http.StatusOK,
-		"KIM@EXAMPLE.COM":      http.StatusNotFound,
-		"Kim@example.com":      http.StatusNotFound,
-		"\u212Aim@example.com": http.StatusNotFound,
-		"k\u0130m@example.com": http.StatusNotFound,
-		"kim@example.com ":     http.StatusNotFound,
+		"kim@example.com":       http.StatusOK,
+		"KIM@EXAMPLE.COM":       http.StatusNotFound,
+		"Kim@example.com":       http.StatusNotFound,
+		"\u212Aim@example.com":  http.StatusNotFound,
+		"k\u0130m@example.com":  http.StatusNotFound,
+		"kim@example.com" + " ": http.StatusNotFound,
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/"+testToken+"/", nil)
 		r.Header.Set(LoginHeader, login)

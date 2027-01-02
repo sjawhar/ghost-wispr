@@ -22,12 +22,82 @@ type socketListener struct {
 func (l *socketListener) Addr() net.Addr { return l.addr }
 func (l *socketListener) Close() error   { return l.close() }
 
+// unsafeDirError is a directory on the socket's path that a user other than
+// root and the voice's own can change. Such a user could move the voice's
+// socket aside and listen at its path, and tailscale serve, which dials the
+// path for each connection, would hand the owner's requests to that socket.
+type unsafeDirError struct {
+	dir, why string
+	uid      int
+}
+
+func (e *unsafeDirError) Error() string {
+	return fmt.Sprintf("%s %s, so another user could put their own socket in the voice's place: "+
+		"put VOICE_SOCKET in a directory that only root and user %d can change, such as $XDG_RUNTIME_DIR", e.dir, e.why, e.uid)
+}
+
+// openTrustedDir opens dir, an absolute clean path, for reading, once it has
+// found dir and every directory above it owned by root or by uid, writable
+// by no one else (no group or other write bit, so no shared sticky directory
+// such as /tmp), and none of them a symbolic link. It walks down from / with
+// openat and O_NOFOLLOW, so the directory it opens is the one it checked.
+func openTrustedDir(dir string, uid int) (*os.File, error) {
+	at := "/"
+	fd, err := unix.Open(at, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: at, Err: err}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := checkTrustedDir(fd, at, uid); err != nil {
+		return nil, err
+	}
+	for _, name := range strings.Split(strings.TrimPrefix(dir, "/"), "/") {
+		if name == "" {
+			continue // dir is /
+		}
+		at = filepath.Join(at, name)
+		next, err := unix.Openat(fd, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, &os.PathError{Op: "open", Path: at, Err: err}
+		}
+		_ = unix.Close(fd)
+		fd = next
+		if err := checkTrustedDir(fd, at, uid); err != nil {
+			return nil, err
+		}
+	}
+	opened, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	return os.NewFile(uintptr(opened), dir), nil
+}
+
+// checkTrustedDir refuses fd, the directory at path, unless it is a
+// directory that root or uid owns and that no one else may write.
+func checkTrustedDir(fd int, path string, uid int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	switch {
+	case st.Mode&unix.S_IFMT == unix.S_IFLNK:
+		return &unsafeDirError{dir: path, why: "is a symbolic link", uid: uid}
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return &unsafeDirError{dir: path, why: "is not a directory", uid: uid}
+	case (st.Uid != 0 && st.Uid != uint32(uid)) || st.Mode&0o022 != 0:
+		return &unsafeDirError{dir: path, uid: uid,
+			why: fmt.Sprintf("can be changed by a user other than root and user %d (owner %d, mode %#o)", uid, st.Uid, st.Mode&0o7777)}
+	}
+	return nil
+}
+
 func listenPrivateSocket(path string) (net.Listener, error) {
 	dir, name := filepath.Split(path)
-	if !filepath.IsAbs(path) || name == "" || strings.IndexByte(path, 0) >= 0 || len(path) >= len(unix.RawSockaddrUnix{}.Path) {
-		return nil, errors.New("the socket needs an absolute Unix socket pathname")
+	if !filepath.IsAbs(path) || path != filepath.Clean(path) || name == "" || strings.IndexByte(path, 0) >= 0 || len(path) >= len(unix.RawSockaddrUnix{}.Path) {
+		return nil, errors.New("the socket needs an absolute, clean Unix socket pathname")
 	}
-	parent, err := os.Open(dir)
+	parent, err := openTrustedDir(filepath.Clean(dir), os.Geteuid())
 	if err != nil {
 		return nil, err
 	}

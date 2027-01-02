@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -52,6 +53,37 @@ func status(t *testing.T, client *http.Client, url, login string) int {
 	return resp.StatusCode
 }
 
+// trustedSocketDir is a new directory, mode 0700, for a test's socket, where
+// the voice accepts one: each directory above it is owned by root or the
+// test's user and no one else may write it. t.TempDir is under /tmp, a shared
+// sticky directory the voice refuses. It is made in the test user's runtime
+// directory ($XDG_RUNTIME_DIR), else the home directory, else /run.
+func trustedSocketDir(t *testing.T) string {
+	t.Helper()
+	home, _ := os.UserHomeDir()
+	var refused []string
+	for _, base := range []string{os.Getenv("XDG_RUNTIME_DIR"), home, "/run"} {
+		if !filepath.IsAbs(base) {
+			continue
+		}
+		f, err := openTrustedDir(filepath.Clean(base), os.Geteuid())
+		if err != nil {
+			refused = append(refused, err.Error())
+			continue
+		}
+		_ = f.Close()
+		dir, err := os.MkdirTemp(base, "inbox-voice-test-")
+		if err != nil {
+			refused = append(refused, err.Error())
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	t.Fatalf("no directory the voice accepts for a test socket: %s", strings.Join(refused, "; "))
+	return ""
+}
+
 // TestTheSocketAdmitsOnlyTailscaled checks the socket mode, and that the
 // listener closes an accepted connection from the wrong UID before HTTP.
 func TestTheSocketAdmitsOnlyTailscaled(t *testing.T) {
@@ -66,7 +98,7 @@ func TestTheSocketAdmitsOnlyTailscaled(t *testing.T) {
 		{"another user", me + 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "v.sock")
+			path := filepath.Join(trustedSocketDir(t), "v.sock")
 			ln, err := listenSocket(path, tc.peer, t.Logf)
 			if err != nil {
 				t.Fatal(err)
@@ -125,25 +157,24 @@ func TestTheSocketChecksTheConnectingProcessesUID(t *testing.T) {
 		t.Skip("a root test process is needed to launch the client as UID 65534")
 	}
 
-	dir, err := os.MkdirTemp("", "inbox-voice-peer-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	if err := os.Chmod(dir, 0o711); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "v.sock")
+	path := filepath.Join(trustedSocketDir(t), "v.sock")
 	ln, err := listenSocket(path, tailscaledUID, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	// Deliberately allow the child to connect through the filesystem so the
-	// peer check, rather than mode 0600, is what rejects the request.
+	// Deliberately let the child connect: the socket is writable by all, and
+	// the child is handed it as an open file, so neither mode 0600 nor the
+	// private directories above it keep the child out, and the peer check is
+	// what rejects the request.
 	if err := os.Chmod(path, 0o666); err != nil {
 		t.Fatal(err)
 	}
+	socket, _, err := openSocketInode(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = socket.Close() }()
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}), ReadHeaderTimeout: time.Second}
@@ -158,8 +189,8 @@ func TestTheSocketChecksTheConnectingProcessesUID(t *testing.T) {
 	// The Go build directory can be private to root. Inherit the executable
 	// so the child can re-exec without traversing that directory.
 	cmd := exec.CommandContext(t.Context(), "/proc/self/fd/3", "-test.run=^TestTheSocketChecksTheConnectingProcessesUID$")
-	cmd.ExtraFiles = []*os.File{exe}
-	cmd.Env = append(os.Environ(), childSocket+"="+path)
+	cmd.ExtraFiles = []*os.File{exe, socket}
+	cmd.Env = append(os.Environ(), childSocket+"=/proc/self/fd/4")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("unprivileged peer test: %v\n%s", err, out)
@@ -175,7 +206,7 @@ func TestTheSocketChecksTheConnectingProcessesUID(t *testing.T) {
 // that is not a socket, or cannot start where a stopped voice left its
 // socket. The control is that stale socket, which it replaces.
 func TestListenSocketReplacesOnlyASocket(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedSocketDir(t)
 	file := filepath.Join(dir, "file")
 	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
@@ -218,7 +249,7 @@ func TestListenSocketReplacesOnlyASocket(t *testing.T) {
 }
 
 func TestListenSocketPreservesALiveSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v.sock")
+	path := filepath.Join(trustedSocketDir(t), "v.sock")
 	first, err := listenSocket(path, uint32(os.Getuid()), t.Logf)
 	if err != nil {
 		t.Fatal(err)
@@ -240,7 +271,7 @@ func TestListenSocketPreservesALiveSocket(t *testing.T) {
 }
 
 func TestListenSocketClosePreservesAReplacement(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedSocketDir(t)
 	path := filepath.Join(dir, "v.sock")
 	ln, err := listenSocket(path, uint32(os.Getuid()), t.Logf)
 	if err != nil {
@@ -262,7 +293,7 @@ func TestListenSocketClosePreservesAReplacement(t *testing.T) {
 }
 
 func TestListenSocketRemovesItsPathOnCloseAndCanRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v.sock")
+	path := filepath.Join(trustedSocketDir(t), "v.sock")
 	for range 2 {
 		ln, err := listenSocket(path, uint32(os.Getuid()), t.Logf)
 		if err != nil {
@@ -278,7 +309,7 @@ func TestListenSocketRemovesItsPathOnCloseAndCanRestart(t *testing.T) {
 }
 
 func TestListenSocketClosesEvenWhenTheDirectoryIsLocked(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedSocketDir(t)
 	path := filepath.Join(dir, "v.sock")
 	ln, err := listenSocket(path, uint32(os.Geteuid()), t.Logf)
 	if err != nil {
@@ -303,8 +334,8 @@ func TestListenSocketClosesEvenWhenTheDirectoryIsLocked(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		_ = external.Close()
-		<-done
-		t.Fatal("another process holding the directory lock blocked Close")
+		err := <-done
+		t.Fatalf("another process holding the directory lock blocked Close (it returned %v once released)", err)
 	}
 	if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
 		_ = conn.Close()
@@ -318,6 +349,144 @@ func TestListenSocketClosesEvenWhenTheDirectoryIsLocked(t *testing.T) {
 		t.Fatalf("the next start could not reclaim the stale socket: %v", err)
 	}
 	_ = next.Close()
+}
+
+// TestTheSocketMustBeInADirectoryOnlyRootOrTheVoiceCanChange fails if the
+// voice listens where its socket's directory, or a directory above it, is
+// one that another user can change: that user could move the live socket
+// aside and listen at its path, and tailscale serve, which dials the path for
+// each connection, would connect to theirs. Each refusal must name that
+// directory and leave nothing in the socket's directory. The control is a
+// private runtime directory like the one systemd makes for a user
+// ($XDG_RUNTIME_DIR, mode 0700), the voice's default, where it listens.
+func TestTheSocketMustBeInADirectoryOnlyRootOrTheVoiceCanChange(t *testing.T) {
+	t.Run("control: the user's runtime directory", func(t *testing.T) {
+		runtime := filepath.Join(trustedSocketDir(t), "runtime")
+		if err := os.Mkdir(runtime, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", runtime)
+		t.Setenv("VOICE_SOCKET", "")
+		t.Setenv("PORT", "")
+		path, err := voiceSocket(t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := listenSocket(path, uint32(os.Geteuid()), t.Logf)
+		if err != nil {
+			t.Fatalf("the voice refused its runtime directory: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err != nil {
+			t.Fatalf("the socket in the runtime directory does not accept a dial: %v", err)
+		}
+		_ = conn.Close()
+	})
+	for _, tc := range []struct {
+		name  string
+		modes []os.FileMode // of directories made one in another below a trusted one
+	}{
+		{"a parent anyone may write", []os.FileMode{0o777}},
+		{"a shared sticky parent, as /tmp", []os.FileMode{os.ModeSticky | 0o777}},
+		{"a parent its group may write", []os.FileMode{0o770}},
+		{"a private parent in a directory anyone may write", []os.FileMode{0o777, 0o700}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, weak := trustedSocketDir(t), ""
+			for _, mode := range tc.modes {
+				dir = filepath.Join(dir, "d")
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatal(err)
+				}
+				if weak == "" && mode.Perm()&0o022 != 0 {
+					weak = dir
+				}
+			}
+			assertRefusedDirectory(t, filepath.Join(dir, "v.sock"), weak)
+		})
+	}
+	t.Run("a symbolic link to a private directory", func(t *testing.T) {
+		base := trustedSocketDir(t)
+		private, link := filepath.Join(base, "private"), filepath.Join(base, "link")
+		if err := os.Mkdir(private, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(private, link); err != nil {
+			t.Fatal(err)
+		}
+		assertRefusedDirectory(t, filepath.Join(link, "v.sock"), link)
+	})
+	t.Run("a parent another user owns", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("a root test process is needed to give a directory to another user")
+		}
+		dir := filepath.Join(trustedSocketDir(t), "d")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(dir, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		assertRefusedDirectory(t, filepath.Join(dir, "v.sock"), dir)
+	})
+}
+
+// assertRefusedDirectory checks that the voice refuses to listen at path
+// because of weak, a directory another user can change, before it put
+// anything in the socket's directory.
+func assertRefusedDirectory(t *testing.T, path, weak string) {
+	t.Helper()
+	ln, err := listenSocket(path, uint32(os.Geteuid()), t.Logf)
+	if err == nil {
+		_ = ln.Close()
+		t.Fatalf("the voice listened at %s, below %s", path, weak)
+	}
+	var unsafe *unsafeDirError
+	if !errors.As(err, &unsafe) || unsafe.dir != weak {
+		t.Fatalf("listen at %s = %v, want a refusal that names %s", path, err, weak)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 0 {
+		t.Errorf("a refused start left %v in the socket's directory (%v)", entries, err)
+	}
+}
+
+// TestTheVoiceRefusesToStartOnASocketAnotherUserCouldReplace fails if the
+// command starts with VOICE_SOCKET in a directory anyone may write, or if its
+// error does not name that directory as the stop reason. The control is
+// TestTheVoiceAsksDispatchOnceAtStart, whose socket is in a private directory.
+func TestTheVoiceRefusesToStartOnASocketAnotherUserCouldReplace(t *testing.T) {
+	dispatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/me" || r.Header.Get("Authorization") != "Bearer token" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"kind":"agent","person":"owner@example.com","session":"s-1"}`)
+	}))
+	defer dispatch.Close()
+	configureTestVoice(t, dispatch.URL, "startup-test-path-token")
+	shared := filepath.Join(trustedSocketDir(t), "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(shared, "inbox-voice.sock")
+	t.Setenv("VOICE_SOCKET", socket)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := run(ctx, uint32(os.Geteuid()))
+	var unsafe *unsafeDirError
+	if !errors.As(err, &unsafe) || unsafe.dir != shared || !strings.Contains(err.Error(), "can be changed by a user other than root and user") {
+		t.Fatalf("start = %v, want the refusal that names %s", err, shared)
+	}
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused start left its socket path: %v", err)
+	}
 }
 
 // TestTheVoiceAsksDispatchOnceAtStart fails if the started command asks

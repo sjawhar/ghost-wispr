@@ -36,8 +36,10 @@ func voiceSocket(logf func(string, ...any)) (string, error) {
 // accepted. The page trusts the login header that tailscale serve sets, so
 // nothing but tailscale serve may reach it: a TCP port on 127.0.0.1 let any
 // local process that knew the path token send the owner's login itself. The
-// socket is mode 0600. An existing socket is replaced only if no process
-// is listening on it.
+// socket is mode 0600, in a directory that only root and the voice's user
+// can change, as is every directory above it: anyone else could move the
+// socket aside and listen at its path. An existing socket is replaced only if
+// no process is listening on it.
 func listenSocket(path string, peer uint32, logf func(string, ...any)) (net.Listener, error) {
 	ln, err := listenPrivateSocket(path)
 	if err != nil {
