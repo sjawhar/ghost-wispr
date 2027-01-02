@@ -460,7 +460,7 @@ func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementC
 	}
 	claim, err := scanRefinementStart(s.db.QueryRow(`UPDATE sessions
 		SET refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1,
-		    refinement_resume = CASE WHEN refinement_resume = 'attempted' THEN 'attempted' /* mutant R7a */ WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
+		    refinement_resume = CASE WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
 		WHERE id = ? AND status = 'ended' AND test_session = 0 AND (audio_path != '' OR audio_removed_at != '')
 		  AND refinement_status != 'running' AND NOT `+splicePending+refinementStartReturning, id), id)
 	if err == nil {
@@ -834,7 +834,7 @@ func (s *SQLiteStore) RefinementWarnings() ([]RefinementWarning, error) {
 		        AND (refinement_status = 'failed' OR refinement_error != '' OR refinement_resume = 'exhausted'))
 		       OR (refinement_status = 'completed' AND refinement_error != ''))
 		  AND refinement_resume IN ('', 'exhausted')
-		  AND status NOT IN ('merged', 'discarded') AND test_session = 0
+		  AND status NOT IN ('discarded') /* mutant R10a */ AND test_session = 0
 		ORDER BY started_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list refinement warnings: %w", err)
