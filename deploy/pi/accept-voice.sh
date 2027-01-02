@@ -2597,7 +2597,8 @@ confirm_rig() {
   over=$(awk -v heard="$rig_level" -v room="$rig_room_db" 'BEGIN { printf "%.1f", heard - room }')
   awk -v over="$over" -v need="$rig_heard_db" 'BEGIN { exit !(over >= need) }' \
     || unknown "$step: rig microphone: the Jabra's start sound peaks at $rig_level dB at the rig, $over dB over the room's $rig_room_db dB, less than $rig_heard_db dB: the rig microphone is not live or not near the Jabra"
-  pass "$step: rig microphone: the room peaks at $rig_room_db dB with the voice silent, and the Jabra's start sound at $rig_level dB, $over dB over it (at least $rig_heard_db dB)"
+  # calibrate_rig's form, with no step: a step's own PASS lines are its checks' results.
+  pass "rig microphone: the room peaks at $rig_room_db dB with the voice silent, and the Jabra's start sound at $rig_level dB, $over dB over it (at least $rig_heard_db dB)"
 }
 
 # rig_peak FILE: rig_level, the loudest sample of the rig recording FILE in dB of full scale

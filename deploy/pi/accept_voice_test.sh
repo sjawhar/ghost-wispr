@@ -7252,8 +7252,8 @@ expect_builds states-unit-env-loopback branch unit-settings
 expect_rc wake 0
 # The rig checked with no person, before any change (confirm_rig), and measured again for the run.
 expect_no_line wake 'PERSON:'
-expect_line wake "PASS: wake-sound: rig microphone: the room peaks at -62.0 dB with the voice silent, and the Jabra's start sound at -12.2 dB, 49.8 dB over it (at least 20 dB)"
-expect_line wake 'PASS: rig microphone: the room peaks at -62.0 dB'
+expect_exact_line wake "PASS: rig microphone: the room peaks at -62.0 dB with the voice silent, and the Jabra's start sound at -12.2 dB, 49.8 dB over it (at least 20 dB)"
+expect_exact_line wake 'PASS: rig microphone: the room peaks at -62.0 dB with the voice silent; sound starts at -50 dB'
 expect_line wake 'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart'
 expect_line wake 'PASS: wake-sound: no call passed 400 ms'
 expect_line wake 'NOTE: wake-sound call 3: '
