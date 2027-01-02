@@ -8714,6 +8714,8 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # nothing. The slow LEAVE (join-leave-slow) needs it longer than SLOW_LEAVE_MS, or the step would fail
 # waiting for the page to show the leave before it could say what the delay means.
 readonly join_args='--step agent-join --event-timeout 60 --answer-timeout 60'
+# A unit whose voice and paused listener are on (join-listener-closed): each pause leaves it listening.
+readonly join_listener_env=${original_env/GHOST_WISPR_VOICE_ENABLED=false/GHOST_WISPR_VOICE_ENABLED=true}$'\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
   late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
@@ -8744,7 +8746,7 @@ run_agent_join_cases() {
   # A unit whose paused listener is on, which the step found closed: each pause, the cleanup's too,
   # leaves it listening, so the cleanup must close it again (POST /api/close), as restore does.
   # shellcheck disable=SC2086
-  launch_person join-listener-closed 'agent-join,join-listener-closed' "$echo_listener_env" -- $join_args
+  launch_person join-listener-closed 'agent-join,join-listener-closed' "$join_listener_env" -- $join_args
   # join-late-over on a step that first reads the meeting's lines 30 s after the unit stored the
   # first one: the control that the step measures from the store and not from its own read.
   # shellcheck disable=SC2086
