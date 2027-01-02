@@ -332,12 +332,12 @@ func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, se
 // person's Retry pressed before the retry reached the session, say, whose
 // refinement stays failed until it claims, so the retry's own start is
 // refused, retryNotClaimed); while a deletion's cut of the recording is
-// pending, which the deletion refines after; and while its refinement is
-// pending or running, unless the retry's wait for the sealed lines ended,
-// which leaves the retry's own refinement pending. That attempt's commit
-// makes the summary. The retry's own attempt writes no such mark: its mark
-// is attempted, which stays after its wait for the sealed lines ended, and
-// this then makes the summary.
+// pending, after which the deletion makes the summary; and while its
+// refinement is pending or running, unless the retry's wait for the sealed
+// lines ended, which leaves the retry's own refinement pending. That
+// attempt's commit makes the summary. The retry's own attempt writes no
+// such mark: its mark is attempted, which stays after its wait for the
+// sealed lines ended, and this then makes the summary.
 func (d *segmentDeleteRunner) summarizeOwedAfterRetry(ctx context.Context, sessionID string, end retryEnd) error {
 	current, err := d.store.GetSession(sessionID)
 	if err != nil {
