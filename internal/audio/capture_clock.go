@@ -56,8 +56,8 @@ const captureRateRange = 0.005
 
 // captureRateSpread is how narrow the range of rates the bounds allow must be
 // before a CaptureClock times buffers by its middle, as a share of the
-// nominal rate: 20 ppm, so the rate is off by 10 ppm at most, while the
-// count shows each frame within the lag the rate allows (captureCountLagMost).
+// nominal rate: 20 ppm, so the rate is off by 10 ppm at most once the count
+// shows each frame within the lag learned so far (countLag).
 const captureRateSpread = 20e-6
 
 // captureHullMost is how many bounds a CaptureClock keeps for the rate before
