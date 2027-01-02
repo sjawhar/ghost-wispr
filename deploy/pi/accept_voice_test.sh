@@ -1407,8 +1407,9 @@ def react(kind, start, end):
 # and holds no call (the knob broken), so the voice answers inside the exchange; -no-call makes no
 # call and answers inside it too; -filler-pending leaves the word said inside the held exchange
 # undecided; -filler-late writes that word's row only after the call's result, as the unit writes
-# an owed row again, with the time it began inside the exchange; and -late-said puts the held answer
-# under said.
+# an owed row again, with the time it began inside the exchange; -late-said puts the held answer
+# under said; -untimed gives the held answer's row a time the step cannot read; and -call-waits
+# never gives the held question's call its result.
 WAKE_TEXT_STATES = ("nothing-held", "held", "cut")
 
 
@@ -1474,12 +1475,15 @@ def wake_text_react(kind, start, end):
         if "wake-text-delay-ignored" in SCENARIO or "wake-text-no-call" in SCENARIO:
             delay = 0
         result = end + 100 + 25 * delay if delay else end + 200
+        if state == "held" and "wake-text-call-waits" in SCENARIO:
+            result = FAR
         delayed = result > finish
         if "wake-text-no-call" not in SCENARIO:
             emit(kind="voice-row", due=end + 100, session=session, exchange=1, category="calls", answered=result,
                  row={"id": 80 + n, "at": iso(end + 100), "name": "transcript", "status": "running"})
             emit(kind="timing", due=end + 100, event="function_call", session_id=session, name="transcript")
-            emit(kind="timing", due=result, event="function_result", session_id=session, name="transcript", status="ok")
+            if result < FAR:
+                emit(kind="timing", due=result, event="function_result", session_id=session, name="transcript", status="ok")
         emit(kind="ws", due=end + 500, event={"type": "voice_spoken", "session_id": session})
         filler = {"id": 30 + n, "at": iso(end + 300), "text": "Let me read the transcript first.", "held": False}
         if state == "held" and "wake-text-filler-pending" in SCENARIO:
@@ -1496,7 +1500,7 @@ def wake_text_react(kind, start, end):
             emit(kind="voice-row", due=finish + 300, session=session, exchange=1, category="said",
                  row={"id": 50 + n, "at": iso(end + 1000), "text": "The weather is fine.", "held": False})
             return
-        if state == "held" and "wake-text-no-answer" in SCENARIO:
+        if state == "held" and SCENARIO & {"wake-text-no-answer", "wake-text-call-waits"}:
             return
         late = result + 300
         decided = state == "held" or (state == "cut" and "wake-text-cut-decided-first" in SCENARIO)
@@ -1512,6 +1516,8 @@ def wake_text_react(kind, start, end):
                 row["pending"] = True
             if state == "held" and "wake-text-late-said" in SCENARIO:
                 category, row["held"] = "said", False
+            if state == "held" and "wake-text-untimed" in SCENARIO:
+                row["at"] = "not-a-time"
             emit(kind="voice-row", due=late, session=session, exchange=1, category=category, row=row)
         if state == "cut" and "wake-text-cut-part-decided" in SCENARIO:
             wake_text_decided_row(late, session)
@@ -5436,7 +5442,7 @@ readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held fi
   dgagent twice other-session dropped decided cut-decided-first second-held cut-nothing late-wake
   two-wakes two-speeches two-rows held-0 no-answer first-words same-session no-exchange
   person-session cut-part-decided cut-part-later decided-after-wake delay-ignored no-call
-  filler-pending filler-late late-said)
+  filler-pending filler-late late-said untimed)
 run_wake_text_cases() {
 local scenario
 launch wake-text-pass wake-text '' -- --step wake-text --held-question @question.wav \
@@ -5456,6 +5462,10 @@ done
 # A call delay too short to hold the result past the exchange (30 s, in the fake 750 ms after the
 # call, inside the exchange): the voice answers inside it, and the step must not pass.
 launch wake-text-short-delay wake-text '' -- --step wake-text --held-question @question.wav \
+  --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20 --call-delay 30
+# A call whose result never comes: the step waits the answer timeout and the call delay from the
+# question (20 s and 30 s here, so that the case waits 50 s), and must not pass.
+launch wake-text-call-waits wake-text,wake-text-call-waits '' -- --step wake-text --held-question @question.wav \
   --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20 --call-delay 30
 # The call delay's control on the driver's side: the driver as main had it, whose resumes ask for no
 # call delay, beside the files it reads from its directory. The fake unit then answers inside the
@@ -5627,6 +5637,12 @@ expect_rc wake-text-filler-pending 2
 expect_line wake-text-filler-pending "UNKNOWN: wake-text held: the voice's rows of words inside the exchange hold 1 under held or uncertain, not said"
 expect_rc wake-text-late-said 2
 expect_line wake-text-late-said "UNKNOWN: wake-text held: the rows of words that came after the call's result hold 1 under said"
+#     The late answer's row holds a time the step cannot read, or the call's result never comes
+#     within the answer timeout and call delay from the question.
+expect_rc wake-text-untimed 2
+expect_line wake-text-untimed "UNKNOWN: wake-text held: the voice's rows of words after the last read that found its call waiting hold 1 with no time the step can read"
+expect_rc wake-text-call-waits 2
+expect_line wake-text-call-waits "UNKNOWN: wake-text held: the voice's call still waited for its result 50 s after the question (call delay 30 s)"
 #     The word said inside the exchange written only after the call's result: its time places it
 #     inside the exchange, and the step passes.
 expect_rc wake-text-filler-late 0
@@ -5667,7 +5683,7 @@ expect_exact_line wake-text-no-exchange 'PASS: wake-text: cleanup: deleted test 
 # 28. A person's own session started while the step ran: the step passes, names it, and leaves it.
 expect_rc wake-text-person-session 0
 expect_line wake-text-person-session 'NOTE: wake-text: cleanup: left session person-1 on the unit: it is no test session'
-for name in wake-text-pass wake-text-own-clips wake-text-no-delay wake-text-short-delay "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
+for name in wake-text-pass wake-text-own-clips wake-text-no-delay wake-text-short-delay wake-text-call-waits "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
   expect_restored "$name"
   # The step prints no word of the room, of a clip or of an answer, in a verdict or in an error.
   expect_no_line "$name" 'The weather is fine'
