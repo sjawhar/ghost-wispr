@@ -256,7 +256,9 @@ def http(url):
         if m:
             sid, rest = m.group(1), m.group(2) or ""
             if rest == "":
-                return 200, {"id": sid, "test_session": has(s, "test-session")}
+                # GET /api/sessions/{id} as the unit answers it: the session and all of its lines.
+                return 200, {"session": {"id": sid, "test_session": has(s, "test-session")},
+                             "segments": [{"id": 1, "session_id": sid, "text": "meetingword-xyzzy", "start_ms": 0}]}
             if rest == "/joined-agents":
                 if has(s, "no-route"):
                     return 404, {"error": "not found"}
@@ -451,10 +453,12 @@ def probe(args):
 
 
 def curl(args):
-    """The Pi's curl: -sS, --max-time N, -o FILE and -w FORMAT (\n and %{http_code}) on one URL."""
-    out, fmt, url = None, "", None
+    """The Pi's curl: -s, -S, -f (--fail), --max-time N, -o FILE and -w FORMAT (\n and %{http_code}) on one
+    URL."""
+    out, fmt, url, fail = None, "", None, False
     while args:
-        if args[0] in ("-sS", "-s", "-S", "-f"):
+        if re.fullmatch(r"-[fsS]+", args[0]) or args[0] == "--fail":
+            fail = fail or "f" in args[0]
             args = args[1:]
         elif args[0] in ("--max-time", "-o", "-w") and len(args) > 1:
             if args[0] == "-o":
@@ -472,6 +476,9 @@ def curl(args):
         sys.stderr.write("fake curl: not the unit's API: %s\n" % url)
         return 7
     code, body = http(url[len(prefix):])
+    if fail and code >= 400:
+        sys.stderr.write("curl: (22) The requested URL returned error: %d\n" % code)
+        return 22
     text = json.dumps(body)
     if out:
         with open(out, "w") as f:
@@ -545,7 +552,7 @@ export TEST_BIN=$bin TEST_AGENTS=$work/agents.json TEST_IDS=$work/ids
 
 # tailscale: only `tailscale --socket=<the test's socket> ssh ghost-wispr@<the Pi> COMMAND`, which
 # runs COMMAND here as the Pi's shell would, with the Pi's fakes first on PATH and the standard input
-# passed on.
+# passed on. What COMMAND prints, all that leaves the Pi, is kept in $TEST_LOG/wire too.
 cat >"$bin/tailscale" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$TEST_LOG/tailscale"
@@ -558,7 +565,8 @@ if [[ $* == 'date +%s' && -e $TEST_LOG/clock-fails ]]; then
   echo 'fake tailscale: the connection dropped' >&2
   exit 255
 fi
-PATH="$TEST_PIBIN:$PATH" GHOST_WISPR_DEPLOY_DIR="$TEST_DEPLOY" exec bash -c "$*"
+PATH="$TEST_PIBIN:$PATH" GHOST_WISPR_DEPLOY_DIR="$TEST_DEPLOY" bash -c "$*" | tee -a "$TEST_LOG/wire"
+exit "${PIPESTATUS[0]}"
 EOF
 
 # Each other fake is fake.py under its own name: stub PATH COMMAND writes the program PATH, which
@@ -621,6 +629,7 @@ c.execute("INSERT INTO app_state(key, value) VALUES('voice_envoy_session_id', ?)
 c.commit()
 PY
   : >"$work/out"
+  : >"$TEST_LOG/wire"
 }
 
 # run_driver ARGS...: the driver in the driver checkout, with the fakes; its output in $work/out and
@@ -716,8 +725,10 @@ python3 "$FAKE" read | jq -e '[.sends[] | select(.delivery != "steer")] | length
 # The control's JOIN went to the voice's own Envoy session, from the unit's binary.
 python3 "$FAKE" read | jq -e '[.joins[] | select(.title == "Ghost Wispr test agent")] | length == 1' >/dev/null \
   || fail 'the test Envoy session did not join once'
-# No word of the meeting: the driver read each range to a discard.
+# No word of the meeting: the driver read each range to a discard, and it read the meeting's test
+# session flag on the Pi, so no word of the meeting left the Pi.
 no_line 'xyzzy'
+! grep -q xyzzy "$TEST_LOG/wire" || fail 'a word of the meeting left the Pi'
 
 # An agent session that advertises aside and not steer gets aside.
 setup aside-only

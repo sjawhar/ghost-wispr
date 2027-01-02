@@ -326,15 +326,17 @@ read_status() {
 # read_meeting: the unit records a meeting that is not a test session; its id in meeting.
 meeting=''
 read_meeting() {
+  local flag
   read_status
   [[ -n $recording ]] || refuse 'the unit records no meeting (GET /api/status names no active session): the check runs while it records a meeting that is not a test session'
   [[ $recording =~ $session_re ]] || unknown "GET /api/status names an active session that is no session id: $recording"
-  pi_get "/api/sessions/$recording"
-  [[ $http_code == 200 ]] || unknown "cannot read GET /api/sessions/$recording ($http_code)"
-  case $(jq -r '.test_session' <<<"$http_body" 2>/dev/null) in
+  # GET /api/sessions/ID answers the session and all its lines, so jq on the Pi keeps only the
+  # session's test flag, and no word of the meeting leaves the Pi.
+  flag=$(pi_run "curl -fsS --max-time 10 '$api/api/sessions/$recording' | jq -c '{test_session: .session.test_session}'" 2>"$work/pi.err") || flag=
+  case $(jq -r '.test_session' <<<"$flag" 2>/dev/null) in
     false) ;;
     true) refuse "the unit records $recording, a test session: the check runs while it records a meeting that is not a test session" ;;
-    *) unknown "GET /api/sessions/$recording does not say whether it is a test session" ;;
+    *) unknown "GET /api/sessions/$recording on the Pi does not say whether it is a test session: $(tail -n 1 "$work/pi.err")" ;;
   esac
   meeting=$recording
 }
