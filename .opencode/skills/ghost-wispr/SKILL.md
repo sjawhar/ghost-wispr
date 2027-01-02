@@ -44,7 +44,7 @@ Why: a resume ends a pause that a person set, for example for a lecture. People 
 
 ### Quote transcript words only in private places
 
-You may quote transcript words only in places that only the staff and agents of the organisation that runs the recorder can read. Examples are its issue tracker, its memory and its private files. Never quote them in a public repository, a public issue or pull request, or a public page. Never quote them in any other place that people outside that organisation can read. This rule covers every quote, including the transcript lines that the steps below tell you to quote. Your own session record and your model calls are not such a quote.
+You may quote transcript words only in places that only the staff and agents of the organisation that runs the recorder can read. Examples are its issue tracker, its memory and its private files. Never quote them in a public repository, a public issue or pull request, or a public page. Never quote them in any other place that people outside that organisation can read. This rule covers every quote, including the transcript lines that the steps in this skill's files tell you to quote. Your own session record and your model calls are not such a quote.
 
 Why: a person can delete words on the recorder, but that deletion cannot remove a quote.
 
@@ -64,4 +64,8 @@ Why: the recorder cannot identify who speaks. Anyone whose voice reaches its mic
 
 ## Authorization
 
-The recorder's authorization table runs in observe mode: it logs a request that it would refuse, and serves it. You read without a token. If a read answers 401 or 403, the table is enforced, and you need a token. If `GHOST_WISPR_AUTH_TOKEN` is set on the server, add `-u "ghost-wispr:$GHOST_WISPR_AUTH_TOKEN"` to requests.
+The recorder's authorization table runs in observe mode: it logs a request that it would refuse, and serves it. You read without a token. A refusal says why:
+
+- 401 with `WWW-Authenticate: Basic`: the server sets `GHOST_WISPR_AUTH_TOKEN`. Add `-u "ghost-wispr:$GHOST_WISPR_AUTH_TOKEN"` to requests.
+- 401 with the error `no identity this unit admits`, or 403 with `this caller may not use this route`: the table refuses you. Do not guess a token: tell the person you work for.
+- 403 with `invalid session id`: the session id in the address is not one the recorder writes. Check the id.

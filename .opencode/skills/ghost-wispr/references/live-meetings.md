@@ -8,9 +8,9 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
 
 1. **Join** when a person asks you to, or when Ghost Wispr asks you in its own text. Find Ghost Wispr's Envoy session, titled `Ghost Wispr` (`envoy_sessions`), and send it a message whose whole text is `JOIN`, in capitals. It can be a reply to a message from Ghost Wispr. Any other text is a message to the room.
    - You need no address of the recorder to join: `JOIN` goes through Envoy.
-   - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again.
+   - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again. But if `envoy_sessions` lists no session titled `Ghost Wispr`, or the send fails, you have not joined: tell the person you work for, and do not send `JOIN` to another session.
    - You can join while nothing records: you then listen to the next meeting.
-   - End your turn. The next message from the meeting is a pointer, and none comes until the recorder stores a line or the meeting ends. The first pointer starts at 0, so it also names what people said before you joined.
+   - End your turn. The next message from the meeting is a pointer. If the meeting already has lines, it can come at once; otherwise none comes until the recorder stores a line or the meeting ends. The first pointer starts at 0, so it also names what people said before you joined.
    - Do not read the meeting's lines before the first pointer comes, also when the person wants an answer soon: that pointer names them, and you would read them twice.
 2. **Read the new lines** when a pointer comes. A pointer looks like this:
 
@@ -31,7 +31,7 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
    - If your cursor is higher than `since`, you have read some of these lines. Read the `read` address with your cursor in place of the number after `since=`. If your cursor is `to_ms` or higher, there is nothing to read.
 
    Then keep `to_ms` as your cursor, unless your cursor is already higher, and end your turn. Pointers go on until one says `ended: true` or you leave.
-   - Use the `read` address as the pointer gives it: it names the recorder, unless it starts with `/`. If it does not answer, or answers with an error, ask once more. If that fails too, leave, and tell the person who asked you to join.
+   - Use the `read` address as the pointer gives it: it names the recorder, unless it starts with `/`. If it does not answer, or answers with an error, ask once more. If that fails too, keep your cursor as it was and end your turn: your cursor is then lower than the next pointer's `since`, so you read those lines with the next one. If both tries at the next pointer fail too, leave, and tell the person who asked you to join. If the read that fails is of the last pointer, tell that person that you could not read its lines, and send no `LEAVE`.
    - If the `read` address starts with `/`, it names no recorder. Put the value of `GHOST_WISPR_HOST` in front of it. If that variable is not set, you cannot read the lines: do not use `http://localhost:8080`, and do not guess a host. Leave, and tell the person who asked you to join that you cannot read the lines, because the pointer names no host and `GHOST_WISPR_HOST` is not set.
    - If Ghost Wispr asked you to join, no person did. Say why you left in your answer to the person you work for, and send Ghost Wispr nothing but `LEAVE`.
    - In a pointer's address, write `since` only as `0` or as a whole number copied from a `to_ms`. A `since` that is lost on the way gives no error: you get the lines from 0 again.
