@@ -1742,9 +1742,9 @@ def follow_up_answer(n, end, opens, ack=None):
     voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": end_tag}))
 
 
-def stop_speech(stop_at, reason, cause):
+def stop_speech(stop_at, reason, cause, tail_ms=None):
     """The voice's stop, at STOP_AT, of the answer playing then, for REASON (the stop line's);
-    stops.log names CAUSE."""
+    stops.log names CAUSE. TAIL_MS, when given, is how long the audio plays on after the stop."""
     items = timeline()
     for item in items:
         if item["kind"] == "sound" and item["tag"].startswith("speech-") and item["start"] <= stop_at < item["end"]:
@@ -1752,7 +1752,7 @@ def stop_speech(stop_at, reason, cause):
             if ASOUND:
                 # The service applies the stop, as it writes the speaker's status (drop): the
                 # audio's tail after it, in ms.
-                tail = 800 if drain else 50 if "tail-50" in SCENARIO else 21 if "tail-21" in SCENARIO else 0
+                tail = tail_ms if tail_ms is not None else 800 if drain else 50 if "tail-50" in SCENARIO else 21 if "tail-21" in SCENARIO else 0
                 emit(kind="stop-request", due=stop_at, speech=item["tag"], drain=tail, reason=reason)
                 # The answer the request is for plays on until the service applies it, however
                 # late: a stop on its way ends the answer, not the clock (hold_item).
@@ -1760,7 +1760,7 @@ def stop_speech(stop_at, reason, cause):
                 log_to("stops.log", "%d: %s; requested the stop of %s, due at %d; %s" % (now_ms(), cause, item["tag"], stop_at, speech_span(items, item["tag"], stop_at)))
             else:
                 # The Output drops its queue within 5 ms; today's path drains 800 ms more.
-                emit(kind="cut", tag=item["tag"], at=stop_at, sound_end=stop_at + (800 if drain else 5), drain=drain)
+                emit(kind="cut", tag=item["tag"], at=stop_at, sound_end=stop_at + (tail_ms if tail_ms is not None else 800 if drain else 5), drain=drain)
                 emit(kind="timing", due=stop_at, event="stop", session_id="session-1", reason=reason)
             return
     log_to("stops.log", "%d: %s, and no speech plays at its stop, %d" % (now_ms(), cause, stop_at))
@@ -2955,8 +2955,8 @@ def curl(args):
                 log_to("write-pauses.log", str(t))
             # end-work-slow: a unit whose session end's work holds what the pause must do. The step
             # starts the encode of a session's end as it sends the pause (the ffmpeg shim marks it in
-            # load-encoding); while it runs, the answer's cancel waits 300 ms, and the voice socket
-            # stays open (ss).
+            # load-encoding); while it runs, the speaker's drop of the stopped answer is 300 ms behind
+            # the stop, and the voice socket stays open (ss).
             encoding = False
             if "end-work-slow" in SCENARIO:
                 deadline = time.time() + 1
@@ -2965,7 +2965,7 @@ def curl(args):
                 encoding = os.path.exists(spath("load-encoding"))
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
                 if encoding:
-                    stop_speech(t + 300, "capture gate closed", "POST /api/pause at %d, under the end's encode" % t)
+                    stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d, under the end's encode" % t, tail_ms=300)
                 elif "pause-late" in SCENARIO:
                     first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
                     emit(kind="timing", due=first + 900, event="stop", session_id="session-1", reason="capture gate closed")
@@ -6316,8 +6316,8 @@ launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
 plain_resume_driver cancel-plain-resume
 # shellcheck disable=SC2086
 launch cancel-plain-resume long,asound,stop-rounds-2 yes -- $cancel_args
-# A unit whose session end's work holds the answer's cancel (end-work-slow): under the encode the
-# step runs at each pause (load_encode_start), the cancel waits 300 ms, which fails.
+# A unit whose session end's work holds the speaker's drop (end-work-slow): under the encode the
+# step runs at each pause (load_encode_start), the stopped answer plays on 300 ms, which fails.
 # shellcheck disable=SC2086
 launch cancel-end-work-slow long,asound,stop-rounds-2,end-work-slow yes -- $cancel_args
 # The load encode's own paths: lame where the Pi has no ffmpeg; an encode that fails; no encoder.
