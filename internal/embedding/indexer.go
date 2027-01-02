@@ -135,11 +135,13 @@ func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, trans
 // missing, of other text or of another model, one chunk a call, and stores
 // each vector as it comes: a call refused past the retry policy fails the
 // index with the chunks embedded before it kept, and the next index of the
-// session (BackfillMissing finds it) sends only the rest.
+// session (BackfillMissing finds it) sends only the rest. A transcript with
+// no words has no chunks: its index removes the session's chunks.
 func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string, generation int) error {
+	text := storage.IndexedText{Transcript: transcript, Generation: generation}
 	chunks := SplitIntoChunks(transcript, i.chunkSize)
 	if len(chunks) == 0 {
-		return nil
+		return i.store.DeleteEmbeddingChunksAtOrAfterText(sessionID, 0, text)
 	}
 
 	// The session's own chunks only: a backfill indexes many sessions, and a
@@ -155,7 +157,6 @@ func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string
 	}
 
 	// Chunks past the transcript's end go first, so none outlives a failure.
-	text := storage.IndexedText{Transcript: transcript, Generation: generation}
 	if err := i.store.DeleteEmbeddingChunksAtOrAfterText(sessionID, len(chunks), text); err != nil {
 		return err
 	}

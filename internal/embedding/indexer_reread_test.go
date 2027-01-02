@@ -216,3 +216,33 @@ func TestAnIndexOfStoredTextFollowsTheTextThatReplacedIt(t *testing.T) {
 		t.Fatalf("the session has chunks %v; want the newer text's, %v (the older's are %v)", got, rereadChunksOf(newer), rereadChunksOf(older))
 	}
 }
+
+// TestAnIndexOfATextWithNoWordsRemovesTheSessionsChunks fails if an index
+// that ends with the session's text having no words leaves the chunks of
+// the text it had: a text with no words has no chunks. The session's text,
+// whose every chunk is stored, is emptied at the same generation; then an
+// index runs of the empty text, or of the former text, which the store
+// refuses, so the run reads the empty text again.
+func TestAnIndexOfATextWithNoWordsRemovesTheSessionsChunks(t *testing.T) {
+	const older = "alpha bravo charlie delta echo"
+	for _, tc := range []struct{ name, indexed string }{
+		{"an index of the empty text", ""},
+		{"an index of the former text, which reads the empty text again", older},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, generation := rereadStore(t, older)
+			indexer := NewIndexer(&gateClient{}, store, rereadChunkWords)
+			indexStoredText(t, store, indexer, older, generation)
+			if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = '' WHERE id = 's'`); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := indexer.IndexSessionAtGeneration(context.Background(), "s", tc.indexed, generation); err != nil {
+				t.Fatalf("the index returned %v; want nil", err)
+			}
+			if got := rereadStoredChunks(t, store); len(got) != 0 {
+				t.Fatalf("the session, whose text has no words, has chunks %v; want none (the former text's are %v)", got, rereadChunksOf(older))
+			}
+		})
+	}
+}
