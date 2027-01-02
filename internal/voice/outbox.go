@@ -163,8 +163,8 @@ type Outbox struct {
 	timer    interface{ Stop() bool }
 }
 
-// NewOutbox builds the outbox cfg describes.
-func NewOutbox(cfg OutboxConfig) *Outbox {
+// NewOutbox builds the outbox cfg describes. It only reads cfg.
+func NewOutbox(cfg *OutboxConfig) *Outbox {
 	logf := cfg.Logf
 	if logf == nil {
 		logf = log.Printf

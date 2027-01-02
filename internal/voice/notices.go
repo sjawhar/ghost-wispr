@@ -46,7 +46,7 @@ const unheardNoticeRetry = 5 * time.Minute
 // which the unit runs on; a test gives its own. goWork runs each retry as a
 // piece of work (OutboxConfig.Go); nil runs it on the timer's goroutine.
 func NewUnheardNotices(store NoticeStore, send MessageSender, answer DispatchAnswer, clock LoopTime, goWork func(func(context.Context)), logf func(format string, args ...any)) *Outbox {
-	return NewOutbox(OutboxConfig{
+	return NewOutbox(&OutboxConfig{
 		Queue:  noticeQueue{store: store},
 		Send:   send,
 		Answer: answer,
