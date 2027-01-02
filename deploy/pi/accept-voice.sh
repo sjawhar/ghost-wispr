@@ -496,6 +496,8 @@ case $step in
     held_question=${held_question:-$clips_dir/wake-text-held-question.wav}
     question=${question:-$clips_dir/wake-text-question.wav}
     go_ahead=${go_ahead:-$clips_dir/go-ahead.wav}
+    # At most three digits after leading zeros, so that no value wraps past 64 bits into the range.
+    [[ $call_delay =~ ^0*[0-9]{1,3}$ ]] || usage_error '--call-delay takes 1 to 600'
     call_delay=$((10#$call_delay))
     ((call_delay >= 1 && call_delay <= 600)) || usage_error '--call-delay takes 1 to 600'
     ;;
@@ -3376,7 +3378,7 @@ step_late_answer() {
 # began after the call's result, which came after the last read that found the call waiting. late is
 # every row that is not inside, and untimed a row whose time the step cannot read (at, RFC 3339 on
 # the wall clock in UTC, as time_ms reads it), which only $spoken can place.
-# shellcheck disable=SC2016 # A jq program: $spoken and $cutoff are jq's variables, not the shell's.
+# shellcheck disable=SC2016 # A jq program: its $spoken, $cutoff and $row are jq's variables.
 readonly wake_text_jq='
   def spoke: (.text // "") | test("\\S");
   def at_ms: (.at // "")

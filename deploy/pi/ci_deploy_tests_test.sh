@@ -133,7 +133,8 @@ scratch=$(sed -n 's/^voice acceptance test: its files are in //p' "$work/scratch
 
 name='voice scratch, no directory'
 # A TMPDIR that does not exist: mktemp fails, and the test must stop there, naming it, and list no
-# case. A test that went on would make its files with no directory before them, in /bin and /.
+# case. A test that went on would name no directory, and a later check would stop it with a message
+# that does not say why.
 if TMPDIR=$work/no-such-dir GW_TEST_LIST=1 GW_TEST_ONLY=cancel bash "$repo_root/deploy/pi/accept_voice_test.sh" \
   >"$work/no-dir.out" 2>"$work/no-dir.err"; then
   fail "accept_voice_test.sh went on with a TMPDIR that does not exist: $(paste -sd ' ' "$work/no-dir.out")"
