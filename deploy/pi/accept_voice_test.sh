@@ -22,7 +22,7 @@
 # verification check's negative control. Cases run in parallel; each records its failures, and the
 # run goes on, so that one run shows every assertion that fails. The cases of the steps whose checks
 # keep 1 s or more of real margin run at a time scale of 0.25 (time_scale); the rest run at the Pi's
-# pace (pi_pace). CI runs it in four parts (GW_TEST_PART, "the run" below); GW_TEST_ONLY=SECTION runs
+# pace (pi_pace). CI runs it in five parts (GW_TEST_PART, "the run" below); GW_TEST_ONLY=SECTION runs
 # one section, such as follow-up. Killed early, it leaves nothing for long: its fake services end
 # within 5 s of it, and a driver still restoring its case within 150 s.
 set -uo pipefail
@@ -4580,11 +4580,15 @@ driver_env() {
 #   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
 #   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
 # - agent-join: its one bound on its own pace, half the unit's 60 s interval from A's pointer to A's
-#   LEAVE (accept-voice.sh, step_agent_join), holds the step's own work between them: its poll of A's
-#   log, two drain_messages and send_agent, each a few jq processes, 30000 ms (7500 real). Runs at a
-#   load1 of 59 and 88 used up to 36 s of it (9 s real) and read UNKNOWN in join-round-at-press,
-#   join-leave-stops-all, join-sorted-address and join-drive-late (2027-01-01). At 1 those 30 s are
-#   real, as are its 60 s event timeouts and its 90 s windows for each pointer.
+#   LEAVE (accept-voice.sh, step_agent_join), holds the step's own work between them, 30000 ms (7500
+#   real). The pointer comes as the person's reading is stored, since the fake's round, as the
+#   unit's, answers new lines at once; the step then ends its ask, polls A's log, drains A and B and
+#   sends the LEAVE: about ten process starts (jq, sleep, subshells). Their cost is real and does
+#   not shrink with the scale: in one window at a load1 of about 60, the span took 3.75 to 9 s real
+#   at 0.25 and 4 to 11 s at 1; at 0.25 join-leave-stops-all, join-sorted-address and
+#   join-drive-late read UNKNOWN there, and join-round-at-press at a load1 of 88 (2027-01-01). On
+#   that machine one jq start took 0.4 s at the median (2027-01-02). At 1 those 30 s are real, as
+#   are its 60 s event timeouts and its 90 s windows for each pointer.
 # The steps left at 0.25 check states, CPU shares, transcripts, reads and refusals, with no gap of the
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
@@ -9128,14 +9132,15 @@ check_agent_join_cases() {
 # section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
 # (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21). It holds the agent-join section too, at the Pi's pace (pi_pace), whose
-# cases wait through the step's 90 s windows and compute almost nothing. With agent-join at 0.25 this
-# part's step took 6 min 45 s on CI (2027-01-01) against the 40 minutes the job allows. At 1 no case
-# takes more than 4 times as long as at 0.25, so the part should take about 27 minutes at most.
-# GW_TEST_JOBS overrides either.
+# of about 42 (2026-12-21).
+# Part 5 holds the agent-join section alone, at the Pi's pace (pi_pace), and runs voice_part_jobs[4]
+# of its cases at once, more than the CPUs: each waits through the step's 90 s windows and computes
+# almost nothing. In part 3, 5 at a time beside write-acts and delivery, it made that part's job take
+# 18 minutes on CI, against about 3 without it (2027-01-02).
+# GW_TEST_JOBS overrides any of them.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join)
-readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery agent-join' 'steps ask-agent early-ack send-state')
-readonly voice_part_jobs=('' 9 5 '')
+readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state' 'agent-join')
+readonly voice_part_jobs=('' 9 5 '' 10)
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
