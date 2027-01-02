@@ -2784,6 +2784,11 @@ def curl(args):
             elif "send-no-state" not in SCENARIO:
                 if "send-no-receiver" in SCENARIO:
                     sent["state"] = "no_receiver"
+                elif "send-stopped-live" in SCENARIO:
+                    # A voice that ended without its close: its registration reads live until the
+                    # hub expires it, while no process holds its subscription (the hub's stopped).
+                    # A step that judged the recipient state alone would pass it.
+                    sent.update(state="stopped", recipient_state="live")
                 else:
                     sent["state"] = "connected"
                     sent["recipient_state"] = "gone" if "send-recipient-gone" in SCENARIO else "live"
@@ -4547,8 +4552,8 @@ check_ask_agent_cases() {
 # that state passes the check on a hub that answers not live, and does not pass the control.
 # send_state_scenarios: the scenario of each case that runs the step with the fixture of the same
 # name, so that run and check name the same list once.
-readonly send_state_scenarios=(no-receiver recipient-gone no-state refused refused-state no-notice
-  wrong-notice other-sender no-register no-session-id)
+readonly send_state_scenarios=(no-receiver recipient-gone stopped-live no-state refused refused-state
+  no-notice wrong-notice other-sender no-register no-session-id)
 # The one line of the driver that judges the state the hub gives the sender, which the state-blind
 # driver makes pass whatever the state.
 # shellcheck disable=SC2016 # The line is the driver's, matched literally.
@@ -4708,6 +4713,11 @@ check_send_state_cases() {
   # recipient is not pinned here; the case pins that the step reads the field and wants live.
   expect_rc send-state-recipient-gone 1
   expect_line send-state-recipient-gone 'FAIL: agent-send-state: Envoy answered the sender state connected, recipient state gone, want connected and live'
+  # The other way round: a recipient state live beside a state that is not connected. The step
+  # must read both fields, not the recipient state alone.
+  expect_rc send-state-stopped-live 1
+  expect_line send-state-stopped-live 'FAIL: agent-send-state: Envoy answered the sender state stopped, recipient state live, want connected and live'
+  expect_no_line send-state-stopped-live 'PASS: agent-send-state: Envoy answered'
   # Only an answer that names no state at all leaves the step unable to judge.
   expect_rc send-state-no-state 2
   expect_line send-state-no-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (recipient state none)"
