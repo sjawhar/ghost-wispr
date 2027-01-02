@@ -2353,9 +2353,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    only a process on the Pi may send), so each session it opens is a test session: the unit never
    summarizes it, uploads it to Drive or announces it on Envoy. The voice and its tools are the same
    in a test session, and no step reads a summary. One difference remains: an ordinary session's end
-   also encodes its recording and starts its refinement and summary, so a test session's end loads
-   the unit less, and `playback-cancel` and `pause-closes-vendors` time what follows a pause without
-   that load. Before it changes anything, the step refuses a build without test sessions
+   also encodes its recording to MP3 and starts its refinement and summary, and a test session's end
+   does not. So `playback-cancel` and `pause-closes-vendors`, which time what follows a pause, run
+   that encode on the Pi themselves as they send each pause (`ffmpeg -f s16le -ar RATE -ac 1`, or
+   `lame`, on as many samples as the capture span holds, at the unit's microphone rate), and wait
+   for it after the window they time; they refuse to run without `ffmpeg` or `lame`, and an encode
+   that fails is `UNKNOWN`. Before it changes anything, the step refuses a build without test sessions
    (`GET /api/openapi.json` lists no `test_session` on `POST /api/resume`). A session of one of the
    step's voice exchanges that is no test session fails the step once the voice first speaks, before
    any pause of the step ends it, and a session of an earlier run of the unit fails it before the

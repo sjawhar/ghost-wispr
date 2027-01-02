@@ -220,6 +220,9 @@ session that started after the unit first ran on the loopback, and fails when on
 session, had a Drive folder, or is still on the unit after its delete. An ordinary session that
 only the unit's listing shows (a person's merge or Drive restore makes one) fails the step and is
 left. With --unit, states deletes nothing, and fails naming each session /ws named.
+playback-cancel and pause-closes-vendors run, as they send each pause, the MP3 encode an ordinary
+session's end runs (ffmpeg, else lame; they refuse without either), so that what they time after a
+pause carries its load.
 
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
@@ -1903,6 +1906,7 @@ anchor_pid=
 poller_pid=
 speak_pid=
 watcher_pid=
+load_pid=
 probe_pid=
 step_unknown=false
 step_failed=false
@@ -1965,13 +1969,18 @@ on_exit() {
 }
 
 # stop_background: end the speaker recording, the playback poller, the /ws subscription, the test
-# agent, and measure-echo's speech while the readers read.
+# agent, measure-echo's speech while the readers read, and a load encode still running.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 stop_background() {
   if [[ -n $watcher_pid ]]; then
     kill "$watcher_pid" 2>/dev/null
     wait "$watcher_pid" 2>/dev/null
     watcher_pid=
+  fi
+  if [[ -n $load_pid ]]; then
+    kill "$load_pid" 2>/dev/null
+    wait "$load_pid" 2>/dev/null
+    load_pid=
   fi
   stop_recording
   stop_poller
@@ -2205,9 +2214,8 @@ start_voice_run() {
 # does, and the session's end, which runs the voice's end of it for a test session too; none reads a
 # summary, a refinement or a Drive upload. One difference remains: a test session's end writes its
 # recording as WAV alone, where an ordinary one's also encodes it and starts its refinement and
-# summary, so the unit carries less load after a pause than it does at the end of a person's
-# session, and the steps that time what follows a pause (playback-cancel, pause-closes-vendors)
-# time it without that load. The step checks the session of each of its voice exchanges
+# summary, so the steps that time what follows a pause (playback-cancel, pause-closes-vendors) run
+# that encode themselves at each pause (load_encode_start). The step checks the session of each of its voice exchanges
 # (check_test_session), before its first pause where it pauses while it runs, and its exit deletes
 # every session of the run (test_span_cleanup). states, whose resumes are plain, runs the exit's
 # cleanup too (session_guard).
@@ -2295,6 +2303,60 @@ check_first_sessions() {
   else
     note "${1}/ws named no session of the run by the voice's first words; the restart after the run and the exit check its sessions"
   fi
+}
+
+# ---- the load of a session's end: playback-cancel and pause-closes-vendors ----
+
+# A pause ends the recording session. An ordinary session's end encodes its recording to MP3 (the
+# recorder, internal/audio: ffmpeg -f s16le -ar RATE -ac 1 -i RAW OUT.mp3, else lame), and a test
+# session's end does not, so the two steps that time what follows a pause would time it without
+# that load. At each timed pause the step so runs the same encode on the Pi itself, as the unit's
+# user, of as many samples as the capture span holds by then (from resume_sent, at the unit's
+# microphone rate: GHOST_WISPR_MIC_SAMPLE_RATE in its environment, 16000 by default), random ones,
+# which cost the encoder at least what speech does. It starts the encode as it sends the pause,
+# where the unit's end starts its own once Deepgram's last results are in, so the encode covers the
+# whole window the step times. The refinement and summary an ordinary end starts are requests over
+# the network, which load the Pi little. The step waits for each encode after its window; one that
+# fails is UNKNOWN, since the window was then timed without the load.
+
+load_encoder=
+# load_precondition: before any change, the encoder an ordinary session's end runs: ffmpeg, else
+# lame.
+load_precondition() {
+  if command -v ffmpeg >/dev/null; then
+    load_encoder=ffmpeg
+  elif command -v lame >/dev/null; then
+    load_encoder=lame
+  else
+    refuse "$step needs ffmpeg or lame on the Pi, the encoder an ordinary session's end runs, to load each pause as a real session's end does"
+  fi
+}
+
+# load_encode_start: start the encode of a session's end in the background (load_pid).
+load_encode_start() {
+  local rate bytes
+  rate=$(tr '\0' '\n' <"/proc/$unit_pid/environ" 2>/dev/null | sed -n 's/^GHOST_WISPR_MIC_SAMPLE_RATE=//p' | tail -n 1)
+  [[ $rate =~ ^[1-9][0-9]*$ ]] || rate=16000
+  bytes=$((($(now_ms) - resume_sent) * rate * 2 / 1000 / 2 * 2))
+  ((bytes >= rate * 2)) || bytes=$((rate * 2))
+  head -c "$bytes" /dev/urandom >"$work_dir/load.raw" || unknown "$step: cannot write the load encode's input"
+  rm -f -- "$work_dir/load.mp3"
+  if [[ $load_encoder == ffmpeg ]]; then
+    ffmpeg -nostdin -loglevel error -y -f s16le -ar "$rate" -ac 1 -i "$work_dir/load.raw" "$work_dir/load.mp3" >"$work_dir/load.err" 2>&1 &
+  else
+    lame --quiet -r -s "$(awk -v r="$rate" 'BEGIN { print r / 1000 }')" --bitwidth 16 -m m "$work_dir/load.raw" "$work_dir/load.mp3" >"$work_dir/load.err" 2>&1 &
+  fi
+  load_pid=$!
+}
+
+# load_encode_wait PREFIX: wait for the encode load_encode_start started; one that failed is UNKNOWN.
+load_encode_wait() {
+  local rc=0
+  [[ -n $load_pid ]] || return 0
+  wait "$load_pid" || rc=$?
+  load_pid=
+  ((rc == 0)) && [[ -s $work_dir/load.mp3 ]] \
+    || unknown "${1}the encode that loads the pause as an ordinary session's end does ($load_encoder) failed (exit $rc): $(head -c 300 "$work_dir/load.err" 2>/dev/null | tr '\n' ' '), so the pause was timed without that load"
 }
 
 # test_span_cleanup: the exit of a step that runs the cleanup (session_guard), once the run changed
@@ -5392,12 +5454,14 @@ step_playback_cancel() {
     # the step times the output's cancel, not the voice's own stop. Capture resumes once the stop's
     # quiet has been recorded, and the resume plays the start sound, which the step tells apart by
     # its calibration.
+    load_encode_start
     pause_sent=$(now_ms)
     api_post /api/pause >/dev/null || fail "playback-cancel stop $i: POST /api/pause failed"
     wait_for_timing stop "$pause_sent" $((pause_sent + event_timeout * 1000)) \
       || timing_fail "playback-cancel stop $i: no stop line in the timing log within $event_timeout s of POST /api/pause"
     stop_ats+=("$timing_at")
     sleep 1.5
+    load_encode_wait "playback-cancel stop $i: "
     resume_capture "playback-cancel stop $i: "
     resume_ats+=("$resume_sent")
     resume_reads+=($((resume_sent + capturing_ms)))
@@ -5760,6 +5824,7 @@ step_pause_closes_vendors() {
         fi
       done <<<"$vendor_sockets"
       ((candidates == 1)) || unknown "$step $engine round $round: ss found $candidates new sockets to $host, not one identifiable voice socket"
+      load_encode_start
       pause_sent=$(now_ms)
       api_post /api/pause >/dev/null || fail "$step $engine round $round: POST /api/pause failed"
       pause_done=$(now_ms)
@@ -5779,6 +5844,7 @@ step_pause_closes_vendors() {
       ((read_end <= pause_sent + 500)) \
         || unknown "$step $engine round $round: the voice socket closed by $((read_end - pause_sent)) ms after the pause request, but its deadline cannot be decided"
       sleep 2
+      load_encode_wait "$step $engine round $round: "
       stop_recording
       analyse_recording "$rig_threshold_db"
       ((recording_end_early >= pause_done + 1500)) \
@@ -6591,6 +6657,9 @@ if [[ $test_span_step == true ]]; then
 elif [[ $session_guard == true && $attached == false ]]; then
   sessions_precondition
 fi
+case $step in
+  playback-cancel | pause-closes-vendors) load_precondition ;;
+esac
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
 esac

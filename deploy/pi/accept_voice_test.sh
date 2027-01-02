@@ -2953,8 +2953,20 @@ def curl(args):
             t = now_ms()
             if "write-acts" in SCENARIO:
                 log_to("write-pauses.log", str(t))
+            # end-work-slow: a unit whose session end's work holds what the pause must do. The step
+            # starts the encode of a session's end as it sends the pause (the ffmpeg shim marks it in
+            # load-encoding); while it runs, the answer's cancel waits 300 ms, and the voice socket
+            # stays open (ss).
+            encoding = False
+            if "end-work-slow" in SCENARIO:
+                deadline = time.time() + 1
+                while not os.path.exists(spath("load-encoding")) and time.time() < deadline:
+                    time.sleep(0.01)
+                encoding = os.path.exists(spath("load-encoding"))
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
-                if "pause-late" in SCENARIO:
+                if encoding:
+                    stop_speech(t + 300, "capture gate closed", "POST /api/pause at %d, under the end's encode" % t)
+                elif "pause-late" in SCENARIO:
                     first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
                     emit(kind="timing", due=first + 900, event="stop", session_id="session-1", reason="capture gate closed")
                 else:
@@ -3421,7 +3433,7 @@ def ss(args):
     if "vendor-close" in SCENARIO:
         service = json.loads(read("service.json") or "{}")
         questions = read("questions.log").splitlines()
-        if "vendor-missing" not in SCENARIO and questions and int(questions[-1].split()[1]) >= int(read("vendor-resumed", "0").strip() or 0) and (level() == "recording" or "vendor-stuck" in SCENARIO):
+        if "vendor-missing" not in SCENARIO and questions and int(questions[-1].split()[1]) >= int(read("vendor-resumed", "0").strip() or 0) and (level() == "recording" or "vendor-stuck" in SCENARIO or ("end-work-slow" in SCENARIO and os.path.exists(spath("load-encoding")))):
             engine = service.get("engine")
             peer = "203.0.113.6:443" if engine == "gptlive" else "203.0.113.5:443"
             socket("192.168.1.5:40006", peer, None if "vendor-no-bytes" in SCENARIO else 100)
@@ -3617,6 +3629,17 @@ EOF
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
   fi
 done
+# ffmpeg as the step's load encode runs it (load_encode_start): it logs its arguments (encodes.log),
+# marks the encode while it runs (load-encoding), and writes its output; with end-work-slow it runs
+# 1.5 s, as the end's work of a slow unit holds the CPU.
+cat >"$root/bin/ffmpeg" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GW_FAKE_STATE/encodes.log"
+: >"$GW_FAKE_STATE/load-encoding"
+if [[ ${GW_FAKE_SCENARIO:-} == *end-work-slow* ]]; then sleep 1.5; else sleep 0.05; fi
+printf 'fake mp3\n' >"${!#}"
+rm -f -- "$GW_FAKE_STATE/load-encoding"
+EOF
 # python3 as the Pi runs it, but with clock-replace-*, the driver's clock is the fake's
 # (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
 # real one: the interpreter itself, which python_executable finds through the python3 on PATH, so
@@ -5710,6 +5733,11 @@ wait
 # shellcheck disable=SC2086
 launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
 wait
+# A unit whose session end's work holds the voice socket's close (end-work-slow): under the encode
+# the step runs at each pause (load_encode_start), the socket stays open past 500 ms, which fails.
+# shellcheck disable=SC2086
+launch vendor-end-work-slow vendor-close,end-work-slow,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
 # shellcheck disable=SC2086
 launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
 wait
@@ -5752,6 +5780,14 @@ expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
 [[ $(grep -c '^NOTE: pause-closes-vendors dgagent round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
   || check_failed 'vendor-pass: Deepgram did not time all 20 rounds'
 expect_restored vendor-pass
+# Each pause of the pass ran the encode an ordinary session's end runs, as the recorder runs it;
+# a unit whose end's work holds the socket's close under it fails.
+[[ $(grep -c -- '-f s16le -ar 16000 -ac 1 -i ' "$root/vendor-pass/state/encodes.log" 2>/dev/null) == 40 ]] \
+  || check_failed "vendor-pass: the step ran $(grep -c . "$root/vendor-pass/state/encodes.log" 2>/dev/null) encodes of a session's end, want one at each of its 40 pauses"
+expect_rc vendor-end-work-slow 1
+expect_line vendor-end-work-slow 'FAIL: pause-closes-vendors gptlive round 1: voice socket '
+expect_line vendor-end-work-slow 'remained open more than 500 ms after pause'
+expect_restored vendor-end-work-slow
 expect_rc vendor-stuck 1
 expect_line vendor-stuck 'FAIL: pause-closes-vendors gptlive round 1:'
 expect_line vendor-stuck 'socket'
@@ -6258,6 +6294,10 @@ launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
 plain_resume_driver cancel-plain-resume
 # shellcheck disable=SC2086
 launch cancel-plain-resume long,asound,stop-rounds-2 yes -- $cancel_args
+# A unit whose session end's work holds the answer's cancel (end-work-slow): under the encode the
+# step runs at each pause (load_encode_start), the cancel waits 300 ms, which fails.
+# shellcheck disable=SC2086
+launch cancel-end-work-slow long,asound,stop-rounds-2,end-work-slow yes -- $cancel_args
 # Exact duplicate output timing lines must still use the stronger chime-relative measurement.
 # shellcheck disable=SC2086
 launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
@@ -7662,6 +7702,13 @@ expect_load_case cancel
 # session for the run, where the unit opens one each time capture resumes.
 expect_test_span cancel playback-cancel 1
 expect_plain_resume cancel-plain-resume playback-cancel 'playback-cancel stop 1: '
+# Each stop ran the encode an ordinary session's end runs; a unit whose end's work holds the cancel
+# under it fails.
+[[ $(grep -c -- '-f s16le -ar 16000 -ac 1 -i ' "$root/cancel/state/encodes.log" 2>/dev/null) == 2 ]] \
+  || check_failed "cancel: the step ran $(grep -c . "$root/cancel/state/encodes.log" 2>/dev/null) encodes of a session's end, want one at each of its 2 stops"
+expect_rc cancel-end-work-slow 1
+expect_line cancel-end-work-slow "FAIL: playback-cancel: a stop's speech was heard at the rig microphone"
+expect_restored cancel-end-work-slow
 expect_line cancel 'PASS: playback-cancel: the poller sees the speaker'\''s stream run at '
 # Each stop is a POST /api/pause during the answer, and capture resumes after it; no clip stops it.
 # The fake plays the start sound at each resume, a sound at the rig after the stop that the step
