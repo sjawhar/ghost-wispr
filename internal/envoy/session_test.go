@@ -593,7 +593,9 @@ func TestADispatchDeliveryCarriesItsAnswerAddress(t *testing.T) {
 		want                  *DispatchDelivery
 		followed              bool
 	}{
-		{"a direct message", "dispatch", direct, &DispatchDelivery{ID: messageID, Attempt: 1}, false},
+		// A direct message's delivery names no target: the address takes the
+		// message's own, which Dispatch's reply route takes for every answer.
+		{"a direct message", "dispatch", direct, &DispatchDelivery{ID: messageID, Attempt: 1, Target: "session:pi-session-1"}, false},
 		{"a message on an issue, delivered again", "dispatch", onIssue, &DispatchDelivery{ID: messageID, Attempt: 3}, false},
 		{"a comment that mentions the session", "dispatch", mention, &DispatchDelivery{Comment: true, ID: commentID, Attempt: 1, Target: "session:pi-session-1"}, false},
 		{"an event the session only follows", "dispatch", followed, nil, true},
