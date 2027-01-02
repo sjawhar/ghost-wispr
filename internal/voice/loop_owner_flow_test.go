@@ -66,7 +66,9 @@ func TestAResultOfNoOwnerPanicsAsItIsHeard(t *testing.T) {
 // TestAWakeOfAnotherMeetingEndsTheOpenExchange fails if a wake whose words
 // are another meeting's, or another epoch's, joins the open exchange or
 // leaves it open beside the new one, or if a result of another epoch that is
-// no wake joins it.
+// no wake joins it. It also fails if the conversation of the ended exchange,
+// whose voice had not begun to answer, stays open until that exchange's
+// quiet, as one cut short by a meeting's end or start does.
 func TestAWakeOfAnotherMeetingEndsTheOpenExchange(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -104,6 +106,10 @@ func TestAWakeOfAnotherMeetingEndsTheOpenExchange(t *testing.T) {
 			}
 			if !r.logged("voice: exchange ended (a wake of another meeting)") {
 				t.Errorf("the log holds %q, want the exchange's end for the other wake", r.logsNow())
+			}
+			if !lc.keeps {
+				r.clock.Advance(loopCheckEvery)
+				eventually(t, "the conversation of the ended exchange closed at the next check", c1.isClosed)
 			}
 		})
 	}
@@ -1480,6 +1486,34 @@ func TestAWakeTellsTheHeldResultsTheRecordHeldAtTheWake(t *testing.T) {
 	eventually(t, "the held results told at the wake", func() bool {
 		return slices.ContainsFunc(c.contextsNow()[from:], func(s string) bool { return strings.Contains(s, answer) })
 	})
+}
+
+// TestAWakeThatOpensAKeptVoiceTellsTheHeldResultsTheRecordHeldAtTheWake fails
+// if a wake that opens a voice that keeps its session, while no conversation
+// closes, leaves the read of its meeting's held results to the opening: an end
+// of the meeting that came right after the wake has cleared them by then.
+func TestAWakeThatOpensAKeptVoiceTellsTheHeldResultsTheRecordHeldAtTheWake(t *testing.T) {
+	runParallel(t)
+	const answer = "Posted the note."
+	r, rec, c := lateAnswerRig(t, true)
+	decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, answer)...)
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	if texts := heldTexts(rec); !slices.Equal(texts, []string{answer}) {
+		t.Fatalf("control: the record holds %q before the wake, want the held answer", texts)
+	}
+	r.voice = newFakeTalkVoice(true)
+	r.hear("Wispr, go ahead", true)
+	r.ended("sess-1") // as the wake's hold ends, before the opening runs
+	drainRecord(t, r)
+	if texts := heldTexts(rec); len(texts) != 0 {
+		t.Fatalf("control: the record holds %q after the end, want the held answers cleared", texts)
+	}
+	next := r.waitOpen()
+	next.toldAtOpen(t)
+	if told := next.contextsNow()[0]; !strings.Contains(told, answer) {
+		t.Errorf("the new voice was told %q at its open, want the held answer the record held at the wake", told)
+	}
 }
 
 // scopeStore is a record with sessions ids.

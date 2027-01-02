@@ -335,10 +335,27 @@ func linesSaidSoFar(r *loopRig) []meeting.Span {
 
 // TestASegmentDeleteDropsTheSavedConversation fails if a segment delete leaves
 // any of the deleted meeting's words in the saved conversation, the recent
-// text or a session that holds them.
+// text or a session that holds them. It also fails if a delete of lines
+// elsewhere in the meeting leaves the saved conversation or the recent text:
+// the notice drops both, whatever words they hold.
 func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 	runParallel(t)
 	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1", linesSaidSoFar(r)) }, false)
+	t.Run("a delete of lines elsewhere in the meeting", func(t *testing.T) {
+		r := newLoopRig(t, false, nil)
+		r.hear("RECENT-MARK the budget is due.", true)
+		c := r.wake("what is happening?")
+		c.setSaved(turn("user", "SAVED-MARK what is happening?"))
+		c.say(t, "It is in review.")
+		r.quiet()
+		eventually(t, "the session to close", c.isClosed)
+		r.l.SegmentsDeleted("sess-1", elsewhereSpans)
+		r.clock.Advance(2 * time.Second) // as deleteRows' control says the next wake
+		next := r.wake("and when does it ship?")
+		if seedHas(next.start.Seed, "SAVED-MARK") || seedHas(next.start.Seed, "RECENT-MARK") {
+			t.Errorf("the next seed %+v holds the saved conversation or the recent text of before the delete", next.start.Seed)
+		}
+	})
 	// A call still pending when a delete closes its session is refused,
 	// and its row says so.
 	for _, lc := range lifecycles {

@@ -222,7 +222,9 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 // recording session yet runs before the session starts or under another; if
 // it is refused as its exchange ends, before a fact decides its meeting; or
 // if, once the fact says no meeting stores the exchange's words, it or a later
-// call runs or is recorded instead of being refused.
+// call runs or is recorded instead of being refused, or the journal does not
+// say that the exchange's timing lines name no session. It also fails if a
+// call that the voice withdrew while it waited runs once the session starts.
 func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -271,7 +273,26 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			if logs := r.logsNow(); !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, refusedUnbound) && strings.Contains(l, "2 calls") }) {
 				t.Errorf("the log holds %q, want a line with the count of refused calls", logs)
 			}
+			if !r.logged("voice: no recording session took the exchange; its ", " held timing lines name no session") {
+				t.Errorf("the log holds %q, want the line that says its timing lines name no session", r.logsNow())
+			}
 			c.endEvents()
+		})
+		t.Run(lc.name+", a call withdrawn while it waits", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.setSession("")
+			c := r.wake("what is happening?")
+			c.call(t, "c1", r.clock.Now())
+			c.call(t, "c2", r.clock.Now()) // control: a call still waiting runs
+			if !c.send(TalkEvent{Kind: Cancelled, CallID: "c1"}) {
+				t.Fatal("the loop did not take the withdrawal")
+			}
+			c.barrier(t)
+			r.startSession("sess-2")
+			if call := r.tools.waitRun(t); call.ID != "c2" {
+				t.Errorf("call %q ran, want c2 alone: the voice withdrew c1", call.ID)
+			}
+			never(t, "a second call ran", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 1 })
 		})
 	}
 }
