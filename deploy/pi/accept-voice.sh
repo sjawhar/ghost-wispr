@@ -1918,10 +1918,10 @@ write_event_scope=false
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
 # test sessions and puts capture back instead (echo_cleanup), and for agent-send-state's control,
-# which stops the service alone, it starts the service again (send_control_restart), once the test
-# Envoy session has ended. A second Ctrl-C must not cut the restore short, so it ignores INT, TERM
-# and HUP, and so does each command it runs. The saved .env is removed once it is back in place,
-# and kept, with its path printed, when it is not.
+# which stops the service alone, it starts the service again (send_control_restart), after it told
+# the test Envoy session to end (stop_probe). A second Ctrl-C must not cut the restore short, so it
+# ignores INT, TERM and HUP, and so does each command it runs. The saved .env is removed once it is
+# back in place, and kept, with its path printed, when it is not.
 # shellcheck disable=SC2329 # The EXIT trap.
 on_exit() {
   local status=$?
@@ -4516,10 +4516,20 @@ send_control_precondition() {
 }
 
 # send_control_stop: stop the unit, so that no process of the voice holds its Envoy session, and read
-# that it stopped. From here on the exit starts it again (send_control_restart), also after a stop
-# that failed.
+# that it stopped. The unit can change while the test Envoy session registers (a spoken phrase
+# starts a recording from listening), so it first reads the unit again and stops it only as the
+# control found it. From the stop on, the exit starts it again (send_control_restart), also after a
+# stop that failed.
 send_control_stop() {
-  local state pid
+  local status_json capture saved state pid
+  status_json=$(api_status 2>/dev/null) \
+    || unknown "agent-send-state: control not-live: cannot read $api/api/status again before the stop; the control changed nothing"
+  capture=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
+  saved=$(app_state "$control_db" capture_paused 2>/dev/null) || saved=
+  if ! jq -e '.paused == true and .active_session_id == ""' >/dev/null 2>&1 <<<"$status_json" \
+    || [[ $capture != "$control_capture" || $saved != "$control_saved" ]]; then
+    unknown "agent-send-state: control not-live: the unit changed after the reads: /api/status reads $(jq -c '{paused, active_session_id, capture_state}' <<<"$status_json" 2>/dev/null) with the saved state ${saved:-unreadable}, where the control found it paused, capture $control_capture, saved $control_saved; the control changed nothing"
+  fi
   send_control_stopped=true
   service stop \
     || unknown "agent-send-state: control not-live: systemctl --user stop $unit failed, so the voice may still hold its Envoy session"
@@ -4530,11 +4540,15 @@ send_control_stop() {
   note "agent-send-state: control not-live: $unit is stopped (is-active reads $state, main process 0), so no process of the voice holds its Envoy session $control_session; the test Envoy session sends it the check's message now"
 }
 
+# send_state_failed: the check's judgment of Envoy's answer failed it (the FAIL line that names the
+# state); the control's verdict reads this alone, not any other FAIL of the step.
+send_state_failed=false
+
 # send_control_verdict: the control passes on the check's FAIL line, which names the state Envoy gave
 # the sender while the unit was stopped. A step that passed Envoy's answer there did not fail where
 # it must, so the run does not show that the step reads that state: UNKNOWN.
 send_control_verdict() {
-  if [[ $step_failed == true ]]; then
+  if [[ $send_state_failed == true ]]; then
     note "agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while $unit was stopped, so the step reads that state: the control passes. The step waits for no notice, as no voice runs to send one"
   else
     printf 'UNKNOWN: agent-send-state: control not-live: the step passed Envoy'\''s answer (state %s, recipient state %s) while %s was stopped, so this run does not show that the step reads the state Envoy gives the sender\n' \
@@ -4616,6 +4630,8 @@ step_agent_send_state() {
     || refuse "$unit is not running for this user, or holds no single database open: run as the ghost-wispr user"
   session_id=$(app_state "$db" voice_envoy_session_id) || unknown "agent-send-state: cannot read app_state in $db"
   if [[ $session_id == missing ]]; then
+    [[ $control != not-live ]] \
+      || unknown "agent-send-state: control not-live: the unit has no Envoy session id (voice_envoy_session_id in $db), so the control has no session to send to; the control changed nothing"
     printf 'FAIL: agent-send-state: the unit has no Envoy session id (voice_envoy_session_id in %s): it never opened one, so no agent can send it anything\n' "$db"
     step_failed=true
     return
@@ -4656,7 +4672,7 @@ step_agent_send_state() {
     esac
     printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live%s\n' \
       "$send_state" "${send_recipient_state:-none}" "$means"
-    step_failed=true
+    step_failed=true send_state_failed=true
   fi
   if [[ $control == not-live ]]; then
     send_control_verdict

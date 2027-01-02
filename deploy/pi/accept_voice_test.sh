@@ -1818,6 +1818,10 @@ def send_state_probe():
         sys.stderr.write("agent-probe: envoy: the hub refused the session\n")
         return 1
     session = "" if "send-no-session-id" in SCENARIO else "probe-session"
+    if "send-records-at-register" in SCENARIO:
+        # The unit starts recording while the test session registers, as a spoken phrase starts a
+        # recording from listening: the unit is no longer paused when the control would stop it.
+        write("paused", "0\n")
     print(json.dumps({"step": "registered", "session": session}), flush=True)
     deadline = time.time() + 40
     while time.time() < deadline:
@@ -3746,10 +3750,12 @@ EOF
 # .env.
 declare -A branch_env=()
 # initial_saved[NAME]: the saved capture state a case starts with, 1 (closed) by default, or 2
-# (listening). alt_config[NAME]: the content of deploy/alt.yaml, a second config beside ghost-wispr.yaml.
-# no_envoy_session[NAME]: the case's database holds no voice_envoy_session_id, as a unit that never
-# opened an Envoy session leaves it.
-declare -A initial_saved=() alt_config=() no_envoy_session=()
+# (listening). saved_after_start[NAME]: the saved capture state the database holds once the unit
+# has started paused, as a pause whose save failed leaves it: the unit reads paused, and a restart
+# would resume recording. alt_config[NAME]: the content of deploy/alt.yaml, a second config beside
+# ghost-wispr.yaml. no_envoy_session[NAME]: the case's database holds no voice_envoy_session_id, as
+# a unit that never opened an Envoy session leaves it.
+declare -A initial_saved=() saved_after_start=() alt_config=() no_envoy_session=()
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
@@ -3796,6 +3802,12 @@ connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}" "${no_envoy
   fi
   GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_TEST_PID=$$ GW_FAKE_SCENARIO="$scenario" GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" \
     GHOST_WISPR_TIME_SCALE="$(scale_of "$1")" "$root/bin/systemctl" --user start "$unit" || printf 'the fake service did not start\n' >"$dir/setup-error"
+  if [[ -n ${saved_after_start[$1]+set} ]]; then
+    python3 -c 'import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], timeout=10)
+connection.execute("UPDATE app_state SET value = ? WHERE key = ?", (sys.argv[2], "capture_paused"))
+connection.commit()' "$dir/ghost-wispr.db" "${saved_after_start[$1]}" || printf 'the saved capture state was not written\n' >"$dir/setup-error"
+  fi
   printf '%s\n' "$dir"
 }
 
@@ -4576,14 +4588,23 @@ run_send_state_cases() {
   launch send-state-control send-state '' -- $control_args
   # shellcheck disable=SC2086
   launch send-state-control-no-reregister send-state,envoy-gone '' -- $control_args
+  # An UNKNOWN after the stop (the hub loses the message): the exit starts the unit all the same.
+  # shellcheck disable=SC2086
+  launch send-state-control-unknown send-state,send-refused '' -- $control_args
   # The control refuses before any change while a meeting records, while the unit records with no
-  # session yet (saved state 0, so a start would resume recording), and with --unit, where the
-  # driver never stops a unit.
+  # session yet (saved state 0, so it starts unpaused), where it reads paused with a saved state of
+  # 0 (a start would resume recording), and with --unit, where the driver never stops a unit; and
+  # it changes nothing when the unit starts recording while the test session registers.
   # shellcheck disable=SC2086
   launch send-state-control-recording send-state,session-active '' -- $control_args
   initial_saved[send-state-control-not-paused]=0
   # shellcheck disable=SC2086
   launch send-state-control-not-paused send-state '' -- $control_args
+  saved_after_start[send-state-control-unsaved]=0
+  # shellcheck disable=SC2086
+  launch send-state-control-unsaved send-state '' -- $control_args
+  # shellcheck disable=SC2086
+  launch send-state-control-changed send-state,send-records-at-register '' -- $control_args
   branch_env[send-state-control-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
   # shellcheck disable=SC2086
   launch send-state-control-unit send-state '' -- $control_args --unit ghost-wispr-branch.service
@@ -4756,7 +4777,8 @@ check_send_state_cases() {
   # back as the control found it.
   control_passed send-state-control \
     || check_failed "send-state-control: the control did not pass: want exit 1, the FAIL line that names the state Envoy gave the sender, and no PASS on Envoy's answer; output: $(tr '\n' '|' <"$root/send-state-control/out")"
-  expect_exact_line send-state-control 'FAIL: agent-send-state: Envoy answered the sender state stopped, recipient state gone, want connected and live: no process of the voice held its Envoy subscription when the hub stored the message'
+  expect_line send-state-control 'FAIL: agent-send-state: Envoy answered the sender state stopped, recipient state gone, want connected and live'
+  expect_no_line send-state-control 'registers no delivery mode'
   expect_line send-state-control 'NOTE: agent-send-state: control not-live: ghost-wispr.service is stopped (is-active reads inactive, main process 0), so no process of the voice holds its Envoy session pi-session-1'
   expect_line send-state-control 'NOTE: agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while ghost-wispr.service was stopped, so the step reads that state: the control passes'
   expect_no_line send-state-control 'the voice told the test Envoy session'
@@ -4773,6 +4795,12 @@ check_send_state_cases() {
     || check_failed "send-state-control-no-reregister: the control's reading did not pass; output: $(tr '\n' '|' <"$root/send-state-control-no-reregister/out")"
   expect_line send-state-control-no-reregister "FAIL: restore: the voice's Envoy session pi-session-1 is not live in /v1/registry within 10 s of the start: 404"
   expect_control_units send-state-control-no-reregister
+  # An UNKNOWN after the stop: exit 2, and the exit's start and restore all the same.
+  expect_rc send-state-control-unknown 2
+  expect_line send-state-control-unknown 'UNKNOWN: agent-send-state: the hub did not take the message, and named no state: 500 the hub lost the message'
+  expect_line send-state-control-unknown 'PASS: restore: ghost-wispr.service started again, and /api/status reads paused'
+  expect_line send-state-control-unknown "PASS: restore: the voice's Envoy session pi-session-1 is live again in /v1/registry"
+  expect_control_units send-state-control-unknown
   # The control's refusals come before any change, and the meeting's before any request to the hub.
   expect_rc send-state-control-recording 1
   expect_exact_line send-state-control-recording 'REFUSED: a session is active: session-0; run the step outside a meeting'
@@ -4780,6 +4808,16 @@ check_send_state_cases() {
   expect_rc send-state-control-not-paused 1
   expect_exact_line send-state-control-not-paused 'REFUSED: agent-send-state: control not-live: the unit is not paused; the control stops and starts ghost-wispr.service, so pause it first, outside a meeting'
   expect_sent_nothing send-state-control-not-paused
+  expect_rc send-state-control-unsaved 1
+  expect_line send-state-control-unsaved 'REFUSED: agent-send-state: control not-live: the saved capture state is 0, not 1 or 2'
+  expect_sent_nothing send-state-control-unsaved
+  [[ $(saved_row "$root/send-state-control-unsaved") == 0 ]] \
+    || check_failed "send-state-control-unsaved: the saved capture state is $(saved_row "$root/send-state-control-unsaved"), want the 0 the case wrote"
+  # The unit records by the time the control would stop it: it stops nothing and sends nothing.
+  expect_rc send-state-control-changed 2
+  expect_line send-state-control-changed 'UNKNOWN: agent-send-state: control not-live: the unit changed after the reads: /api/status reads {"paused":false,'
+  expect_sent_nothing send-state-control-changed
+  expect_no_line send-state-control-changed 'restore:'
   expect_rc send-state-control-unit 2
   expect_exact_line send-state-control-unit 'UNKNOWN: agent-send-state --control not-live with --unit: the control stops and starts the unit, and with --unit the driver never does; run it on the release, without --unit. The driver changed nothing'
   expect_rc send-state-control-other-value 1
@@ -4789,8 +4827,8 @@ check_send_state_cases() {
   for name in send-state-control-unit send-state-control-other-value send-state-control-other-step; do
     expect_no_request "$name"
   done
-  for name in send-state-control-recording send-state-control-not-paused send-state-control-unit \
-    send-state-control-other-value send-state-control-other-step; do
+  for name in send-state-control-recording send-state-control-not-paused send-state-control-unsaved \
+    send-state-control-changed send-state-control-unit send-state-control-other-value send-state-control-other-step; do
     expect_units_kept "$name"
   done
   # The state-blind driver passes the check on a hub that answers no_receiver, so the check's own
