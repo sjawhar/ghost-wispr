@@ -513,18 +513,23 @@ wait_until() {
   done
 }
 
+# Each poll of the control first reads that the meeting still records: one that ended says nothing
+# of the test Envoy session's join, read or leave, so the driver stops as UNKNOWN.
 # shellcheck disable=SC2329 # wait_until calls it.
 probe_listed() {
+  same_meeting control
   read_listening || unknown "control: $list_error"
   listening "$probe_session"
 }
 # shellcheck disable=SC2329 # wait_until calls it.
 probe_gone() {
+  same_meeting control
   read_listening || unknown "control: $list_error"
   ! listening "$probe_session"
 }
 # shellcheck disable=SC2329 # wait_until calls it.
 probe_read_logged() {
+  same_meeting control
   journal_reads "$control_since" >"$work/reads" || return 1
   grep -Fxq -- "$probe_session"$'\t'"$meeting" "$work/reads"
 }
@@ -771,7 +776,8 @@ run_agents_left() {
 run_since=''
 one_run() {
   local session
-  read_meeting
+  # A meeting that ended between runs (or after the controls) says nothing of the joins: UNKNOWN.
+  same_meeting "run $run"
   pi_now
   run_since=$pi_now_s
   for session in "${agents[@]}"; do

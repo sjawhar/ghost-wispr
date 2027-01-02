@@ -221,7 +221,7 @@ def setup(flags):
         commit = "e" * 40
     else:
         commit = os.environ["TEST_RELEASE_REV"]
-    s = {"scenario": flags, "unit_commit": commit, "meeting": "20270102100000", "voice": str(uuid.uuid4()),
+    s = {"scenario": flags, "unit_commit": commit, "meeting": "20270102100000", "voice": str(uuid.uuid4()), "nine": ids,
          "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
          "requests": []}
     with open(STATE, "w") as f:
@@ -253,7 +253,7 @@ def http(url):
         if u.path == "/api/version":
             return 200, {"version": "dev", "commit": s["unit_commit"]}
         if u.path == "/api/status":
-            active = "" if has(s, "no-recording") else s["meeting"]
+            active = "" if has(s, "no-recording") or s.get("ended") else s["meeting"]
             return 200, {"active_session_id": active, "paused": active == "",
                          "capture_state": "capturing" if active else "paused"}
         m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)(/[a-z-]+)?", u.path)
@@ -275,6 +275,11 @@ def http(url):
                     rows.append({"agent": j["agent"], "title": j["title"], "joined_at": iso(j["joined_at"]),
                                  "left_at": iso(j["left_at"]) if left else None,
                                  "leave_reason": "left" if left else ""})
+                # meeting-ends-between-runs: the meeting ends once each of the nine has joined and left,
+                # after this read of the list.
+                gone = {r["agent"] for r in rows if r["left_at"]} - {r["agent"] for r in rows if not r["left_at"]}
+                if has(s, "meeting-ends-between-runs") and set(s["nine"]) <= gone:
+                    s["ended"] = True
                 return 200, rows
             if rest == "/segments":
                 if not has(s, "no-log"):
@@ -448,7 +453,10 @@ def probe(args):
             continue
         with state() as s:
             if tell_to == s["voice"]:
-                if text == "JOIN" and not has(s, "probe-join-ignored"):
+                if text == "JOIN" and has(s, "meeting-ends-in-control"):
+                    # The meeting ended as the JOIN reached the voice, so no agent joins it.
+                    s["ended"] = True
+                elif text == "JOIN" and not has(s, "probe-join-ignored"):
                     add_join(s, session, "Ghost Wispr test agent", time.time())
                 elif text == "LEAVE" and not has(s, "probe-leave-ignored"):
                     leave(s, session, time.time())
@@ -795,6 +803,20 @@ setup meeting-changes
 run_driver --runs 1 --window 5
 want_rc 2
 want_line '^UNKNOWN: run 1: the unit records 20270102110000 now, not 20270102100000'
+
+# A meeting that ends while the control runs, or between two runs, says nothing of the joins: the
+# driver stops as UNKNOWN, not FAIL or REFUSED.
+setup meeting-ends-in-control
+run_driver --runs 1 --window 2
+want_rc 2
+want_line '^UNKNOWN: control: the unit records nothing now, not 20270102100000'
+[[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request after the meeting ended'
+setup meeting-ends-between-runs
+run_driver --runs 2 --window 3
+want_rc 2
+want_line "^PASS: run 1: ${ids[8]} left the list of agents that listen"
+want_line '^UNKNOWN: run 2: the unit records nothing now, not 20270102100000'
+[[ $(sends "$join_text") == 10 ]] || fail "run 2 sent join requests after the meeting ended ($(sends "$join_text") sends)"
 
 setup dispatch-refuses
 run_driver --runs 1 --window 3
