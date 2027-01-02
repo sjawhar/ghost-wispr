@@ -318,7 +318,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
 		Red:            func() bool { return true },
 		Session:        func() string { return "sess-1" },
-		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
+		SessionMark:    func(time.Time) (string, uint64) { return "sess-1", 1 },
 		SessionOfStart: func(uint64) string { return "sess-1" },
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()

@@ -358,7 +358,7 @@ func TestReviewR4FailedWordsReachNextSeed(t *testing.T) {
 		Voice:    func() (voice.Voice, error) { return v, nil },
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
 		Session:        func() string { return "r4-record" },
-		SessionMark:    func() (string, uint64) { return "r4-record", 1 },
+		SessionMark:    func(time.Time) (string, uint64) { return "r4-record", 1 },
 		SessionOfStart: func(uint64) string { return "r4-record" },
 		Red:            func() bool { return true },
 	})

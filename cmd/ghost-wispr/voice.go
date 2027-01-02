@@ -264,8 +264,9 @@ type voiceDeps struct {
 // session.Manager.
 type recordingSessions interface {
 	SettledSession() string
-	SessionMark() (sessionID string, starts uint64)
+	SessionMark(spoken time.Time) (sessionID string, starts uint64)
 	SessionOfStart(seq uint64) string
+	Starting() bool
 	StartSettledAt(seq uint64) time.Time
 }
 
@@ -302,6 +303,7 @@ func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopC
 		Session:        recordings.SettledSession,
 		SessionMark:    recordings.SessionMark,
 		SessionOfStart: recordings.SessionOfStart,
+		Starting:       recordings.Starting,
 		StartSettledAt: recordings.StartSettledAt,
 		Waiting:        deps.waiting,
 		Red:            deps.red,

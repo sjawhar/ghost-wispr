@@ -38,9 +38,17 @@ type LoopConfig struct {
 	// Session is the recorder session now ("" while a start is under way).
 	Session func() string
 	// SessionMark and SessionOfStart bind an exchange that opened with no
-	// settled session: the session a start's sequence settles on.
-	SessionMark    func() (string, uint64)
+	// settled session: the session a start's sequence settles on. SessionMark
+	// reads the session of a word captured at spoken (zero: now), as the session
+	// manager stores it: one said after an ending session's recording closed
+	// waits for the next start.
+	SessionMark    func(spoken time.Time) (string, uint64)
 	SessionOfStart func(uint64) string
+	// Starting says that a recorder session start is under way, or an end after
+	// which the words said since its recording closed open the next session: an
+	// exchange whose words wait for that start waits for it with no time limit.
+	// With nil, none is.
+	Starting func() bool
 	// StartSettledAt is when that start settled, on Clock: an answer whose
 	// conversation is gone waits for a start only so long. With nil, or a zero
 	// time, the start is in time.
@@ -349,8 +357,9 @@ type loopExchange struct {
 	n         int    // its number in its recorder session, once bound
 	sessionID string // its recorder session, "" until bound
 	openSeq   uint64
-	bound     bool // its session is settled: sessionID, or none (but see takeStartsLocked)
-	noCalls   bool // it ended before its session started, so its calls are refused
+	bound     bool      // its session is settled: sessionID, or none (but see takeStartsLocked)
+	waitedTo  time.Time // the last check at which it waited for its start with no limit (quietWaited): its voice's work limit counts from then
+	noCalls   bool      // it ended before its session started, so its calls are refused
 	ended     bool
 	deleted   bool // its session was deleted
 	openedAt  time.Time
@@ -716,7 +725,7 @@ func (l *Loop) SessionEnded(sessionID string) {
 			continue
 		}
 		tk.ended = true
-		if tk.keeps && !behind && !(its && ex.apart && ex.talk == tk) {
+		if tk.keeps && !behind && (!its || !ex.apart || ex.talk != tk) {
 			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
 		}
 	}
@@ -798,7 +807,7 @@ func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
 				}
 			}
 		}
-		if ex := l.ex; ex != nil && ex.unheld != nil {
+		if ex := l.ex; ex != nil {
 			l.lookSoonLocked(ex)
 		}
 		l.later = append(l.later, l.openEnded)
@@ -1173,7 +1182,7 @@ func (l *Loop) OnTranscript(t *Transcript) {
 			l.wake.from.unheld.heard(now, nil, false)
 		case l.wake != nil:
 			l.waitLocked(l.wake.from, t, m, now)
-		case ex != nil && wake && !ex.hasFinal(t, m) && ex.sessionID != l.sessionNow() && l.mustWaitLocked(ex, now):
+		case ex != nil && wake && !ex.hasFinal(t, m) && l.mustWaitLocked(ex, l.sessionOfWords(t), now):
 			l.waitLocked(ex, t, m, now)
 		case ex != nil && ex.unheld != nil && !ex.unheld.ends.IsZero() && !ex.hasFinal(t, m):
 			// Its recording's end was told: it goes on only for an answer (SessionEnded).
@@ -1269,7 +1278,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	if v == nil {
 		return
 	}
-	sessionID, starts := l.sessionMark()
+	sessionID, starts := l.sessionMark(t)
 	ex := l.newExchangeLocked(t, m, now, sessionID, starts)
 	// The wake goes to /ws now, naming ex's session, or none before it has
 	// one: an exchange that starts its recording session gets it only at the
@@ -1701,9 +1710,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		}
 		if inExchange {
 			l.armQuietLocked(ex)
-			if ex.unheld != nil {
-				l.lookSoonLocked(ex)
-			}
+			l.lookSoonLocked(ex)
 		}
 	case SpeechEnded:
 		tk.speaking = false
@@ -2847,22 +2854,44 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
 	}
 	if !ex.working && (ex.unheld == nil || !ex.unheld.sees) {
-		if d := ex.deadline().Sub(now); d > 0 {
+		d := ex.deadline().Sub(now)
+		if ex.unheld != nil {
+			d += loopCheckEvery // without the hold, a check can have seen its voice's work end that much later
+		}
+		if d > 0 {
 			l.lookInLocked(ex, d)
 			return
 		}
 	}
 	wait := loopWorkWait
 	if ex.unheld != nil {
-		wait += now.Sub(ex.unheld.saidTo(now)) // the voice did no work as its call was held
+		wait += now.Sub(ex.unheld.saidTo(now)) - ex.unheld.before // the voice did no work as its call was held
 	}
-	if working && now.Before(ex.lastSpeech().Add(wait)) {
+	if !ex.bound {
+		l.bindLocked(ex) // a start the loop was not told of yet, or the end of the session failed (takeStartsLocked)
+	}
+	if working && !ex.bound && l.startComing() {
+		// Its recording starts as the end or the start under way is done: its voice's
+		// work waits for that, however long it takes, and counts from it.
+		ex.working, ex.workedAt, ex.waitedTo = true, now, now
+		l.lookInLocked(ex, loopCheckEvery)
+		return
+	}
+	from := ex.lastSpeech()
+	if ex.bound { // else the start it waited for can come no more
+		from = later(from, ex.waitedTo)
+	}
+	if working && now.Before(from.Add(wait)) {
 		ex.working, ex.workedAt = true, now
 		l.lookInLocked(ex, loopCheckEvery)
 		return
 	}
-	if l.wake != nil { // it waits for ex, which stays open for it
+	if l.wake != nil && (!working || l.deleting[ex.sessionID] > 0) { // it waits for ex, which stays open for it
 		l.lookInLocked(ex, loopCheckEvery)
+		return
+	}
+	if l.wake != nil { // ex's voice worked a minute with no speech
+		l.openWaitingLocked()
 		return
 	}
 	if working {
@@ -2976,6 +3005,9 @@ func (l *Loop) checkTalk(tk *talk) {
 	defer l.unlock()
 	if l.closed || tk.closing || tk.inExchange {
 		return
+	}
+	if slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return len(ex.waiting) > 0 && l.deleting[ex.sessionID] > 0 }) {
+		tk.idleSince = l.now() // the cap counts from the end of the delete that holds its call
 	}
 	since := l.now().Sub(tk.idleSince)
 	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
@@ -3321,9 +3353,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	default:
 		l.startCallLocked(c)
 	}
-	if ex.unheld != nil {
-		l.lookSoonLocked(ex)
-	}
+	l.lookSoonLocked(ex)
 }
 
 // lateCallLocked refuses a call of a conversation that is closing: after a
@@ -3509,9 +3539,7 @@ func (l *Loop) answerLocked(c *loopCall) {
 		if !tk.inExchange && !tk.closing {
 			l.checkSoonLocked(tk)
 		}
-		if c.ex.unheld != nil {
-			l.lookSoonLocked(c.ex)
-		}
+		l.lookSoonLocked(c.ex)
 	})
 	if !tk.inExchange {
 		l.checkSoonLocked(tk)
@@ -3635,7 +3663,7 @@ func (l *Loop) takeStartsLocked() {
 	for _, ex := range waiting {
 		seq := ex.openSeq + 1
 		if _, looked := starts[seq]; !looked {
-			starts[seq] = l.sessionOfStart(seq)
+			starts[seq] = l.startOrCurrent(seq)
 		}
 		if id := starts[seq]; id != "" && !l.tooLateFor(ex.talk, seq) {
 			l.takeSessionLocked(ex, id)
@@ -3747,6 +3775,26 @@ func (l *Loop) sessionOfTalkLocked(tk *talk) string {
 	return l.startForLocked(tk, tk.openSeq+1)
 }
 
+// startOrCurrent is the session of start seq, or, while that has not settled, the
+// session now if it is the one of the start before: an end that failed after its
+// recording closed leaves its session current, and the words said since the close
+// then go to it (session.Manager.SessionMark), not to a next one.
+func (l *Loop) startOrCurrent(seq uint64) string {
+	if id := l.sessionOfStart(seq); id != "" || l.cfg.SessionMark == nil {
+		return id
+	}
+	if id, starts := l.sessionMark(nil); starts+1 == seq {
+		return id
+	}
+	return ""
+}
+
+// startComing reports whether a start of a recorder session is under way, or will
+// follow the end under way (LoopConfig.Starting).
+func (l *Loop) startComing() bool {
+	return l.cfg.Starting != nil && l.cfg.Starting()
+}
+
 // startForLocked is the session of start seq, if tk can take it.
 func (l *Loop) startForLocked(tk *talk, seq uint64) string {
 	if id := l.sessionOfStart(seq); id != "" && !l.tooLateFor(tk, seq) {
@@ -3764,11 +3812,25 @@ func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 	return l.startForLocked(ex.talk, ex.openSeq+1)
 }
 
-func (l *Loop) sessionMark() (string, uint64) {
+// sessionMark is the recorder session that stores t's words, "" while that has not
+// settled, and the count of starts before it (LoopConfig.SessionMark), read by when
+// t's last word was captured: while a session ends, the words captured after its
+// recording closed go to the next. A t that is untimed or nil reads now.
+func (l *Loop) sessionMark(t *Transcript) (string, uint64) {
 	if l.cfg.SessionMark == nil {
 		return l.sessionNow(), 0
 	}
-	return l.cfg.SessionMark()
+	var spoken time.Time
+	if t != nil && len(t.Words) > 0 {
+		spoken = t.Words[len(t.Words)-1].At
+	}
+	return l.cfg.SessionMark(spoken)
+}
+
+// sessionOfWords is the recorder session that stores t's words (sessionMark).
+func (l *Loop) sessionOfWords(t *Transcript) string {
+	id, _ := l.sessionMark(t)
+	return id
 }
 
 func (l *Loop) sessionOfStart(seq uint64) string {

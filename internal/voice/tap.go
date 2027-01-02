@@ -63,6 +63,8 @@ type Tap struct {
 	start   time.Time
 	pacer   interface{ Stop() bool }
 	gen     uint64
+	// unsent is how much audio the last stream that closed had not given.
+	unsent time.Duration
 
 	dropped atomic.Uint64
 }
@@ -242,17 +244,18 @@ func (t *Tap) CloseOut() {
 }
 
 func (t *Tap) closeOutLocked() {
+	unsent := len(t.pending)
 	t.stopPacingLocked()
 	if t.out == nil {
 		return
 	}
 	for {
 		select {
-		case <-t.out:
-			// Drop a frame the exchange did not take.
+		case f := <-t.out:
+			unsent += len(f.PCM) // drop a frame the exchange did not take
 		default:
 			close(t.out)
-			t.out = nil
+			t.out, t.unsent = nil, samplesDuration(unsent)
 			return
 		}
 	}
@@ -284,3 +287,11 @@ func (t *Tap) clearLocked() {
 
 // Dropped counts the frames dropped because an exchange read too slowly.
 func (t *Tap) Dropped() uint64 { return t.dropped.Load() }
+
+// Unsent is how much of the audio written before the last stream closed, by CloseOut or
+// by the next Open, that stream had not given.
+func (t *Tap) Unsent() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unsent
+}

@@ -181,10 +181,11 @@ func roomResult(text string) *voice.Transcript {
 // that ID, or, as "", no session any more.
 type oneMeeting string
 
-func (m oneMeeting) SettledSession() string        { return string(m) }
-func (m oneMeeting) SessionMark() (string, uint64) { return string(m), 1 }
-func (m oneMeeting) SessionOfStart(uint64) string  { return string(m) }
-func (oneMeeting) StartSettledAt(uint64) time.Time { return time.Time{} }
+func (m oneMeeting) SettledSession() string                 { return string(m) }
+func (m oneMeeting) SessionMark(time.Time) (string, uint64) { return string(m), 1 }
+func (m oneMeeting) SessionOfStart(uint64) string           { return string(m) }
+func (oneMeeting) Starting() bool                           { return false }
+func (oneMeeting) StartSettledAt(uint64) time.Time          { return time.Time{} }
 
 // TestAWakeOpensTheVoiceStartVoiceBuilds fails if, with the voice as
 // startVoice builds it, a wake does not open the voice voice.engine names
@@ -248,7 +249,7 @@ func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
 	}
 	if cfg.SessionMark == nil {
 		t.Error("the loop cannot read the count of starts")
-	} else if got, starts := cfg.SessionMark(); got != id || starts != 1 {
+	} else if got, starts := cfg.SessionMark(time.Time{}); got != id || starts != 1 {
 		t.Errorf("SessionMark() = (%q, %d), want (%q, 1)", got, starts, id)
 	}
 	if cfg.SessionOfStart == nil {

@@ -444,13 +444,13 @@ func TestADeletionLeavesTheNextRecordingItsCallAndAnswer(t *testing.T) {
 	}
 }
 
-// TestAQuestionInTheExchangeOfADeletedRecordingIsRefused fails if a function runs for
-// a question asked while the next recording runs, in an exchange that was open before
-// the deleted one started. The question joins that exchange, whose words are the
-// deleted recording's, so its call is refused, also where the loop hears of that
-// recording's start late. Once the exchange ends, a wake runs its function. Control:
-// another recording is deleted, and the question's function runs.
-func TestAQuestionInTheExchangeOfADeletedRecordingIsRefused(t *testing.T) {
+// TestAQuestionAfterADeleteLeavesTheDeletedExchange fails if a question asked while the next
+// recording runs goes to an exchange that was open before the deleted one started. That
+// one's words are the deleted recording's, so a call in it is refused, also where the loop
+// hears of that recording's start late. The question opens its own exchange, and its
+// function runs with its words only. Control: another recording is deleted, and the question
+// stays in the exchange that is open.
+func TestAQuestionAfterADeleteLeavesTheDeletedExchange(t *testing.T) {
 	runParallel(t)
 	for _, told := range []bool{true, false} {
 		for _, nextFirst := range []bool{true, false} {
@@ -475,7 +475,9 @@ func TestAQuestionInTheExchangeOfADeletedRecordingIsRefused(t *testing.T) {
 							r.setSession("sess-2")
 						}
 						r.l.SessionStarted("sess-2", 2)
-						r.hear("Wispr, what is next?", true)
+						if gone != "sess-1" {
+							r.hear("Wispr, what is next?", true)
+						}
 						c.call(t, "c1", time.Time{})
 						synctest.Wait()
 
@@ -489,12 +491,10 @@ func TestAQuestionInTheExchangeOfADeletedRecordingIsRefused(t *testing.T) {
 						if len(runs) != 0 || len(got) != 1 || got[0].result != Refusal(refusedDeleted) {
 							t.Errorf("the functions %+v ran and the voice got %+v; want one refusal that says %q", runs, got, refusedDeleted)
 						}
-						r.quietPastWork() // the exchange ends
-						synctest.Wait()
 						r.wake("what is next?").call(t, "c2", time.Time{})
 						synctest.Wait()
-						if later := r.tools.runsNow()[len(runs):]; len(later) != 1 || later[0].SessionID != "sess-2" {
-							t.Errorf("after the exchange ended, a wake ran the functions %+v, want one of sess-2", later)
+						if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].SessionID != "sess-2" || runs[0].Heard != "Wispr, what is next?" {
+							t.Errorf("the question ran the functions %+v, want one of sess-2 with its words only", runs)
 						}
 					})
 				})

@@ -13,9 +13,13 @@ import (
 // What a delete that holds calls (Loop.HoldCalls) does to the exchange of these calls:
 // when its quiet would have run out without the hold, and a wake that waits to know it.
 
-// heldPause is how long a voice can do nothing within an answer that a hold delayed: before
-// its first word, and between what it says and its next call.
-const heldPause = 2 * time.Second
+// heldPause is how long a voice can do nothing and then go on with what a hold delayed: what
+// it does after a longer pause is not late. wordsStart is how long the words of a wake can
+// take to start a recording.
+const (
+	heldPause  = 3 * time.Second
+	wordsStart = 2 * time.Second
+)
 
 // tooLate says whether words came once an exchange would have ended without the holds.
 type tooLate int
@@ -34,6 +38,7 @@ type unheldQuiet struct {
 	heldAt  time.Time     // when the last call that waits now came, zero for none
 	behind  time.Duration // and how long for the first call of each hold: its answer is late by that
 	firstAt time.Time     // when the first call that waits now came, zero for none
+	before  time.Duration // how much of behind was before the voice got its last question
 	last    time.Time     // the quiet counts from here, if the voice was late with all it did
 	may     time.Time     // and from here, if it was not
 	sees    bool          // it ran out as the voice worked, and goes on with that work
@@ -42,21 +47,24 @@ type unheldQuiet struct {
 	owed    time.Time     // until then the voice can still answer a question that had waited
 	ends    time.Time     // when the exchange's recording was told to have ended, zero if it was not
 	now     tooLate       // what the room would say now
-	unsure  bool          // that is in time only if what the voice said did not answer a word that was not
+	sure    time.Time     // the quiet counts from here at least (surely)
+	unsure  bool          // a word came in time by last, but not by sure
+	alone   bool          // the voice speaks with no work before it, soon after an answer
 }
 
 // heardSpan is something that the room or the voice said.
 type heardSpan struct {
 	from, to time.Time
-	wake     *waitingWake // the wake that it is, nil for none
-	asks     bool         // the voice can answer it, and only what it says from now on can put it in time
+	wake     *waitingWake  // the wake that it is, nil for none
+	asks     bool          // the voice can answer it, and it is not sure that it came in time
+	behind   time.Duration // how late the voice said it, by the holds before it
 }
 
 // unheldNow is ex's unheldQuiet, which starts as the quiet is now.
 func (ex *loopExchange) unheldNow() *unheldQuiet {
 	if ex.unheld == nil {
 		last := ex.deadline().Add(-ExchangeQuietWait)
-		ex.unheld = &unheldQuiet{last: last, may: last, sees: ex.working}
+		ex.unheld = &unheldQuiet{last: last, may: last, sure: last, sees: ex.working}
 	}
 	return ex.unheld
 }
@@ -86,17 +94,18 @@ func (q *unheldQuiet) heard(t time.Time, w *waitingWake, voiced bool) {
 		w.late = late
 		return
 	}
-	q.said = append(q.said, heardSpan{t, t, w, voiced && q.quietAt(t)})
+	q.said = append(q.said, heardSpan{from: t, to: t, wake: w, asks: voiced && !q.surelyOpen(t)})
 }
 
 // spoke takes in what the voice said. If a hold goes on, or none made it late, it said
 // that when it would have.
 func (q *unheldQuiet) spoke(from, to time.Time) {
 	if q.heldFor == 0 || !q.heldAt.IsZero() {
-		q.said = append(q.said, heardSpan{from: from, to: to})
+		q.said = append(q.said, heardSpan{from: from, to: to, behind: q.behind})
 		return
 	}
 	q.last, q.may = later(q.last, to.Add(-q.heldFor)), later(q.may, to)
+	q.surely(to.Add(-q.behind))
 }
 
 // at is how far the voice would have come by now with its work.
@@ -119,7 +128,18 @@ func (q *unheldQuiet) saidTo(now time.Time) time.Time {
 }
 
 // caughtUp says that what the voice does from now on is not late.
-func (q *unheldQuiet) caughtUp() { q.heldFor, q.behind = 0, 0 }
+func (q *unheldQuiet) caughtUp() { q.heldFor, q.behind, q.before = 0, 0, 0 }
+
+// surely takes in that the voice worked or spoke at t at the earliest. That does not count
+// if it can be the answer to a word that came too late, or nobody asked for it: without
+// the hold, the exchange was perhaps over by then.
+func (q *unheldQuiet) surely(t time.Time) {
+	if !q.alone && !slices.ContainsFunc(q.said, func(s heardSpan) bool { return s.asks }) {
+		q.sure = later(q.sure, t)
+	}
+}
+
+func (q *unheldQuiet) surelyOpen(t time.Time) bool { return t.Before(q.sure.Add(ExchangeQuietWait)) }
 
 // quietAt reports whether the quiet had run out at t, if nothing came since last.
 func (q *unheldQuiet) quietAt(t time.Time) bool { return !t.Before(q.last.Add(ExchangeQuietWait)) }
@@ -130,10 +150,12 @@ func (q *unheldQuiet) look(now time.Time, speaks, works bool) {
 	busy := speaks || works
 	switch {
 	case busy && !q.idle.IsZero(): // it begins
-		q.settle(now, false)
-		if q.rested(now) {
+		if now.Sub(q.idle) >= heldPause && !now.Before(q.owed) {
 			q.caughtUp()
+		} else if q.heldFor > 0 && !works {
+			q.alone = true
 		}
+		q.settle(now, false) // what was said before it comes first
 		if at := q.at(now); q.quietAt(at) {
 			q.take(heardSpan{from: at, to: at})
 		}
@@ -141,14 +163,18 @@ func (q *unheldQuiet) look(now time.Time, speaks, works bool) {
 	case !busy && q.idle.IsZero():
 		q.idle = now
 	}
+	q.alone = q.alone && !works
 	at := q.at(now)
 	switch {
 	case speaks && q.heldAt.IsZero():
 		q.last, q.may = later(q.last, at), now
+		q.surely(q.saidTo(now))
 	case q.sees:
 		q.last, q.sees = later(q.last, at), works
+		q.surely(q.saidTo(now))
 	case works && q.quietAt(at):
 		q.last, q.sees = at, true
+		q.surely(q.saidTo(now))
 	}
 	if works && q.heldAt.IsZero() && q.quietAt(now) {
 		q.may = now
@@ -170,12 +196,18 @@ func (q *unheldQuiet) settle(now time.Time, busy bool) {
 	}
 }
 
-// take takes in s, as nothing else can have put off the end of the quiet before it.
+// take takes in s, as nothing else can have put off the end of the quiet before it. Four
+// things hold here. The quiet counts from last if the voice was late with all it did: that
+// is the time without the holds. It counts from may if the voice was not late: that is the
+// real time, so may is never before last. What is in said has no place on either yet. And
+// now only goes from inTime to perhapsLate to late, as no later word reopens an exchange.
 func (q *unheldQuiet) take(s heardSpan) {
 	switch {
 	case q.now == inTime && !q.quietAt(s.from):
 		q.last = later(q.last, s.to)
-		q.unsure = q.unsure || s.asks
+		if q.unsure = q.unsure || !q.surelyOpen(s.from); !q.unsure {
+			q.sure = later(q.sure, s.to.Add(-s.behind))
+		}
 	case q.now != late && s.from.Before(q.may.Add(ExchangeQuietWait)):
 		q.now = perhapsLate
 	default:
@@ -190,20 +222,16 @@ func (q *unheldQuiet) take(s heardSpan) {
 	}
 }
 
-// rested reports whether the voice is done with what a hold delayed.
+// rested reports whether the voice is done with what a hold delayed: it did nothing for as
+// long as ends any other exchange.
 func (q *unheldQuiet) rested(now time.Time) bool {
-	return !q.idle.IsZero() && now.Sub(q.idle) >= heldPause && !now.Before(q.owed)
+	return !q.idle.IsZero() && now.Sub(q.idle) >= ExchangeQuietWait && !now.Before(q.owed)
 }
 
 // asked says that the voice gets only at now a question that came at t.
 func (q *unheldQuiet) asked(t, now time.Time) {
 	q.heldFor, q.behind, q.owed = max(q.heldFor, now.Sub(t)), max(q.behind, now.Sub(t)), now.Add(ExchangeQuietWait)
-}
-
-// ended reports whether the exchange, whose recording was told to have ended, would have
-// ended by now if the voice were not late.
-func (q *unheldQuiet) ended(now time.Time) bool {
-	return !q.ends.IsZero() && (q.rested(now) || !q.saidTo(now).Before(q.ends))
+	q.before = q.behind
 }
 
 // runsOut is when the quiet runs out, as the voice is late: zero if the exchange would be
@@ -225,7 +253,8 @@ func later(a, b time.Time) time.Time {
 // waitingWake is a wake outside the recording of the open exchange from, as a delete of
 // that recording is under way, or held a call of from. If from would still be open
 // without the hold, the wake is one more question in it. If not, or if that cannot be
-// known, or if the delete succeeds, it opens its own exchange. So it waits for the end of the delete, and then until the function that was
+// known, or if the delete succeeds or the recording's end was told since, it opens its own
+// exchange. So it waits for the end of the delete, and then until the function that was
 // held ran and its answer is said, or from is known to go on.
 // It has no time limit of its own. Meanwhile from's voice does not hear the room, or two
 // voices could answer one question, and the room's audio is kept for the voice that will.
@@ -259,29 +288,34 @@ type hearingVoice struct {
 	heard   time.Duration
 }
 
-// mustWaitLocked reports whether a wake at now, outside ex's recording, waits.
-func (l *Loop) mustWaitLocked(ex *loopExchange, now time.Time) bool {
-	if l.deleting[ex.sessionID] > 0 {
-		return true
+// mustWaitLocked reports whether a wake at now waits, whose words are in the recording own,
+// or in the next one if that is "". One in ex's own recording does not.
+func (l *Loop) mustWaitLocked(ex *loopExchange, own string, now time.Time) bool {
+	if own == ex.sessionID {
+		return false
+	}
+	if ex.deleted || l.deleting[ex.sessionID] > 0 {
+		return true // for a deleted one not at all: lookLocked opens the wake's own at once
 	}
 	q := ex.unheld
-	return q != nil && (q.now != inTime || q.unsure && l.sessionNow() != "" || !q.ends.IsZero() || len(q.said) > 0 || q.quietAt(now))
+	return q != nil && (q.now != inTime || own != "" && (q.unsure || !q.surelyOpen(now)) || !q.ends.IsZero() || len(q.said) > 0 || q.quietAt(now))
 }
 
 // waitLocked makes the wake m in t wait for what becomes of ex. The room hears at once
 // that Wispr heard it (R4).
 func (l *Loop) waitLocked(ex *loopExchange, t *Transcript, m transcript.Match, now time.Time) {
 	w := &waitingWake{from: ex, m: m, heard: []heardResult{{t, now}}, tapDrops: l.cfg.Tap.Dropped(), wakePlace: placeOf(t, m), late: perhapsLate}
-	w.sessionID, w.starts = l.sessionMark()
+	w.sessionID, w.starts = l.sessionMark(t)
 	replay := replayOf(t, m, now)
+	w.audio = l.roomAudioLocked(replay)
+	given := max(replay-l.cfg.Tap.Unsent(), 0) // how much of it went out before it
 	if l.wake == nil {
-		l.wake, w.heardBy = w, replay
+		l.wake, w.heardBy = w, given
 		ex.talk.muteLocked()
 	} else {
 		last := l.wake.last()
-		last.next, last.audio.cut, w.afterEnd = w, replay, !last.ends.IsZero()
+		last.next, last.audio.cut, w.afterEnd = w, given, !last.ends.IsZero()
 	}
-	w.audio = l.roomAudioLocked(replay)
 	ex.unheldNow().heard(now, w, false)
 	l.notifyLocked(EventWakeHeard, w.sessionID)
 	l.playLocked(WakeChime(), func(at monoclock.Stamp) {
@@ -323,29 +357,40 @@ func (w *waitingWake) asked() time.Time {
 
 // roomAudio is the room's audio from a wake on. It waits for the conversation that gets
 // it, which comes on to; a close of to drops it. cut is how much of its end is the next
-// wake's, and is set before the tap opens for that one.
+// wake's too, and is set before the conversation comes.
 type roomAudio struct {
 	to  chan hearingVoice
 	cut time.Duration
 }
+
+// waitingSound is the most of it that is kept until then, about 4 MB. It only keeps a delete
+// that hangs from filling the memory: nothing on a delete's path has a time limit but
+// SQLite's wait for a lock, 5 s a statement, and no wait that ends should reach it. What
+// comes after is dropped, so the question itself is kept, and the journal says so.
+const waitingSound = 2 * time.Minute
 
 // roomAudioLocked opens the tap with replay of its ring.
 func (l *Loop) roomAudioLocked(replay time.Duration) *roomAudio {
 	stream, a := l.cfg.Tap.Open(replay), &roomAudio{to: make(chan hearingVoice, 1)}
 	l.gs.spawn(func() {
 		var early []audio.Frame
+		var has, lost time.Duration // how much of the sound early has, and how much came after it was full
 		var v hearingVoice
 		for live := stream; v.tk == nil; {
 			select {
 			case f, ok := <-live:
 				if ok {
-					early = append(early, f)
+					if d := samplesDuration(len(f.PCM)); has+d > waitingSound {
+						if lost == 0 {
+							l.logf("voice: a question has waited %v for a delete to end: its conversation will not hear what the room says from now until it opens", waitingSound)
+						}
+						lost += d
+					} else {
+						early, has = append(early, f), has+d
+					}
 					continue
 				}
 				live = nil // the tap is another wake's, or closed
-				for cut := a.cut; cut > 0 && len(early) > 0; early = early[:len(early)-1] {
-					cut -= lasts(early[len(early)-1])
-				}
 			case v = <-a.to:
 				if v.tk == nil {
 					return
@@ -359,11 +404,7 @@ func (l *Loop) roomAudioLocked(replay time.Duration) *roomAudio {
 				return
 			}
 		}
-		for _, f := range early {
-			if v.heard > 0 {
-				v.heard -= lasts(f)
-				continue
-			}
+		for _, f := range cutSound(early, v.heard, a.cut-lost) {
 			for !v.tk.push(f) { // it can be more than the voice's queue takes
 				select {
 				case <-time.After(TapFrameEvery):
@@ -379,12 +420,39 @@ func (l *Loop) roomAudioLocked(replay time.Duration) *roomAudio {
 	return a
 }
 
-func lasts(f audio.Frame) time.Duration {
-	return time.Duration(len(f.PCM)) * time.Second / time.Duration(f.Rate*f.Channels)
+// cutSound is frames of one channel without the first and the last part of their sound.
+func cutSound(frames []audio.Frame, first, last time.Duration) []audio.Frame {
+	samples := func(f audio.Frame, d time.Duration) int {
+		return min(int(d*time.Duration(f.Rate)/time.Second), len(f.PCM))
+	}
+	lasts := func(f audio.Frame) time.Duration {
+		return time.Duration(len(f.PCM)) * time.Second / time.Duration(f.Rate)
+	}
+	for len(frames) > 0 && first > 0 {
+		f := &frames[0]
+		n := samples(*f, first)
+		first -= lasts(*f)
+		if f.PCM = f.PCM[n:]; len(f.PCM) == 0 {
+			frames = frames[1:]
+		}
+	}
+	for len(frames) > 0 && last > 0 {
+		f := &frames[len(frames)-1]
+		n := samples(*f, last)
+		last -= lasts(*f)
+		if f.PCM = f.PCM[:len(f.PCM)-n]; len(f.PCM) == 0 {
+			frames = frames[:len(frames)-1]
+		}
+	}
+	return frames
 }
 
-// lookSoonLocked looks what becomes of ex once mu is released.
+// lookSoonLocked looks what becomes of ex once mu is released, if a hold or a wait
+// touched it. For any other exchange the timer of its quiet is enough.
 func (l *Loop) lookSoonLocked(ex *loopExchange) {
+	if ex.unheld == nil {
+		return
+	}
 	l.later = append(l.later, func() { l.quietWaited(ex) })
 }
 
@@ -399,29 +467,21 @@ func (l *Loop) lookLocked(ex *loopExchange, works bool) {
 	q.look(now, speaks, works)
 	w := l.wake
 	if w == nil {
-		if !ex.ended && q.ended(now) {
+		if !ex.ended && !q.ends.IsZero() && q.rested(now) {
 			l.recordingEndedLocked(ex)
 		}
 		return
-	}
-	done := !speaks && !works && !now.Before(q.owed)
-	over := !q.at(now).Before(w.heard[0].at) // without the hold, ex ends at the wake, or as its recording's end is told
-	joins := w.late == inTime
-	if joins && !q.ends.IsZero() {
-		over = !q.saidTo(now).Before(q.ends)
-		id := l.sessionOfWakeLocked(w)
-		joins = id == "" || id == ex.sessionID // else its words belong in its own recording
 	}
 	switch {
 	case ex.deleted:
 		l.openWaitingLocked()
 	case l.deleting[ex.sessionID] > 0 || slices.ContainsFunc(q.said, func(s heardSpan) bool { return s.wake == w }):
 		// It can still succeed, or what the voice says can still show that w was in time.
-	case joins:
-		l.joinWaitingLocked(done)
-	case w.late == perhapsLate && l.sessionOfWakeLocked(w) == "" && now.Before(w.asked().Add(heldPause)):
+	case w.late == inTime && q.ends.IsZero():
+		l.joinWaitingLocked(!speaks && !works && !now.Before(q.owed))
+	case w.late == perhapsLate && l.sessionOfWakeLocked(w) == "" && now.Before(w.asked().Add(wordsStart)):
 		// Its words can still start a recording.
-	case done || !ex.apart && over:
+	case q.rested(now):
 		l.openWaitingLocked()
 	}
 }
@@ -457,18 +517,7 @@ func (l *Loop) joinWaitingLocked(done bool) {
 	ex.unheld.asked(w.heard[0].at, now)
 	w.audio.to <- hearingVoice{tk: ex.talk, unmuted: ex.talk.unmuteLocked(), heard: w.heardBy}
 	l.armQuietLocked(ex)
-	l.closeEndedLocked(ex)
-}
-
-// closeEndedLocked closes the room's audio of ex, which got a question that had waited,
-// if its recording has ended: it goes on only for an answer. Then it looks what becomes of
-// ex, and of the next wake that waits.
-func (l *Loop) closeEndedLocked(ex *loopExchange) {
-	ended := ex.unheld != nil && !ex.unheld.ends.IsZero()
-	if ended && l.wake == nil {
-		l.cfg.Tap.CloseOut()
-	}
-	if ended || l.wake != nil {
+	if l.wake != nil {
 		l.lookSoonLocked(ex)
 	}
 }
@@ -490,8 +539,8 @@ func (l *Loop) openWaitingLocked() {
 		return
 	}
 	ex := l.ownExchangeLocked(w)
-	ex.lastRoom = w.asked()
 	if first := w.heard[0].at; now.After(first) {
+		ex.lastRoom = w.asked() // its quiet without the wait counts from there
 		ex.unheldNow().asked(first, now)
 	}
 	ex.lastRoom, ex.tapDrops = now, w.tapDrops
@@ -499,9 +548,12 @@ func (l *Loop) openWaitingLocked() {
 	l.borrowLocked(ex, w)
 	l.followLocked(ex, w)
 	if !w.ends.IsZero() {
-		ex.unheldNow().ends = w.ends
+		ex.unheldNow().ends = w.ends // it goes on only for an answer
+		if l.wake == nil {
+			l.cfg.Tap.CloseOut()
+		}
 	}
-	l.closeEndedLocked(ex)
+	l.lookSoonLocked(ex)
 }
 
 // followLocked makes the wakes that came after w wait for w's own exchange ex. They join

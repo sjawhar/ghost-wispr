@@ -50,12 +50,6 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 			}
 			r1, r2 := result("c1"), result("c2")
 			r.setSession("sess-2")
-			say := func(text string) {
-				speech := c.nextSpeech()
-				c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
-				c.send(TalkEvent{Kind: Said, Text: text, Speech: speech})
-				c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
-			}
 			answer := uint64(0)
 			released := d.call + held
 			ran := released + d.function
@@ -64,7 +58,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 					passSeconds(r, 1)
 				}
 				if second == d.early && second > 0 {
-					say("One moment.")
+					c.say(t, "One moment.")
 				}
 				if second == d.call {
 					release = sync.OnceFunc(r.l.HoldCalls([]string{"sess-1"}))
@@ -99,7 +93,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 				}
 				synctest.Wait()
 				if second == d.again && second > 0 && !c.isClosed() {
-					say("As I said.")
+					c.say(t, "As I said.")
 				}
 				synctest.Wait()
 				if second == wake {
@@ -189,15 +183,7 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 				for _, deleted := range []bool{true, false} {
 					t.Run(fmt.Sprintf("%s/during the hold %v/the next recording runs %v/the delete succeeds %v", lc.name, during, runs, deleted), func(t *testing.T) {
 						synctest.Test(t, func(t *testing.T) {
-							r := bubbleRig(t, lc.keeps, nil)
-							c := r.wake("what is happening?")
-							c.barrier(t)
-							release := r.l.HoldCalls([]string{"sess-1"})
-							c.call(t, "c1", time.Time{})
-							r.setSession("")
-							if runs {
-								r.setSession("sess-2")
-							}
+							r, c, release := heldWake(t, lc.keeps, runs, nil)
 							end := func() {
 								if deleted {
 									r.l.SessionsDeleted([]string{"sess-1"})
@@ -210,7 +196,7 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 							passSeconds(r, 7)
 							if !during {
 								end()
-								speech := c.nextSpeech() // the answer, or the refusal
+								speech := c.nextSpeech() // the answer, or the refusal, as that voice can be closed by now
 								c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
 								c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
 								c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
@@ -239,8 +225,11 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 								}
 								end()
 								if !deleted {
-									passSeconds(r, 3) // heldPause, and the loop looks once a second
+									passSeconds(r, 11) // ExchangeQuietWait, and the loop looks once a second
 								}
+							}
+							if !during && !deleted {
+								passSeconds(r, 6) // its voice answered 5 s before the wake
 							}
 							next := r.waitOpen()
 							next.call(t, "c2", time.Time{})
@@ -265,11 +254,7 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 								t.Errorf("%d of the held calls ran and the next recording's ran %d times, want %d and once", first, second, want)
 							}
 							passSeconds(r, 30)
-							drainRecord(t, r)
-							heard := map[string][]string{}
-							for _, row := range r.rec.rows("heard") {
-								heard[row.SessionID] = append(heard[row.SessionID], row.Text)
-							}
+							heard := roomWords(t, r)
 							wanted := map[string][]string{"sess-1": {"Wispr, what is happening?"}, "sess-2": {"Wispr, what is next?"}}
 							if deleted {
 								delete(wanted, "sess-1")
@@ -340,10 +325,7 @@ func TestAHeldCallKeepsTheWordsOfItsRecording(t *testing.T) {
 						if !during {
 							release()
 							synctest.Wait()
-							speech := c.nextSpeech()
-							c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
-							c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
-							c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+							c.say(t, "All is well.")
 						}
 						passSeconds(r, 3)
 						if words.now != "sess-1" {
@@ -517,13 +499,7 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 					r.clock.Advance(loopWorkWait + 100*time.Millisecond)
 					synctest.Wait()
 				}
-				drainRecord(t, r)
-				var heard []string
-				for _, row := range r.rec.rows("heard") {
-					if row.SessionID == order.next {
-						heard = append(heard, row.Text)
-					}
-				}
+				heard := roomWords(t, r)[order.next]
 				ran := 0
 				for _, run := range r.tools.runsNow() {
 					if run.SessionID == order.next {
