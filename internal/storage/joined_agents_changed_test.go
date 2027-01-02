@@ -50,6 +50,7 @@ func TestEachWriteAPageListsTellsThePagesThatListIt(t *testing.T) {
 		return none(store.AddJoinedAgent("agent-1", "", "m1", at, MessageOrder{}))
 	})
 	step("agent-1's title", []string{"m1"}, func() error { return store.SetJoinedAgentTitle(one, "Title of agent-1") })
+	step("agent-1's same title again", nil, func() error { return store.SetJoinedAgentTitle(one, "Title of agent-1") })
 	step("a title of no join", nil, func() error { return store.SetJoinedAgentTitle(one+1000, "nobody") })
 	step("a flight, its landing, a check and a cleared flight", nil, func() error {
 		flight := PointerFlight{SinceMs: 0, ToMs: 10, Lines: 1}

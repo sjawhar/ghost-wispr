@@ -281,10 +281,11 @@ func (s *SQLiteStore) BindJoinedAgent(id int64, sessionID string) (bool, error) 
 }
 
 // SetJoinedAgentTitle writes the Envoy session title a lookup read. It writes
-// it whatever the join's state: a page lists an ended join's title too.
+// it whatever the join's state: a page lists an ended join's title too. A
+// title the join already has changes no row, so it tells no page.
 func (s *SQLiteStore) SetJoinedAgentTitle(id int64, title string) error {
 	var sessionID string
-	err := s.db.QueryRow(`UPDATE joined_agents SET title = ? WHERE id = ? RETURNING session_id`, title, id).Scan(&sessionID)
+	err := s.db.QueryRow(`UPDATE joined_agents SET title = ? WHERE id = ? AND title != ? RETURNING session_id`, title, id, title).Scan(&sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

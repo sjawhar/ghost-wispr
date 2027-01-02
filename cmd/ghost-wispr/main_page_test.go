@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -97,11 +98,16 @@ func TestMainListsTheAgentsOfAMeetingOnItsPage(t *testing.T) {
 	}
 	events.waitMore(t, unit, id, before, "agent-1's JOIN")
 
+	before = events.countOf(id)
 	unit.tell(t, nats, subject, "agent-2", "JOIN")
 	unit.waitFor(t, "the page of "+id+" to list agent-2", func() bool {
 		status, body, err := unit.call(http.MethodGet, page)
 		return err == nil && status == http.StatusOK && len(pageAgentsOf(t, body)) == 2
 	})
+	// The events count by session, so agent-2's JOIN event must be in before
+	// the count the LEAVE is checked against is taken: arriving late, it
+	// would stand for a LEAVE that sent none.
+	events.waitMore(t, unit, id, before, "agent-2's JOIN")
 
 	before = events.countOf(id)
 	unit.tell(t, nats, subject, "agent-1", "LEAVE")
@@ -147,7 +153,9 @@ type pageEvents struct {
 }
 
 // watchEvents opens the unit's /ws as a page does and counts its
-// joined_agents_updated events until the test ends.
+// joined_agents_updated events until the test ends. It returns once the unit
+// said the socket is connected: the unit subscribes the socket to its events
+// before it says so, so no event sent after the return is lost.
 func (u *mainChild) watchEvents(t *testing.T) *pageEvents {
 	t.Helper()
 	conn, _, err := websocket.DefaultDialer.Dial("ws://"+u.addr+"/ws", nil)
@@ -155,6 +163,18 @@ func (u *mainChild) watchEvents(t *testing.T) *pageEvents {
 		t.Fatalf("open the unit's /ws: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(testWait))
+	for connected := false; !connected; {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("the unit's /ws said no connection frame: %v", err)
+		}
+		var frame struct {
+			Type string `json:"type"`
+		}
+		connected = json.Unmarshal(data, &frame) == nil && frame.Type == "connection"
+	}
+	_ = conn.SetReadDeadline(time.Time{})
 	events := &pageEvents{count: map[string]int{}}
 	go func() {
 		for {

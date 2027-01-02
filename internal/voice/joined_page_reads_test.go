@@ -220,7 +220,10 @@ func TestAReaderWhoLeavesStopsWaitingAndTheReadGoesOn(t *testing.T) {
 	<-started
 	leave()
 	select {
-	case <-listed:
+	case err := <-listed:
+		if err != nil {
+			t.Errorf("the page read whose reader left: %v, want the list the table holds", err)
+		}
 	case <-time.After(testWait):
 		t.Fatal("the page read whose reader left still waits for the held registry read")
 	}

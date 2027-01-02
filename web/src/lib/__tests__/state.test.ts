@@ -709,15 +709,33 @@ describe('joined agents', () => {
   // A failed read says why and keeps what an earlier read showed, so a
   // failure never reads as a meeting nobody listened to.
   it('records why a read failed, and keeps the agents read before', async () => {
-    stubFetch([listening], Response.json({ error: 'get session: not found' }, { status: 404 }))
+    stubFetch(
+      [listening],
+      Response.json({ error: 'list the joined agents: locked' }, { status: 500 }),
+    )
     await loadJoinedAgents('s1')
 
     await loadJoinedAgents('s1')
 
     expect(appState.joinedAgents.get('s1')).toEqual({
       agents: [listening],
-      error: 'get session: not found',
+      error: 'list the joined agents: locked',
     })
+  })
+
+  // The end of a short meeting sends a read, and the unit can discard the
+  // session before the read comes: a session with no page lists nobody and
+  // shows no error.
+  it('lists no agents and no error for a session the unit has no page for', async () => {
+    stubFetch(
+      [listening],
+      Response.json({ error: 'session s1 was discarded, so it has no page' }, { status: 404 }),
+    )
+    await loadJoinedAgents('s1')
+
+    await loadJoinedAgents('s1')
+
+    expect(appState.joinedAgents.get('s1')).toEqual({ agents: [], error: '' })
   })
 
   // A read that answers after a later one must not bring back the agent that
@@ -758,8 +776,8 @@ describe('joined agents', () => {
     expect(appState.joinedAgents.has('s1')).toBe(false)
   })
 
-  // The unit sends no event for a join or a leave, so a page that was away
-  // learns of them when it connects again.
+  // A page that was away heard none of the unit's events for a join or a
+  // leave, so it learns of them when it connects again.
   it.each(connections)(
     "reads a read session's agents again when %s after a disconnect",
     async (_, connect) => {

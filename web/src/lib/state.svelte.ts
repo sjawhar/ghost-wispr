@@ -1,4 +1,4 @@
-import { fetchJoinedAgents, fetchVoiceRecord, requestErrorMessage } from './api'
+import { RequestError, fetchJoinedAgents, fetchVoiceRecord, requestErrorMessage } from './api'
 import { ComponentStatus as ComponentStatusValue, SummaryStatus } from './types'
 import type {
   CallStatus,
@@ -244,7 +244,9 @@ export async function loadVoiceRecord(sessionID: string): Promise<void> {
 
 // loadJoinedAgents reads the agents that listen, or listened, to the session.
 // Only the latest read is shown, and none of a session this tab removed. A
-// failed read keeps the agents shown and says why.
+// failed read keeps the agents shown and says why. A session the unit has no
+// page for (404: it discarded the session, which can come right after the
+// meeting's end that sent the read) lists no agents and says nothing.
 export async function loadJoinedAgents(sessionID: string): Promise<void> {
   if (removedSessions.has(sessionID)) {
     return
@@ -255,10 +257,13 @@ export async function loadJoinedAgents(sessionID: string): Promise<void> {
   try {
     next = { agents: await fetchJoinedAgents(sessionID), error: '' }
   } catch (error) {
-    next = {
-      agents: appState.joinedAgents.get(sessionID)?.agents ?? [],
-      error: requestErrorMessage(error),
-    }
+    next =
+      error instanceof RequestError && error.status === 404
+        ? { agents: [], error: '' }
+        : {
+            agents: appState.joinedAgents.get(sessionID)?.agents ?? [],
+            error: requestErrorMessage(error),
+          }
   }
   if (joinedAgentReads.get(sessionID) !== read || removedSessions.has(sessionID)) {
     return
