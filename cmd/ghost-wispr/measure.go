@@ -11,7 +11,8 @@ const measureUsage = `usage: ghost-wispr measure wake [flags]
        ghost-wispr measure cut-phrases -audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]
        ` + timelineUsageLine + `
        ` + corpusUsageLines + `
-       ` + alignUsageLine
+       ` + alignUsageLine + `
+       ` + stagedMeetingUsageLine
 
 func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 1 {
@@ -24,6 +25,8 @@ func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
 			return runMeasureGPTLiveTimeline(args[2:], stdout, stderr)
 		case "align":
 			return runMeasureAlign(args[2:], stdout, stderr)
+		case "staged-meeting":
+			return runMeasureStagedMeeting(args[2:], stdout, stderr)
 		}
 	}
 	if len(args) > 1 && args[1] == "cut-phrases" {
