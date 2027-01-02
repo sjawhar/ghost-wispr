@@ -161,14 +161,13 @@ func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, mess
 		answer, err := r.client.Messages.New(ctx, anthropic.MessageNewParams{
 			// The skill in the system prompt is most of each call's input, and the same in every
 			// call. Cached, it is read from the cache instead of counting against the provider's
-			// limit on input tokens, which other callers keep near its ceiling.
+			// limit on input tokens.
 			Model: anthropic.Model(r.suite.model), MaxTokens: maxTokens,
 			System: []anthropic.TextBlockParam{{Text: system, CacheControl: anthropic.NewCacheControlEphemeralParam()}},
 			Tools:  params(tools), Messages: messages,
 		})
-		// Other callers can use up the provider's rate limit for minutes, longer than the client
-		// tries again. The limit frees up in short gaps, which a longer wait would sleep through.
-		// This call keeps its slot while it waits, so fewer calls are made meanwhile.
+		// The provider's rate limit can be used up: the command then waits and tries again. This
+		// call keeps its slot while it waits, so fewer calls are made meanwhile.
 		var refused *anthropic.Error
 		if !errors.As(err, &refused) || refused.StatusCode != http.StatusTooManyRequests {
 			if err == nil && string(answer.Model) != r.suite.model {
