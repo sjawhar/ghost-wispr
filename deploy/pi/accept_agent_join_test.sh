@@ -16,12 +16,16 @@
 #     in the list of agents that still listen, and the log must hold a segments read of the meeting
 #     with its session id as the reader; then each gets the leave request, and the list of agents
 #     that still listen must drop it (the page keeps the rows of agents that left);
-#   - the tell_agent mode waits for a person to ask the voice, and then for that agent in the list.
+#   - the tell_agent mode runs with no person: on a unit that records nothing, it puts the microphone
+#     and the speaker on the Pi's ALSA loopback, starts an ordinary session, plays a synthesized
+#     request to the agent into the loopback, and waits for that agent in the list; it then puts the
+#     unit back (.env, a restart, paused) and deletes the session it started and its Drive folder.
 #
 # The fakes: tailscale runs the Pi's command here, on the socket and login the driver must name;
-# the Pi's curl, sudo, journalctl and systemctl answer from one state file, as does ghost-wispr
+# the Pi's curl, sudo, journalctl, systemctl and aplay answer from one state file, as does ghost-wispr
 # agent-probe, which the driver must run with the environment of the unit's main process (a process
-# of this test that holds a database open); dispatch, gh and each agent session's command answer
+# of this test that holds a database open, which systemctl's restart replaces with one that has the
+# .env's settings); dispatch, gh, the speech synthesizer and each agent session's command answer
 # from the same state. A fake agent session with the skill joins, reads and leaves as its
 # scenario says. So a pass shows what the driver reads and how it judges it, not that the real
 # agents, Dispatch or the Pi behave as the fakes do.
@@ -34,9 +38,16 @@ work=$(mktemp -d)
 readonly work
 helper_pid=
 cleanup() {
+  local pid
   if [[ -n $helper_pid ]]; then
     kill "$helper_pid" 2>/dev/null || true
     wait "$helper_pid" 2>/dev/null || true
+  fi
+  # Each main process the fake systemctl started.
+  if [[ -s $work/log/unit-pids ]]; then
+    while read -r pid; do
+      kill "$pid" 2>/dev/null || true
+    done <"$work/log/unit-pids"
   fi
   rm -rf -- "$work"
 }
@@ -92,6 +103,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -222,11 +234,6 @@ def setup(flags):
     if "already-joined" in flags:
         joins.append({"session": "20270102100000", "agent": ids[0], "title": "test agent 0",
                       "joined_at": now - 900, "left_at": None})
-    if "tell-joins" in flags:
-        # The voice's join for the agent: it shows from the second read of the list, the first the
-        # driver makes after the person spoke.
-        joins.append({"session": "20270102100000", "agent": ids[0], "title": "test agent 0",
-                      "joined_at": now, "left_at": None, "from_read": 2})
     # The catalog file changes for other reasons after the pin moves, so the driver walks back to the
     # oldest commit that holds the pin. The newest commit here is later than the nine sessions
     # started: a driver that takes its date says they started before the pin moved.
@@ -241,9 +248,18 @@ def setup(flags):
         commit = "e" * 40
     else:
         commit = os.environ["TEST_RELEASE_REV"]
-    s = {"scenario": flags, "unit_commit": commit, "meeting": "20270102100000", "voice": str(uuid.uuid4()), "nine": ids,
+    # sessions: the sessions the unit lists (GET /api/sessions?date=), which tell_agent's run reads; idle:
+    # the unit records nothing, capture is paused, and it lists one earlier ordinary session of today,
+    # with its Drive folder, which the run must leave.
+    meeting, sessions = "20270102100000", []
+    if "idle" in flags:
+        meeting = ""
+        sessions.append({"id": "20270102100000", "started_at": iso(now - 900), "test_session": False,
+                         "status": "ended", "gdrive_folder_id": "folder-kept"})
+    s = {"scenario": flags, "unit_commit": commit, "meeting": meeting, "voice": str(uuid.uuid4()), "nine": ids,
          "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
-         "requests": []}
+         "requests": [], "sessions": sessions, "created": [], "deleted": [], "drive_deleted": [], "systemctl": [],
+         "unit_runs": []}
     with open(STATE, "w") as f:
         json.dump(s, f)
     catalog = dict(CATALOG, pin=PIN)
@@ -267,12 +283,44 @@ def setup(flags):
         f.write("\n".join(ids + [control]) + "\n")
 
 
-def http(url):
+def end_meeting(s):
+    """The unit ends the session it records (a pause or a stop); with drive, its sync then names the
+    session's Drive folder."""
+    for x in s["sessions"]:
+        if x["id"] == s["meeting"]:
+            x["status"] = "ended"
+            if has(s, "drive"):
+                x["gdrive_folder_id"] = "folder-" + x["id"]
+    s["meeting"] = ""
+
+
+def http(method, url):
     u = urllib.parse.urlsplit(url)
     q = dict(urllib.parse.parse_qsl(u.query))
     now = time.time()
     with state() as s:
-        s["requests"].append(u.path + ("?" + u.query if u.query else ""))
+        s["requests"].append(method + " " + u.path + ("?" + u.query if u.query else ""))
+        if method == "POST" and u.path == "/api/resume":
+            # A resume with no session opens one, with the unit's id: its start time in UTC.
+            if not s["meeting"]:
+                sid = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
+                record = {"id": sid, "started_at": iso(now), "test_session": q.get("test_session") == "true",
+                          "status": "active", "gdrive_folder_id": ""}
+                s["sessions"].append(record)
+                s["created"].append(dict(record))
+                s["meeting"] = sid
+                if has(s, "tell-early"):
+                    # tell-early: the agent is in the new meeting's list before any request.
+                    add_join(s, s["nine"][0], "test agent 0", now)
+            return 200, {"capture_state": "capturing"}
+        if method == "POST" and u.path == "/api/pause":
+            end_meeting(s)
+            return 200, {"capture_state": "paused"}
+        if method != "GET" and not (method == "DELETE" and u.path.startswith("/api/sessions/")):
+            return 405, {"error": "method not allowed"}
+        if u.path == "/api/sessions":
+            return 200, [{k: x[k] for k in ("id", "started_at", "test_session", "status")}
+                         for x in s["sessions"] if x["started_at"][:10] == q.get("date")]
         if u.path == "/api/version":
             return 200, {"version": "dev", "commit": s["unit_commit"]}
         if u.path == "/api/status":
@@ -282,9 +330,26 @@ def http(url):
         m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)(/[a-z-]+)?", u.path)
         if m:
             sid, rest = m.group(1), m.group(2) or ""
+            record = next((x for x in s["sessions"] if x["id"] == sid), None)
+            if rest == "" and method == "DELETE":
+                # DELETE /api/sessions/{id}: 409 while the session records (internal/server/session_erase.go).
+                if record is None:
+                    return 404, {"error": "session not found"}
+                if sid == s["meeting"]:
+                    return 409, {"error": "the session is still recording"}
+                if has(s, "delete-refused"):
+                    return 500, {"error": "cannot delete the session"}
+                s["sessions"].remove(record)
+                s["deleted"].append(sid)
+                return 204, None
+            if sid in s["deleted"]:
+                return 404, {"error": "session not found"}
             if rest == "":
                 # GET /api/sessions/{id} as the unit answers it: the session and all of its lines.
-                return 200, {"session": {"id": sid, "test_session": has(s, "test-session")},
+                session = {"id": sid, "test_session": has(s, "test-session")}
+                if record is not None:
+                    session = {k: record[k] for k in ("id", "test_session", "status", "gdrive_folder_id")}
+                return 200, {"session": session,
                              "segments": [{"id": 1, "session_id": sid, "text": "meetingword-xyzzy", "start_ms": 0}]}
             if rest == "/joined-agents":
                 if has(s, "no-route"):
@@ -501,19 +566,44 @@ def probe(args):
     return 0
 
 
+DRIVE = "https://www.googleapis.com/drive/v3/files/"
+DRIVE_TOKEN = "fake-drive-token"
+
+
+def drive(method, url, config):
+    """Drive's DELETE of a file, with the token of the Pi's own identity in a header that curl reads
+    from --config."""
+    header = ""
+    if config:
+        with open(config) as f:
+            header = f.read()
+    u = urllib.parse.urlsplit(url)
+    if 'header = "Authorization: Bearer %s"' % DRIVE_TOKEN not in header:
+        return 401, {"error": {"code": 401, "message": "Request is missing required authentication credential."}}
+    if method != "DELETE" or urllib.parse.parse_qs(u.query).get("supportsAllDrives") != ["true"]:
+        return 400, {"error": {"code": 400, "message": "bad request"}}
+    with state() as s:
+        s["drive_deleted"].append(u.path[len(urllib.parse.urlsplit(DRIVE).path):])
+    return 204, None
+
+
 def curl(args):
-    """The Pi's curl: -s, -S, -f (--fail), --max-time N, -o FILE and -w FORMAT (\n and %{http_code}) on one
-    URL."""
-    out, fmt, url, fail = None, "", None, False
+    """The Pi's curl: -s, -S, -f (--fail), --max-time N, -o FILE, -w FORMAT (\n and %{http_code}),
+    -X (--request) METHOD and --config FILE on one URL: the unit's API, or Drive's files."""
+    out, fmt, url, fail, method, config = None, "", None, False, "GET", None
     while args:
         if re.fullmatch(r"-[fsS]+", args[0]) or args[0] == "--fail":
             fail = fail or "f" in args[0]
             args = args[1:]
-        elif args[0] in ("--max-time", "-o", "-w") and len(args) > 1:
+        elif args[0] in ("--max-time", "-o", "-w", "-X", "--request", "--config") and len(args) > 1:
             if args[0] == "-o":
                 out = args[1]
             elif args[0] == "-w":
                 fmt = args[1]
+            elif args[0] in ("-X", "--request"):
+                method = args[1]
+            elif args[0] == "--config":
+                config = args[1]
             args = args[2:]
         elif args[0].startswith("-"):
             sys.stderr.write("fake curl: unexpected flag %s\n" % args[0])
@@ -521,14 +611,17 @@ def curl(args):
         else:
             url, args = args[0], args[1:]
     prefix = "http://127.0.0.1:8080"
-    if not url or not url.startswith(prefix + "/"):
+    if url and url.startswith(DRIVE):
+        code, body = drive(method, url, config)
+    elif not url or not url.startswith(prefix + "/"):
         sys.stderr.write("fake curl: not the unit's API: %s\n" % url)
         return 7
-    code, body = http(url[len(prefix):])
+    else:
+        code, body = http(method, url[len(prefix):])
     if fail and code >= 400:
         sys.stderr.write("curl: (22) The requested URL returned error: %d\n" % code)
         return 22
-    text = json.dumps(body)
+    text = "" if body is None else json.dumps(body)
     if out:
         with open(out, "w") as f:
             f.write(text)
@@ -559,8 +652,63 @@ def journalctl(args):
     return journal(float(since[1:]))
 
 
+UNIT = "ghost-wispr.service"
+# The unit's main process: it holds the unit's database open.
+HELPER = 'import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute("SELECT 1"); time.sleep(36000)'
+
+
+def env_settings(path):
+    """The settings of the .env file as the unit's start reads them."""
+    settings = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            name, sep, value = line.partition("=")
+            if sep:
+                settings[name] = value.strip("\"'")
+    return settings
+
+
+def unit_control(action):
+    """systemctl --user restart, stop or start of the unit: a stop ends its process and the session it
+    records; a start runs a new main process with the .env's settings in its environment."""
+    deploy = os.environ["TEST_DEPLOY"]
+    mainpid = os.path.join(deploy, "mainpid")
+    with state() as s:
+        s["systemctl"].append(action)
+        if action in ("restart", "stop"):
+            end_meeting(s)
+    if action in ("restart", "stop"):
+        with open(mainpid) as f:
+            pid = int(f.read().strip() or "0")
+        if pid > 0:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        with open(mainpid, "w") as f:
+            f.write("0\n")
+    if action in ("restart", "start"):
+        settings = env_settings(os.path.join(deploy, ".env"))
+        env = dict(settings, PATH=os.environ["PATH"], TEST_STATE=STATE, FAKE=os.environ["FAKE"], GHOST_WISPR_UNIT_MARK="unit")
+        p = subprocess.Popen([sys.executable, "-c", HELPER, os.path.join(deploy, "ghost-wispr.db")], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        with open(os.path.join(os.environ["TEST_LOG"], "unit-pids"), "a") as f:
+            f.write("%d\n" % p.pid)
+        with open(mainpid, "w") as f:
+            f.write("%d\n" % p.pid)
+        with state() as s:
+            s["unit_runs"].append({"env": settings, "at": time.time()})
+    return 0
+
+
 def systemctl(args):
-    if args != ["--user", "show", "--property=MainPID", "--value", "ghost-wispr.service"]:
+    if len(args) == 3 and args[0] == "--user" and args[1] in ("restart", "stop", "start") and args[2] == UNIT:
+        return unit_control(args[1])
+    if args != ["--user", "show", "--property=MainPID", "--value", UNIT]:
         sys.stderr.write("fake systemctl: unexpected %r\n" % (args,))
         return 1
     # $TEST_LOG/systemctl-fails: systemd cannot be asked, as a unit directory that is not there
@@ -572,6 +720,61 @@ def systemctl(args):
     override = os.path.join(os.environ["TEST_LOG"], "mainpid")
     with open(override if os.path.exists(override) else os.path.join(os.environ["TEST_DEPLOY"], "mainpid")) as f:
         sys.stdout.write(f.read())
+    return 0
+
+
+LOOPBACK_IN = "plughw:CARD=Loopback,DEV=1"
+
+
+def aplay(args):
+    """The Pi's aplay: -l lists the sound cards, the ALSA loopback among them unless no-loopback; -q -D
+    DEVICE FILE plays a WAV file. A clip played into the microphone's side of the loopback while the
+    unit's microphone is the loopback and it records a meeting is heard: "Wispr, ask TITLE to join
+    this meeting" has the voice ask the agent of that title, which joins and shows from the list's
+    second read after (tell-ignored: it never joins; tell-slow: it joins 2.5 s later)."""
+    with state() as s:
+        loopback = not has(s, "no-loopback")
+    if args == ["-l"]:
+        print("**** List of PLAYBACK Hardware Devices ****")
+        print("card 0: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 Headphones]")
+        if loopback:
+            print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]")
+            print("card 2: Loopback [Loopback], device 1: Loopback PCM [Loopback PCM]")
+        return 0
+    if len(args) != 4 or args[:2] != ["-q", "-D"]:
+        sys.stderr.write("fake aplay: unexpected %r\n" % (args,))
+        return 1
+    if args[2] != LOOPBACK_IN or not loopback:
+        sys.stderr.write("aplay: main:850: audio open error: No such file or directory\n")
+        return 1
+    with open(args[3], "rb") as f:
+        data = f.read()
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        sys.stderr.write("aplay: test_wavefile: %s is not a WAV file\n" % args[3])
+        return 1
+    text = data[12:].decode()
+    with open(os.path.join(os.environ["TEST_LOG"], "aplay"), "a") as f:
+        f.write(text + "\n")
+    now = time.time()
+    with state() as s:
+        runs = s["unit_runs"]
+        heard = bool(runs) and runs[-1]["env"].get("GHOST_WISPR_MIC_DEVICE") == "Loopback" and s["meeting"]
+        m = re.fullmatch(r"Wispr, ask (.+) to join this meeting", text)
+        if heard and m and not has(s, "tell-ignored"):
+            for sid, a in s["agents"].items():
+                if a["title"] == m.group(1):
+                    add_join(s, sid, a["title"], now + (2.5 if has(s, "tell-slow") else 0), 2)
+    # The clip's length.
+    time.sleep(0.2)
+    return 0
+
+
+def tts(args):
+    """A speech synthesizer, `tts --stdout TEXT`: a WAV file on standard output whose data, here, is TEXT."""
+    if len(args) != 2 or args[0] != "--stdout":
+        sys.stderr.write("fake tts: want --stdout TEXT, got %r\n" % (args,))
+        return 2
+    sys.stdout.buffer.write(b"RIFF\0\0\0\0WAVE" + args[1].encode())
     return 0
 
 
@@ -594,6 +797,10 @@ def main():
         return agent_exec(args)
     if command == "probe":
         return probe(args)
+    if command == "aplay":
+        return aplay(args)
+    if command == "tts":
+        return tts(args)
     if command == "read":
         with state() as s:
             print(json.dumps(s))
@@ -636,6 +843,8 @@ stub "$pibin/systemctl" systemctl
 stub "$bin/dispatch" dispatch
 stub "$bin/gh" gh
 stub "$bin/agentexec" exec
+stub "$pibin/aplay" aplay
+stub "$bin/tts" tts
 # The unit's binary, of which the driver runs agent-probe.
 stub "$deploy/ghost-wispr" probe
 cat >"$pibin/sudo" <<'EOF'
@@ -667,11 +876,42 @@ for _ in $(seq 50); do
 done
 [[ -n $(find "/proc/$helper_pid/fd" -lname '*ghost-wispr.db' 2>/dev/null) ]] || fail "the unit's stand-in holds no database open"
 
-# setup SCENARIO...: a fresh state and agents file; the voice's Envoy session in the database.
+# setup SCENARIO...: a fresh state and agents file; the voice's Envoy session in the database; the
+# unit's .env, in the mode it has on the Pi, a copy of it in $work/env.before, and the pi-lib.sh the
+# Pi-side scripts source. drive: the unit holds a Google identity, whose token the fake Drive takes;
+# restore-fails: each durable write after the first fails, as a full disk fails it.
 setup() {
   name=$*
   [[ -n $name ]] || name=pass
   python3 "$FAKE" setup "$@"
+  printf '%s\n' '# The settings of the unit' 'GHOST_WISPR_DEEPGRAM_API_KEY=test-key' 'GHOST_WISPR_MIC_DEVICE=USB' \
+    'export GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=USB,DEV=0' 'GHOST_WISPR_VOICE_ENABLED=true' >"$deploy/.env"
+  chmod 600 "$deploy/.env"
+  cp -p -- "$deploy/.env" "$work/env.before"
+  cp -- "$script_dir/pi-lib.sh" "$deploy/pi-lib.sh"
+  rm -f -- "$deploy/google-credentials.json" "$TEST_LOG/aplay" "$TEST_LOG/renames"
+  if [[ " $* " == *' drive '* ]]; then
+    printf '{}\n' >"$deploy/google-credentials.json"
+    cat >>"$deploy/pi-lib.sh" <<'EOF'
+
+google_access_token() { printf '%s\n' fake-drive-token; }
+EOF
+  fi
+  if [[ " $* " == *' restore-fails '* ]]; then
+    cat >>"$deploy/pi-lib.sh" <<'EOF'
+
+durable_rename() {
+  local pl_count
+  pl_count=$(($(cat "$TEST_LOG/renames" 2>/dev/null || printf 0) + 1))
+  printf '%s\n' "$pl_count" >"$TEST_LOG/renames"
+  if ((pl_count > 1)); then
+    printf 'sync: error syncing %s: No space left on device\n' "$1" >&2
+    return 1
+  fi
+  mv -f -- "$1" "$2"
+}
+EOF
+  fi
   mapfile -t ids <"$TEST_IDS"
   control=${ids[9]}
   voice=$(python3 "$FAKE" read | jq -r .voice)
@@ -1067,48 +1307,189 @@ want_line '^UNKNOWN: .*driver revision'
 
 # ---- tell_agent ----
 
-setup tell-joins
-rc=0
-printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
-  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 5 \
-  >"$work/out" 2>&1 || rc=$?
+# tell_agent runs with no person: on a unit that records nothing, the driver puts the microphone and
+# the speaker on the Pi's ALSA loopback, starts an ordinary session, plays its synthesized request
+# into the loopback, and puts the unit back after: .env byte for byte, the unit restarted and paused,
+# and the sessions it started deleted with their Drive folders, and no other.
+
+# run_tell ARGS...: the driver in tell_agent mode for the first agent session, with the fake speech
+# synthesizer and a filler clip each second; no input, as no person is there. The scratch of the
+# driver and the Pi's side, and a saved .env that a run keeps, go under $work.
+run_tell() {
+  rc=0
+  mkdir -p -- "$work/tmp"
+  TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+    GHOST_WISPR_JOIN_POLL_S=0.1 GHOST_WISPR_JOIN_TTS="$bin/tts --stdout" GHOST_WISPR_JOIN_FILLER_S=1 \
+    timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" "$@" >"$work/out" 2>&1 </dev/null || rc=$?
+}
+# fake [-c] JQ: the fake's state through the jq filter JQ.
+fake() { python3 "$FAKE" read | jq -r "$@"; }
+# new_session: the session the run started (the fake's record of each resume), in new.
+new_session() {
+  new=$(fake '.created | map(.id) | join(" ")')
+  [[ $new =~ ^[0-9]{14}$ ]] || fail "the run started not one session but: ${new:-none}"
+}
+# unit_put_back: .env is byte for byte as before, in its mode; the unit was restarted on the loopback
+# and then stopped and started on the .env as before, and it reads paused with no session; the session
+# the run started is gone, and the earlier one is still listed.
+unit_put_back() {
+  cmp -s -- "$work/env.before" "$deploy/.env" || fail ".env is not as before: $(diff -- "$work/env.before" "$deploy/.env" | tr '\n' ' ')"
+  [[ $(stat -c %a -- "$deploy/.env") == 600 ]] || fail ".env has the mode $(stat -c %a -- "$deploy/.env"), not 600"
+  [[ $(fake '.systemctl | join(" ")') == 'restart stop start' ]] || fail "the unit was asked to $(fake '.systemctl | join(", ")')"
+  [[ $(fake '.unit_runs[0].env | [.GHOST_WISPR_MIC_DEVICE, .GHOST_WISPR_SPEAKER_DEVICE, .GHOST_WISPR_DEEPGRAM_API_KEY] | join(" ")') \
+    == 'Loopback plughw:CARD=Loopback,DEV=0,SUBDEV=1 test-key' ]] || fail "the run's unit ran with $(fake -c '.unit_runs[0].env')"
+  [[ $(fake '.unit_runs[1].env | [.GHOST_WISPR_MIC_DEVICE, .GHOST_WISPR_SPEAKER_DEVICE] | join(" ")') == 'USB plughw:CARD=USB,DEV=0' ]] \
+    || fail "the unit runs again with $(fake -c '.unit_runs[1].env')"
+  [[ -z $(fake '.meeting') ]] || fail "the unit still records $(fake '.meeting')"
+  [[ $(fake '.sessions | map(.id) | join(" ")') == 20270102100000 ]] || fail "the unit lists $(fake '.sessions | map(.id) | join(" ")')"
+  [[ $(fake '.drive_deleted | index("folder-kept") // "none"') == none ]] || fail "the run deleted the Drive folder of the earlier session"
+}
+
+# A run with no person passes.
+name='tell_agent, no person'
+setup idle drive tell-slow
+run_tell --window 10
 want_rc 0
+new_session
 want_line "^REVISIONS: driver $driver_rev unit $release_rev\$"
-want_line 'Wispr, ask test agent 0 to join this meeting'
-want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to 20270102100000"
-want_line "^PASS: tell_agent: ${ids[0]} left the list of agents that listen"
+want_line '^MODE: loopback'
+no_line '^PERSON: '
+# Counts and times, never the clip's words.
+no_line 'Wispr, ask'
+want_line "^PASS: loopback: the unit runs with its microphone and speaker on the ALSA loopback, and it records $new, which a plain POST /api/resume started\$"
+want_line "^PASS: tell_agent: played the request to ${ids[0]} into the loopback"
+want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to $new, [0-9]+ s after the request played\$"
+want_line "^PASS: tell_agent: ${ids[0]} left the list of agents that listen, [0-9]+ s after the leave request\$"
+want_line '^NOTE: loopback: played the filler clip [1-9][0-9]* times'
+want_line "^PASS: loopback: cleanup: capture paused \(POST /api/pause\), which ends $new\$"
+want_line "^PASS: loopback: cleanup: deleted session $new on the unit\$"
+want_line "^PASS: loopback: cleanup: deleted the Drive folder folder-$new of session $new with the Pi's own Google identity\$"
+want_line '^PASS: loopback: cleanup: .env is byte for byte as before \(cmp\)'
+want_line '^PASS: loopback: cleanup: /api/status reads paused with no session'
+want_line "^RESULT: PASS \(driver $driver_rev, unit $release_rev\)\$"
+unit_put_back
+[[ $(fake '.created[0].test_session') == false ]] || fail 'the run started a test session, not an ordinary one'
+[[ $(fake '.deleted | join(" ")') == "$new" && $(fake '.drive_deleted | join(" ")') == "folder-$new" ]] \
+  || fail "the run deleted the sessions $(fake '.deleted | join(" ")') and the folders $(fake '.drive_deleted | join(" ")')"
+[[ $(grep -c 'Wispr' "$TEST_LOG/aplay") == 1 && $(grep -Fxc 'Wispr, ask test agent 0 to join this meeting' "$TEST_LOG/aplay") == 1 ]] \
+  || fail "the loopback played $(grep -c 'Wispr' "$TEST_LOG/aplay") clips that say Wispr, want the request once"
+(($(grep -vc 'Wispr' "$TEST_LOG/aplay") >= 1)) || fail 'the loopback played no filler clip'
 [[ $(sends "$join_text") == 0 && $(sends_to "$leave_text" "${ids[0]}") == 1 ]] \
   || fail 'tell_agent sent a join request, or not one leave request'
 
-name='tell_agent, nobody joins'
+# A run that starts while the unit records a meeting stops as UNKNOWN before any change.
+name='tell_agent, a meeting records'
 setup
-rc=0
-printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
-  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
-  >"$work/out" 2>&1 || rc=$?
-want_rc 1
-want_line "^FAIL: tell_agent: ${ids[0]} is not in the list of agents that listen to 20270102100000 within 2 s"
-
-# An agent that listens already: the person's request would show nothing.
-name='tell_agent, already listening'
-setup already-joined
-rc=0
-printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
-  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
-  >"$work/out" 2>&1 || rc=$?
-want_rc 1
-want_line "^REFUSED: agent session ${ids[0]} already listens to 20270102100000"
-no_line '^PERSON: '
-[[ $(sends "$leave_text") == 0 ]] || fail 'tell_agent sent a leave request to an agent it did not ask'
-
-name='tell_agent, no person'
-setup tell-joins
-rc=0
-printf 'no\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
-  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
-  >"$work/out" 2>&1 || rc=$?
+run_tell --window 2
 want_rc 2
-want_line '^UNKNOWN: tell_agent: no person'
+want_line '^UNKNOWN: tell_agent: on the Pi, the unit records 20270102100000: .*; the driver changed nothing$'
+no_line '^(PASS|FAIL): loopback'
+cmp -s -- "$work/env.before" "$deploy/.env" || fail 'the run changed .env'
+[[ -z $(fake '.systemctl | join(" ")') ]] || fail "the unit was asked to $(fake '.systemctl | join(", ")')"
+[[ ! -e $TEST_LOG/aplay ]] || fail 'the loopback played a clip'
+[[ $(fake '[.requests[] | select(startswith("GET ") | not)] | length') == 0 ]] || fail "the run sent $(fake -c '[.requests[] | select(startswith("GET ") | not)]')"
+[[ $(fake '.sends | length') == 0 ]] || fail 'the run sent an agent a request'
+
+# A run whose trap cannot put .env back fails.
+name='tell_agent, .env not put back'
+setup idle restore-fails
+run_tell --window 5
+want_rc 1
+new_session
+want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to $new"
+want_line "^FAIL: loopback: cleanup: cannot put the saved copy back as $deploy/.env; put back /.+ by hand, then run systemctl --user restart ghost-wispr.service\$"
+want_line '^RESULT: FAIL'
+[[ $(fake '.deleted | join(" ")') == "$new" ]] || fail "the run deleted the sessions $(fake '.deleted | join(" ")')"
+
+# A run that leaves a session behind fails.
+name='tell_agent, a session left'
+setup idle delete-refused
+run_tell --window 5
+want_rc 1
+new_session
+want_line "^FAIL: loopback: cleanup: DELETE /api/sessions/$new answered 500"
+want_line "^FAIL: loopback: cleanup: the unit still lists the sessions $new the run started"
+want_line '^RESULT: FAIL'
+[[ $(fake '.sessions | map(.id) | join(" ")') == "20270102100000 $new" ]] || fail "the unit lists $(fake '.sessions | map(.id) | join(" ")')"
+cmp -s -- "$work/env.before" "$deploy/.env" || fail '.env is not as before'
+
+# Nobody joins: a FAIL, and the unit is put back all the same.
+name='tell_agent, nobody joins'
+setup idle tell-ignored
+run_tell --window 2
+want_rc 1
+new_session
+want_line "^FAIL: tell_agent: ${ids[0]} is not in the list of agents that listen to $new within 2 s of the request\$"
+want_line "^NOTE: sent ${ids[0]} \"$leave_text\" as the driver stopped\$"
+unit_put_back
+
+# An agent in the new meeting's list before the request: the list cannot show the request.
+name='tell_agent, listed before the request'
+setup idle tell-early
+run_tell --window 2
+want_rc 2
+new_session
+want_line "^UNKNOWN: tell_agent: ${ids[0]} is in the list of agents that listen to $new before the driver played its request"
+[[ $(cat -- "$TEST_LOG/aplay" 2>/dev/null | grep -c 'Wispr') == 0 ]] || fail 'the loopback played the request'
+[[ $(sends "$leave_text") == 0 ]] || fail 'tell_agent sent a leave request to an agent it did not ask'
+unit_put_back
+
+# A driver stopped by a signal has the Pi's side put the unit back; so does a driver that is killed,
+# whose end the Pi's side reads as the end of its input.
+name='tell_agent, interrupted'
+setup idle tell-ignored
+rc=0
+mkdir -p -- "$work/tmp"
+TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 GHOST_WISPR_JOIN_TTS="$bin/tts --stdout" GHOST_WISPR_JOIN_FILLER_S=1 \
+  bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 300 >"$work/out" 2>&1 </dev/null &
+pid=$!
+for _ in $(seq 1200); do
+  grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
+kill -TERM "$pid"
+wait "$pid" || rc=$?
+want_rc 130
+new_session
+want_line '^PASS: loopback: cleanup: .env is byte for byte as before \(cmp\)'
+unit_put_back
+[[ $(fake '.deleted | join(" ")') == "$new" ]] || fail "the run deleted the sessions $(fake '.deleted | join(" ")')"
+
+name='tell_agent, the driver killed'
+setup idle tell-ignored
+mkdir -p -- "$work/tmp"
+TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 GHOST_WISPR_JOIN_TTS="$bin/tts --stdout" GHOST_WISPR_JOIN_FILLER_S=1 \
+  bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 300 >"$work/out" 2>&1 </dev/null &
+pid=$!
+for _ in $(seq 1200); do
+  grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
+kill -KILL "$pid"
+wait "$pid" || :
+for _ in $(seq 1200); do
+  [[ $(fake '.systemctl | length') == 3 && -z $(fake '.meeting') ]] && cmp -s -- "$work/env.before" "$deploy/.env" && break
+  sleep 0.1
+done
+new_session
+unit_put_back
+[[ $(fake '.deleted | join(" ")') == "$new" ]] || fail "the run deleted the sessions $(fake '.deleted | join(" ")')"
+
+# A missing speech synthesizer: the driver refuses before it reaches the Pi.
+name='tell_agent, no speech synthesizer'
+setup idle
+: >"$TEST_LOG/tailscale"
+rc=0
+PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_TTS='no-such-speech-command --stdout' \
+  timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" >"$work/out" 2>&1 </dev/null || rc=$?
+want_rc 1
+want_line '^REFUSED: missing required command: no-such-speech-command$'
+[[ ! -s $TEST_LOG/tailscale ]] || fail 'it reached the Pi with no speech synthesizer'
 
 name='done'
-printf 'accept agent join test passed: usage, the agents file, a passing check of 2 runs, the runs'"'"' judgements, both controls, the preconditions, a changed driver and tell_agent\n'
+printf 'accept agent join test passed: usage, the agents file, a passing check of 2 runs, the runs'"'"' judgements, both controls, the preconditions, a changed driver and tell_agent on the loopback\n'

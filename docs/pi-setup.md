@@ -3011,7 +3011,8 @@ each asked through Dispatch, join a meeting that the unit records, read its line
 API, and leave. It runs on a tailnet member device, not on the Pi, from the root of a Ghost Wispr
 checkout at the commit the driver comes from, with `dispatch` signed in as a session whose
 credential may send to an agent (the person scope), and `gh` signed in. It needs `tailscale`,
-`jq`, `dispatch`, `git`, `base64` and `timeout` on the device, and `gh` for `--runs`.
+`jq`, `dispatch`, `git`, `base64` and `timeout` on the device, `gh` for `--runs`, and a speech
+synthesizer for `--tell-agent` (`espeak-ng` unless `--tts` names another).
 It reaches the unit through Tailscale SSH as `ghost-wispr`, on the socket of the device's own
 `tailscaled`, and reads the unit's API on the Pi's loopback and the unit's journal there
 (`sudo -n journalctl`, whose lines the Pi filters to the segments reads). It prints ids, counts and
@@ -3066,19 +3067,40 @@ segments read of the meeting with its session id as the reader. Then each gets "
 Wispr", and the list of agents that still listen must drop it. The window for each wait is 600 s,
 or `--window SECONDS`.
 
-The `tell_agent` part runs once, when the Pi may make sound, with a person at the unit:
+The `tell_agent` part runs once, with no person: the driver plays the request into the Pi's ALSA
+loopback. The Pi must have the loopback loaded (`sudo modprobe snd-aloop`, as in "Inject speech for
+acceptance"), and the unit must record nothing, with capture paused; otherwise the driver stops as
+`UNKNOWN` and changes nothing.
 
 ```bash
 GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock \
   bash deploy/pi/accept-agent-join.sh --tell-agent SESSION
 ```
 
-It prints the words the person says ("Wispr, ask TITLE to join this meeting", with the title that
-Dispatch gives the session), waits for `done` on the terminal, and then for the session in the list;
-then it sends the session the leave request, and the list must drop it.
+The driver makes two clips on the device with `--tts COMMAND` (or `GHOST_WISPR_JOIN_TTS`;
+`espeak-ng --stdout` by default), which it runs as `COMMAND TEXT` and which must print a WAV file:
+the request, "Wispr, ask TITLE to join this meeting", with the title that Dispatch gives the
+session, and a filler clip with no wake word. On the Pi it saves a copy of `.env`, writes `.env`
+with the microphone and the speaker on the loopback (`GHOST_WISPR_MIC_DEVICE=Loopback`,
+`GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1`), restarts the unit, and starts an
+ordinary session with a plain `POST /api/resume`, as a press of the power button does. It plays the
+request into the microphone's side of the loopback (`plughw:CARD=Loopback,DEV=1`) and waits for the
+session in the list; then it sends the session the leave request, and the list must drop it. Until
+then the filler plays every 45 s (`GHOST_WISPR_JOIN_FILLER_S`), so that the unit's silence timeout
+does not end the meeting. Nothing plays aloud. The output names the mode (`MODE: loopback`)
+and gives counts and times, never the words of a clip.
+
+After the check, and also after a failure, an interrupt or a lost connection to the Pi, the Pi's
+side puts the unit back: it pauses capture; deletes each session the run started, and its Drive
+folder with the Pi's own Google identity, by id, and no other session; writes `.env` back byte for
+byte; restarts the unit; and reads it paused. It prints each step on a `loopback: cleanup:` line. A
+step that fails is a `FAIL`, whose line says what to put back by hand. A driver that lost its
+connection cannot print those lines: then read `.env`, the capture state and the sessions on the
+Pi.
 
 Each run prints `PASS`, `FAIL`, `UNKNOWN`, `REFUSED` and `NOTE` lines and one `RESULT` line. Exit
-status: 0 all passed, 1 a check failed or the driver refused to start, 2 `UNKNOWN`, 130 interrupted.
+status: 0 all passed, 1 a check failed (a step of the `tell_agent` cleanup too) or the driver
+refused to start, 2 `UNKNOWN`, 130 interrupted.
 A meeting that ends during the controls or the runs, or between two runs, is `UNKNOWN`: the joins
 the driver asked for were for that meeting. When the driver stops early, it sends each session it
 asked to join the leave request, and its test Envoy session sends `LEAVE`.
