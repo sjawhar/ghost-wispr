@@ -35,7 +35,7 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v2/search-results":
+		case "/api/v2/search":
 			_, _ = w.Write([]byte(`{"items":[],"total":0,"limit":5,"offset":0}`))
 		case "/api/v2/issues/ABC-12":
 			_, _ = w.Write([]byte(`{"key":"ABC-12","title":"t","status":"in_progress","open_asks":[],"reach":{"holder_state":null,"last_seen":null}}`))
@@ -181,14 +181,13 @@ func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 func TestDispatchRoutes(t *testing.T) {
 	for call, want := range map[string]string{
 		"GET /api/v2/projects?limit=200":                             "projects",
-		"GET /api/v2/search-results?q=x&limit=5":                     "search",
+		"GET /api/v2/search?q=x&limit=5":                             "search",
 		"GET /api/v2/issues/ABC-12?include=reach":                    "issue",
 		"GET /api/v2/issues/ABC-12/runs":                             "role_holders",
-		"GET /api/v2/issues/ABC-12/artifacts?slug=s&include=text":    "document",
-		"GET /api/v2/projects/ABC/artifacts?issue=none&slug=s":       "document",
+		"GET /api/v2/artifacts?issue=ABC-12&slug=s&include=text":     "document",
 		"GET /api/v2/artifacts/00000000-0000-7000-8000-000000000001": "document",
 		"GET /api/v2/artifacts/00000000-0000-7000-8000-1/versions/3": "document",
-		"GET /api/v2/issues/ABC-12/comment-threads":                  "other",
+		"GET /api/v2/comments?issue=ABC-12&sort=-created_at":         "other",
 		"PATCH /api/v2/issues/ABC-12":                                "other",
 		"GET /health":                                                "other",
 	} {

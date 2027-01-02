@@ -505,7 +505,7 @@ func startReplayDispatch(t *testing.T) string {
 			_, _ = fmt.Fprint(w, claimed("ABC-1863", "Unit tests in the image", "agent-7", "Tap worker"))
 		case "/api/v2/issues/ABC-12/runs", "/api/v2/issues/DEF-34/runs", "/api/v2/issues/ABC-1863/runs":
 			_, _ = fmt.Fprint(w, `{"holders":[]}`)
-		case "/api/v2/search-results":
+		case "/api/v2/search":
 			_, _ = fmt.Fprint(w, `{"items":[],"total":0,"limit":50,"offset":0}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)

@@ -667,7 +667,7 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 		found := func(method, path string) bool {
 			return slices.ContainsFunc(out.Routes, func(r route) bool { return r.Method == method && r.Path == path })
 		}
-		if !found("PATCH", "/api/v2/issues/{key}") || found("GET", "/api/v2/users") {
+		if !found("PATCH", "/api/v2/issues/{key}") || found("GET", "/api/v2/people") {
 			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
 		}
 	}

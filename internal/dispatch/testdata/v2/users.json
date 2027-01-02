@@ -1,5 +1,0 @@
-{"items":[
-{"login": "person-1@example.test", "name": "Ada Park"},
-{"login": "person-2@example.test", "name": "Ben Ode"},
-{"login": "person-3@example.test", "name": null}
-],"total": 3, "limit": 200, "offset": 0}

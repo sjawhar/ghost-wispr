@@ -107,22 +107,10 @@ func walk[T any](ctx context.Context, path string, key func(*T) string, read fun
 	return fail("the list has more than %d pages", maxPages)
 }
 
-// ReadPeople reads every person in Dispatch through read. Dispatch names a
-// person's email login, and has no name for one who never signed in.
+// ReadPeople reads every person in Dispatch through read. Dispatch has no name
+// for one who never signed in.
 func ReadPeople(ctx context.Context, read func(ctx context.Context, path string, into any) error) ([]Person, error) {
-	type user struct {
-		Login string `json:"login"`
-		Name  string `json:"name"`
-	}
-	users, err := ReadList(ctx, apiRoot+"users?limit="+strconv.Itoa(pageRows), func(u *user) string { return u.Login }, read)
-	if err != nil {
-		return nil, err
-	}
-	people := make([]Person, 0, len(users))
-	for _, u := range users {
-		people = append(people, Person{Name: u.Name, Email: u.Login})
-	}
-	return people, nil
+	return ReadList(ctx, apiRoot+"people?limit="+strconv.Itoa(pageRows), func(p *Person) string { return p.Email }, read)
 }
 
 // onePage reads the rows of the one page at path.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -28,12 +29,12 @@ type fakeDispatch struct {
 // queryKeys are the query keys that each list and read of /api/v2 that the
 // client calls declares; a route that is not here takes none.
 var queryKeys = map[*regexp.Regexp][]string{
-	regexp.MustCompile(`^/api/v2/(projects|users)$`):                   {"limit", "offset"},
-	regexp.MustCompile(`^/api/v2/search-results$`):                     {"limit", "offset", "q"},
+	regexp.MustCompile(`^/api/v2/projects$`):                           {"limit", "offset"},
+	regexp.MustCompile(`^/api/v2/people$`):                             {"limit", "page_token"},
+	regexp.MustCompile(`^/api/v2/search$`):                             {"limit", "page_token", "q"},
+	regexp.MustCompile(`^/api/v2/comments$`):                           {"limit", "page_token", "issue", "sort"},
+	regexp.MustCompile(`^/api/v2/artifacts$`):                          {"limit", "page_token", "issue", "project", "slug", "include"},
 	regexp.MustCompile(`^/api/v2/issues/[^/]+$`):                       {"include"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/comment-threads$`):       {"limit", "offset"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/artifacts$`):             {"limit", "offset", "slug", "include"},
-	regexp.MustCompile(`^/api/v2/projects/[^/]+/artifacts$`):           {"limit", "offset", "slug", "include", "issue"},
 	regexp.MustCompile(`^/api/v2/artifacts/[^/]+(/versions/[0-9]+)?$`): {"include"},
 }
 
@@ -52,13 +53,24 @@ func refusedQueryKey(r *http.Request) string {
 	return ""
 }
 
+// routeOf is the address that r asks for. A list of what an issue or a project
+// holds names it in the query, so each has a handler of its own.
+func routeOf(r *http.Request) string {
+	owner := r.URL.Query()
+	maps.DeleteFunc(owner, func(key string, _ []string) bool { return key != "issue" && key != "project" })
+	if len(owner) == 0 {
+		return r.URL.EscapedPath()
+	}
+	return r.URL.EscapedPath() + "?" + owner.Encode()
+}
+
 func newFakeDispatch(t *testing.T) (*fakeDispatch, *Client) {
 	t.Helper()
 	fake := &fakeDispatch{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fake.mu.Lock()
 		fake.requests = append(fake.requests, r)
-		handler, ok := fake.routes[r.URL.EscapedPath()]
+		handler, ok := fake.routes[routeOf(r)]
 		fake.mu.Unlock()
 		if !strings.HasPrefix(r.URL.Path, "/api/v2/") {
 			t.Errorf("%s %s is no address of /api/v2", r.Method, r.URL.Path)
@@ -154,7 +166,7 @@ func answerDocuments(t *testing.T, w http.ResponseWriter, r *http.Request, rows 
 		found = append(found, document)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": found, "total": len(found), "limit": 20, "offset": 0})
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": found, "total": len(found), "next": nil})
 }
 
 func (f *fakeDispatch) last() *http.Request {
@@ -173,7 +185,7 @@ func (f *fakeDispatch) requestsTo(path string) []*http.Request {
 	defer f.mu.Unlock()
 	var requests []*http.Request
 	for _, request := range f.requests {
-		if request.URL.EscapedPath() == path {
+		if routeOf(request) == path {
 			requests = append(requests, request)
 		}
 	}
@@ -194,7 +206,7 @@ func TestNewClientRefusesNoURLOrNoToken(t *testing.T) {
 
 func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/search-results", `{"items":[
+	fake.answer("/api/v2/search", `{"items":[
 		{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"snippet":"<mark>realtime</mark> voice","href":"/issues/ABC-12","rank":0.00655},
 		{"kind":"document","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"artifact":{"slug":"spec"},"snippet":"the <mark>spec</mark>"},
 		{"kind":"comment","snippet":"no issue at all"}
@@ -319,7 +331,7 @@ func TestRoleHoldersReadsTheLegionRoles(t *testing.T) {
 
 func TestDocumentTextReadsTheMarkdown(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/issues/ABC-12/artifacts", `{"id":"doc-1","slug":"spec","markdown":"## Summary\n\nBuild it.","token":"t","version":3}`)
+	fake.documents("/api/v2/artifacts?issue=ABC-12", `{"id":"doc-1","slug":"spec","markdown":"## Summary\n\nBuild it.","token":"t","version":3}`)
 	text, err := client.DocumentText(context.Background(), "ABC-12", "spec")
 	if err != nil {
 		t.Fatalf("DocumentText: %v", err)
@@ -371,7 +383,7 @@ func TestAFailedSearchCarriesNoQueryWords(t *testing.T) {
 // query; the error keeps the status and code and drops the text.
 func TestARefusalCarriesNoQueryWords(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.routes["/api/v2/search-results"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/search"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"code":"BAD_QUERY","error":"cannot search for private room words"}`))
 	}
@@ -414,7 +426,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 func TestARefusalWhoseBodyStallsKeepsItsStatus(t *testing.T) {
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK} {
 		fake, client := newFakeDispatch(t)
-		fake.routes["/api/v2/search-results"] = func(w http.ResponseWriter, r *http.Request) {
+		fake.routes["/api/v2/search"] = func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			w.(http.Flusher).Flush()

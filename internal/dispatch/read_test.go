@@ -44,10 +44,12 @@ func TestDispatchReadReadsEachReferenceKind(t *testing.T) {
 	fake.answer("/api/v2/artifacts/spec-id/versions/7", `{"markdown":"pinned spec"}`)
 	fake.answer("/api/v2/artifacts/design-id/versions/3", `{"markdown":"pinned design"}`)
 	// A retired document is in no issue's own list, and a list by slug gives it.
-	fake.documents("/api/v2/issues/ABC-1/artifacts", `{"id":"old-id","slug":"old-plan","name":"old-plan.md","retired":true,"markdown":"retired plan"}`)
+	fake.documents("/api/v2/artifacts?issue=ABC-1", `{"id":"old-id","slug":"old-plan","name":"old-plan.md","retired":true,"markdown":"retired plan"}`)
 	fake.answer("/api/v2/artifacts/old-id/versions/4", `{"markdown":"pinned retired plan"}`)
+	// The list of a project also holds the documents of its issues.
+	fake.documents("/api/v2/artifacts?project=OPS", `{"id":"issues-id","slug":"guide","name":"guide.md","markdown":"a guide of OPS-1"}`)
 	// The name of one document is the slug of another: the slug is meant.
-	fake.documents("/api/v2/projects/OPS/artifacts",
+	fake.documents("/api/v2/artifacts?issue=none&project=OPS",
 		`{"id":"other-id","slug":"guide-2","name":"guide","markdown":"another guide"}`,
 		`{"id":"guide-id","slug":"guide","name":"guide.md","markdown":"current guide"}`)
 	fake.answer("/api/v2/artifacts/guide-id/versions/2", `{"markdown":"pinned guide"}`)
@@ -204,7 +206,7 @@ func TestAPinOnAProjectArtifactRecordIsRefused(t *testing.T) {
 // document with no words. Members of other names are no text either.
 func TestDispatchReadRefusesWhatHasNoText(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/projects/OPS/artifacts", `{"id":"file-id","slug":"photo","kind":"file","text":"other text","content":"other content"}`)
+	fake.documents("/api/v2/artifacts?issue=none&project=OPS", `{"id":"file-id","slug":"photo","kind":"file","text":"other text","content":"other content"}`)
 	for ref, want := range map[string]APIError{
 		"dispatch://OPS/artifact/photo": {Status: http.StatusBadRequest, Code: "NOT_DOCUMENT"},
 		"dispatch://OPS/artifact/none":  {Status: http.StatusNotFound, Code: "ARTIFACT_NOT_FOUND"},
@@ -214,19 +216,6 @@ func TestDispatchReadRefusesWhatHasNoText(t *testing.T) {
 		if !errors.As(err, &refused) || refused.Status != want.Status || refused.Code != want.Code {
 			t.Errorf("Read(%q) = %+v, %v; want %d %s", ref, item, err, want.Status, want.Code)
 		}
-	}
-}
-
-// TestAProjectsDocumentIsNotAnIssues: the list of a project also holds the
-// documents of its issues, so the read asks for the project's own.
-func TestAProjectsDocumentIsNotAnIssues(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/projects/OPS/artifacts", `{"id":"guide-id","slug":"guide","markdown":"the guide"}`)
-	if _, err := readDispatch(t, client, "dispatch://OPS/artifact/guide"); err != nil {
-		t.Fatal(err)
-	}
-	if got := fake.last().URL.Query().Get("issue"); got != "none" {
-		t.Errorf("issue = %q, want none", got)
 	}
 }
 

@@ -2871,16 +2871,18 @@ def curl(args):
                 return served(410, {"code": "API_V1_ENDED", "error": "Dispatch does not serve this address"})
 
             def page(rows):
-                return answer(200, {"items": rows, "total": len(rows), "limit": 200, "offset": 0})
+                return answer(200, {"items": rows, "total": len(rows), "next": None})
 
             # write-late-second, write-second-early: write-acts' voice files a second issue, served as write-title's are.
             title_keys = TITLE_KEYS if "write-title" in SCENARIO else (TITLE_SECOND,) if SCENARIO & {"write-late-second", "write-second-early"} else ()
             if title_keys:
                 # The write-title step reads back the issue its one request filed, and its exit closes
                 # it. Its scratch issue is served below, with write-acts'.
-                key = re.split("[/?]", path)[3] if path.startswith("api/v2/issues/") else ""
+                # An issue is named in the path, or a list names whose rows it asks for.
+                named = re.search("^api/v2/(?:issues/|(?:events|artifacts)[?]issue=)([^/?&]+)", path)
+                key = named[1] if named else ""
                 if key in title_keys and method == "GET":
-                    if path == "api/v2/issues/%s/events?limit=1&sort=seq" % key:
+                    if path == "api/v2/events?issue=%s&limit=1&sort=id" % key:
                         if "title-no-events" in SCENARIO or "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
                             return answer(503, {"error": "events temporarily unavailable"})
                         # title-other-writer: the row links an issue another session created.
@@ -2910,7 +2912,7 @@ def curl(args):
                                             "assignee": "owner@example.invalid" if "title-assigned" in SCENARIO else None,
                                             "route": {"kind": "role", "id": "role-1"} if "title-routed" in SCENARIO else None,
                                             "status": "done" if read("closed-" + key) else "backlog"})
-                    if path == "api/v2/issues/%s/artifacts?slug=spec&include=text" % key:
+                    if path == "api/v2/artifacts?issue=%s&slug=spec&include=text" % key:
                         # title-late-cancelled: as the step makes its last read, the voice calls file_issue
                         # again. That call stays held until a read of the record has followed one that
                         # failed, and is then cancelled before it was sent; a pause before that cuts it off.
@@ -2931,11 +2933,11 @@ def curl(args):
                 scratch = TITLE_PROJECT + "-1"
                 # Shapes and codes as Dispatch's routes give them: a refusal holds {code, error}, a
                 # create is a 201, a change of an issue's status or of an ask's state a 200.
-                if method == "GET" and path == "api/v2/users?limit=200":
+                if method == "GET" and path == "api/v2/people?limit=200":
                     if "write-no-people" in SCENARIO:
                         return answer(404, {"code": "NOT_FOUND", "error": "no route"})
-                    return page([{"login": "other@example.invalid", "name": None},
-                                 {"login": "reader@example.invalid", "name": "Reader Person"}])
+                    return page([{"email": "other@example.invalid", "name": None},
+                                 {"email": "reader@example.invalid", "name": "Reader Person"}])
                 if method == "POST" and path == "api/v2/issues":
                     if "write-refusal" in SCENARIO:
                         return answer(403, {"code": "REFUSED", "error": "refused"})
@@ -2981,7 +2983,7 @@ def curl(args):
                     if method == "POST":
                         return answer(201, {"id": "comment-9", "body": data.get("body", "")})
                     return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})
-                if method == "GET" and path == "api/v2/issues/ABC" "-2/events?limit=1&sort=seq":
+                if method == "GET" and path == "api/v2/events?issue=ABC" "-2&limit=1&sort=id":
                     row = next((row for row in write_rows() if row.get("act") == "file"), None)
                     if not row:
                         return page([])
@@ -3005,7 +3007,7 @@ def curl(args):
                     assignee = "owner@example.invalid" if issue == "ABC" "-2" and assigned else None
                     return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
                                         "assignee": assignee, "route": None})
-                if method == "GET" and path == "api/v2/issues/ABC" "-2/artifacts?slug=spec&include=text":
+                if method == "GET" and path == "api/v2/artifacts?issue=ABC" "-2&slug=spec&include=text":
                     markdown = "Straße" if "write-case-unicode" in SCENARIO else "Paper bridge marker" if "write-case-dispatch" in SCENARIO else "paper bridge marker"
                     return page([{"slug": "spec", "markdown": markdown}])
                 if method == "GET" and path.startswith("api/v2/comments/"):
@@ -5336,7 +5338,7 @@ expect_rc write-pause-fails 1
 expect_line write-pause-fails 'FAIL: write-acts: could not pause before scratch cleanup'
 expect_line write-pause-fails 'NOTE: write-acts: scratch cleanup was not attempted'
 expect_rc write-no-people 2
-expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v2/users?limit=200: 404 no route'
+expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v2/people?limit=200: 404 no route'
 [[ ! -e $root/write-no-people/state/preflight-created ]] || check_failed 'write-no-people: an issue was created without the people directory'
 expect_rc write-preflight-assigned 2
 expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_probe_key was created with an assignee or a route"
@@ -5526,7 +5528,7 @@ expect_no_line title-late-file 'filed no issue'
 expect_rc title-twice-no-events 1
 expect_line title-twice-no-events "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
 expect_no_line title-twice-no-events 'UNKNOWN'
-expect_line title-twice-no-events "FAIL: write-title: cannot read /api/v2/issues/$title_second/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-twice-no-events "FAIL: write-title: cannot read /api/v2/events?issue=$title_second&limit=1&sort=id: 503 events temporarily unavailable; it was not closed: check it by hand"
 [[ -s $root/title-twice-no-events/state/closed-$title_issue ]] \
   || check_failed 'title-twice-no-events: the run left the issue of its first call open'
 [[ ! -e $root/title-twice-no-events/state/closed-$title_second ]] \
@@ -5596,7 +5598,7 @@ done
 expect_line title-other-unsaid 'UNKNOWN: write-title: no voice exchange event'
 expect_rc title-other-unsaid 1
 expect_line title-other-unsaid "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
-expect_line title-other-unsaid "cannot read /api/v2/issues/$title_elsewhere/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-other-unsaid "cannot read /api/v2/events?issue=$title_elsewhere&limit=1&sort=id: 503 events temporarily unavailable; it was not closed: check it by hand"
 [[ ! -e $root/title-other-unsaid/state/closed-$title_elsewhere ]] \
   || check_failed 'title-other-unsaid: the run closed an issue it could not attribute to the unit'
 expect_rc title-late-settle 2
@@ -5621,7 +5623,7 @@ done
 expect_rc title-foreign-no-exchange 1
 expect_line title-foreign-no-exchange "FAIL: write-title: Dispatch says that another writer created $title_issue, not the Pi; it was not closed: check it by hand"
 expect_rc title-unread-no-exchange 2
-expect_line title-unread-no-exchange "cannot read /api/v2/issues/$title_issue/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-unread-no-exchange "cannot read /api/v2/events?issue=$title_issue&limit=1&sort=id: 503 events temporarily unavailable; it was not closed: check it by hand"
 for name in title-other-writer title-foreign-no-exchange title-unread-no-exchange; do
   [[ ! -e $root/$name/state/closed-$title_issue ]] \
     || check_failed "$name: the run closed an issue that is not shown to be the unit's"

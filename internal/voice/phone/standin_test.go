@@ -105,7 +105,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]any{"items": rows, "total": len(rows), "limit": 200, "offset": 0})
 	}
 	if r.Method == http.MethodGet {
-		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/users": {"limit", "offset"}, "/agents": {"limit", "after"}, "/answers": {"ask"}}[path]
+		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/people": {"limit", "page_token"}, "/agents": {"limit", "after"}, "/answers": {"ask"}}[path]
 		if strings.HasPrefix(path, "/asks/") {
 			declared = []string{"include"}
 		}
@@ -133,8 +133,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			list(rows...)
-		case path == "/users":
-			list(map[string]any{"login": "kim@example.test", "name": "Kim Example"}, map[string]any{"login": "lee@example.test", "name": nil})
+		case path == "/people":
+			list(map[string]any{"email": "kim@example.test", "name": "Kim Example"}, map[string]any{"email": "lee@example.test", "name": nil})
 		case path == "/agents" && s.noAgents:
 			w.WriteHeader(http.StatusBadGateway)
 		case path == "/agents":

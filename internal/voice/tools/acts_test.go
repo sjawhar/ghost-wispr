@@ -265,7 +265,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.Path)
 		switch r.URL.Path {
-		case "/api/v2/users", "/api/v2/asks/ask-1":
+		case "/api/v2/people", "/api/v2/asks/ask-1":
 			w.WriteHeader(http.StatusForbidden)
 		case "/api/v2/asks":
 			var body struct {
@@ -287,7 +287,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	for _, control := range []struct{ method, path string }{{"GET", "/api/v2/users"}, {"PATCH", "/api/v2/asks/ask-1"}} {
+	for _, control := range []struct{ method, path string }{{"GET", "/api/v2/people"}, {"PATCH", "/api/v2/asks/ask-1"}} {
 		req, err := http.NewRequest(control.method, server.URL+control.path, nil)
 		if err != nil {
 			t.Fatal(err)

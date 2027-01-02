@@ -3158,8 +3158,8 @@ step_write_acts() {
   write_settings
 
   expected=$(jq -r '.ask.asked_of' "$script")
-  write_read '/api/v2/users?limit=200'
-  jq -e --arg email "$expected" 'any(.items[]; (.login // "" | ascii_downcase) == ($email | ascii_downcase))' \
+  write_read '/api/v2/people?limit=200'
+  jq -e --arg email "$expected" 'any(.items[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' \
     "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
 
   write_open_run
@@ -3209,7 +3209,7 @@ step_write_acts() {
         || fail 'write-acts: filed issue has the wrong key or title'
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
-      write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
+      write_read "/api/v2/artifacts?issue=$key&slug=spec&include=text"
       jq -er '.items[] | select(.slug == "spec") | .markdown | strings' "$http_body" | write_has_text "${texts[file]}" \
         || fail 'write-acts: filed issue has the wrong text'
     elif [[ $name == undo ]]; then
@@ -3308,7 +3308,7 @@ write_ours() {
   write_ours_key=${write_ours_key#dispatch://}
   write_ours_says="a file_issue row links to $(write_says "$row" link), which is no issue"
   [[ $write_ours_key =~ ^[[:upper:]][[:upper:][:digit:]]*-[0-9]+$ ]] || return 1
-  path="/api/v2/issues/$write_ours_key/events?limit=1&sort=seq"
+  path="/api/v2/events?issue=$write_ours_key&limit=1&sort=id"
   http_get "$write_dispatch_url$path" "$write_token"
   write_ours_says="cannot read $path: $(http_says)"
   [[ $http_code == 200 ]] || return 1
@@ -3419,7 +3419,7 @@ step_write_title() {
     || fail "write-title: filed issue $key has an assignee or a route"
   pass "write-title: $key holds the spoken title, with no assignee and no route"
 
-  write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
+  write_read "/api/v2/artifacts?issue=$key&slug=spec&include=text"
   # The room gave no description, so the unit writes the request line itself. Its words are the
   # product's: the check is that the issue has a description at all. One the voice made up, which the
   # call's own arguments show, is no failure to file, but nobody in the room said it.

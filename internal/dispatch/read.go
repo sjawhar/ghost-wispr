@@ -138,13 +138,14 @@ func (c *Client) findDocument(ctx context.Context, ref *reference, include strin
 	if include != "" {
 		params.Set("include", include)
 	}
-	owner := "issues/" + ref.issue
-	if ref.issue == "" {
+	if ref.issue != "" {
+		params.Set("issue", ref.issue)
+	} else {
 		// The list of a project also holds the documents of its issues.
-		owner = "projects/" + ref.project
+		params.Set("project", ref.project)
 		params.Set("issue", "none")
 	}
-	rows, err := onePage[document](ctx, c, "document", apiRoot+owner+"/artifacts?"+params.Encode())
+	rows, err := onePage[document](ctx, c, "document", apiRoot+"artifacts?"+params.Encode())
 	if err != nil {
 		return document{}, err
 	}

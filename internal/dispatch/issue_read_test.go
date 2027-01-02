@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -107,12 +108,42 @@ const abcIssue = `{
 	"comment_count":5
 }`
 
-const abcThreads = `{"items":[
-	{"id":"c-2","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-05T12:00:00Z","deleted_at":null,"body":"Second thoughts.",
-	 "replies":[{"id":"c-4","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-11T12:00:00Z","deleted_at":"2026-12-11T12:05:00Z","body":""}]},
-	{"id":"c-1","author":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"created_at":"2026-12-01T09:00:00Z","deleted_at":null,"body":"First   note\n\nover two lines.",
-	 "replies":[{"id":"c-3","author":{"kind":"session","id":"01a2","origin":{"session_title":"Legion tester · ABC-1"}},"created_at":"2026-12-10T09:30:00Z","deleted_at":null,"body":"Tests **pass**; see [the plan](dispatch://ABC-1/spec)."}]}
-],"total":2,"limit":10,"offset":0}`
+// abcComments are in no order: Dispatch gives them as the read asks.
+const abcComments = `[
+	{"id":"c-1","author":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"created_at":"2026-12-01T09:00:00Z","deleted_at":null,"body":"First   note\n\nover two lines."},
+	{"id":"c-2","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-05T12:00:00Z","deleted_at":null,"body":"Second thoughts."},
+	{"id":"c-3","reply_to":"c-1","author":{"kind":"session","id":"01a2","origin":{"session_title":"Legion tester · ABC-1"}},"created_at":"2026-12-10T09:30:00Z","deleted_at":null,"body":"Tests **pass**; see [the plan](dispatch://ABC-1/spec)."},
+	{"id":"c-4","reply_to":"c-2","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-11T12:00:00Z","deleted_at":"2026-12-11T12:05:00Z","body":""},
+	{"id":"c-5","ask_id":"ask-1","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-12T12:00:00Z","deleted_at":null,"body":"A word under the question."}
+]`
+
+// comments answers the list of issue key's comments, rows a JSON list of
+// them, as Dispatch does: the oldest first unless the read asks for the
+// newest, and 50 unless it asks for another number.
+func (f *fakeDispatch) comments(key, rows string) {
+	f.routes["/api/v2/comments?issue="+key] = func(w http.ResponseWriter, r *http.Request) {
+		var comments []map[string]any
+		if err := json.Unmarshal([]byte(rows), &comments); err != nil {
+			f.t.Errorf("the comments' fixture: %v", err)
+		}
+		slices.SortFunc(comments, func(a, b map[string]any) int {
+			return cmp.Compare(a["created_at"].(string), b["created_at"].(string))
+		})
+		switch sort := r.URL.Query().Get("sort"); sort {
+		case "", "created_at":
+		case "-created_at":
+			slices.Reverse(comments)
+		default:
+			f.t.Errorf("sort = %q is no order of the comments", sort)
+		}
+		limit, err := strconv.Atoi(cmp.Or(r.URL.Query().Get("limit"), "50"))
+		if err != nil {
+			f.t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": comments[:min(limit, len(comments))], "total": len(comments), "next": nil})
+	}
+}
 
 // together answers each path's body only once every path has been asked, and
 // fails the test when a request waits 3 s for the others: a read that sends
@@ -152,8 +183,8 @@ func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.issue("ABC-1", abcIssue)
-	fake.answer("/api/v2/issues/ABC-1/comment-threads", abcThreads)
-	fake.documents("/api/v2/issues/ABC-1/artifacts", string(encodedSpec))
+	fake.comments("ABC-1", abcComments)
+	fake.documents("/api/v2/artifacts?issue=ABC-1", string(encodedSpec))
 	together(t, fake)
 
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
@@ -187,20 +218,13 @@ func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
 		{Ref: "dispatch://ABC-1/comment/c-1", Author: "Legion architect · ABC-1", At: "2026-12-01 09:00Z", Excerpt: "First note over two lines."},
 	}
 	if c := digest.RecentComments; c == nil || !slices.Equal(c.Items, wantComments) || c.More != 2 {
-		t.Errorf("recent comments = %+v, want the newest three of five, newest first, no deleted one", c)
+		t.Errorf("recent comments = %+v, want the newest three of five, newest first, none deleted or under a question", c)
 	}
 	if len(digest.Unread) != 0 {
 		t.Errorf("unread = %v, want none", digest.Unread)
 	}
 	if len(encoded) > issueReadCap {
 		t.Errorf("the read is %d bytes, want at most %d", len(encoded), issueReadCap)
-	}
-	requests := fake.requestsTo("/api/v2/issues/ABC-1/comment-threads")
-	if len(requests) != 1 {
-		t.Fatalf("%d reads of the comments, want 1", len(requests))
-	}
-	if query := requests[0].URL.Query(); query.Get("limit") != "10" {
-		t.Errorf("comments query = %v, want the ten threads with the latest activity", query)
 	}
 }
 
@@ -217,7 +241,7 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 		"primary_artifact_id": "doc-1", "artifacts": []object{{"id": "doc-1", "slug": "spec"}},
 		"comment_count": 300,
 	}
-	var children, links, asks, threads []object
+	var children, links, asks, comments []object
 	for i := range 40 {
 		children = append(children, object{"key": fmt.Sprintf("ABC-%d", 100+i), "title": long("a child with a long title", 300), "status": []string{"todo", "done"}[i%2]})
 		links = append(links, object{"url": fmt.Sprintf("https://github.com/acme/tools/pull/%d", 1000+i), "kind": "url"})
@@ -227,13 +251,12 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 		asks = append(asks, object{"id": fmt.Sprintf("ask-%d", i), "question": long(`is "x" < y & z?`, 2000), "created_at": "2026-12-02T08:00:00Z"})
 	}
 	for i := range 3 {
-		threads = append(threads, object{
+		comments = append(comments, object{
 			"id": fmt.Sprintf("c-%d", i), "author": object{"kind": "user", "id": "person@example.com"}, "created_at": fmt.Sprintf("2026-12-0%dT09:00:00Z", i+1), "body": long("a <long> comment", 5000),
-			"replies": []object{},
 		})
 	}
 	issue["children"], issue["external_links"], issue["open_asks"] = children, links, asks
-	encode := func(body object) string {
+	encode := func(body any) string {
 		encoded, err := json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
@@ -241,8 +264,8 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 		return string(encoded)
 	}
 	fake.issue("ABC-1", encode(issue))
-	fake.answer("/api/v2/issues/ABC-1/comment-threads", encode(object{"items": threads, "total": 3, "limit": 10, "offset": 0}))
-	fake.documents("/api/v2/issues/ABC-1/artifacts", encode(object{"id": "doc-1", "slug": "spec", "markdown": long("the spec says much", 50000), "version": 9}))
+	fake.comments("ABC-1", encode(comments))
+	fake.documents("/api/v2/artifacts?issue=ABC-1", encode(object{"id": "doc-1", "slug": "spec", "markdown": long("the spec says much", 50000), "version": 9}))
 
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
 	t.Logf("the read is %d bytes: %s", len(encoded), encoded)
@@ -291,9 +314,9 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 func TestAnIssueReadFindsAPrimaryDocumentWithAnotherSlug(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	fake.issue("ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","primary_artifact_id":"doc-2","artifacts":[{"id":"doc-1","slug":"spec"},{"id":"doc-2","slug":"design-v2"}]}`)
-	fake.documents("/api/v2/issues/ABC-1/artifacts", `{"id":"doc-1","slug":"spec","markdown":"not the primary document","version":1}`)
+	fake.documents("/api/v2/artifacts?issue=ABC-1", `{"id":"doc-1","slug":"spec","markdown":"not the primary document","version":1}`)
 	fake.answer("/api/v2/artifacts/doc-2", `{"id":"doc-2","markdown":"the design","version":3}`)
-	fake.answer("/api/v2/issues/ABC-1/comment-threads", `{"items":[],"total":0,"limit":10,"offset":0}`)
+	fake.answer("/api/v2/comments?issue=ABC-1", `{"items":[],"total":0,"next":null}`)
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
 	if s := view.Issue.Spec; s == nil || s.Opening != "the design" || s.Version != 3 {
 		t.Errorf("read = %s, want the opening of the primary document design-v2", encoded)
@@ -314,8 +337,8 @@ func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
 		"a refusal":                  func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
 		"an answer without its list": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"threads":[],"rows":[]}`)) },
 	} {
-		fake.routes["/api/v2/issues/ABC-1/comment-threads"] = answer
-		fake.routes["/api/v2/issues/ABC-1/artifacts"] = answer
+		fake.routes["/api/v2/comments?issue=ABC-1"] = answer
+		fake.routes["/api/v2/artifacts?issue=ABC-1"] = answer
 		view, encoded := readIssueView(t, client, "dispatch://ABC-1")
 		if !slices.Equal(view.Issue.Unread, []string{"spec", "recent_comments"}) || view.Issue.Spec != nil || view.Issue.RecentComments != nil {
 			t.Errorf("%s: read = %s, want spec and recent comments unread", name, encoded)
@@ -323,8 +346,8 @@ func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
 	}
 
 	fake.issue("ABC-2", `{"key":"ABC-2","title":"No spec","status":"todo","primary_artifact_id":null,"artifacts":[]}`)
-	fake.answer("/api/v2/issues/ABC-2/comment-threads", `{"items":[],"total":0,"limit":10,"offset":0}`)
-	fake.documents("/api/v2/issues/ABC-2/artifacts")
+	fake.answer("/api/v2/comments?issue=ABC-2", `{"items":[],"total":0,"next":null}`)
+	fake.documents("/api/v2/artifacts?issue=ABC-2")
 	view, encoded := readIssueView(t, client, "dispatch://ABC-2")
 	if view.Issue.Spec != nil || len(view.Issue.Unread) != 0 {
 		t.Errorf("read = %s, want no spec and nothing unread for an issue with no primary document", encoded)
@@ -350,20 +373,19 @@ func TestEveryTextOfAnIssueReadIsCutToTheCap(t *testing.T) {
 		"open_asks":     []object{{"id": "ask-1", "question": "Which runner?", "waiting_on_person": huge, "created_at": "2026-12-02T08:00:00Z"}},
 		"comment_count": 1,
 	}
-	threads := object{"items": []object{{
+	comments := []object{{
 		"id": "c-1", "author": object{"kind": "session", "id": "01a2", "origin": object{"session_title": huge}}, "created_at": "2026-12-01T09:00:00Z", "body": "A note.",
-		"replies": []object{},
-	}}, "total": 1, "limit": 10, "offset": 0}
+	}}
 	encodedIssue, err := json.Marshal(issue)
 	if err != nil {
 		t.Fatal(err)
 	}
-	encodedThreads, err := json.Marshal(threads)
+	encodedComments, err := json.Marshal(comments)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fake.issue("ABC-1", string(encodedIssue))
-	fake.answer("/api/v2/issues/ABC-1/comment-threads", string(encodedThreads))
+	fake.comments("ABC-1", string(encodedComments))
 
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
 	if len(encoded) > issueReadCap {
@@ -392,42 +414,29 @@ func TestEveryTextOfAnIssueReadIsCutToTheCap(t *testing.T) {
 	}
 }
 
-// TestRecentCommentsAreNotHiddenByDeletedReplies: Dispatch orders comment
-// threads by their latest entry, a deleted one included, so the threads
-// whose newest replies were deleted come first. The read takes ten threads,
-// and the newest comment that is not deleted is among its recent comments.
-func TestRecentCommentsAreNotHiddenByDeletedReplies(t *testing.T) {
+// TestRecentCommentsAreFoundBehindOthers: the newest comments of an issue can
+// all be deleted, or stand under a question that the read gives elsewhere. The
+// newest of the others are still its recent comments.
+func TestRecentCommentsAreFoundBehindOthers(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.issue("ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","comment_count":7}`)
-	entry := func(id string, day int, deleted bool) map[string]any {
-		at := fmt.Sprintf("2026-12-%02dT09:00:00Z", day)
-		e := map[string]any{"id": id, "author": map[string]any{"kind": "user", "id": "person@example.com"}, "created_at": at, "body": "comment " + id}
-		if deleted {
-			e["deleted_at"], e["body"] = at, ""
+	fake.issue("ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","comment_count":44}`)
+	var comments []map[string]any
+	for i := range 44 {
+		comment := map[string]any{"id": fmt.Sprintf("c-%d", i), "author": map[string]any{"kind": "user", "id": "person@example.com"}, "created_at": fmt.Sprintf("2026-12-10T09:%02d:00Z", i), "body": "words"}
+		switch {
+		case i < 4:
+		case i%2 == 0:
+			comment["deleted_at"] = "2026-12-11T09:00:00Z"
+		default:
+			comment["ask_id"] = "ask-1"
 		}
-		return e
+		comments = append(comments, comment)
 	}
-	thread := func(first map[string]any, replies ...any) map[string]any {
-		first["replies"] = replies
-		return first
+	rows, err := json.Marshal(comments)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// In Dispatch's order: the latest activity first.
-	threads := []map[string]any{
-		thread(entry("c-1", 1, false), entry("r-1", 13, true)),
-		thread(entry("c-2", 2, false), entry("r-2", 12, true)),
-		thread(entry("c-3", 3, false), entry("r-3", 11, true)),
-		thread(entry("c-10", 10, false)),
-	}
-	fake.routes["/api/v2/issues/ABC-1/comment-threads"] = func(w http.ResponseWriter, r *http.Request) {
-		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
-		if err != nil {
-			limit = 50
-		}
-		encoded, _ := json.Marshal(map[string]any{"items": threads[:min(limit, len(threads))], "total": len(threads), "limit": limit, "offset": 0})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(encoded)
-	}
-
+	fake.comments("ABC-1", string(rows))
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
 	var refs []string
 	if view.Issue.RecentComments != nil {
@@ -435,7 +444,7 @@ func TestRecentCommentsAreNotHiddenByDeletedReplies(t *testing.T) {
 			refs = append(refs, comment.Ref)
 		}
 	}
-	if want := []string{"dispatch://ABC-1/comment/c-10", "dispatch://ABC-1/comment/c-3", "dispatch://ABC-1/comment/c-2"}; !slices.Equal(refs, want) {
+	if want := []string{"dispatch://ABC-1/comment/c-3", "dispatch://ABC-1/comment/c-2", "dispatch://ABC-1/comment/c-1"}; !slices.Equal(refs, want) {
 		t.Errorf("recent comments = %v, want %v (read %s)", refs, want, encoded)
 	}
 }

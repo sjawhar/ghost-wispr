@@ -68,7 +68,7 @@ func TestAListIsWholeOrAnError(t *testing.T) {
 			if r.Status != tools.StatusOK {
 				return 0, fmt.Errorf("dispatch_routes: %+v", r)
 			}
-			return strings.Count(r.Output, `"/api/v2/users"`), nil
+			return strings.Count(r.Output, `"/api/v2/people"`), nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

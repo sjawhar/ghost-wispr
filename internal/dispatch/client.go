@@ -169,7 +169,7 @@ func (c *Client) Search(ctx context.Context, query string, limit int) ([]SearchH
 		Href    string  `json:"href"`
 		Rank    float64 `json:"rank"`
 	}
-	results, err := onePage[searchResult](ctx, c, "search", apiRoot+"search-results?"+params.Encode())
+	results, err := onePage[searchResult](ctx, c, "search", apiRoot+"search?"+params.Encode())
 	if err != nil {
 		return nil, err
 	}

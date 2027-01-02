@@ -11,12 +11,12 @@ import (
 
 func TestPeopleFiltersNamesAndEmailsWithoutChangingTheRequest(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.routes["/api/v2/users"] = func(w http.ResponseWriter, r *http.Request) {
+	fake.routes["/api/v2/people"] = func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.RawQuery != "limit=200" || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("unexpected people request: %s %s auth=%q", r.Method, r.URL.String(), r.Header.Get("Authorization"))
 		}
 		// Dispatch lists people sorted by email; name is null until a sign-in supplies one.
-		_, _ = w.Write([]byte(`{"items":[{"login":"mira@example.test","name":null},{"login":"rao@example.test","name":"Aditya Rao"},{"login":"shah@example.test","name":"Aditya Shah"}],"total":3,"limit":200,"offset":0}`))
+		_, _ = w.Write([]byte(`{"items":[{"email":"mira@example.test","name":null},{"email":"rao@example.test","name":"Aditya Rao"},{"email":"shah@example.test","name":"Aditya Shah"}],"total":3,"next":null}`))
 	}
 	for _, tc := range []struct {
 		query string
@@ -36,8 +36,8 @@ func TestPeopleFiltersNamesAndEmailsWithoutChangingTheRequest(t *testing.T) {
 
 func TestPeopleWithoutNamesMatchOnlyEmailLocalParts(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.routes["/api/v2/users"] = func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"items":[{"login":"river@domain.example","name":null}],"total":1,"limit":200,"offset":0}`))
+	fake.routes["/api/v2/people"] = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[{"email":"river@domain.example","name":null}],"total":1,"next":null}`))
 	}
 	for _, tc := range []struct {
 		query string

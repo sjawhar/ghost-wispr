@@ -353,7 +353,7 @@ func TestUndoLeavesOutReads(t *testing.T) {
 	s.mu.Lock()
 	s.beforeRead = func(string) { <-release }
 	s.mu.Unlock()
-	conv.call("c2", "dispatch_api", `{"method":"get","path":"/api/v2/users"}`)
+	conv.call("c2", "dispatch_api", `{"method":"get","path":"/api/v2/people"}`)
 	conv.call("c3", "undo", `{}`)
 	if r := conv.answer(t, "c3"); r.Status != tools.StatusOK {
 		t.Errorf("undo = %+v, want the comment taken back", r)

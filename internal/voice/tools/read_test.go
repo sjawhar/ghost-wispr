@@ -247,7 +247,7 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/api/v2/search-results":
+		case "/api/v2/search":
 			_, _ = w.Write([]byte(`{"items":[
 				{"kind":"issue","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"issue","href":"/issues/ABC-1"},
 				{"kind":"document","issue":{"key":"ABC-2","title":"Voice work","status":"in_progress"},"snippet":"spec","href":"/issues/ABC-2/spec"},
@@ -264,7 +264,7 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"spec-of-ABC-2","markdown":"the spec"}`))
 		case "/api/v2/artifacts/spec-of-ABC-6":
 			_, _ = w.Write([]byte(`{"id":"spec-of-ABC-6","markdown":"prefix block text suffix","blocks":[{"id":"plan","from":7,"to":17}]}`))
-		case "/api/v2/issues/ABC-3/artifacts":
+		case "/api/v2/artifacts":
 			_, _ = w.Write([]byte(`{"items":[{"id":"design-id","slug":"design","markdown":"design text"}],"total":1,"limit":20,"offset":0}`))
 		case "/api/v2/comments/issue-comment-1":
 			_, _ = w.Write([]byte(`{"id":"issue-comment-1","body":"issue document comment","replies":[]}`))
