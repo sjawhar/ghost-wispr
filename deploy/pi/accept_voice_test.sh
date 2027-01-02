@@ -1228,10 +1228,10 @@ def react(kind, start, end):
                 # however far apart a loaded machine holds the driver's reads (curl). In
                 # late-stale-record it follows the first read that runs 32 s or more after the question,
                 # which returns empty at 41.5 s, after the case's 40 s timeout (Sol's fourth review of
-                # #274). In late-overdue it follows the first begun 22 s or more after the question, so
-                # only a driver that reads on past its timeout finds it. late-ready-inside: the answer is
-                # announced while its exchange is open. late-reply: an agent's held reply is announced
-                # inside the exchange, before the late answer.
+                # #274). In late-overdue it follows the first read begun past the driver's deadline, on
+                # the clock that overdue_clock gives it, so only a driver that reads on finds it.
+                # late-ready-inside: the answer is announced while its exchange is open. late-reply: an
+                # agent's held reply is announced inside the exchange, before the late answer.
                 ready = row_due = finish + 500
                 if "late-row-early" in SCENARIO:
                     row_due, ready = end + 19000, None
@@ -1239,7 +1239,7 @@ def react(kind, start, end):
                     write("late-window", "%d %d %d\n" % (n, end + 32000, end + 41500))
                     return
                 elif "late-overdue" in SCENARIO:
-                    write("late-window", "%d %d %d\n" % (n, end + 22000, 0))
+                    write("late-window", "%d 0 0\n" % n)
                     return
                 elif "late-ready-inside" in SCENARIO:
                     ready = row_due = end + 1500
@@ -2815,7 +2815,8 @@ def curl(args):
                     return answer(200, {"comment": {"id": ident, "issue_key": "ABC" "-2",
                                                      "author": {"kind": "session", "id": "pi-session-1"},
                                                      "body": "" if undone and ident == "comment-1" else body,
-                                                     "deleted_at": iso(now_ms()) if undone and ident == "comment-1" else None}})
+                                                     # write-undo-unmarked: the undo says ok and the text is gone, but the comment stays.
+                                                     "deleted_at": iso(now_ms()) if undone and ident == "comment-1" and "write-undo-unmarked" not in SCENARIO else None}})
                 if method == "GET" and path == "api/v1/asks/ask-1":
                     return answer(200, {"ask": {"id": "ask-1", "issue_key": "ABC" "-2",
                                                 "author": {"kind": "session", "id": "pi-session-1"},
@@ -3132,18 +3133,19 @@ def curl(args):
             if "late-row-early" in SCENARIO and not read("late-ready") and any(i.get("category") == "held" for i in items):
                 write("late-ready", "%d\n" % now_ms())
                 emit(kind="ws", due=now_ms() + 30000, event={"type": "voice_answer_ready", "session_id": "session-1"})
-            # late-stale-record and late-overdue: the answer follows the first read in the window,
-            # which found nothing and returns no earlier than the window's end. late-stale-record takes
-            # a read by when this fake runs, so that one whose start took long still counts;
-            # late-overdue by when it began, which is what the driver holds against its timeout.
+            # late-stale-record: the answer follows the first read in the window, which found nothing and
+            # returns no earlier than the window's end. A read counts by when this fake runs, so that one
+            # whose start took long still counts. late-overdue: the answer follows the first read begun
+            # after overdue_clock passed the driver's deadline, which the read before it set off.
             window = read("late-window").split()
             if window and not read("late-read"):
                 n, opens, returns = map(int, window)
                 t = now_ms()
-                if (t if "late-stale-record" in SCENARIO else process_start_ms()) >= opens:
+                if t >= opens and ("late-overdue" not in SCENARIO or read("late-deadline")):
                     write("late-read", "%d\n" % t)
                     late_answer(n, t + 100, t + 600)
                     nap(max(0, returns - now_ms()) / 1000)
+                write("late-first-read", "1\n")
             return answer(200, exchanges)
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
@@ -3311,7 +3313,9 @@ def hear(words):
 
 def end_echo_session():
     """A pause, a close or the Jabra's button ends the active session: at once, or 1.5 s later with
-    slow-session-end, as the unit saves a paused session's recording before it ends it."""
+    slow-session-end, as the unit saves a paused session's recording before it ends it. With
+    session-end-read too, it ends once it was read as active twice, however slow the reads are, so
+    that a driver that does not wait for the end always saves it active."""
     if not os.path.exists(spath("sessions.json")):
         return
     t = now_ms()
@@ -3319,7 +3323,7 @@ def end_echo_session():
     def end(sessions):
         for s in sessions:
             if s["ends_at"] is None:
-                s["ends_at"] = t + (1500 if "slow-session-end" in SCENARIO else 0)
+                s["ends_at"] = sys.maxsize if "session-end-read" in SCENARIO else t + (1500 if "slow-session-end" in SCENARIO else 0)
                 if read("active-session").strip() == s["id"]:
                     os.remove(spath("active-session"))
 
@@ -3398,6 +3402,14 @@ def echo_api(method, path, body, answer):
             if s["id"] == session_id:
                 status = session_status(s, t)
                 log_to("session-reads.log", "%s %s" % (session_id, status))
+                if "session-end-read" in SCENARIO and status == "active" and s["ends_at"] is not None:
+                    def count(sessions):
+                        for kept in sessions:
+                            if kept["id"] == session_id:
+                                kept["reads"] = kept.get("reads", 0) + 1
+                                if kept["reads"] == 2:
+                                    kept["ends_at"] = t
+                    sessions_state(count)
                 segments = list(s["segments"])
                 if "slow-session-end" in SCENARIO and status == "ended":
                     segments.append({"text": "final delayed transcript"})
@@ -3561,20 +3573,42 @@ def person(args):
     return 0
 
 
+def overdue_clock(now, seen):
+    """late-overdue: what the driver's clock gives at NOW, in microseconds; SEEN keeps what it needs of
+    its earlier answers. It stands still from the end of the question's aplay, so the driver's answer
+    timeout ends 20 s after that time. Once the driver has read the record it stands 1 s past that
+    deadline, and it runs on from there once the next read has begun. So the driver begins one read
+    before its deadline and the next one past it, however late aplay ends and however slow the reads
+    are. With no such read in 120 s it runs on, so that no wait of the driver's lasts for ever."""
+    if not read("aplay-end.1"):
+        return now
+    given = held = seen.setdefault("held", now)
+    if read("late-first-read"):
+        given += 21_000_000
+        write("late-deadline", "1\n")
+    if read("late-read") or now - held > 120_000_000:
+        given += now - seen.setdefault("runs", now)
+    return given
+
+
 def clock_replace(args):
     """The driver's clock as accept-voice.sh's clock() is: one line out, the time in microseconds on
     CLOCK_MONOTONIC, for each line in, with Ctrl-C ignored. With clock-replace-release or
     clock-replace-restart, once armed (systemctl's first MainPID answer after /ws opened), a read with
     no POST since replaces the unit before it answers: a wait on the clock between the driver's last
-    read of the unit and its first change (Sol's review of #245 at a7196d9e)."""
+    read of the unit and its first change (Sol's review of #245 at a7196d9e). With late-overdue,
+    overdue_clock gives the time."""
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     write("clock-fake", "1\n")
+    seen = {}
     for _ in sys.stdin:
         if read("clock-armed", "").strip() and not read("clock-replaced", "").strip():
             write("clock-replaced", "1\n")
             replace_unit(RELEASE_UNIT if "clock-replace-release" in SCENARIO else BRANCH_UNIT)
         stamp = mono_ns() // 1000
+        if "late-overdue" in SCENARIO:
+            stamp = overdue_clock(stamp, seen)
         sys.stdout.write("%d\n" % stamp)
         sys.stdout.flush()
 
@@ -3705,7 +3739,7 @@ EOF
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
   fi
 done
-# python3 as the Pi runs it, but with clock-replace-*, the driver's clock is the fake's
+# python3 as the Pi runs it, but with clock-replace-* and late-overdue, the driver's clock is the fake's
 # (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
 # real one: the interpreter itself, which python_executable finds through the python3 on PATH, so
 # that a shim there (a version manager's script that runs the next python3 on PATH, such as mise's)
@@ -3731,7 +3765,7 @@ shim_found=$(python_executable "$root/shim-check:$PATH")
   || check_failed "the real python3 is [$real_python3], not an interpreter"
 cat >"$root/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ \${GW_FAKE_SCENARIO:-} == *clock-replace* && \${1:-} == -c && \${3:-} == clock ]]; then
+if [[ \${GW_FAKE_SCENARIO:-} =~ clock-replace|late-overdue && \${1:-} == -c && \${3:-} == clock ]]; then
   exec $(printf '%q' "$real_python3") $(printf '%q' "$fakepi") clock
 fi
 exec $(printf '%q' "$real_python3") "\$@"
@@ -5012,11 +5046,11 @@ launch audit-omit 'write-acts,audit-omit-owned' '' -- "${write_args[@]}"
 launch audit-null 'write-acts,audit-null-owned' '' -- "${write_args[@]}"
 launch audit-ended 'write-acts,write-no-exchange,audit-no-active' '' -- "${write_wait_out[@]}"
 launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign-active' '' -- "${write_wait_out[@]}"
-launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
+launch audit-keep-slow 'write-acts,slow-session-end,session-end-read' '' -- "${write_args[@]}" --keep
 launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
 launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
 launch write-confirmation-question 'write-acts,write-confirmation-question' '' -- "${write_wait_out[@]}"
-for scenario in refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused; do
+for scenario in refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused undo-unmarked; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 }
@@ -5211,13 +5245,16 @@ expect_no_line write-refused 'PASS: write-acts: file_issue'
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
-for name in write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
+expect_rc write-undo-unmarked 1
+expect_line write-undo-unmarked 'PASS: write-acts: comment'
+expect_line write-undo-unmarked 'FAIL: write-acts: undone comment is not marked deleted'
+for name in write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-undo-unmarked; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-undo-unmarked; do
   expect_restored "$name"
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok write-undo-unmarked; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -5229,7 +5266,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-undo-unmarked; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -5641,12 +5678,12 @@ expect_line late-inside 'UNKNOWN: late-answer: the backend answered inside the e
 expect_rc late-ack 0
 expect_line late-ack 'PASS: late-answer: the answer was held'
 expect_no_line late-ack 'answered inside the exchange'
-# No answer comes by the 20 s deadline, after an acknowledgement inside the exchange; one follows a
-# read begun 2 s or more past it, for a step that reads on. One question per run, so no later question
-# can take its ready.
+# No answer comes by the 20 s deadline, after an acknowledgement inside the exchange; one follows the
+# first read begun past it, for a step that reads on. One question per run, so no later question can
+# take its ready.
 expect_rc late-overdue 2
 expect_line late-overdue 'UNKNOWN: late-answer: the backend answered inside the exchange and held no answer within 20 s'
-[[ -s $root/late-overdue/state/late-window ]] || check_failed 'late-overdue: no answer waited for a read past the deadline'
+[[ -s $root/late-overdue/state/late-read ]] || check_failed 'late-overdue: no record read began past the deadline, so no answer came after one'
 # The held row comes before the deadline and its ready after it, 30 s after a read returned the row:
 # the ready is the answer's.
 expect_rc late-row-early 0
