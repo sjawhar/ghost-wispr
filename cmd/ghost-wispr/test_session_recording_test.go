@@ -132,7 +132,7 @@ func TestATestSessionsRecordingIsServedAsWAVAndDeletedWithIt(t *testing.T) {
 	// The test resume, as the persistent controls run it
 	// (ResumeTestSession): the gate closes, the span is armed, the gate opens.
 	manager.PauseCapture()
-	if err := manager.ArmTestSessions(); err != nil {
+	if err := manager.ArmTestSessions(0); err != nil {
 		t.Fatalf("arm the test span: %v", err)
 	}
 	manager.ResumeCapture()

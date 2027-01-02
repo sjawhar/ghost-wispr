@@ -1146,13 +1146,20 @@ func OpenAPISpec() map[string]any {
 							"required":    false,
 							"schema":      map[string]any{"type": "string", "enum": []string{"true"}},
 						},
+						{
+							"name":        "test_call_delay",
+							"in":          "query",
+							"description": "With test_session=true only: the test span's call delay, in whole seconds from 1 to 600. The meeting voice holds the result of each function call of the span's sessions that long before it answers the call, so that an acceptance step can make the voice's answer come after its exchange ended. An ordinary session's calls are never held. Without it a test span holds none.",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "minimum": 1, "maximum": 600},
+						},
 					},
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Resume request accepted; clients receive status_changed if a later gate-open check refuses capture",
 						},
 						"400": map[string]any{
-							"description": "test_session has a value other than true",
+							"description": "test_session has a value other than true, or test_call_delay is not a whole number of seconds from 1 to 600, or comes without test_session",
 						},
 						"403": map[string]any{
 							"description": "test_session asked by a caller that is not a process on the unit",

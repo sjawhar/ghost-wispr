@@ -174,10 +174,11 @@ func roomResult(text string) *voice.Transcript {
 // that ID, or, as "", no session any more.
 type oneMeeting string
 
-func (m oneMeeting) SettledSession() string        { return string(m) }
-func (m oneMeeting) SessionMark() (string, uint64) { return string(m), 1 }
-func (m oneMeeting) SessionOfStart(uint64) string  { return string(m) }
-func (oneMeeting) StartSettledAt(uint64) time.Time { return time.Time{} }
+func (m oneMeeting) SettledSession() string           { return string(m) }
+func (m oneMeeting) SessionMark() (string, uint64)    { return string(m), 1 }
+func (m oneMeeting) SessionOfStart(uint64) string     { return string(m) }
+func (oneMeeting) StartSettledAt(uint64) time.Time    { return time.Time{} }
+func (oneMeeting) TestCallDelay(string) time.Duration { return 0 }
 
 // TestAWakeOpensTheVoiceStartVoiceBuilds fails if, with the voice as
 // startVoice builds it, a wake does not open the voice voice.engine names

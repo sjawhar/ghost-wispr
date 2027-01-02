@@ -1341,13 +1341,13 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 	})
 
 	mux.HandleFunc("POST /api/resume", func(w http.ResponseWriter, r *http.Request) {
-		test, err := testSessionAsked(r)
+		test, callDelay, err := testSessionAsked(r)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if test {
-			resumeTestSession(w, r, controls)
+			resumeTestSession(w, r, controls, callDelay)
 			return
 		}
 		if controls.Resume != nil {
@@ -2402,29 +2402,49 @@ func registerRestoreRoutes(mux routeMux, controls *ControlHooks) {
 	})
 }
 
+// maxTestCallDelay bounds a test span's call delay (test_call_delay): long
+// enough for an answer to come after the longest exchange a voice that works
+// keeps open, a minute after its last speech and its 10 s, and short enough
+// that a step's forgotten span holds no call for long.
+const maxTestCallDelay = 600 * time.Second
+
 // testSessionAsked reports whether POST /api/resume asks for a test span
-// (test_session=true), and refuses any other value of test_session.
-func testSessionAsked(r *http.Request) (bool, error) {
-	values, named := r.URL.Query()["test_session"]
+// (test_session=true), and the call delay it asks for the span
+// (test_call_delay, whole seconds from 1 to maxTestCallDelay; none is 0). It
+// refuses any other value of test_session, a test_call_delay that is not
+// such a number, and one that comes without test_session: no resume but a
+// test span's may hold a call.
+func testSessionAsked(r *http.Request) (bool, time.Duration, error) {
+	query := r.URL.Query()
+	values, named := query["test_session"]
+	delays, delayNamed := query["test_call_delay"]
 	switch {
+	case !named && delayNamed:
+		return false, 0, errors.New("test_call_delay is taken only with test_session=true")
 	case !named:
-		return false, nil
-	case len(values) == 1 && values[0] == "true":
-		return true, nil
-	default:
-		return false, errors.New("test_session takes one value, true")
+		return false, 0, nil
+	case len(values) != 1 || values[0] != "true":
+		return false, 0, errors.New("test_session takes one value, true")
+	case !delayNamed:
+		return true, 0, nil
 	}
+	seconds, err := strconv.Atoi(delays[len(delays)-1])
+	if len(delays) != 1 || err != nil || seconds < 1 || time.Duration(seconds)*time.Second > maxTestCallDelay {
+		return false, 0, fmt.Errorf("test_call_delay takes one whole number of seconds, from 1 to %d", int(maxTestCallDelay/time.Second))
+	}
+	return true, time.Duration(seconds) * time.Second, nil
 }
 
 // resumeTestSession is POST /api/resume?test_session=true: a resume whose
 // capture span is a test span (ControlHooks.ResumeTestSession), whose
-// sessions' words never leave the unit. Only a process on the unit may ask
+// sessions' words never leave the unit, and whose sessions' function calls
+// are answered callDelay late. Only a process on the unit may ask
 // for one: a request on the loopback with no X-Forwarded-For, the Pi's own
 // source (sourceOf), which the connection's address decides and a header can
 // only take away. Any other caller is refused 403, whatever the
 // authorization table admits, so no one off the unit can make a meeting's
 // sessions skip their summary and upload.
-func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *ControlHooks) {
+func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *ControlHooks, callDelay time.Duration) {
 	if !sourceOf(r).pi {
 		writeJSONError(w, http.StatusForbidden, "a test session starts only from a process on the unit")
 		return
@@ -2433,7 +2453,7 @@ func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *Control
 		writeJSONError(w, http.StatusServiceUnavailable, "test sessions are not available")
 		return
 	}
-	if err := controls.ResumeTestSession(); err != nil {
+	if err := controls.ResumeTestSession(callDelay); err != nil {
 		if errors.Is(err, session.ErrCaptureNotPaused) {
 			writeJSONError(w, http.StatusConflict, "capture is not paused: a test span starts only from a paused unit")
 			return

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
@@ -85,7 +86,9 @@ func wirePauseControls(hooks *server.ControlHooks, controls *persistentControls,
 	hooks.Pause = func() error { return saved(controls.Pause()) }
 	hooks.Close = func() error { return saved(controls.Close()) }
 	hooks.Resume = func() error { return noteResume(warnings, controls.Resume()) }
-	hooks.ResumeTestSession = func() error { return noteResume(warnings, controls.ResumeTestSession()) }
+	hooks.ResumeTestSession = func(callDelay time.Duration) error {
+		return noteResume(warnings, controls.ResumeTestSession(callDelay))
+	}
 	hooks.ListenerReady = controls.canListen
 	wireLightConsent(capture, hardware, warnings, func(error) {
 		if err := controls.RefuseResume(); err != nil {
@@ -162,9 +165,10 @@ type persistentControls struct {
 
 // testSpans is session.Manager's side of test sessions: ArmTestSessions
 // makes the capture the next opening of the gate opens a test span, whose
-// sessions' words never leave the unit, and EndTestSessions ends one.
+// sessions' words never leave the unit and whose sessions' function calls
+// the voice answers callDelay late, and EndTestSessions ends one.
 type testSpans interface {
-	ArmTestSessions() error
+	ArmTestSessions(callDelay time.Duration) error
 	EndTestSessions()
 }
 
@@ -316,18 +320,18 @@ func (c *persistentControls) savePause(what string) error {
 // nil (review 5961636823 of #79). The resume saves the switch on just before
 // it confirms the light red, and, if the light refuses it, saves the state it
 // came from again: the unit goes back to it.
-func (c *persistentControls) Resume() error { return c.resume(c.gate.prepareResume, false) }
+func (c *persistentControls) Resume() error { return c.resume(c.gate.prepareResume, false, 0) }
 
 // ResumeTestSession is Resume for an acceptance step on the unit (POST
 // /api/resume?test_session=true): the capture it opens is a test span
-// (session.Manager.ArmTestSessions). It refuses, having changed nothing,
-// with session.ErrCaptureNotPaused while the unit records, so a capture a
-// person opened never becomes one.
-func (c *persistentControls) ResumeTestSession() error {
+// (session.Manager.ArmTestSessions), with callDelay its call delay. It
+// refuses, having changed nothing, with session.ErrCaptureNotPaused while
+// the unit records, so a capture a person opened never becomes one.
+func (c *persistentControls) ResumeTestSession(callDelay time.Duration) error {
 	if c.spans == nil {
 		return errNoTestSessions
 	}
-	return c.resume(c.gate.prepareResume, true)
+	return c.resume(c.gate.prepareResume, true, callDelay)
 }
 
 // errNoTestSessions refuses a test resume in a build with no session manager.
@@ -341,14 +345,14 @@ var errNoTestSessions = errors.New("this build has no session manager to keep te
 // turned off or a new stretch of listening after the phrase's audio was read
 // wins over it (review 5998292452 of #123).
 func (c *persistentControls) resumeFromListening(stretch uint64) error {
-	return c.resume(func() (resumeTicket, error) { return c.gate.prepareResumeIn(stretch) }, false)
+	return c.resume(func() (resumeTicket, error) { return c.gate.prepareResumeIn(stretch) }, false, 0)
 }
 
 // resume is a resume of the gate; with test, a test resume
-// (ResumeTestSession). Under mu, just before the gate's resume, a test resume
-// refuses unless the unit is paused and arms the test span, and any other
-// resume ends a test span.
-func (c *persistentControls) resume(prepare func() (resumeTicket, error), test bool) error {
+// (ResumeTestSession) whose span has callDelay. Under mu, just before the
+// gate's resume, a test resume refuses unless the unit is paused and arms
+// the test span, and any other resume ends a test span.
+func (c *persistentControls) resume(prepare func() (resumeTicket, error), test bool, callDelay time.Duration) error {
 	c.resumes.Add(1)
 	defer c.resumes.Add(-1)
 	if p := c.parts.Load(); p != nil {
@@ -380,7 +384,7 @@ func (c *persistentControls) resume(prepare func() (resumeTicket, error), test b
 	if c.spans != nil {
 		if !test {
 			c.spans.EndTestSessions()
-		} else if err := c.spans.ArmTestSessions(); err != nil {
+		} else if err := c.spans.ArmTestSessions(callDelay); err != nil {
 			return err
 		}
 	}
