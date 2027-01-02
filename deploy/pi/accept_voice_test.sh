@@ -1989,12 +1989,27 @@ def arecord(args):
     log_to("arecord.log", " ".join(args))
     path = args[-1]
     if "-d" in args:
-        # The room, for so many seconds: a hum that peaks at -62 dBFS, or -5 dBFS with loud-room.
+        # The rig for so many seconds, as arecord -d records: the header as soon as the device is
+        # open, and the samples as the seconds pass. The room is a hum that peaks at -62 dBFS, or -5
+        # dBFS with loud-room; a sound ghost-wispr play-sound plays meanwhile (tag play-sound) is in
+        # it too, as the rig beside the Jabra hears it, at the sound's level: the driver's check of the
+        # rig (confirm_rig) plays the start sound while it records.
         seconds = int(args[args.index("-d") + 1])
-        level = round(32768 * 10 ** ((-5.0 if "loud-room" in SCENARIO else -62.0) / 20))
+        room = round(32768 * 10 ** ((-5.0 if "loud-room" in SCENARIO else -62.0) / 20))
+        begun = now_ms()
         with open(path, "wb") as f:
             f.write(wav_header(seconds * 48000))
-            f.write((array.array("h", [level, -level]) * (seconds * 12000)).tobytes())
+        nap(seconds)
+        samples = array.array("h", [room, -room]) * (seconds * 12000)
+        for item in timeline():
+            if item["kind"] == "sound" and item.get("tag") == "play-sound":
+                level = item.get("level", SOUND_AMPLITUDE)
+                for i in range(max(0, (item["start"] - begun) * 24), min(len(samples), (item["end"] - begun) * 24)):
+                    samples[i] = level if i % 2 == 0 else -level
+        if sys.byteorder == "big":
+            samples.byteswap()
+        with open(path, "ab") as f:
+            f.write(samples.tobytes())
         return 0
     # The capture substream arecord holds, in the case's /proc/asound: its status names arecord as
     # owner_pid, with the trigger_time the kernel sets at every start, stop (an overrun's included),
@@ -3103,6 +3118,15 @@ def binary(args):
     if command == "play-sound" and "sound-missing" in SCENARIO:
         sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
         return 2
+    # subcommands-missing: a release from before press and jabra-ring, which answers each as an
+    # unknown subcommand, as cmd/ghost-wispr has since #128 (runLightCommand's default).
+    if command in ("press", "jabra-ring") and "subcommands-missing" in SCENARIO:
+        sys.stderr.write('unknown subcommand "%s"\nusage: ghost-wispr [SUBCOMMAND]\nWith no subcommand, ghost-wispr runs the recorder.\n' % command)
+        return 2
+    if command == "press":
+        return press_command(args[1:])
+    if command == "jabra-ring":
+        return jabra_ring_command(args[1:])
     if command == "agent-probe":
         return agent_probe(args[1:])
     if command == "light-state":
@@ -3125,6 +3149,9 @@ def binary(args):
         if len(args) != 2 or args[1] not in heard:
             sys.stderr.write("fake binary: unknown play-sound %s\n" % " ".join(args[1:]))
             return 1
+        if "sound-fails" in SCENARIO:
+            sys.stderr.write("play-sound: open the speaker J75: device or resource busy\n")
+            return 1
         start = now_ms() + 20
         duration = heard[args[1]]()
         if not (args[1] == "answer" and "agent-no-calibration" in SCENARIO):
@@ -3134,13 +3161,66 @@ def binary(args):
                 write("answer-calibrations", str(count))
                 if count == 2 and "agent-unstable-calibration" in SCENARIO:
                     tag = "unstable-calibration"
-            emit(kind="sound", start=start, end=start + duration, tag=tag)
+            # rig-far: the rig microphone far from the Jabra, or turned down: it hears play-sound's
+            # sounds at -52 dBFS, 10 dB over the room's -62.
+            if "rig-far" in SCENARIO and tag == "play-sound":
+                emit(kind="sound", start=start, end=start + duration, tag=tag, level=round(32768 * 10 ** (-52 / 20)))
+            else:
+                emit(kind="sound", start=start, end=start + duration, tag=tag)
         played_ms = 660 if args[1] == "answer" else 240
         nap(max(0, start + played_ms + 300 - now_ms()) / 1000)
         print(json.dumps({"sound": args[1], "ms": played_ms, "device": "J75"}))
         return 0
     sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
     return 2
+
+
+# The input nodes the unit reads its buttons on, in the fake Pi: the power button's and the Jabra's.
+PRESS_NODES = {"power": ("KEY_POWER", "/dev/input/event0"), "jabra": ("KEY_MICMUTE", "/dev/input/event1")}
+
+
+def press_command(args):
+    """ghost-wispr press BUTTON [--node PATH]: one press of BUTTON injected on the input node the unit
+    reads it on, or on PATH, after the binary's wait past the unit's press windows (1.75 s). The unit
+    acts on a press on its own node alone; with press-dead it acts on none, as a unit that reads
+    another node would. presses.log records each press and the node it went to."""
+    if len(args) not in (1, 3) or args[0] not in PRESS_NODES or (len(args) == 3 and args[1] != "--node"):
+        sys.stderr.write("usage: ghost-wispr press power|jabra [--node PATH]\n")
+        return 2
+    key, node = PRESS_NODES[args[0]]
+    target = args[2] if len(args) == 3 else node
+    nap(1.75)
+    log_to("presses.log", "%s %s" % (args[0], target))
+    if target == node and "press-dead" not in SCENARIO:
+        (press_power if args[0] == "power" else press_jabra)()
+    print("pressed %s (%s) on %s after 1.75s" % (args[0], key, target))
+    return 0
+
+
+def jabra_ring_command(args):
+    """ghost-wispr jabra-ring: the Jabra's mute light as the kernel last sent it, muted while the unit
+    is closed (unmuted with ring-stuck, a light the unit never wrote); with ring-fails the read fails.
+    With ring-release or cleanup-status-release, the first read is where the build's unit ends and the
+    release starts in its place (ring-release), or where the exit's first read of /api/status will
+    find it so (cleanup-status-release, replace-at-status armed); that read fails, which ends the
+    step."""
+    if args:
+        sys.stderr.write("usage: ghost-wispr jabra-ring [--node PATH]\n")
+        return 2
+    if "cleanup-status-release" in SCENARIO and not read("replace-at-status", "").strip():
+        write("replace-at-status", "armed\n")
+        sys.stderr.write("jabra-ring: read the Jabra's mute light: no such device\n")
+        return 1
+    if "ring-release" in SCENARIO and not read("ring-released", "").strip():
+        write("ring-released", "1\n")
+        replace_unit(RELEASE_UNIT)
+        sys.stderr.write("jabra-ring: read the Jabra's mute light: no such device\n")
+        return 1
+    if "ring-fails" in SCENARIO:
+        sys.stderr.write("jabra-ring: read the Jabra's mute light on /dev/input/event1: input/output error\n")
+        return 1
+    print("muted" if level() == "closed" and "ring-stuck" not in SCENARIO else "unmuted")
+    return 0
 
 
 # ---- measure-echo: the unit's test sessions, its text-to-speech, and the Jabra's USB stream ----
@@ -3408,20 +3488,45 @@ def getent(args):
     return 2
 
 
+def busctl(args):
+    """busctl get-property of logind's HandlePowerKey, as the Pi's install sets it: ignore, or
+    poweroff with logind-poweroff; busctl-refused refuses the call, as a D-Bus policy can."""
+    log_to("busctl.log", " ".join(args))
+    if "busctl-refused" in SCENARIO:
+        sys.stderr.write("Failed to get property HandlePowerKey on interface org.freedesktop.login1.Manager: Access denied\n")
+        return 1
+    if args != ["get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "HandlePowerKey"]:
+        sys.stderr.write("fake busctl: unexpected call %s\n" % " ".join(args))
+        return 1
+    print('s "%s"' % ("poweroff" if "logind-poweroff" in SCENARIO else "ignore"))
+    return 0
+
+
+def press_jabra():
+    """A press of the Jabra's mute button that the unit acts on: closed to recording, and recording or
+    listening to closed. A press that resumes is a person's resume: it ends a test span, as the unit's
+    buttons do."""
+    if level() == "closed":
+        write("span", "plain\n")
+    set_level("recording" if level() == "closed" else "closed")
+
+
+def press_power():
+    """A press of the power button that the unit acts on: recording to where a pause takes it, and
+    listening or closed to recording (a resume, as press_jabra's)."""
+    if level() != "recording":
+        write("span", "plain\n")
+    set_level(pause_to() if level() == "recording" else "recording")
+
+
 def person(args):
-    """The person at the Pi: presses a button, says whether the Jabra ring shows Muted, plays the known
-    speech from a laptop (laptop FILE), or has two readers read the reading text (read FILE). A press
-    that resumes is a person's resume: it ends a test span, as the unit's buttons do."""
+    """The person at the Pi (measure-echo): presses the Jabra's mute button, says whether its ring
+    shows Muted, plays the known speech from a laptop (laptop FILE), or has two readers read the
+    reading text (read FILE)."""
     if args[0] == "ring":
         print("yes" if level() == "closed" and "ring-stuck" not in SCENARIO else "no")
     elif args[0] == "press-jabra":
-        if level() == "closed":
-            write("span", "plain\n")
-        set_level("recording" if level() == "closed" else "closed")
-    elif args[0] == "press-power":
-        if level() != "recording":
-            write("span", "plain\n")
-        set_level(pause_to() if level() == "recording" else "recording")
+        press_jabra()
     elif args[0] == "laptop":
         # The laptop's loudspeaker beside the Jabra: the transcript hears every third of the speech's
         # words from the first; with control-blind none of them, only words the room said.
@@ -3441,10 +3546,6 @@ def person(args):
         every = 10 if "readers-heard" in SCENARIO else 4
         with open(args[1]) as f:
             hear([w for i, w in enumerate(f.read().split()) if i % every != every - 1])
-    elif args[0] == "release-again":
-        # The build's unit ends, and branch-run.sh's cleanup starts the release again, at the same
-        # address.
-        replace_unit(RELEASE_UNIT)
     return 0
 
 
@@ -3501,7 +3602,7 @@ def vendor_fast_server():
 def main():
     tool = sys.argv[1]
     handlers = {"systemctl": systemctl, "curl": curl, "aplay": aplay, "arecord": arecord, "journalctl": journalctl, "binary": binary,
-                "ss": ss, "getent": getent, "person": person, "clock": clock_replace}
+                "ss": ss, "getent": getent, "busctl": busctl, "person": person, "clock": clock_replace}
     if tool == "service":
         service()
         sys.exit(0)
@@ -3526,7 +3627,7 @@ done
 exit "$status"
 EOF
 
-for tool in systemctl curl aplay arecord journalctl ss getent; do
+for tool in systemctl curl aplay arecord journalctl ss getent busctl; do
   if [[ $tool == systemctl ]]; then
     cat >"$root/bin/$tool" <<EOF
 #!/usr/bin/env bash
@@ -3747,6 +3848,13 @@ new_case() {
   chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
   printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
+  # The logind setting the install puts in place (GHOST_WISPR_LOGIND_CONF); logind-conf-poweroff sets
+  # the power key to power the Pi off.
+  if [[ ,${3:-}, == *,logind-conf-poweroff,* ]]; then
+    sed 's/^HandlePowerKey=ignore$/HandlePowerKey=poweroff/' "$repo_root/deploy/pi/files/logind-power-key.conf" >"$dir/logind.conf"
+  else
+    cp -- "$repo_root/deploy/pi/files/logind-power-key.conf" "$dir/logind.conf"
+  fi
   [[ -z ${alt_config[$1]+set} ]] || printf '%s' "${alt_config[$1]}" >"$dir/deploy/alt.yaml"
   write_fake_binary "$dir/deploy/ghost-wispr" release
   write_fake_binary "$dir/run/ghost-wispr-branch/ghost-wispr" branch
@@ -3799,7 +3907,7 @@ driver_env() {
   local path="$root/bin:$PATH"
   printf '%s\n' "PATH=$path" "GW_FAKE_STATE=$1/state" "GW_FAKE_DB=$1/ghost-wispr.db" "GW_FAKE_TEST_PID=$$" \
     "GW_FAKE_SCENARIO=$2" "GHOST_WISPR_DEPLOY_DIR=$1/deploy" "GHOST_WISPR_ASOUND_ROOT=$1/asound" "TMPDIR=$1/tmp" \
-    "GHOST_WISPR_TIME_SCALE=$(scale_of "${1##*/}")"
+    "GHOST_WISPR_TIME_SCALE=$(scale_of "${1##*/}")" "GHOST_WISPR_LOGIND_CONF=$1/logind.conf"
   [[ $2 != *asound* ]] || printf '%s\n' "GW_FAKE_ASOUND=$1/asound"
   # locale-de: the driver runs in a German locale, whose arecord prints its overrun in German.
   [[ $2 != *locale-de* ]] || printf '%s\n' "LC_ALL=" "LC_MESSAGES=" "LANG=de_DE.utf8" "LANGUAGE=de"
@@ -3926,10 +4034,10 @@ launch() {
   ) &
 }
 
-# launch_person NAME SCENARIO [ENV] -- ARGS...: launch, with a person at the Pi: a loop reads the
-# driver's PERSON: lines as it prints them and answers each on its stdin, pressing the fake Pi's
-# buttons as asked, saying what its Jabra ring shows, playing the known speech from a laptop, and
-# reading the reading text with a second reader.
+# launch_person NAME SCENARIO [ENV] -- ARGS...: launch, with a person at the Pi, as measure-echo needs
+# one: a loop reads the driver's PERSON: lines as it prints them and answers each on its stdin,
+# pressing the Jabra's mute button as asked, saying what its ring shows, playing the known speech from
+# a laptop, and reading the reading text with a second reader.
 launch_person() {
   local name=$1 scenario=$2 env=$original_env arg args=() vars=()
   shift 2
@@ -3963,23 +4071,7 @@ launch_person() {
     tail -n +1 -F --pid="$driver_pid" "$dir/out" 2>/dev/null | while IFS= read -r line; do
       case $line in
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
-        'PERSON: Press the power button'*) "${fake[@]}" press-power && printf 'done\n' >&9 ;;
-        'PERSON: Does the Jabra'*)
-          # ring-release: at the first ring question, the build's unit ends and the release starts in
-          # its place; the person's answer, maybe, ends the step, whose exit then finds the release.
-          if [[ $scenario == *cleanup-status-release* && ! -e $dir/state/replace-at-status ]]; then
-            # cleanup-status-release: the answer, maybe, ends the step; its exit's first read of
-            # /api/status then finds the release in the build's place.
-            printf 'armed\n' >"$dir/state/replace-at-status"
-            printf 'maybe\n' >&9
-          elif [[ $scenario == *ring-release* && ! -e $dir/state/ring-released ]]; then
-            : >"$dir/state/ring-released"
-            "${fake[@]}" release-again
-            printf 'maybe\n' >&9
-          else
-            "${fake[@]}" ring >&9
-          fi
-          ;;
+        'PERSON: Does the Jabra'*) "${fake[@]}" ring >&9 ;;
         'PERSON: Play the known speech'*) "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9 ;;
         'PERSON: Read the reading text'*)
           # term-readers: instead of reading, the person stops the driver with SIGTERM, as a
@@ -4455,13 +4547,13 @@ run_ask_agent_cases() {
   local scenario
   for scenario in speech-instead speech-after-sound speech-overlap speech-tail hidden-speech no-calibration unstable-calibration no-pointer no-row light-still light-unknown light-slow no-sound no-words no-second-ready; do
     # shellcheck disable=SC2086
-    launch "agent-$scenario" "ask-agent,agent-$scenario,capture-buffer-5000" yes -- $agent_args
+    launch "agent-$scenario" "ask-agent,agent-$scenario,capture-buffer-5000" '' -- $agent_args
   done
   # A real capture gap hides the same speech the no-gap case must reject.
   # shellcheck disable=SC2086
-  launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' yes -- $agent_args
+  launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' '' -- $agent_args
   # shellcheck disable=SC2086
-  launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
+  launch agent-pass 'ask-agent,capture-buffer-5000' '' -- $agent_args
 }
 
 check_ask_agent_cases() {
@@ -5543,31 +5635,31 @@ local vendor_args="--step pause-closes-vendors --question @question.wav --rig-mi
 # The 500 ms measurement must not compete with the other fake Pi cases.
 wait
 # shellcheck disable=SC2086
-launch vendor-pass vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive --engine dgagent
+launch vendor-pass vendor-close,stop-rounds-20 '' -- $vendor_args --engine gptlive --engine dgagent
 wait
 # shellcheck disable=SC2086
-launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 yes -- $vendor_args --engine gptlive
+launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 '' -- $vendor_args --engine gptlive
 wait
 # shellcheck disable=SC2086
-launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
+launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 '' -- $vendor_args --engine dgagent
 wait
 # shellcheck disable=SC2086
-launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
+launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 '' -- $vendor_args --engine dgagent
 wait
 # shellcheck disable=SC2086
-launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 yes -- $vendor_args --engine gptlive
+launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 '' -- $vendor_args --engine gptlive
 wait
 # shellcheck disable=SC2086
-launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 yes -- $vendor_args --engine dgagent
+launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 '' -- $vendor_args --engine dgagent
 wait
 # shellcheck disable=SC2086
-launch vendor-audio-drain vendor-close,stop-rounds-20,drain yes -- $vendor_args --engine gptlive
+launch vendor-audio-drain vendor-close,stop-rounds-20,drain '' -- $vendor_args --engine gptlive
 wait
 # shellcheck disable=SC2086
-launch vendor-silent vendor-close,stop-rounds-20,silent yes -- $vendor_args --engine dgagent
+launch vendor-silent vendor-close,stop-rounds-20,silent '' -- $vendor_args --engine dgagent
 wait
 # shellcheck disable=SC2086
-launch vendor-slow vendor-close,vendor-ss-slow,stop-rounds-20 yes -- $vendor_args --engine gptlive
+launch vendor-slow vendor-close,vendor-ss-slow,stop-rounds-20 '' -- $vendor_args --engine gptlive
 wait
 launch vendor-needs pass '' -- --step pause-closes-vendors
 }
@@ -5674,12 +5766,29 @@ run_vendor_cases
 readonly states_args='--step states --phrase @phrase.wav --speech @speech.wav --hub-seconds 1 --event-timeout 10'
 for scenario in pass light-dim ring-stuck vendor-socket hub-chatty core-on no-listener-build; do
   # shellcheck disable=SC2086 # The arguments are words.
-  launch_person "states-$scenario" "$scenario" -- $states_args
+  launch "states-$scenario" "$scenario" '' -- $states_args
 done
+# With no person at the Pi, and stdin closed in every states case: the step presses the buttons
+# itself (ghost-wispr press) and reads the ring from the kernel (ghost-wispr jabra-ring). A press the
+# unit never acts on (press-dead); the ring's read failing (ring-fails); logind set to power the Pi off
+# at its key, read over D-Bus (logind-poweroff); busctl refused with the installed file saying ignore
+# (busctl-refused) or poweroff (states-busctl-refused-conf); a release without press and jabra-ring
+# (subcommands-missing), found before any change; and the Jabra's presses sent to a node the unit does not read (--press-node,
+# the check's control).
+for scenario in press-dead ring-fails logind-poweroff busctl-refused; do
+  # shellcheck disable=SC2086
+  launch "states-$scenario" "$scenario" '' -- $states_args
+done
+# shellcheck disable=SC2086
+launch states-busctl-refused-conf busctl-refused,logind-conf-poweroff '' -- $states_args
+# shellcheck disable=SC2086
+launch states-no-press subcommands-missing '' -- $states_args
+# shellcheck disable=SC2086
+launch states-press-node pass '' -- $states_args --press-node /dev/input/event9
 # A listener whose spotter loads only after more status reads than the step makes before its first
 # pause (listener-late), with time enough to read them.
 # shellcheck disable=SC2086
-launch_person states-listener-late listener-late -- ${states_args/--event-timeout 10/--event-timeout 30}
+launch states-listener-late listener-late '' -- ${states_args/--event-timeout 10/--event-timeout 30}
 launch states-needs pass '' -- --step states
 # listener-cpu (c-listener-cpu): a pass on 4 threads, the check's control setting; a listener that
 # takes 60 % of a core; a listener whose spotter loads late (listener-late), as a 4-thread spotter on
@@ -5753,21 +5862,21 @@ launch echo-needs pass '' -- --step measure-echo --engine gptlive --script x
 # wake_heard (the verification's negative control: a median over 300 ms) and 600 ms (a call over
 # 400 ms); no person; a journal the driver cannot read; a loud room; a rig microphone that is not
 # connected.
-launch wake pass yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-lag arecord-lag yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-overrun arecord-overrun yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake pass '' -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-lag arecord-lag '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-overrun arecord-overrun '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 # A pass whose arecord lands its second and third writes 33 ms after the clock reads that set them
 # (arecord-write-stall): no two of its clock reads are 61 ms apart, yet a sample waits about 70 ms
 # unwritten, past the Pi's buffer. The fake must report that overrun and the driver name it, so
 # that no anchor bounds a later time from below by a buffer the sample outstayed: no FAIL.
-launch wake-write-stall arecord-write-stall yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-median wake-380 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-write-stall arecord-write-stall '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-median wake-380 '' -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
 # The median control with an arecord that reads 1.5 s after its header: a median over 300 ms at the
 # late bounds may be under it at the early ones: UNKNOWN, never FAIL. The pass with the service's
 # wall clock stepped 1 s forward as the call begins (realtime-step): every time the driver compares
 # is on the monotonic clock, so still a pass; timed by the service's wall times, the wake sound
 # came about 1 s before wake_heard.
-launch wake-median-unsure wake-380,arecord-slow-start,no-capture-params yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-median-unsure wake-380,arecord-slow-start,no-capture-params '' -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
 # The same with the capture substream known, and the chime 600 ms after wake_heard (late-chime): the
 # header-only reads bound the early times, within the 271 ms a sample can stay unwritten with a
 # 250 ms buffer (capture-buffer-250), so the median control fails, its median no less than about
@@ -5775,20 +5884,23 @@ launch wake-median-unsure wake-380,arecord-slow-start,no-capture-params yes -- -
 # longest call is over 400 ms even at its early bound, and the step FAILs on it first, as it does
 # with the file kept 100 ms behind (arecord-behind-100), as a loaded machine can hold arecord.
 # Either FAIL is the control's; its early bound never passes the true 600 ms.
-launch wake-median-slow-read late-chime,arecord-slow-start,capture-buffer-250 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-median-slow-read-behind late-chime,arecord-slow-start,capture-buffer-250,arecord-behind-100 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-realtime-step pass,realtime-step yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-max late-chime yes -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-no-person pass '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
-launch wake-blind journal-blind yes -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-loud loud-room yes -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
-launch wake-no-rig no-rig yes -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
+launch wake-median-slow-read late-chime,arecord-slow-start,capture-buffer-250 '' -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-median-slow-read-behind late-chime,arecord-slow-start,capture-buffer-250,arecord-behind-100 '' -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-realtime-step pass,realtime-step '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-max late-chime '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
+# The driver's own check of the rig, with no person (confirm_rig): the Jabra's start sound reaches the
+# rig only 10 dB over the room (rig-far), and a play-sound that fails (sound-fails).
+launch wake-rig-far rig-far '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
+launch wake-sound-fails sound-fails '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
+launch wake-blind journal-blind '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-loud loud-room '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-no-rig no-rig '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
 # A build that writes no voice timing line, restarted from one that did: the timing steps read
 # nothing from the process they run against, which is UNKNOWN.
-launch wake-no-timing no-timing,earlier-timing yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
-launch wake-earlier-boot no-timing,earlier-boot yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
-launch wake-earlier-run no-timing,earlier-run yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
-launch wake-verbose verbose-journal yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-no-timing no-timing,earlier-timing '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
+launch wake-earlier-boot no-timing,earlier-boot '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
+launch wake-earlier-run no-timing,earlier-run '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
+launch wake-verbose verbose-journal '' -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 
 # reach: a pass; no reach (the negative control); a token with scopes; the unit's session gone. The
 # step's own control, run first, must catch a blind probe: a proxy that answers every address 200
@@ -5823,10 +5935,10 @@ branch_env[states-unit-missing]=${states_settings/$'\nGHOST_WISPR_VOICE_PAUSED_L
 branch_env[states-unit-different]=${states_settings/MIC_DEVICE=Loopback/MIC_DEVICE=plughw:CARD=Sentinel7f3a}
 for name in states-unit states-unit-missing states-unit-different; do
   # shellcheck disable=SC2086 # The arguments are words.
-  launch_person "$name" pass -- $states_args $unit_flag
+  launch "$name" pass '' -- $states_args $unit_flag
 done
 # shellcheck disable=SC2086
-launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
+launch states-unit-light-dim light-dim '' -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch states-unit-inactive pass '' -- $states_args $unit_flag
 # The unit found listening (saved state 2), with no replacement: the exit puts capture back to
@@ -5835,7 +5947,7 @@ launch states-unit-inactive pass '' -- $states_args $unit_flag
 branch_env[states-unit-listening]=$states_settings
 initial_saved[states-unit-listening]=2
 # shellcheck disable=SC2086
-launch_person states-unit-listening pass -- $states_args $unit_flag
+launch states-unit-listening pass '' -- $states_args $unit_flag
 # The runbook's own control of the states control, as docs/pi-setup.md gives it (the --env settings of
 # the block after its accept_voice_test.sh marker), with a .env that routes the microphone to the
 # loopback, as a run left unrestored would; the unit inherits the .env (Sol's review of #245 at
@@ -5865,7 +5977,7 @@ documented_control=$(documented_control_settings)
   || check_failed "docs/pi-setup.md has no --env setting in a bash block after <!-- accept_voice_test.sh: states-own-control -->"
 branch_env[states-unit-documented-control]=$documented_control
 # shellcheck disable=SC2086
-launch_person states-unit-documented-control pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
+launch states-unit-documented-control pass '' "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
 # Under --unit, only states and reach, the step that only reads, run: every other step runs against
 # the release after the merge, and prints UNKNOWN naming itself before any change (after six rounds
 # of review of #245).
@@ -5945,46 +6057,46 @@ done
 readonly no_token_env=${original_env/$'\nGHOST_WISPR_DISPATCH_TOKEN="good-token"'/}
 branch_env[states-unit-caller-token]=$states_settings
 # shellcheck disable=SC2086
-launch_person states-unit-caller-token caller-token "$no_token_env" -- $states_args $unit_flag
+launch states-unit-caller-token caller-token '' "$no_token_env" -- $states_args $unit_flag
 # Sol's review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
 # subscribes to /ws, before its first change: UNKNOWN before any change.
 for name in states-unit-ws-release states-unit-ws-restart; do
   branch_env[$name]=$states_settings
 done
 # shellcheck disable=SC2086
-launch_person states-unit-ws-release pass,ws-release-at-subscribe -- $states_args $unit_flag
+launch states-unit-ws-release pass,ws-release-at-subscribe '' -- $states_args $unit_flag
 # shellcheck disable=SC2086
-launch_person states-unit-ws-restart pass,ws-restart-at-subscribe -- $states_args $unit_flag
+launch states-unit-ws-restart pass,ws-restart-at-subscribe '' -- $states_args $unit_flag
 # Sol's review of #245 at a7196d9e. The build replaced by the release in mid-step, after the run's
 # first change: states, found listening (saved state 2), whose put-back resumes, at its first ring
 # question. The exit never resumes or closes the replacement.
 branch_env[states-unit-ring-release]=$states_settings
 initial_saved[states-unit-ring-release]=2
 # shellcheck disable=SC2086
-launch_person states-unit-ring-release pass,ring-release -- $states_args $unit_flag
+launch states-unit-ring-release pass,ring-release '' -- $states_args $unit_flag
 # The build replaced if the driver reads its clock between its last read of the unit and its first
 # change (clock_replace): no wait may lie there, so the run goes on, on the build.
 branch_env[states-unit-clock]=$states_settings
 # shellcheck disable=SC2086
-launch_person states-unit-clock pass,clock-replace-release -- $states_args $unit_flag
+launch states-unit-clock pass,clock-replace-release '' -- $states_args $unit_flag
 # A key of the unit's environment that is one of the driver's own names, unit_binary, naming the
 # release's binary: the step still runs the build's, and the key reaches it as the unit holds it.
 branch_env[states-unit-collide]=$states_settings$'\nunit_binary='"$root/states-unit-collide/deploy/ghost-wispr"
 # shellcheck disable=SC2086
-launch_person states-unit-collide pass -- $states_args $unit_flag
+launch states-unit-collide pass '' -- $states_args $unit_flag
 # A replacement inside the exit's restore, after its first read of the unit (Sol's review of #245 at
 # 071a736e): states, found listening, stopped at its first ring question, replaced at the restore's
 # first read of /api/status.
 branch_env[states-unit-cleanup-status]=$states_settings
 initial_saved[states-unit-cleanup-status]=2
 # shellcheck disable=SC2086
-launch_person states-unit-cleanup-status pass,cleanup-status-release -- $states_args $unit_flag
+launch states-unit-cleanup-status pass,cleanup-status-release '' -- $states_args $unit_flag
 # Sol's review of #245 at a24165a3. A release .env that routes sound to the loopback, as a run left
 # unrestored would: with --unit the step reads the build's own environment, never the .env, so it
 # runs.
 branch_env[states-unit-env-loopback]=$states_settings
 # shellcheck disable=SC2086
-launch_person states-unit-env-loopback pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
+launch states-unit-env-loopback pass '' "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
 
 # The recorder's faults, on wake-sound: the call's chime 600 ms after wake_heard (late-chime), past
 # the 400 ms bound, recorded by an arecord that reads 1.5 s after its header with the capture
@@ -5999,24 +6111,24 @@ launch_person states-unit-env-loopback pass "$original_env"$'\nGHOST_WISPR_MIC_D
 local -a wake_fault_args=(--step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10)
 local fault
 for fault in capture-silent-xrun arecord-suspend capture-silent-restart capture-no-trigger; do
-  launch "wake-$fault" "late-chime,arecord-slow-start,capture-buffer-250,$fault" yes -- "${wake_fault_args[@]}"
+  launch "wake-$fault" "late-chime,arecord-slow-start,capture-buffer-250,$fault" '' -- "${wake_fault_args[@]}"
 done
 # The sampler failing partway (sampler-crash: a capture status it cannot decode): its anchors stop, so
 # UNKNOWN naming the sampler's failure and its stderr, never PASS, and never the "after its last
 # anchor" that hid c28's traceback (#156). The pass is its control.
-launch wake-sampler-crash pass,sampler-crash yes -- "${wake_fault_args[@]}"
+launch wake-sampler-crash pass,sampler-crash '' -- "${wake_fault_args[@]}"
 # An arecord that reads 8 s after its header with the driver and its sampler held up as long
 # (arecord-freeze-8s), as #146's review showed it: every early bound is 8 s early. With no capture
 # substream that names arecord (no-capture-params) the early bounds come from the start alone, so the
 # late chime is UNKNOWN, never FAIL or PASS; with the 250 ms buffer the anchors bound every later time
 # within 271 ms, so it is a FAIL whose early bound never passes the true 600 ms.
-launch wake-frozen late-chime,arecord-freeze-8s,no-capture-params yes -- "${wake_fault_args[@]}"
-launch wake-frozen-floor late-chime,arecord-freeze-8s,capture-buffer-250 yes -- "${wake_fault_args[@]}"
+launch wake-frozen late-chime,arecord-freeze-8s,no-capture-params '' -- "${wake_fault_args[@]}"
+launch wake-frozen-floor late-chime,arecord-freeze-8s,capture-buffer-250 '' -- "${wake_fault_args[@]}"
 # A pass recorded by an arecord that rewrites its header as it ends and holds 800 ms before it closes
 # (arecord-final-rewrite), with the 250 ms buffer: a reader of its offset took 44 bytes then for a read
 # with no sample, and its early bounds came after the late ones (Sol's review of #149 at 6d98ad98): a
 # FAIL of a call that passed. PASS, never FAIL.
-launch wake-final-rewrite pass,capture-buffer-250,arecord-final-rewrite yes -- "${wake_fault_args[@]}"
+launch wake-final-rewrite pass,capture-buffer-250,arecord-final-rewrite '' -- "${wake_fault_args[@]}"
 }
 
 run_cancel_cases() {
@@ -6049,18 +6161,18 @@ run_cancel_cases() {
 # and a service that died is named from its stderr (service.err), not taken for a slow one.
 readonly cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
 # shellcheck disable=SC2086
-launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
+launch cancel long,asound,stop-rounds-2 '' -- $cancel_args
 # Exact duplicate output timing lines must still use the stronger chime-relative measurement.
 # shellcheck disable=SC2086
-launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
+launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible '' -- $cancel_args
 # A queued leak must still be detected with identical timing lines, but conflicting times must
 # fall back to first_audio rather than selecting one of them for a chime-relative measurement.
 # shellcheck disable=SC2086
-launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue yes -- $cancel_args
+launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible yes -- $cancel_args
+launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
+launch cancel-late-stop long,asound,stop-rounds-2,late-clip '' -- $cancel_args
 # A good cancel recorded by an arecord that holds its first 200 ms before writing it (arecord-hold-200),
 # longer than a real arecord can: never a FAIL, as the start, read before the header, comes no later
 # than the first sample. A start taken from the first sample's landing would be 200 ms late, and so
@@ -6069,21 +6181,21 @@ launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
 # just before arecord's header: a pass then, UNKNOWN where the sampler was held back before it, as a
 # loaded machine can hold it, and as sampler-late-60 holds it 60 ms in cancel-held-start-late-sampler.
 # shellcheck disable=SC2086
-launch cancel-held-start long,asound,stop-rounds-2,arecord-hold-200 yes -- $cancel_args
+launch cancel-held-start long,asound,stop-rounds-2,arecord-hold-200 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-held-start-late-sampler long,asound,stop-rounds-2,arecord-hold-200,sampler-late-60 yes -- $cancel_args
+launch cancel-held-start-late-sampler long,asound,stop-rounds-2,arecord-hold-200,sampler-late-60 '' -- $cancel_args
 # The same with the driver in a German locale (locale-de), whose arecord would print its overrun as
 # "Überlauf": the driver runs arecord with LC_ALL=C, so it still reads the overrun and turns the
 # floor off, and the fake's log and the driver's NOTE agree (Sol's review of #162 at 15c3a91f).
 # shellcheck disable=SC2086
-launch cancel-held-start-de long,asound,stop-rounds-2,arecord-hold-200,locale-de yes -- $cancel_args
+launch cancel-held-start-de long,asound,stop-rounds-2,arecord-hold-200,locale-de '' -- $cancel_args
 # The same, with an arecord whose fd /proc seldom shows (arecord-reopen), so the driver reads the
 # size with a stat of the file, and whose file's directory refuses every read for the hold
 # (arecord-locked): a failed read moves the start nowhere, so it stays before the header: PASS. A
 # failed read taken for no file yet put the start inside the 200 ms hold: a clean stop read as a
 # leak, FAIL (#146's review).
 # shellcheck disable=SC2086
-launch cancel-locked long,asound,stop-rounds-2,arecord-hold-200,arecord-reopen,arecord-locked yes -- $cancel_args
+launch cancel-locked long,asound,stop-rounds-2,arecord-hold-200,arecord-reopen,arecord-locked '' -- $cancel_args
 # The file's folder refuses every read of its size for 200 ms from the capture's start, while the
 # fake writes on through its fd with no hold (arecord-lock-start): no overrun, so the recording stays
 # continuous and the case is held to the chime path: PASS by the chime, counted. cancel-locked's hold
@@ -6093,7 +6205,7 @@ launch cancel-locked long,asound,stop-rounds-2,arecord-hold-200,arecord-reopen,a
 # seldom makes the fake overrun and the strict path runs there too (Sol's review of #159 at
 # 75a99ec1: at the 40 ms buffer two loaded runs overran and fell back).
 # shellcheck disable=SC2086
-launch cancel-lock-start long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-250 yes -- $cancel_args
+launch cancel-lock-start long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-250 '' -- $cancel_args
 # The same with the sampler's UNWATCHED line though the pid was not late
 # (sampler-says-unwatched-wrongly): the fake's account, under its lock, must still say the pid file
 # was there, and the self-test must reject the NOTE (Sol's review of #162 at 494ba440: a check for
@@ -6102,31 +6214,31 @@ launch cancel-lock-start long,asound,stop-rounds-2,arecord-lock-start,capture-bu
 # would come first and hide the NOTE; the case uses no floor, as the NOTE turns it off. A run that
 # overran anyway fails (Sol's review of #162 at dabcc799).
 # shellcheck disable=SC2086
-launch cancel-lock-start-wrongly long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-5000,sampler-says-unwatched-wrongly yes -- $cancel_args
+launch cancel-lock-start-wrongly long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-5000,sampler-says-unwatched-wrongly '' -- $cancel_args
 # A good cancel whose sampler says its first samples landed before it knew arecord's process
 # (sampler-says-unwatched, which plays a late pid and logs the pid file absent at its first sample):
 # the driver turns the floor off with its NOTE, and as the fake's log agrees, the case falls back as
 # after an overrun: no FAIL. With the pid file logged there, the same NOTE fails the case
 # (unwatched_agreed).
 # shellcheck disable=SC2086
-launch cancel-unwatched long,asound,stop-rounds-2,sampler-says-unwatched yes -- $cancel_args
+launch cancel-unwatched long,asound,stop-rounds-2,sampler-says-unwatched '' -- $cancel_args
 # A good cancel with an arecord that reads 1.5 s after its header: the recording cannot show that the
 # rig heard the speech up to the stop: UNKNOWN, never PASS.
 # shellcheck disable=SC2086
-launch cancel-unsure long,asound,stop-rounds-2,arecord-slow-start,no-capture-params yes -- $cancel_args
+launch cancel-unsure long,asound,stop-rounds-2,arecord-slow-start,no-capture-params '' -- $cancel_args
 # The same with the capture substream known: the anchors' bound may still be up to 61 ms early, more
 # than the 30 ms the fake's answer is heard after its first_audio. The answer is timed against its
 # chime in the same recording, where that slack cancels, so a good cancel is a PASS at any load
 # (on #149's driver, which timed it against first_audio, it was UNKNOWN). Where a loaded machine
 # makes the fake overrun, the case is cancel-unsure's start-only case: UNKNOWN, never PASS.
 # shellcheck disable=SC2086
-launch cancel-slow-read long,asound,stop-rounds-2,arecord-slow-start yes -- $cancel_args
+launch cancel-slow-read long,asound,stop-rounds-2,arecord-slow-start '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-rewind long,asound,stop-rounds-2,rewind yes -- $cancel_args
+launch cancel-rewind long,asound,stop-rounds-2,rewind '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-slow-status long,asound,stop-rounds-2,slow-status yes -- $cancel_args
+launch cancel-slow-status long,asound,stop-rounds-2,slow-status '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-tail long,asound,stop-rounds-2,tail-50 yes -- $cancel_args
+launch cancel-tail long,asound,stop-rounds-2,tail-50 '' -- $cancel_args
 # The word 150 ms on: FAIL, even at its early bound, with an arecord that starts at once and with one
 # that opens its device 3 s late (arecord-start-3s), as the driver times the recording from before
 # arecord's header; UNKNOWN, never FAIL or PASS, with one that reads 1.5 s after its header
@@ -6134,23 +6246,23 @@ launch cancel-tail long,asound,stop-rounds-2,tail-50 yes -- $cancel_args
 # to start: still a pass. Timed from arecord's start instead, the recording's end came 3 s early, and
 # both slow-start cases read UNKNOWN.
 # shellcheck disable=SC2086
-launch cancel-leak long,asound,stop-rounds-2,leak-150 yes -- $cancel_args
+launch cancel-leak long,asound,stop-rounds-2,leak-150 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-slow-start long,asound,stop-rounds-2,leak-150,arecord-start-3s yes -- $cancel_args
+launch cancel-leak-slow-start long,asound,stop-rounds-2,leak-150,arecord-start-3s '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-unsure long,asound,stop-rounds-2,leak-150,arecord-slow-start,no-capture-params yes -- $cancel_args
+launch cancel-leak-unsure long,asound,stop-rounds-2,leak-150,arecord-slow-start,no-capture-params '' -- $cancel_args
 # A drain, the negative control, with an arecord that reads 1.5 s after its header and the capture
 # substream known (a 250 ms buffer): its tail is over 20 ms even at the early bound, within 271 ms of
 # the late one: FAIL.
 # shellcheck disable=SC2086
-launch cancel-drain-slow-read long,asound,stop-rounds-2,drain,arecord-slow-start,capture-buffer-250 yes -- $cancel_args
+launch cancel-drain-slow-read long,asound,stop-rounds-2,drain,arecord-slow-start,capture-buffer-250 '' -- $cancel_args
 # A drain, the negative control, with arecord stalled in a write during the drained speech, its
 # capture overrunning and its sampler held for as long; stopped, arecord lands the held period and
 # closes with no read that would report the overrun (arecord-terminal-stall, Sol's review of #149 at
 # b7edd969, where a floor taken from the sampler's last size read dated the held end of the speech
 # seconds late: a false PASS). FAIL or UNKNOWN, with the substream's close named, never PASS.
 # shellcheck disable=SC2086
-launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-terminal-stall yes -- $cancel_args
+launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-terminal-stall '' -- $cancel_args
 # A good cancel recorded by an arecord that reads 8 s after its header with the driver and its
 # sampler held up as long (arecord-freeze-8s), and no playback after the stops (--playback-seconds
 # 0), so the last stop's window runs to the recording's end. The recording's start is 8 s early;
@@ -6158,7 +6270,7 @@ launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-termi
 # the capture's buffer (#146: an end counted from the start alone came 8 s early, and a check
 # against it read the silence after a stop wrongly). A load case, as cancel.
 # shellcheck disable=SC2086
-launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
+launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s '' -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
 # cancel-drain-terminal-stall again, with arecord rewriting its header as it ends, before it closes
 # its capture, and keeping the file open after (arecord-final-rewrite): its offset in the file is
 # then 44 though the file holds the whole recording. The sampler finds the close with a read of the
@@ -6166,22 +6278,22 @@ launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${ca
 # finds only the header and misses it (Sol's review of #149 at 6d98ad98). FAIL or UNKNOWN, with the
 # close named, never PASS.
 # shellcheck disable=SC2086
-launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite yes -- $cancel_args
+launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite '' -- $cancel_args
 # A good cancel whose arecord, told to stop, rewrites its header and keeps its capture open 2 s, the
 # substream shown running (arecord-final-rewrite, arecord-final-hold-2s), with no playback after the
 # stops, so that the last stop's window runs to the recording's end. The sampler's reads in the hold
 # find the whole file: they must not put the recording's end after arecord was told to stop, or the
 # step claims the rig quiet for audio it never recorded. A load case, as cancel.
 # shellcheck disable=SC2086
-launch cancel-end-hold long,asound,stop-rounds-2,arecord-final-rewrite,arecord-final-hold-2s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
+launch cancel-end-hold long,asound,stop-rounds-2,arecord-final-rewrite,arecord-final-hold-2s '' -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
 # shellcheck disable=SC2086
-launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s yes -- $cancel_args
+launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-late long,asound,stop-rounds-2,leak-1100 yes -- $cancel_args
+launch cancel-leak-late long,asound,stop-rounds-2,leak-1100 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-quiet long,asound,stop-rounds-2,leak-after-quiet yes -- $cancel_args
+launch cancel-leak-quiet long,asound,stop-rounds-2,leak-after-quiet '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-chime long,asound,stop-rounds-2,leak-before-chime yes -- $cancel_args
+launch cancel-leak-chime long,asound,stop-rounds-2,leak-before-chime '' -- $cancel_args
 # The same with the step's own pace slowed as a loaded machine slows it: the stop's aplay returns
 # 1.8 s after its clip (slow-exit-stop) and each question's starts its clip 5 s late
 # (held-aplay-question), so the next question, and the word before its chime, come over 8 s after
@@ -6189,21 +6301,21 @@ launch cancel-leak-chime long,asound,stop-rounds-2,leak-before-chime yes -- $can
 # measured 9394 ms). The driver must still measure that word: FAIL, with an interval that holds
 # the fake's true end of the sound that holds it.
 # shellcheck disable=SC2086
-launch cancel-leak-chime-slow long,asound,stop-rounds-2,leak-before-chime,slow-exit-stop,held-aplay-question yes -- $cancel_args
+launch cancel-leak-chime-slow long,asound,stop-rounds-2,leak-before-chime,slow-exit-stop,held-aplay-question '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-apart-chime long,asound,stop-rounds-2,leak-apart-chime yes -- $cancel_args
+launch cancel-leak-apart-chime long,asound,stop-rounds-2,leak-apart-chime '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-into-chime long,asound,stop-rounds-2,leak-into-chime yes -- $cancel_args
+launch cancel-leak-into-chime long,asound,stop-rounds-2,leak-into-chime '' -- $cancel_args
 # A word of the cancelled answer that runs into the start sound the resume after the stop plays
 # (leak-into-start): one sound longer than the start sound alone, which must fail.
 # shellcheck disable=SC2086
-launch cancel-leak-into-start long,asound,stop-rounds-2,leak-into-start yes -- $cancel_args
+launch cancel-leak-into-start long,asound,stop-rounds-2,leak-into-start '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-after-chime long,asound,stop-rounds-2,leak-after-chime yes -- $cancel_args
+launch cancel-leak-after-chime long,asound,stop-rounds-2,leak-after-chime '' -- $cancel_args
 # The word #146's second review planted, 80 to 60 ms before the next answer's first_audio: it starts
 # before the answer can be heard, so FAIL, never the PASS of an allowance before first_audio.
 # shellcheck disable=SC2086
-launch cancel-leak-before-first long,asound,stop-rounds-2,leak-before-first yes -- $cancel_args
+launch cancel-leak-before-first long,asound,stop-rounds-2,leak-before-first '' -- $cancel_args
 # The answer timed against its chime (the service's audible lines): a 12 ms word that ends 3 ms before
 # the answer is heard, inside the speaker's queue and after first_audio, FAIL, as it is with the
 # speaker 25 ms behind ALSA's account (device-latency-25), which cancels; a good cancel with that
@@ -6211,13 +6323,13 @@ launch cancel-leak-before-first long,asound,stop-rounds-2,leak-before-first yes 
 # PASS with a NOTE of the limit; the word inside the queue is not seen there, PASS or UNKNOWN;
 # the word before first_audio, FAIL.
 # shellcheck disable=SC2086
-launch cancel-leak-in-queue long,asound,stop-rounds-2,leak-in-queue yes -- $cancel_args
+launch cancel-leak-in-queue long,asound,stop-rounds-2,leak-in-queue '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-in-queue-latency long,asound,stop-rounds-2,leak-in-queue,device-latency-25 yes -- $cancel_args
+launch cancel-leak-in-queue-latency long,asound,stop-rounds-2,leak-in-queue,device-latency-25 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-latency long,asound,stop-rounds-2,device-latency-25 yes -- $cancel_args
+launch cancel-latency long,asound,stop-rounds-2,device-latency-25 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-no-audible long,asound,stop-rounds-2,no-audible yes -- $cancel_args
+launch cancel-no-audible long,asound,stop-rounds-2,no-audible '' -- $cancel_args
 # The same good cancel with the fake's capture dated from the driver's own start: the sampler's last
 # read before arecord's header, which the sampler prints ("started US") once the first samples land
 # (arecord-start-at-sampler), the earliest start the driver's evidence allows. Every early bound
@@ -6228,27 +6340,27 @@ launch cancel-no-audible long,asound,stop-rounds-2,no-audible yes -- $cancel_arg
 # start-only bounds are the exact ones. A PASS against first_audio in every run: the positive
 # fixture of first_audio_cases (Sol's review of #213 at 9ed005e0).
 # shellcheck disable=SC2086
-launch cancel-no-audible-exact-start long,asound,stop-rounds-2,no-audible,arecord-start-at-sampler yes -- $cancel_args
+launch cancel-no-audible-exact-start long,asound,stop-rounds-2,no-audible,arecord-start-at-sampler '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-in-queue-no-audible long,asound,stop-rounds-2,leak-in-queue,no-audible yes -- $cancel_args
+launch cancel-leak-in-queue-no-audible long,asound,stop-rounds-2,leak-in-queue,no-audible '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-before-first-no-audible long,asound,stop-rounds-2,leak-before-first,no-audible yes -- $cancel_args
+launch cancel-leak-before-first-no-audible long,asound,stop-rounds-2,leak-before-first,no-audible '' -- $cancel_args
 # The word inside the queue with an underrun between the chime's audible line and the answer's
 # (audible-disrupted): the chime may have played later than its line says, so the check falls back
 # to first_audio, with a NOTE of why; never the FAIL of a chime-timed threshold that cannot hold.
 # shellcheck disable=SC2086
-launch cancel-leak-in-queue-disrupted long,asound,stop-rounds-2,leak-in-queue,audible-disrupted yes -- $cancel_args
+launch cancel-leak-in-queue-disrupted long,asound,stop-rounds-2,leak-in-queue,audible-disrupted '' -- $cancel_args
 # The word inside the queue, with its own audible line, earlier than the answer's
 # (leaked-word-audible): only the answer's own speech's line times it, so FAIL, never the PASS of
 # the voice's line nearest first_audio (Sol's review of #156 at 053df77c).
 # shellcheck disable=SC2086
-launch cancel-leak-in-queue-own-audible long,asound,stop-rounds-2,leak-in-queue,leaked-word-audible yes -- $cancel_args
+launch cancel-leak-in-queue-own-audible long,asound,stop-rounds-2,leak-in-queue,leaked-word-audible '' -- $cancel_args
 # A good cancel, with the rig's capture losing 250 ms between the second question's chime and its
 # answer (capture-gap), which arecord reports: the time between them does not count in the file's
 # samples, so the step falls back to first_audio with a NOTE and must not FAIL (Sol's review of
 # #156 at 053df77c: a false FAIL).
 # shellcheck disable=SC2086
-launch cancel-capture-gap long,asound,stop-rounds-2,capture-gap yes -- $cancel_args
+launch cancel-capture-gap long,asound,stop-rounds-2,capture-gap '' -- $cancel_args
 # A word just before the next chime (leak-apart-chime) with the rig's capture losing 100 ms after the
 # stop (capture-gap-after-stop-100), as an overrun on a loaded machine does: the recording's early
 # bounds come from its start alone, 100 ms early, so the word may start where the chime belongs and
@@ -6258,63 +6370,63 @@ launch cancel-capture-gap long,asound,stop-rounds-2,capture-gap yes -- $cancel_a
 # (capture-gap-after-stop-300) neither sound certainly starts where the chime belongs: FAIL too. A
 # good cancel with 300 ms lost, the control, has only the chime there: no FAIL.
 # shellcheck disable=SC2086
-launch cancel-leak-apart-chime-gap long,asound,stop-rounds-2,leak-apart-chime,capture-gap-after-stop-100 yes -- $cancel_args
+launch cancel-leak-apart-chime-gap long,asound,stop-rounds-2,leak-apart-chime,capture-gap-after-stop-100 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-apart-chime-wide-gap long,asound,stop-rounds-2,leak-apart-chime,capture-gap-after-stop-300 yes -- $cancel_args
+launch cancel-leak-apart-chime-wide-gap long,asound,stop-rounds-2,leak-apart-chime,capture-gap-after-stop-300 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-gap-after-stop long,asound,stop-rounds-2,capture-gap-after-stop-300 yes -- $cancel_args
+launch cancel-gap-after-stop long,asound,stop-rounds-2,capture-gap-after-stop-300 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-quiet-chime long,asound,stop-rounds-2,quiet-chime yes -- $cancel_args
+launch cancel-quiet-chime long,asound,stop-rounds-2,quiet-chime '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-leak-into-quiet-chime long,asound,stop-rounds-2,quiet-chime,leak-into-quiet-chime yes -- $cancel_args
+launch cancel-leak-into-quiet-chime long,asound,stop-rounds-2,quiet-chime,leak-into-quiet-chime '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-long-wake long,asound,stop-rounds-2,long-wake yes -- $cancel_args
+launch cancel-long-wake long,asound,stop-rounds-2,long-wake '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-long-wake-leak long,asound,stop-rounds-2,long-wake,leak-into-chime yes -- $cancel_args
+launch cancel-long-wake-leak long,asound,stop-rounds-2,long-wake,leak-into-chime '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-sound-missing long,asound,stop-rounds-2,sound-missing yes -- $cancel_args
+launch cancel-sound-missing long,asound,stop-rounds-2,sound-missing '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-clock-fast long,asound,stop-rounds-2,clock-fast yes -- $cancel_args
+launch cancel-clock-fast long,asound,stop-rounds-2,clock-fast '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-clock-slow long,asound,stop-rounds-2,clock-slow yes -- $cancel_args
+launch cancel-clock-slow long,asound,stop-rounds-2,clock-slow '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-tail-21-fast long,asound,stop-rounds-2,clock-fast,tail-21 yes -- $cancel_args
+launch cancel-tail-21-fast long,asound,stop-rounds-2,clock-fast,tail-21 '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-recorder-dies long,asound,stop-rounds-2,arecord-dies yes -- $cancel_args
+launch cancel-recorder-dies long,asound,stop-rounds-2,arecord-dies '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-no-chime long,asound,stop-rounds-2,no-chime-after-stop yes -- $cancel_args
+launch cancel-no-chime long,asound,stop-rounds-2,no-chime-after-stop '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-no-wake long,asound,stop-rounds-2,no-wake-after-stop yes -- $cancel_args
+launch cancel-no-wake long,asound,stop-rounds-2,no-wake-after-stop '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-drain long,asound,stop-rounds-2,drain yes -- $cancel_args
+launch cancel-drain long,asound,stop-rounds-2,drain '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-underrun long,asound,stop-rounds-2,underrun yes -- $cancel_args
+launch cancel-underrun long,asound,stop-rounds-2,underrun '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-xrun long,asound,stop-rounds-2,xrun yes -- $cancel_args
+launch cancel-xrun long,asound,stop-rounds-2,xrun '' -- $cancel_args
 # A recorder that writes 50 ms behind for the whole recording: a good cancel, whose true tail is
 # within the bound but whose measured tail is not, is UNKNOWN, not FAIL; a drain, whose tail is over
 # even at its early bound, is FAIL. 50 ms is within the anchors' bound (61 ms), and more than its
 # two periods and the interrupt's 1 ms: a bound that left the buffer out reads the good cancel as a
 # leak.
 # shellcheck disable=SC2086
-launch cancel-behind long,asound,stop-rounds-2,arecord-behind yes -- $cancel_args
+launch cancel-behind long,asound,stop-rounds-2,arecord-behind '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-behind-drain long,asound,stop-rounds-2,arecord-behind,drain yes -- $cancel_args
+launch cancel-behind-drain long,asound,stop-rounds-2,arecord-behind,drain '' -- $cancel_args
 # A wc whose sizes come 200 ms late: the recording's anchors read their size without it, so a good
 # cancel still passes.
 # shellcheck disable=SC2086
-launch cancel-slow-wc long,asound,stop-rounds-2,slow-wc yes -- $cancel_args
+launch cancel-slow-wc long,asound,stop-rounds-2,slow-wc '' -- $cancel_args
 # shellcheck disable=SC2086
-launch cancel-journal-error long,asound,stop-rounds-2,late-journal-error yes -- $cancel_args
+launch cancel-journal-error long,asound,stop-rounds-2,late-journal-error '' -- $cancel_args
 # A journal that cannot be read once the voice stops (journal-error-after-stop): UNKNOWN naming the
 # read's error, never a stop with no timing line.
 # shellcheck disable=SC2086
-launch cancel-journal-error-after-stop long,asound,stop-rounds-2,journal-error-after-stop yes -- $cancel_args
+launch cancel-journal-error-after-stop long,asound,stop-rounds-2,journal-error-after-stop '' -- $cancel_args
 # A service that gets to each stop request 7 s after it is due (late-apply), as a loaded machine can
 # hold it: the stop comes 0.9 to 3.2 s into a 7 s answer, so the apply lands after the answer's
 # natural end. A good cancel still passes, since an answer with a stop waiting does not end by itself.
 # shellcheck disable=SC2086
-launch cancel-late-apply long,asound,stop-rounds-2,late-apply yes -- $cancel_args
+launch cancel-late-apply long,asound,stop-rounds-2,late-apply '' -- $cancel_args
 }
 
 
@@ -6759,8 +6871,8 @@ expect_no_line echo-term 'MEASURED: measure-echo: readers:'
 expect_echo_kept echo-term 3
 
 # states.
-states_lines=('PASS: states: the start: recording: capture_state capturing, light red, saved 0, microphone open, Jabra ring Muted no'
-  'PASS: states: the page pause from recording: listening: capture_state listening, light off, saved 2, microphone open, Jabra ring Muted no'
+states_lines=('PASS: states: the start: recording: capture_state capturing, light red, saved 0, microphone open, Jabra ring (kernel) unmuted'
+  'PASS: states: the page pause from recording: listening: capture_state listening, light off, saved 2, microphone open, Jabra ring (kernel) unmuted'
   'PASS: states: listening: no socket to Deepgram or OpenAI'
   'PASS: states: listening: 0 bytes to the Envoy hub (envoy.example)'
   'NOTE: states: listening: a socket to 198.51.100.7:443, not counted'
@@ -6768,7 +6880,7 @@ states_lines=('PASS: states: the start: recording: capture_state capturing, ligh
   'PASS: states: "Wispr, start recording" in listening: recording'
   'PASS: states: the power button from recording: listening'
   'PASS: states: the power button from listening: recording'
-  'PASS: states: the Jabra button from recording: closed: capture_state paused, light off, saved 1, microphone closed, Jabra ring Muted yes'
+  'PASS: states: the Jabra button from recording: closed: capture_state paused, light off, saved 1, microphone closed, Jabra ring (kernel) muted'
   'PASS: states: "Wispr, start recording" in closed, not heard: closed'
   'PASS: states: the power button from closed: recording'
   'PASS: states: POST /api/close from recording: closed'
@@ -6784,6 +6896,16 @@ for line in "${states_lines[@]}"; do
   expect_line states-pass "$line"
 done
 expect_no_line states-pass 'FAIL'
+# No person: stdin is closed, the step asks nothing, and it pressed each button itself, on the node the
+# unit reads, in the order of the control table's presses; logind ignores the power key (busctl).
+expect_no_line states-pass 'PERSON:'
+expect_line states-pass 'PASS: states: this build has ghost-wispr press and jabra-ring'
+expect_line states-pass 'PASS: states: logind ignores the power key: HandlePowerKey ignore (busctl)'
+expect_line states-pass 'NOTE: states: pressed power (KEY_POWER) on /dev/input/event0 after 1.75s'
+expect_line states-pass 'NOTE: states: pressed jabra (KEY_MICMUTE) on /dev/input/event1 after 1.75s'
+presses=$(paste -sd '|' "$root/states-pass/state/presses.log" 2>/dev/null)
+[[ $presses == 'power /dev/input/event0|power /dev/input/event0|jabra /dev/input/event1|power /dev/input/event0|jabra /dev/input/event1|jabra /dev/input/event1' ]] \
+  || check_failed "states-pass: the presses were [${presses:-none}], want power, power, jabra, power, jabra, jabra, each on the unit's own node"
 expect_no_line states-pass '40010'
 expect_restored states-pass
 # The control of the build's binary: without --unit, the release's runs, with the .env's settings.
@@ -6798,8 +6920,49 @@ expect_rc states-light-dim 1
 expect_exact_line states-light-dim 'FAIL: states: the start: ghost-wispr light-state failed: recording light is neither red nor off'
 expect_restored states-light-dim
 expect_rc states-ring-stuck 1
-expect_line states-ring-stuck 'FAIL: states: the Jabra button from recording: the person sees the Jabra ring Muted: no, in closed; want yes'
+expect_line states-ring-stuck 'FAIL: states: the Jabra button from recording: the Jabra ring (kernel) reads unmuted in closed, want muted within 10 s'
 expect_restored states-ring-stuck
+# A press the unit never acts on: the state stays, and the wait for it FAILs.
+expect_rc states-press-dead 1
+expect_line states-press-dead 'FAIL: states: the power button from recording: /api/status reads capture_state capturing, want listening within 10 s'
+expect_no_line states-press-dead 'PASS: states: the power button from recording:'
+expect_restored states-press-dead
+# The ring's read fails: UNKNOWN, never a PASS of the state it was to read.
+expect_rc states-ring-fails 2
+expect_line states-ring-fails "UNKNOWN: states: the start: ghost-wispr jabra-ring exited 1, so the Jabra's ring is not read: jabra-ring: read the Jabra's mute light on /dev/input/event1: input/output error"
+expect_no_line states-ring-fails 'PASS: states: the start:'
+expect_restored states-ring-fails
+# logind would power the Pi off at an injected press of its key: UNKNOWN before any change or press.
+expect_rc states-logind-poweroff 2
+expect_line states-logind-poweroff "UNKNOWN: states: logind's HandlePowerKey is poweroff (busctl), not ignore: an injected press of the power button would act as a real one; the step presses nothing"
+[[ ! -e $root/states-logind-poweroff/state/presses.log ]] \
+  || check_failed "states-logind-poweroff: the step pressed: $(paste -sd '|' "$root/states-logind-poweroff/state/presses.log")"
+expect_untouched states-logind-poweroff
+# busctl refused: the installed file decides, ignore (a pass) or poweroff (UNKNOWN, nothing changed).
+expect_rc states-busctl-refused 0
+expect_line states-busctl-refused "PASS: states: logind ignores the power key: HandlePowerKey=ignore in $root/states-busctl-refused/logind.conf (busctl failed: Failed to get property HandlePowerKey on interface org.freedesktop.login1.Manager: Access denied)"
+expect_restored states-busctl-refused
+expect_rc states-busctl-refused-conf 2
+expect_line states-busctl-refused-conf "UNKNOWN: states: $root/states-busctl-refused-conf/logind.conf sets HandlePowerKey=poweroff, not ignore (busctl failed: Failed to get property HandlePowerKey on interface org.freedesktop.login1.Manager: Access denied)"
+[[ ! -e $root/states-busctl-refused-conf/state/presses.log ]] \
+  || check_failed "states-busctl-refused-conf: the step pressed: $(paste -sd '|' "$root/states-busctl-refused-conf/state/presses.log")"
+expect_untouched states-busctl-refused-conf
+# A release without press and jabra-ring, which answers each as an unknown subcommand: UNKNOWN naming
+# the build, before any change, from probes that press and read nothing.
+expect_rc states-no-press 2
+expect_exact_line states-no-press "UNKNOWN: states: this build has no ghost-wispr press, which the step needs to press the buttons and read the Jabra's ring from the kernel; nothing changed"
+[[ ! -e $root/states-no-press/state/presses.log ]] \
+  || check_failed "states-no-press: the step pressed: $(paste -sd '|' "$root/states-no-press/state/presses.log")"
+expect_untouched states-no-press
+# The check's control: the Jabra's presses go to a node the unit does not read, so the first of them
+# moves nothing and its wait FAILs.
+expect_rc states-press-node 1
+expect_line states-press-node 'NOTE: states: the Jabra presses go to /dev/input/event9 (--press-node), not to the node the service reads'
+expect_line states-press-node 'PASS: states: the power button from listening: recording'
+expect_line states-press-node 'FAIL: states: the Jabra button from recording: /api/status reads capture_state capturing, want paused within 10 s'
+grep -Fqx 'jabra /dev/input/event9' "$root/states-press-node/state/presses.log" 2>/dev/null \
+  || check_failed "states-press-node: no press went to /dev/input/event9: $(paste -sd '|' "$root/states-press-node/state/presses.log" 2>/dev/null)"
+expect_restored states-press-node
 expect_rc states-vendor-socket 1
 expect_line states-vendor-socket 'FAIL: states: listening: the service holds a socket to Deepgram at 203.0.113.5:443'
 expect_restored states-vendor-socket
@@ -7005,8 +7168,8 @@ expect_rc reach-unit-caller-proxy 0
 expect_line reach-unit-caller-proxy "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []"
 ! grep -Fq -- '-- through the proxy' "$root/reach-unit-caller-proxy/state/curl.log" \
   || check_failed "reach-unit-caller-proxy: a request went through the driver's own proxy: $(tr '\n' '|' <"$root/reach-unit-caller-proxy/state/curl.log")"
-# The refusals of the unit's binary: UNKNOWN before the step begins (it asks the person first), no
-# binary of the unit run, and nothing changed.
+# The refusals of the unit's binary: UNKNOWN before the step begins (before logind's check and any
+# press), no binary of the unit run, and nothing changed.
 expect_line unit-no-main-pid 'UNKNOWN: ghost-wispr-branch.service has no main process (MainPID 0), so the binary it runs cannot be read; the driver changed nothing'
 expect_line unit-exec-start-two 'UNKNOWN: cannot read the binary ghost-wispr-branch.service runs: its ExecStart is not one command with its path and pid ('
 expect_line unit-exec-start-other-pid "UNKNOWN: ghost-wispr-branch.service's ExecStart runs as process 1, not its main process "
@@ -7087,6 +7250,9 @@ expect_builds states-unit-env-loopback branch unit-settings
 
 # wake-sound.
 expect_rc wake 0
+# The rig checked with no person, before any change (confirm_rig), and measured again for the run.
+expect_no_line wake 'PERSON:'
+expect_line wake "PASS: wake-sound: rig microphone: the room peaks at -62.0 dB with the voice silent, and the Jabra's start sound at -12.2 dB, 49.8 dB over it (at least 20 dB)"
 expect_line wake 'PASS: rig microphone: the room peaks at -62.0 dB'
 expect_line wake 'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart'
 expect_line wake 'PASS: wake-sound: no call passed 400 ms'
@@ -7158,15 +7324,20 @@ expect_rc wake-max 1
 expect_line wake-max 'FAIL: wake-sound: a call took '
 expect_line wake-max 'more than 400 ms'
 expect_restored wake-max
-expect_rc wake-no-person 2
-expect_line wake-no-person 'UNKNOWN: wake-sound: no person confirmed the rig microphone'
-expect_untouched wake-no-person
+# The rig's own check, before any change: the start sound only 10 dB over the room, and a play-sound
+# that fails, each UNKNOWN with nothing changed.
+expect_rc wake-rig-far 2
+expect_exact_line wake-rig-far "UNKNOWN: wake-sound: rig microphone: the Jabra's start sound peaks at -52.0 dB at the rig, 10.0 dB over the room's -62.0 dB, less than 20 dB: the rig microphone is not live or not near the Jabra"
+expect_untouched wake-rig-far
+expect_rc wake-sound-fails 2
+expect_line wake-sound-fails 'UNKNOWN: wake-sound: rig microphone: ghost-wispr play-sound start exited 1, so whether the rig hears the Jabra is not known: play-sound: open the speaker J75: device or resource busy'
+expect_untouched wake-sound-fails
 expect_rc wake-blind 2
 expect_line wake-blind 'UNKNOWN: voice timing log: sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID='
 expect_restored wake-blind
 expect_rc wake-loud 2
-expect_line wake-loud 'too loud to tell the Jabra from the room'
-expect_restored wake-loud
+expect_exact_line wake-loud 'UNKNOWN: wake-sound: rig microphone: the room peaks at -5.0 dB with the voice silent, too loud to tell the Jabra from the room'
+expect_untouched wake-loud
 expect_rc wake-no-rig 2
 expect_line wake-no-rig 'UNKNOWN: wake-sound: the rig microphone plughw:CARD=Rigmic,DEV=0 is not connected'
 expect_untouched wake-no-rig
@@ -7820,10 +7991,12 @@ else
   expect_line cancel-long-wake-leak "than the calibration, the wake sound played alone (320 ms), by over 20 ms"
 fi
 expect_restored cancel-long-wake-leak
+# A build without play-sound: the rig's own check plays the start sound with it, so the step stops there,
+# before any change.
 expect_rc cancel-sound-missing 2
-expect_line cancel-sound-missing 'UNKNOWN: playback-cancel: this build has no ghost-wispr play-sound, which plays the wake sound alone to calibrate the rig'
+expect_line cancel-sound-missing 'UNKNOWN: playback-cancel: rig microphone: this build has no ghost-wispr play-sound, which plays the start sound on the Jabra for the rig to hear'
 expect_no_line cancel-sound-missing 'PASS: playback-cancel: the poller sees'
-expect_restored cancel-sound-missing
+expect_untouched cancel-sound-missing
 expect_load_case cancel-clock-fast
 expect_restored cancel-clock-fast
 if capture_unbroken cancel-clock-slow; then

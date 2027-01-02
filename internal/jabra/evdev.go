@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -40,11 +41,17 @@ const (
 	synReport  = 0
 	keyMicMute = 248
 	ledMute    = 0x07
+	ledCount   = 0x10
 )
 
 // evIocSClockID is linux/input.h's EVIOCSCLOCKID, _IOW('E', 0xa0, int): it
 // sets the clock with which an evdev node stamps the events one reader reads.
 const evIocSClockID = 0x400445a0
+
+// evIocGLED is linux/input.h's EVIOCGLED(len), _IOC(_IOC_READ, 'E', 0x19,
+// len), with len the bytes of a bitmap of LED_CNT (ledCount) lights: it reads
+// the state of the device's lights that the kernel holds.
+const evIocGLED = 2<<30 | (ledCount/8)<<16 | 'E'<<8 | 0x19
 
 // StampWithMonotonicClock makes the kernel stamp the events read from f with
 // CLOCK_MONOTONIC instead of CLOCK_REALTIME, so a step of the wall clock, as
@@ -155,6 +162,44 @@ func ReadPresses(ctx context.Context, r io.Reader, out chan<- time.Duration) err
 // sends the device the light's whole output report.
 func ShowMuteLight(w io.Writer, on bool) error {
 	return writeEvents(w, appendLight(nil, on))
+}
+
+// Press is one press of the mute button as a program writes it to the
+// Jabra's evdev node: KEY_MICMUTE down (value 1), SYN_REPORT, KEY_MICMUTE up
+// (value 0) and SYN_REPORT, in one buffer. The kernel passes each event
+// written to the node to every reader of the device, one that grabbed it
+// through the same node included (drivers/input/evdev.c, evdev_write;
+// drivers/input/input.c, input_inject_event), so ReadPresses reads it as a
+// press. An EV_KEY event goes to the device's readers alone, never to the
+// Jabra (input_get_disposition): the Jabra does not see the press.
+func Press() []byte {
+	buf := appendEvent(nil, evKey, keyMicMute, 1)
+	buf = appendEvent(buf, evSyn, synReport, 0)
+	buf = appendEvent(buf, evKey, keyMicMute, 0)
+	return appendEvent(buf, evSyn, synReport, 0)
+}
+
+// ReadMuteLight reports whether LED_MUTE is on in the kernel's copy of the
+// device's lights, read through ioctl from fd, an open evdev node, with
+// EVIOCGLED: the state the kernel last sent to the Jabra, which is not
+// necessarily what its ring shows, as after the Jabra changed its own light.
+// The read also drops the light events queued for fd's own reader alone
+// (drivers/input/evdev.c, evdev_handle_get_val).
+func ReadMuteLight(fd uintptr, ioctl func(fd uintptr, req uint, arg []byte) error) (bool, error) {
+	lights := make([]byte, ledCount/8)
+	if err := ioctl(fd, evIocGLED, lights); err != nil {
+		return false, fmt.Errorf("read the lights (EVIOCGLED): %w", err)
+	}
+	return lights[ledMute/8]>>(ledMute%8)&1 == 1, nil
+}
+
+// Ioctl makes the ioctl req on fd with arg, a buffer the kernel reads or
+// fills: ReadMuteLight's on a Linux evdev node.
+func Ioctl(fd uintptr, req uint, arg []byte) error {
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, uintptr(req), uintptr(unsafe.Pointer(&arg[0]))); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // ResendMuteLight sets the mute light even when the kernel's copy already

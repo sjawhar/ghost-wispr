@@ -7,10 +7,11 @@
 #
 # The microphone is the loopback in every step that plays sound, never the room. The steps that time
 # sound at the Jabra (wake-sound, playback-cancel, pause-closes-vendors, ask-agent) leave the
-# speaker on the Jabra and record it with the rig microphone beside it, after a person confirms the
-# rig on the terminal. Every step that changes the unit refuses to start unless it is paused with no
-# session active, and afterwards puts back the .env byte for byte and the saved capture state it
-# read first.
+# speaker on the Jabra and record it with the rig microphone beside it, once the driver has checked
+# the rig itself (confirm_rig). The states step presses the power and Jabra buttons itself, at the
+# kernel's input layer, and reads the Jabra's ring from the kernel: no step but measure-echo needs
+# a person. Every step that changes the unit refuses to start unless it is paused with no session
+# active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
 # One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
 # that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
 # deletes each test recording session it opens and puts capture back as it found it.
@@ -29,7 +30,9 @@ attached=false
 readonly api=http://127.0.0.1:8080
 readonly ws_url=ws://127.0.0.1:8080/ws
 # The unit's directory (.env, ghost-wispr.yaml, ghost-wispr.local.yaml, the binary), ALSA's card
-# listing, and the kernel's random UUIDs (reach's control); the tests name their own.
+# listing, the kernel's random UUIDs (reach's control), and the logind setting the install puts in
+# place (deploy/pi/files/logind-power-key.conf, which update.sh installs there); the tests name
+# their own.
 readonly deploy_dir=${GHOST_WISPR_DEPLOY_DIR:-/opt/ghost-wispr}
 readonly env_file=$deploy_dir/.env
 # The config the unit loads, and its local settings file, the settings saved on the page, which the
@@ -40,6 +43,7 @@ local_config_file=$deploy_dir/ghost-wispr.local.yaml
 readonly binary=$deploy_dir/ghost-wispr
 readonly asound_root=${GHOST_WISPR_ASOUND_ROOT:-/proc/asound}
 readonly uuid_source=${GHOST_WISPR_UUID_SOURCE:-/proc/sys/kernel/random/uuid}
+readonly logind_conf=${GHOST_WISPR_LOGIND_CONF:-/etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf}
 # The run's sound: the microphone captures the loopback's device 0 (docs/pi-setup.md, "Inject
 # speech for acceptance"), which plays what goes into device 1. In the steps that read the speaker
 # from the loopback, it plays into device 0, subdevice 1, whose sound the driver records from
@@ -70,6 +74,9 @@ source "${recording_times%/*}/pi-lib.sh" || {
 # The rig microphone hears the room, so its threshold is set from the room's own level.
 readonly loopback_threshold_db=-50
 readonly silence_seconds=0.15 silence_ms=150
+# Before a rig step changes anything, the Jabra's start sound must reach the rig microphone at least
+# this many dB over the room's peak (confirm_rig): a rig that is live and near the Jabra.
+readonly rig_heard_db=20
 # A wake sound at the rig can be heard for at most 400 ms (words_heard). The answer sound lasts
 # 660 ms and plays only once an agent's answer is ready.
 readonly sound_max_ms=400
@@ -133,6 +140,7 @@ threads=1
 played_text=
 read_text=
 played_seconds=300
+press_node=
 
 usage() {
   cat <<EOF
@@ -189,11 +197,16 @@ Steps:
                       playback. It first plays the wake sound and the start sound alone (ghost-wispr
                       play-sound), to learn how long the rig hears each. Needs --rig-mic.
   states              the three capture states with the paused listener on: the page, POST
-                      /api/close, --phrase into the loopback, and a person's presses of the power
-                      and Jabra buttons, each read by /api/status, the light, the saved state, the
-                      microphone's capture device and the person's look at the Jabra ring. In
-                      listening, no socket to Deepgram or OpenAI, and the Envoy hub's sockets grow
-                      by at most 2048 bytes over --hub-seconds of --speech. Needs a person.
+                      /api/close, --phrase into the loopback, and presses of the power and Jabra
+                      buttons, each read by /api/status, the light, the saved state, the
+                      microphone's capture device and the Jabra's ring. In listening, no socket to
+                      Deepgram or OpenAI, and the Envoy hub's sockets grow by at most 2048 bytes
+                      over --hub-seconds of --speech. Needs no person: the unit's binary injects
+                      each press at the kernel's input layer, on the node the service reads
+                      (ghost-wispr press), and reads the ring from the kernel: the mute light the
+                      kernel last sent to the Jabra (ghost-wispr jabra-ring), not what a person
+                      sees. It presses nothing, and changes nothing, unless logind ignores the
+                      power key (HandlePowerKey ignore, read with busctl or from $logind_conf).
   listener-cpu        the whole process's CPU in listening against closed, --cpu-seconds each,
                       quiet and with --speech played; the difference at most 25 % of one core.
                       --threads N runs the spotter on N threads: the check's control.
@@ -219,7 +232,10 @@ Options:
   --engine NAME       follow-up, pause-closes-vendors: repeatable (default gptlive for follow-up,
                       gptlive and dgagent for pause-closes-vendors); write-acts: one voice (default
                       gptlive)
-  --rig-mic PCM       the USB microphone about 30 cm from the Jabra, such as plughw:CARD=Mic,DEV=0
+  --rig-mic PCM       the USB microphone about 30 cm from the Jabra, such as plughw:CARD=Mic,DEV=0.
+                      Before any change the step checks it, with no person: arecord lists its card,
+                      the room peaks low enough with the voice silent, and the Jabra's start sound
+                      (ghost-wispr play-sound start) reaches it at least $rig_heard_db dB over the room
   --keep              keep the recordings and captures, and print where
   --event-timeout S   the longest wait for each event (default $event_timeout)
   --answer-timeout S  the longest wait for an agent's answer (default $answer_timeout)
@@ -233,6 +249,9 @@ Options:
   --cpu-seconds S     listener-cpu: each of its four windows (default $cpu_seconds)
   --hub-seconds S     states: the window of speech in listening for the Envoy hub check (default $hub_seconds)
   --threads N         states, listener-cpu: the spotter's threads, 1 to 8 (default $threads)
+  --press-node PATH   states: send the Jabra's presses to the input node PATH, not to the one the
+                      service reads: the check's control, which a node the service does not read
+                      fails
   --played-text FILE  measure-echo: the known speech, one paragraph a line, each short enough for the
                       unit to synthesize within its 30 s limit, none saying "Wispr": the Jabra speaks
                       it a line at a time, and a person plays it once from a laptop's loudspeaker
@@ -248,16 +267,16 @@ Options:
                       setting the step would write there must be in NAME's environment already
                       (branch-run.sh --env), or the step prints UNKNOWN naming it, by its name and the
                       value it needs. Its exit puts capture back through the API. UNKNOWN when NAME is
-                      not active. What states runs itself (light-state) is NAME's own binary, its
-                      ExecStart, with the environment of its main process alone; each setting the
-                      step reads (the Dispatch and Envoy URLs, the token) is that environment's, as
-                      the recorder reads it, else that of the config NAME loads (GHOST_WISPR_CONFIG),
-                      never .env's. UNKNOWN when NAME has no main process, its ExecStart is not one
-                      command run as that process, its binary cannot run, or NAME restarted or ended
-                      before the first change, while the driver waited for /ws. reach uses no proxy
-                      with --unit, and is UNKNOWN when NAME's environment names an HTTP proxy. If
-                      NAME restarted or ended during the run, the exit fails and leaves what answers
-                      alone, but for a pause if it captures.
+                      not active. What states runs itself (light-state, press, jabra-ring) is NAME's
+                      own binary, its ExecStart, with the environment of its main process alone; each
+                      setting the step reads (the Dispatch and Envoy URLs, the token) is that
+                      environment's, as the recorder reads it, else that of the config NAME loads
+                      (GHOST_WISPR_CONFIG), never .env's. UNKNOWN when NAME has no main process, its
+                      ExecStart is not one command run as that process, its binary cannot run, or
+                      NAME restarted or ended before the first change, while the driver waited for
+                      /ws. reach uses no proxy with --unit, and is UNKNOWN when NAME's environment
+                      names an HTTP proxy. If NAME restarted or ended during the run, the exit fails
+                      and leaves what answers alone, but for a pause if it captures.
   --project KEY --script FILE
                       write-acts: scratch project and JSON fixture. The fixture has file, notes,
                       ask, comment and undo objects, each with a clip path; file also has title
@@ -356,7 +375,7 @@ while (($#)); do
     --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --calls | --stops | --engine | --rig-mic | \
       --event-timeout | --answer-timeout | --chime-ms | --speech-ms | --playback-seconds | --phrase | \
       --speech | --cpu-seconds | --hub-seconds | --threads | --script | --project | --played-text | \
-      --read-text | --played-seconds | --unit)
+      --read-text | --played-seconds | --unit | --press-node)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -382,6 +401,11 @@ while (($#)); do
         --played-text) played_text=$2 ;;
         --read-text) read_text=$2 ;;
         --played-seconds) played_seconds=$2 ;;
+        # The binary runs in the unit's directory (unit_command): a relative path is the caller's.
+        --press-node)
+          press_node=$2
+          [[ $press_node == /* ]] || press_node=$PWD/$press_node
+          ;;
         --unit) unit=$2 attached=true ;;
         --project) project=$2 ;;
         --script) script=$2 ;;
@@ -1356,9 +1380,9 @@ select_config() {
 # environment, never on a command line. For ghost-wispr.service, the release's binary with the .env's
 # variables, exported in a subshell. With --unit, the binary the unit runs (attach_binary) with the
 # environment of its main process (/proc/PID/environ) alone, every key as the unit holds it, through
-# exec_py, so that no value passes through the driver's shell: what states runs itself (light-state)
-# is the build's own, and a variable the driver holds and the unit does not, such as a token, never
-# reaches it.
+# exec_py, so that no value passes through the driver's shell: what states runs itself (light-state,
+# press, jabra-ring) is the build's own, and a variable the driver holds and the unit does not, such
+# as a token, never reaches it. Its directory is the unit's, so a relative path in ARGS is read there.
 unit_command() {
   if [[ $attached == true ]]; then
     python3 -c "$exec_py" "$unit_process" "$deploy_dir" "$unit_binary" "$@"
@@ -1379,10 +1403,14 @@ unit_command() {
   )
 }
 
-# subcommand_missing RC ERRORS: the binary answered as a build without the subcommand does: the
-# light command's usage, exit 2 (cmd/ghost-wispr/hardware.go, runLightCommand).
+# subcommand_missing RC ERRORS: the binary answered as a build without the subcommand does: exit 2
+# with the usage of the commands it has (cmd/ghost-wispr/hardware.go, runLightCommand). A build since
+# #128 prints "unknown subcommand" and then commandsUsage, "usage: ghost-wispr [SUBCOMMAND]"; an
+# older one printed the light command's usage alone.
 subcommand_missing() {
-  [[ $1 == 2 ]] && grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2"
+  [[ $1 == 2 ]] || return 1
+  grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2" && return 0
+  grep -Fq 'unknown subcommand "' "$2" && grep -Fq 'usage: ghost-wispr [SUBCOMMAND]' "$2"
 }
 
 # http_get URL [TOKEN]: GET URL, with TOKEN as a bearer token kept off the command line. It sets
@@ -2526,39 +2554,82 @@ cancel_heard() {
 
 # ---- the rig microphone ----
 
-# confirm_rig: a person confirms the rig microphone and a quiet room on the terminal, before any
-# change. The rig records the room beside the Jabra for the run; its recording is deleted at the
-# end unless --keep.
+# confirm_rig: before any change, the driver checks the rig microphone itself, with no person. Its
+# card must be connected (arecord -l). The room must be quiet: rig_room reads 2 s of it with the voice
+# silent, as calibrate_rig does, with calibrate_rig's bound. And the rig must be live and near the
+# Jabra: the unit's binary plays the start sound, the shortest of Wispr's sounds (one 220 ms note,
+# internal/voice/chime.go), once on the unit's speaker, the Jabra (ghost-wispr play-sound start, as
+# play_alone plays a sound), while the rig records 3 s, and that recording must peak at least
+# rig_heard_db over the room. Each failure is UNKNOWN, with nothing changed. The recordings stay in
+# work_dir, which the exit deletes unless --keep.
 confirm_rig() {
-  local card answer
+  local card room="$work_dir/rig-check-room.wav" heard="$work_dir/rig-check-start.wav" recorder rc recorded deadline over
   if [[ $rig_mic =~ CARD=([^,]+) ]]; then
     card=${BASH_REMATCH[1]}
     grep -Eq "^card [0-9]+: $card " <<<"$(arecord -l 2>/dev/null)" \
       || unknown "$step: the rig microphone $rig_mic is not connected: arecord -l lists no card $card"
   fi
-  printf 'PERSON: %s records the room beside the Jabra while this step runs, and the recording is deleted at the end. Check that it stands about 30 cm from the Jabra and that nobody in the room speaks during the run. Type yes to go on: ' "$rig_mic"
-  if ! read -r -t 600 answer || [[ $answer != yes ]]; then
-    printf '\n'
-    unknown "$step: no person confirmed the rig microphone and a quiet room on the terminal; this step needs one"
+  rig_room "$room" \
+    || unknown "$step: rig microphone: the room peaks at $rig_room_db dB with the voice silent, too loud to tell the Jabra from the room"
+  arecord -q -D "$rig_mic" -f S16_LE -r "$sample_rate" -c 1 -t wav -d 3 "$heard" 2>"$work_dir/rig-check.err" &
+  recorder=$!
+  # arecord writes the file's header once it has opened the device: the sound plays after that.
+  deadline=$(($(now_ms) + 5000))
+  until [[ -s $heard ]] || ! kill -0 "$recorder" 2>/dev/null || (($(now_ms) >= deadline)); do
+    sleep 0.05
+  done
+  if [[ ! -s $heard ]]; then
+    kill "$recorder" 2>/dev/null
+    wait "$recorder" 2>/dev/null
+    unknown "$step: rig microphone: arecord did not begin recording from $rig_mic within 5 s: $(head -c 300 "$work_dir/rig-check.err" | tr '\n' ' ')"
   fi
-  # A terminal echoes the answer and its newline; piped input does not.
-  [[ -t 0 ]] || printf '\n'
+  unit_command play-sound start >"$work_dir/play-sound.out" 2>"$work_dir/play-sound.err"
+  rc=$?
+  wait "$recorder"
+  recorded=$?
+  subcommand_missing "$rc" "$work_dir/play-sound.err" \
+    && unknown "$step: rig microphone: this build has no ghost-wispr play-sound, which plays the start sound on the Jabra for the rig to hear"
+  ((rc == 0)) \
+    || unknown "$step: rig microphone: ghost-wispr play-sound start exited $rc, so whether the rig hears the Jabra is not known: $(head -c 300 "$work_dir/play-sound.err" | tr '\n' ' ')"
+  ((recorded == 0)) \
+    || unknown "$step: rig microphone: arecord could not record from $rig_mic: $(head -c 300 "$work_dir/rig-check.err" | tr '\n' ' ')"
+  rig_peak "$heard"
+  over=$(awk -v heard="$rig_level" -v room="$rig_room_db" 'BEGIN { printf "%.1f", heard - room }')
+  awk -v over="$over" -v need="$rig_heard_db" 'BEGIN { exit !(over >= need) }' \
+    || unknown "$step: rig microphone: the Jabra's start sound peaks at $rig_level dB at the rig, $over dB over the room's $rig_room_db dB, less than $rig_heard_db dB: the rig microphone is not live or not near the Jabra"
+  pass "$step: rig microphone: the room peaks at $rig_room_db dB with the voice silent, and the Jabra's start sound at $rig_level dB, $over dB over it (at least $rig_heard_db dB)"
 }
 
-# calibrate_rig: record 2 s of the room with the voice silent, and set rig_threshold_db 10 dB above
-# its peak (mono_py peak), so that the room's own sound is silence to analyse_recording.
+# rig_peak FILE: rig_level, the loudest sample of the rig recording FILE in dB of full scale
+# (mono_py peak).
+rig_level=
+rig_peak() {
+  rig_level=$(python3 -c "$mono_py" peak "$1" "$sample_rate" 2>"$work_dir/peak.err") \
+    || unknown "rig microphone: cannot read $1: $(tail -n 3 "$work_dir/peak.err" | tr '\n' ' ')"
+  [[ $rig_level =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || unknown "rig microphone: read no level from $1"
+}
+
+# rig_room FILE: record 2 s of the room with the voice silent into FILE, and set rig_room_db to its
+# peak (rig_peak) and rig_threshold_db 10 dB above it, no lower than -50 dB, so that the room's own
+# sound is silence to analyse_recording. It fails when the threshold is above -12 dB: a room too
+# loud to tell the Jabra from.
+rig_room_db=
 rig_threshold_db=
-calibrate_rig() {
-  local tone="$work_dir/rig-room.$unit_runs.wav" peak
-  arecord -q -D "$rig_mic" -f S16_LE -r "$sample_rate" -c 1 -t wav -d 2 "$tone" 2>"$work_dir/arecord.err" \
+rig_room() {
+  arecord -q -D "$rig_mic" -f S16_LE -r "$sample_rate" -c 1 -t wav -d 2 "$1" 2>"$work_dir/arecord.err" \
     || unknown "rig microphone: arecord could not record from $rig_mic: $(tr '\n' ' ' <"$work_dir/arecord.err")"
-  peak=$(python3 -c "$mono_py" peak "$tone" "$sample_rate" 2>"$work_dir/peak.err") \
-    || unknown "rig microphone: cannot read $tone: $(tail -n 3 "$work_dir/peak.err" | tr '\n' ' ')"
-  [[ $peak =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || unknown "rig microphone: read no level from $tone"
-  rig_threshold_db=$(awk -v peak="$peak" 'BEGIN { t = peak + 10; if (t < -50) t = -50; printf "%d", t }')
-  ((rig_threshold_db <= -12)) \
-    || unknown "rig microphone: the room peaks at $peak dB with the voice silent, too loud to tell the Jabra from the room"
-  pass "rig microphone: the room peaks at $peak dB with the voice silent; sound starts at $rig_threshold_db dB"
+  rig_peak "$1"
+  rig_room_db=$rig_level
+  rig_threshold_db=$(awk -v peak="$rig_room_db" 'BEGIN { t = peak + 10; if (t < -50) t = -50; printf "%d", t }')
+  ((rig_threshold_db <= -12))
+}
+
+# calibrate_rig: measure the room (rig_room) at the start of a unit run, for analyse_recording's
+# threshold.
+calibrate_rig() {
+  rig_room "$work_dir/rig-room.$unit_runs.wav" \
+    || unknown "rig microphone: the room peaks at $rig_room_db dB with the voice silent, too loud to tell the Jabra from the room"
+  pass "rig microphone: the room peaks at $rig_room_db dB with the voice silent; sound starts at $rig_threshold_db dB"
 }
 
 # start_rig_run: the service with the voice on and the speaker on the Jabra, its timing log
@@ -5388,7 +5459,8 @@ listener_not_ready() {
 }
 
 person_answer=
-# ask_person TEXT: ask the person at the Pi, one line, and read their answer.
+# ask_person TEXT: ask the person at the Pi, one line, and read their answer. Only measure-echo,
+# which measures what the Jabra does with a person's own press and the people in the room, asks one.
 ask_person() {
   printf 'PERSON: %s\n' "$1"
   read -r -t 600 person_answer || unknown "$step: no person answered on the terminal; this step needs one at the Pi"
@@ -5418,14 +5490,17 @@ wait_capture_state() {
 }
 
 # check_state NAME STATE: after NAME, the unit is in STATE (recording, listening or closed): its
-# /api/status, its light read back, its saved state, its microphone's capture device and, as the
-# person sees it, its Jabra ring all say so (the meeting voice's control table of the three states).
+# /api/status, its light read back, its saved state, its microphone's capture device and its Jabra
+# ring, as the kernel last sent it to the Jabra (jabra_ring), all say so (the meeting voice's control
+# table of the three states). The service writes the ring only while no capture stream is open, so
+# the ring can lag /api/status: it is read every 0.2 s until it reads the state's, for up to
+# --event-timeout.
 check_state() {
-  local name=$1 want=$2 capture light want_light saved want_saved open=closed want_open=open muted want_muted=no
+  local name=$1 want=$2 capture light want_light saved want_saved open=closed want_open=open want_ring=unmuted deadline
   case $want in
     recording) capture=capturing want_light=red want_saved=0 ;;
     listening) capture=listening want_light=off want_saved=2 ;;
-    closed) capture=paused want_light=off want_saved=1 want_open=closed want_muted=yes ;;
+    closed) capture=paused want_light=off want_saved=1 want_open=closed want_ring=muted ;;
   esac
   wait_capture_state "$capture" "$name"
   light=$(unit_command light-state 2>"$work_dir/light.err") \
@@ -5435,16 +5510,97 @@ check_state() {
   [[ $saved == "$want_saved" ]] || fail "$step: $name: the saved capture state is $saved in $want, want $want_saved"
   mic_open && open=open
   [[ $open == "$want_open" ]] || fail "$step: $name: the microphone's capture device is $open in $want, want $want_open"
-  ask_person "Does the Jabra's ring show Muted now? Type yes or no."
-  muted=${person_answer,,}
-  [[ $muted == yes || $muted == no ]] || unknown "$step: $name: the person answered \"$person_answer\", not yes or no"
-  [[ $muted == "$want_muted" ]] || fail "$step: $name: the person sees the Jabra ring Muted: $muted, in $want; want $want_muted"
-  pass "$step: $name: $want: capture_state $capture, light $light, saved $saved, microphone $open, Jabra ring Muted $muted"
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while jabra_ring "$name" && [[ $ring != "$want_ring" ]]; do
+    (($(now_ms) < deadline)) \
+      || fail "$step: $name: the Jabra ring (kernel) reads $ring in $want, want $want_ring within $event_timeout s"
+    sleep 0.2
+  done
+  pass "$step: $name: $want: capture_state $capture, light $light, saved $saved, microphone $open, Jabra ring (kernel) $ring"
 }
 
-# press BUTTON: the person presses BUTTON once.
+# jabra_ring NAME: ring, the Jabra's mute light as the kernel last sent it to the Jabra, muted or
+# unmuted (ghost-wispr jabra-ring, run as the unit runs it, which reads it with EVIOCGLED from the
+# node the service writes it on). That is not what a person sees: the Jabra can change its own light.
+# A build without the subcommand, a read that fails or prints anything else, is UNKNOWN.
+ring=
+jabra_ring() {
+  local rc
+  ring=$(unit_command jabra-ring 2>"$work_dir/ring.err")
+  rc=$?
+  subcommand_missing "$rc" "$work_dir/ring.err" \
+    && unknown "$step: this build has no ghost-wispr jabra-ring, which reads the Jabra's ring from the kernel; the step needs a build that has it"
+  ((rc == 0)) \
+    || unknown "$step: $1: ghost-wispr jabra-ring exited $rc, so the Jabra's ring is not read: $(head -c 300 "$work_dir/ring.err" | tr '\n' ' ')"
+  [[ $ring == muted || $ring == unmuted ]] \
+    || unknown "$step: $1: ghost-wispr jabra-ring printed \"$(head -c 100 <<<"$ring" | tr '\n' ' ')\", not muted or unmuted"
+}
+
+# press BUTTON: one press of BUTTON, power or jabra, injected at the kernel's input layer on the node
+# the service reads it from (ghost-wispr press, run as the unit runs it): the service takes it as a
+# press of the button, and the device never sees it. The binary waits past the service's press
+# windows before it writes. With --press-node, the Jabra's press goes to that node instead. A build
+# without the subcommand, or a press that fails, is UNKNOWN: the step could not press, so it decided
+# nothing.
 press() {
-  ask_person "Press the $1 once, then type done."
+  local rc args=(press "$1")
+  [[ $1 != jabra || -z $press_node ]] || args+=(--node "$press_node")
+  unit_command "${args[@]}" >"$work_dir/press.out" 2>"$work_dir/press.err"
+  rc=$?
+  subcommand_missing "$rc" "$work_dir/press.err" \
+    && unknown "$step: this build has no ghost-wispr press, which presses the buttons at the kernel's input layer; the step needs a build that has it"
+  ((rc == 0)) \
+    || unknown "$step: ghost-wispr ${args[*]} exited $rc, so the step could not press: $(head -c 300 "$work_dir/press.err" | tr '\n' ' ')"
+  note "$step: $(head -n 1 "$work_dir/press.out")"
+}
+
+# logind_power_key: before the states step changes anything or presses a button, logind must ignore
+# the power key. An injected KEY_POWER reaches systemd-logind as a real press does, and logind's
+# default for it powers the Pi off. The install sets HandlePowerKey=ignore (logind_conf). The step
+# reads logind's own setting over D-Bus (busctl), or, when busctl fails, the installed file. Any
+# value but ignore, or no reading, is UNKNOWN: nothing pressed and nothing changed.
+logind_power_key() {
+  local said value='' found=false line busctl_err
+  if said=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager HandlePowerKey 2>"$work_dir/busctl.err"); then
+    [[ $said =~ ^s\ \"([^\"]*)\"$ ]] \
+      || unknown "$step: busctl read logind's HandlePowerKey as \"$said\", not a string; the step presses nothing"
+    [[ ${BASH_REMATCH[1]} == ignore ]] \
+      || unknown "$step: logind's HandlePowerKey is ${BASH_REMATCH[1]} (busctl), not ignore: an injected press of the power button would act as a real one; the step presses nothing"
+    pass "$step: logind ignores the power key: HandlePowerKey ignore (busctl)"
+    return
+  fi
+  busctl_err=$(head -c 300 "$work_dir/busctl.err" | paste -sd ' ')
+  if [[ -r $logind_conf ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*HandlePowerKey[[:space:]]*=[[:space:]]*([^[:space:]]*)[[:space:]]*$ ]] || continue
+      value=${BASH_REMATCH[1]} found=true
+    done <"$logind_conf"
+  fi
+  [[ $found == true ]] \
+    || unknown "$step: cannot read logind's HandlePowerKey: busctl failed (${busctl_err:-no message}) and $logind_conf sets none or cannot be read; the step presses nothing"
+  [[ $value == ignore ]] \
+    || unknown "$step: $logind_conf sets HandlePowerKey=$value, not ignore (busctl failed: ${busctl_err:-no message}): an injected press of the power button would act as a real one; the step presses nothing"
+  pass "$step: logind ignores the power key: HandlePowerKey=ignore in $logind_conf (busctl failed: ${busctl_err:-no message})"
+}
+
+# states_subcommands: before the states step changes anything, the unit's binary must have press and
+# jabra-ring. Each is run so that it does nothing: press with no button, and jabra-ring with an
+# argument it does not take. A build that has the subcommand refuses with exit 2 and its own usage;
+# one without it answers as subcommand_missing knows. A missing subcommand, or any other answer, is
+# UNKNOWN, with nothing changed and nothing pressed or read.
+states_subcommands() {
+  local probe name rc
+  for probe in press 'jabra-ring --unknown-option'; do
+    name=${probe%% *}
+    # shellcheck disable=SC2086 # The probe is words.
+    unit_command $probe >"$work_dir/probe.out" 2>"$work_dir/probe.err"
+    rc=$?
+    subcommand_missing "$rc" "$work_dir/probe.err" \
+      && unknown "$step: this build has no ghost-wispr $name, which the step needs to press the buttons and read the Jabra's ring from the kernel; nothing changed"
+    { [[ $rc == 2 ]] && grep -Fq "usage: ghost-wispr $name " "$work_dir/probe.err"; } \
+      || unknown "$step: ghost-wispr $probe, run to do nothing, exited $rc, not 2 with its usage, so whether this build has ghost-wispr $name is not known; nothing changed: $(head -c 300 "$work_dir/probe.err" | tr '\n' ' ')"
+  done
+  pass "$step: this build has ghost-wispr press and jabra-ring"
 }
 
 # unit_sockets [all]: service-owned TCP sockets as "LOCAL PEER BYTES_SENT". The all mode includes
@@ -5635,11 +5791,14 @@ check_listening_sends_nothing() {
 }
 
 # step_states: the control table on the Pi, with the paused listener on and the loopback as the
-# microphone, so that no room audio is captured; a person presses the buttons and reads the ring.
+# microphone, so that no room audio is captured. No person: the unit's binary injects each press at
+# the kernel's input layer on the node the service reads (press), and the ring is read from the
+# kernel (jabra_ring). Before any change, states_subcommands has checked that the build has both, and
+# logind_power_key that a press of the power button cannot power the Pi off.
 step_states() {
   local limit value
-  ask_person 'This step needs you at the Pi: you press the power button and the Jabra mute button when asked, and say whether the Jabra ring shows Muted. Type yes to go on.'
-  [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  [[ -z $press_node ]] \
+    || note "$step: the Jabra presses go to $press_node (--press-node), not to the node the service reads"
   start_listener_run on
   for limit in LimitCORE MemorySwapMax; do
     value=$(service show --property="$limit" --value 2>/dev/null)
@@ -5653,24 +5812,24 @@ step_states() {
   check_listening_sends_nothing
   play_clip "$step" "$phrase"
   check_state '"Wispr, start recording" in listening' recording
-  press 'power button'
+  press power
   check_state 'the power button from recording' listening
-  press 'power button'
+  press power
   check_state 'the power button from listening' recording
-  press 'Jabra mute button'
+  press jabra
   check_state 'the Jabra button from recording' closed
   play_clip "$step" "$phrase"
   sleep 3
   check_state '"Wispr, start recording" in closed, not heard' closed
-  press 'power button'
+  press power
   check_state 'the power button from closed' recording
   api_post /api/close >/dev/null || fail "$step: POST /api/close failed"
   check_state 'POST /api/close from recording' closed
-  press 'Jabra mute button'
+  press jabra
   check_state 'the Jabra button from closed' recording
   api_post /api/pause >/dev/null || fail "$step: POST /api/pause failed"
   check_state 'the page pause' listening
-  press 'Jabra mute button'
+  press jabra
   check_state 'the Jabra button from listening' closed
   api_post /api/close >/dev/null || fail "$step: POST /api/close failed"
   check_state 'POST /api/close from closed' closed
@@ -6032,7 +6191,7 @@ muted_read() {
     return
   fi
   pass "$step: muted: the Jabra (card $jabra_index, $mic_card) sends audio over USB while the unit records from it: its capture stream reads Running"
-  press 'Jabra mute button'
+  ask_person "Press the Jabra mute button once, then type done."
   ask_person "Does the Jabra's ring show Muted now? Type yes or no."
   case ${person_answer,,} in
     yes) ;;
@@ -6342,6 +6501,10 @@ fi
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
   wake-text) wake_text_precondition ;;
+  states)
+    states_subcommands
+    logind_power_key
+    ;;
 esac
 
 if [[ $attached == true ]]; then

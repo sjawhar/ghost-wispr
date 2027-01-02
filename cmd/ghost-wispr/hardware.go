@@ -190,6 +190,8 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   speaker-trace      print the slow mixer cycles in each FILE the speaker trace saved, and what held each (-slow D)
   light-off          turn the recording light off
   light-state [--led 1|2]  print the physical LED colour (default: recording LED 1)
+  press power|jabra [--node PATH]  press the power button or the Jabra's mute button once: write the press to the input node the recorder reads (or PATH), after a wait past the recorder's press windows
+  jabra-ring [--node PATH]  print muted or unmuted: the Jabra's mute light as the kernel last sent it to the Jabra (EVIOCGLED), not what a person sees on its ring
   help               print this list (also -h and --help)`
 
 // runLightCommand runs a subcommand main does not run itself: light-off,
@@ -1043,6 +1045,12 @@ func (l *reconnectingLight) Close() error {
 	return err
 }
 
+// powerTapLimit bounds a tap of the power button: a press released this long
+// after it began, or later, is not a tap (powerbutton.Taps), and is left to the
+// Pi's PMIC, which powers the board off on a long press. ghost-wispr press
+// waits past it too (pressWait).
+const powerTapLimit = 1500 * time.Millisecond
+
 func runPowerButton(ctx context.Context, capture *captureGate, controls *server.ControlHooks, warnings *warningsRegistry) {
 	toggle := newButtonToggle(capture, controls, "power-button")
 	defer toggle.wait()
@@ -1072,7 +1080,7 @@ func runPowerButton(ctx context.Context, capture *captureGate, controls *server.
 			close(events)
 		}()
 		taps := make(chan struct{})
-		go powerbutton.Taps(deviceCtx, events, 1500*time.Millisecond, taps)
+		go powerbutton.Taps(deviceCtx, events, powerTapLimit, taps)
 
 	readLoop:
 		for {
