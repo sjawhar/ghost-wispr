@@ -1961,11 +1961,21 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			opener: envoyOpener{hub: envoyCredential},
 		}
 		// The unit's agent sender, and the outbox of the notices owed to the
-		// agents whose held messages the room never heard. A notice goes once
-		// the unit's Envoy session is open, and the notices this start's
-		// recovery queued wait for that open, so this wiring comes before it.
+		// senders of held messages nobody asked for. A notice goes once the
+		// unit's Envoy session is open, and the notices this start's recovery
+		// queued wait for that open, so this wiring comes before it.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		notices := startUnheardNotices(store, agents, voiceEnvoy, manager, nil)
+		// The exchange loop's functions: Dispatch's reads, the meeting
+		// record's and wispr_state. They make the Dispatch client write as
+		// the unit's Envoy session, which comes before the outbox shares the
+		// client: it answers a message Dispatch delivered (dispatchAnswer).
+		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
+			capture:  func() string { return capture.captureState(micStatus) },
+			hardware: hardware,
+			engine:   voices.Engine,
+		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		answer := dispatchAnswer(issues, appLogger)
+		notices := startUnheardNotices(store, agents, answer, voiceEnvoy, manager, nil)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -1983,13 +1993,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		// The exchange loop's functions: Dispatch's reads, the meeting
-		// record's and wispr_state.
-		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
-			capture:  func() string { return capture.captureState(micStatus) },
-			hardware: hardware,
-			engine:   voices.Engine,
-		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -2007,7 +2010,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
-			answer:      dispatchAnswer(issues, appLogger),
+			answer:      answer,
 			notices:     notices,
 			waiting:     waitingLED{hardware},
 		}); err != nil {

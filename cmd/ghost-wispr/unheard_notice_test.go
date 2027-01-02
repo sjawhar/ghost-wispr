@@ -33,7 +33,7 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	agents := &unitAgents{lifetime: lifetime}
-	notices := startUnheardNotices(store, agents, lifetime, runNow{}, nil)
+	notices := startUnheardNotices(store, agents, nil, lifetime, runNow{}, nil)
 	// Control: the notice waits while the voice has no Envoy session, and
 	// the unit still owes it.
 	notices.Send(t.Context())
@@ -75,7 +75,7 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	queue := &readCountingQueue{SQLiteStore: store}
-	notices := startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
+	notices := startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, nil, lifetime, runNow{}, nil)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
 	// The voice is turned off, so the unit has no session to send with: a
@@ -110,7 +110,7 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 			return session, nil
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
+	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, nil, lifetime, runNow{}, nil)
 	opened := make(chan uint64, 2)
 	lifetime.whenOpened(func(generation uint64) { opened <- generation })
 	holding, release := make(chan struct{}), make(chan struct{})
@@ -190,7 +190,7 @@ func TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice(t *testing.T) {
 	runParallel(t)
 	store := voiceStore(t)
 	session := &adapterSession{id: "pi"}
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil, nil, nil)
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil, nil, nil, nil)
 	notices.EnvoyOpened(t.Context(), 1)
 	out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	defer func() { _ = out.Close() }()

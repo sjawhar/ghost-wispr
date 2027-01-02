@@ -40,6 +40,11 @@ type VoiceItem struct {
 	// Speech is the voice's speech a said row's words are of: one answer
 	// can be in several rows (HeldResults). 0 when it is not known.
 	Speech uint64
+	// Dispatch is where Dispatch takes the answer to the delivery that
+	// brought a reply; nil for one no Dispatch delivery brought. Only the
+	// write that clears a held reply reads it (queueUnheardNotices), so the
+	// record's reads leave it nil.
+	Dispatch *DispatchAddress
 }
 
 // HeldResult reports whether item is a row of a result still held for its
@@ -163,7 +168,11 @@ const voiceRecordSchema = `(
 	arguments TEXT,
 	held INTEGER NOT NULL DEFAULT 0,
 	announced_at TEXT,
-	speech INTEGER NOT NULL DEFAULT 0
+	speech INTEGER NOT NULL DEFAULT 0,
+	dispatch_comment INTEGER,
+	dispatch_id TEXT,
+	dispatch_attempt INTEGER,
+	dispatch_target TEXT
 )`
 
 // migrateVoiceRecordIDs keeps ids stable while rebuilding a reusable-rowid
@@ -183,7 +192,7 @@ func migrateVoiceRecordIDs(db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range []string{
 		`CREATE TABLE voice_record_next ` + voiceRecordSchema,
-		`INSERT INTO voice_record_next (` + voiceItemColumns + `) SELECT ` + voiceItemColumns + ` FROM voice_record`,
+		`INSERT INTO voice_record_next (` + voiceItemColumns + `, ` + voiceDispatchColumns + `) SELECT ` + voiceItemColumns + `, ` + voiceDispatchColumns + ` FROM voice_record`,
 		`DROP TABLE voice_record`,
 		`ALTER TABLE voice_record_next RENAME TO voice_record`,
 	} {
@@ -265,15 +274,17 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 //
 //nolint:gocritic // hugeParam: it takes the item AddVoiceItem took by value
 func insertVoiceItemTx(tx *sql.Tx, item VoiceItem, from, to, arguments any, spoken bool) (int64, bool, error) {
-	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
+	comment, dispatchID, attempt, mention := dispatchValues(item.Dispatch)
+	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech, `+voiceDispatchColumns+`)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?, ?, ?, ?, ?
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
 		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
 		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
+		comment, dispatchID, attempt, mention,
 		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, err

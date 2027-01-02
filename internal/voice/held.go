@@ -121,6 +121,10 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	item := storage.VoiceItem{SessionID: sessionID, Kind: "reply", At: l.now(), Text: message.Text, EventID: message.EventID, Target: message.SourceSession}
 	if message.Followed {
 		item.Target = "" // the agent that caused the event sent the voice nothing
+	} else if to := message.Dispatch; to != nil {
+		// Its sender is told there, if its meeting ends with nobody having
+		// asked for it (storage, queueUnheardNotices).
+		item.Dispatch = &storage.DispatchAddress{Comment: to.Comment, ID: to.ID, Attempt: to.Attempt, Target: to.Target}
 	}
 	if found {
 		item.SessionID, item.Exchange = original.SessionID, original.Exchange

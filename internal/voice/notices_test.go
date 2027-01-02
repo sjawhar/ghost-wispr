@@ -95,7 +95,7 @@ func openNotices(t *testing.T, store NoticeStore, envoy *noticeEnvoy) *Outbox {
 // gate closes when the test ends, so no retry round outlives it.
 func openNoticesOn(t *testing.T, store NoticeStore, envoy *noticeEnvoy, clock LoopTime) *Outbox {
 	t.Helper()
-	notices := NewUnheardNotices(store, envoy.send, clock, nil, t.Logf)
+	notices := NewUnheardNotices(store, envoy.send, nil, clock, nil, t.Logf)
 	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
 	notices.EnvoyOpened(context.Background(), 1)
 	return notices
@@ -110,7 +110,7 @@ func openNoticesOn(t *testing.T, store NoticeStore, envoy *noticeEnvoy, clock Lo
 func workingNotices(t *testing.T, store NoticeStore, send MessageSender, clock LoopTime) (notices *Outbox, settle func()) {
 	t.Helper()
 	var work sync.WaitGroup
-	notices = NewUnheardNotices(store, send, clock, func(f func(context.Context)) {
+	notices = NewUnheardNotices(store, send, nil, clock, func(f func(context.Context)) {
 		work.Add(1)
 		go func() {
 			defer work.Done()
@@ -532,7 +532,7 @@ func TestTheShutdownsEndWaitsForTheRoundInFlight(t *testing.T) {
 		stored = append(stored, to)
 		mu.Unlock()
 		return nil
-	}, nil, nil, t.Logf)
+	}, nil, nil, nil, t.Logf)
 	found := make(chan struct{})
 	notices.roundInFlight = func() { close(found) }
 	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
@@ -608,7 +608,7 @@ func TestTheCloseCutsTheRoundInFlightAndKeepsItsMessage(t *testing.T) {
 		case <-giveUp:
 			return errors.New("the test gave up on the send")
 		}
-	}, clock, nil, t.Logf)
+	}, nil, clock, nil, t.Logf)
 	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
 	opened := make(chan struct{})
 	go func() { notices.EnvoyOpened(context.Background(), 1); close(opened) }()
@@ -992,7 +992,7 @@ func TestARecoveredSessionsHeldMessageGetsANoticeOnceEnvoyOpens(t *testing.T) {
 		t.Fatalf("the start recovered %v, %v; want the one meeting", ids, err)
 	}
 	envoy := &noticeEnvoy{}
-	notices := NewUnheardNotices(store, envoy.send, nil, nil, t.Logf)
+	notices := NewUnheardNotices(store, envoy.send, nil, nil, nil, t.Logf)
 	notices.Send(context.Background())
 	if len(envoy.sends) != 0 {
 		t.Fatalf("the notice went out before the Envoy session opened: %v", envoy.sends)

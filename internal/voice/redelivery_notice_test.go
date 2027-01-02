@@ -61,7 +61,7 @@ func TestARedeliveryOfAMessageStoredAsItsMeetingEndedStartsItsNotice(t *testing.
 				cfg.Recorder = rec
 				// The outbox's work runs on its caller, so a round SendSoon
 				// starts is done when the call returns.
-				cfg.Unheard = NewUnheardNotices(store, envoyFake.send, rig.clock, func(f func(context.Context)) { f(context.Background()) }, t.Logf)
+				cfg.Unheard = NewUnheardNotices(store, envoyFake.send, nil, rig.clock, func(f func(context.Context)) { f(context.Background()) }, t.Logf)
 			})
 			t.Cleanup(func() { r.l.cfg.Unheard.EnvoyClosed(^uint64(0)) })
 			r.l.cfg.Unheard.EnvoyOpened(context.Background(), 1)

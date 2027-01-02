@@ -292,8 +292,10 @@ func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
 // startUnheardNotices is the unit's outbox of the notices store owes the
-// agents whose held messages the room never heard: it sends through agents'
-// Envoy session under the queue's own key. It sends what is queued each time
+// senders of held messages nobody asked for: it sends an agent's through
+// agents' Envoy session under the queue's own key, and answers a message
+// Dispatch delivered, which names no Envoy session, through answer
+// (dispatchAnswer), as that session. It sends what is queued each time
 // that session opens, as work the stop waits for (work.Go), and holds the
 // notices while the session is closed; those a start's recovery queued wait
 // for the first open. Its hooks carry the run's generation, so a close that
@@ -305,10 +307,10 @@ func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 // loop gets the same outbox, so a meeting's end sends what its write queued
 // (startVoice, LoopConfig.Unheard). A nil clock is the wall clock, which the
 // unit runs on; a test gives its own.
-func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
+func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, answer voice.DispatchAnswer, envoySession *envoyLifetime, work interface {
 	Go(func(context.Context))
 }, clock voice.LoopTime) *voice.Outbox {
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, clock, work.Go, nil)
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, answer, clock, work.Go, nil)
 	envoySession.whenOpened(func(generation uint64) {
 		work.Go(func(ctx context.Context) { notices.EnvoyOpened(ctx, generation) })
 	})
@@ -363,13 +365,16 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 }
 
 // dispatchAnswer answers, through records, a message that Dispatch delivered
-// to the unit. It returns only a failure that can pass (no answer from
-// Dispatch, a 5xx or 429, no open Envoy session to answer as), so that Envoy
-// delivers the message again. It logs every other one, such as the refusal
-// for a message its writer deleted, and ends the message: Dispatch would
+// to the unit: at once when nothing records (LoopConfig.Answer), and as the
+// queued notice of one held and cleared unheard (startUnheardNotices). It
+// alone decides which failures can pass. It returns only those (no answer
+// from Dispatch, a 5xx or 429, no open Envoy session to answer as), so that
+// Envoy delivers the message again, or the outbox keeps the notice for a
+// later round. It logs every other one, such as the refusal for a message
+// its writer deleted, and ends the message or the notice: Dispatch would
 // refuse each redelivery too, and each would hold the Envoy session's resume
 // point back. Without a Dispatch client it logs that nobody is told.
-func dispatchAnswer(records *dispatch.Client, logger *slog.Logger) func(context.Context, *envoy.DispatchDelivery, string) error {
+func dispatchAnswer(records *dispatch.Client, logger *slog.Logger) voice.DispatchAnswer {
 	return func(ctx context.Context, to *envoy.DispatchDelivery, text string) error {
 		if records == nil {
 			logger.Warn("the unit has no Dispatch client, so nobody is told that nobody heard their Dispatch message", "id", to.ID)
