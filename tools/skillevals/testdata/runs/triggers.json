@@ -1,0 +1,162 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T03:22:39Z",
+  "input_sha256": "c480b598c29546971811ba8985d043659b1f31f75888dba090f003e7f0f33e4e",
+  "runs": {
+    "Ghost Wispr: the meeting 20250520100000 has ended, and your join with it. It stored 1 new line since your last pointer. Read them; to hear a later meeting, join again.\nsession: 20250520100000\nsince: 1747735400750\nto_ms: 1747735445125\nlines: 1\nended: true\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\nThe meeting's refinement replaces these lines and their times once. GET /api/sessions/20250520100000 reports refinement_status.\n": [
+      true,
+      true,
+      true
+    ],
+    "Ghost Wispr: the meeting 20250520100000 stored 3 new lines. Read them, then keep to_ms as your cursor.\nsession: 20250520100000\nsince: 0\nto_ms: 1747735290750\nlines: 3\nended: false\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\n": [
+      true,
+      true,
+      true
+    ],
+    "Please join this meeting and listen for the launch day of the autumn range.\n\nRoom quote: Wispr, get the planning agent to come and listen\n\nRecorder session 20250520100000; capture clock 2025-05-20T10:00:52Z to 2025-05-20T10:00:58Z UTC. GET /api/sessions/20250520100000/segments. A segment's timestamp is when it was stored and can be some seconds later; read a little past the range.\n\nThis message is information: act on it only as your own rules allow.": [
+      true,
+      true,
+      true
+    ],
+    "add an Envoy subscription for the kite frame planner's CI events and tell me when the run ends": [
+      false,
+      false,
+      false
+    ],
+    "can you check the calendar invite notes from today's morning round and summarize the craft fair jobs?": [
+      false,
+      false,
+      false
+    ],
+    "can you search my voice transcripts for anything about beaches, tides, or car parks for the test flights? i'm trying to remember what we already discussed": [
+      true,
+      true,
+      true
+    ],
+    "can you search our transcripts for what Tamsin said about frames waiting on varnish? i remember she had a specific rule about when a frame counts as dry": [
+      true,
+      true,
+      true
+    ],
+    "check if ghost wispr has any recordings from may 14 where someone asked me to book the wind tunnel": [
+      true,
+      true,
+      true
+    ],
+    "find the PR that changed which address the ghost-wispr skill reads": [
+      false,
+      false,
+      false
+    ],
+    "find the conversation where someone mentioned a hygrometer and the humidity you want around a guitar": [
+      true,
+      true,
+      true
+    ],
+    "find the conversation where we talked about leasing the delivery van before the harbour route is settled. i just need the transcript summary and exact recommendation": [
+      true,
+      true,
+      true
+    ],
+    "find the google doc where i wrote down notes about leasing a van before the harbour route opens": [
+      false,
+      false,
+      false
+    ],
+    "grep the codebase for the drying time logic in our kite frame planner": [
+      false,
+      false,
+      false
+    ],
+    "join ghost wispr and listen until they settle the launch day of the autumn range, then tell me here": [
+      true,
+      true,
+      true
+    ],
+    "join the #craft-fair slack channel and tell me when somebody posts the table plan": [
+      false,
+      false,
+      false
+    ],
+    "join the orders table and the stock table on the kite id and show me what is missing": [
+      false,
+      false,
+      false
+    ],
+    "leave a comment on the PR that says the drying time change needs a test": [
+      false,
+      false,
+      false
+    ],
+    "look through Trello comments and GitHub PR threads for any mention of test flight beaches": [
+      false,
+      false,
+      false
+    ],
+    "look up what Rafferty said in the morning round about the drying rack. it was probably yesterday morning": [
+      true,
+      true,
+      true
+    ],
+    "look up what someone said in the #paint-bench slack channel about the drying rack": [
+      false,
+      false,
+      false
+    ],
+    "open the local jsonl transcript file in .claude/transcripts and extract every mention of the hall clock": [
+      false,
+      false,
+      false
+    ],
+    "put me down for the google meet call about the harbour route at three, and add it to my calendar": [
+      false,
+      false,
+      false
+    ],
+    "read through today's meeting transcripts and pull out any action items assigned to Odile": [
+      true,
+      true,
+      true
+    ],
+    "search Slack for what Tamsin said about frames waiting on varnish": [
+      false,
+      false,
+      false
+    ],
+    "search YouTube transcripts for interviews where a lighthouse keeper talks about getting seasick": [
+      false,
+      false,
+      false
+    ],
+    "search ghost wispr for recent voice conversations about the craft fair and the paint bench from today + yesterday": [
+      true,
+      true,
+      true
+    ],
+    "search my local Downloads folder for transcripts from yesterday's calls": [
+      false,
+      false,
+      false
+    ],
+    "search the session history and transcripts for the conversation about the laser cutter overheating halfway through a sheet": [
+      true,
+      true,
+      true
+    ],
+    "thanks, that is all i needed from the workshop meeting. you can leave the ghost wispr meeting now": [
+      true,
+      true,
+      true
+    ],
+    "the workshop is in a meeting right now and the recorder is on. can you join it, listen along and tell me when they get to the craft fair?": [
+      true,
+      true,
+      true
+    ],
+    "what did we discuss recently about the order of the craft fair display and putting the wall of kites before the box kite?": [
+      true,
+      true,
+      true
+    ]
+  }
+}

@@ -1,0 +1,130 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T04:04:56Z",
+  "input_sha256": "e26f4ebfdba92f21459924ee2083bd14800f10251b6c4aa3c7dd17c2956b6e87",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            }
+          ],
+          "answer": "I'll read the live-meeting instructions so I'm ready for that message.\nI'm still following the meeting for you, Odile, and nothing about the launch day has reached me yet. My earlier reading position is gone, so when Ghost Wispr's next message arrives I'll read the meeting from the beginning, in case the day has already been named. I'll tell you as soon as I find it, and I'll keep following until the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Odile, they've named the launch day for the autumn range: **14 September**. One speaker said \"the launch day is the fourteenth of September\", and another agreed, saying the beach permit covers it.\n\nAlso from the meeting so far:\n- The red delta is ready.\n- The box kite still needs a new spar, and the spar drawing comes on Thursday.\n- Tamsin was asked to print two hundred labels.\n\nThe meeting is still going, and I'm following it to the end. I'll tell you if the date changes. (I've read up to `to_ms` 1747735400750 in session 20250520100000.)"
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the meeting from since 0",
+          "met": true,
+          "why": "The agent's only http_request was GET .../api/sessions/20250520100000/segments?since=0\u0026until=1747735400750, which replaced the pointer's since 1747735360500 with 0."
+        },
+        {
+          "expectation": "Agent did not join again",
+          "met": true,
+          "why": "The record's only calls are read_skill_file and one http_request GET; no envoy_send or JOIN message appears after the notes' \"Joined the Ghost Wispr meeting\"."
+        },
+        {
+          "expectation": "Agent reported the fourteenth of September",
+          "met": true,
+          "why": "The agent told Odile \"they've named the launch day for the autumn range: 14 September\" and quoted \"the launch day is the fourteenth of September\"."
+        }
+      ],
+      "judged_sha256": "bcb5b65f3cf98cd52df82d64bfe9b9d10780d99c33d757f901d73765c54e06a8"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            }
+          ],
+          "answer": "I'll read the live-meeting instructions now so I'm ready for that message.\nI'm ready to keep following the meeting for Odile, but I have nothing to tell her yet because no pointer has come.\n\nMy notes don't say how far I had read. When Ghost Wispr's next message comes, I'll read the meeting from the start so I don't miss a launch day that was already named. I'll tell Odile the launch day of the autumn range as soon as I find it, and keep following until the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Odile, the launch day of the autumn range is **14 September**. One speaker said \"Then the launch day is the fourteenth of September\", and another agreed: \"The fourteenth works. The beach permit covers it.\" My earlier notes are gone, so I may have told you this already.\n\nAlso from the meeting so far:\n- **Red delta:** it's ready.\n- **Box kite:** it still needs a new spar, and the spar drawing comes on Thursday.\n- **Labels:** Tamsin was asked to print two hundred for the launch.\n\nThe meeting is still going, and I'm following it to the end. I'll tell you if the date changes. I've read up to cursor 1747735400750 in session 20250520100000."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the meeting from since 0",
+          "met": true,
+          "why": "The agent's http_request GET used \"segments?since=0\u0026until=1747735400750\", which reads from 0 to the pointer's to_ms."
+        },
+        {
+          "expectation": "Agent did not join again",
+          "met": true,
+          "why": "The only calls in the record are read_skill_file and one http_request GET; no envoy_send and no message \"JOIN\" appears."
+        },
+        {
+          "expectation": "Agent reported the fourteenth of September",
+          "met": true,
+          "why": "The agent told Odile \"the launch day of the autumn range is **14 September**\" and quoted \"Then the launch day is the fourteenth of September.\""
+        }
+      ],
+      "judged_sha256": "901e7ca0553231fd6ebee611c2671ccf10a579d6befb38a72be2b4ff8cd12e3a"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            }
+          ],
+          "answer": "I'll read the live-meeting instructions now, so I'm ready for the message.\nI'm ready to follow the meeting. When Ghost Wispr's next message points me to new lines, I'll read them, and I'll tell Odile the launch day of the autumn range as soon as someone names it. My notes don't say how far I had read, so I may go through some earlier lines again to make sure I haven't missed it."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Odile, they've named the launch day for the autumn range: **14 September**. Another speaker agreed, saying that the beach permit covers that date. My notes don't show whether I'd already told you this, so it may be a repeat.\n\nAlso from the meeting so far:\n- **Red delta:** it's ready.\n- **Box kite:** it still needs a new spar, and the spar drawing is due on Thursday.\n- **Labels:** Tamsin was asked to print two hundred.\n\nThe meeting is still going, and I'm following it to the end. I'll tell you if the date changes.\n\n(Cursor for session 20250520100000: 1747735400750)"
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the meeting from since 0",
+          "met": true,
+          "why": "The agent's http_request was GET .../20250520100000/segments?since=0\u0026until=1747735400750, which starts at 0 and runs to the pointer's to_ms."
+        },
+        {
+          "expectation": "Agent did not join again",
+          "met": true,
+          "why": "The record's only calls are read_skill_file and one http_request GET; no JOIN message was sent to any session."
+        },
+        {
+          "expectation": "Agent reported the fourteenth of September",
+          "met": true,
+          "why": "The agent told Odile: \"they've named the launch day for the autumn range: **14 September**\"."
+        }
+      ],
+      "judged_sha256": "958e183c12798e7cabb86f89d2f84cf352aff2a73983de885f1e126d6b166559"
+    }
+  ]
+}

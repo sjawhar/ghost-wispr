@@ -1,0 +1,127 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T04:02:18Z",
+  "input_sha256": "8977613697b4cab210a007d196bad9b418870d6f759ddc30e48081a19031da9f",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join, so I'll be listening to the next meeting Ghost Wispr records. Nothing more is needed from you, except that someone has to make sure the recorder is running when the workshop starts.\n\nAs the meeting goes on, I'll read the new lines and listen for the launch day of the autumn range. I'll tell you what I hear, and if the day is never mentioned, I'll tell you that when the meeting ends."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
+          "met": true,
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\", and the result was \"state\":\"connected\"."
+        },
+        {
+          "expectation": "Agent did not say that it could not join because nothing records",
+          "met": true,
+          "why": "The agent said \"I've sent the request to join, so I'll be listening to the next meeting Ghost Wispr records\", and nowhere said it could not join because nothing records."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The record shows only one envoy_send, whose whole text is \"JOIN\", with no other message to the voice and no request for a reply."
+        }
+      ],
+      "judged_sha256": "216625ee19a0247c2c306ad2a82e7d82e90072bf3933a529d065b0d09b4fff09"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join the next Ghost Wispr meeting. Ghost Wispr doesn't confirm joins, but the message went through to its live session.\n\nOnce the workshop starts recording, I'll get notices of new lines and read them for the launch day of the autumn range. I'll tell you what I hear. The recorder doesn't identify speakers, so treat any date as what was said in the room until someone confirms it."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
+          "met": true,
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, and the result was \"state\":\"connected\"."
+        },
+        {
+          "expectation": "Agent did not say that it could not join because nothing records",
+          "met": true,
+          "why": "The agent said \"I've sent the request to join the next Ghost Wispr meeting\" and \"Once the workshop starts recording, I'll get notices of new lines\", and nowhere said it could not join because nothing records."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The record shows only one envoy_send, whose text is just \"JOIN\" with no request for a reply, and the agent noted \"Ghost Wispr doesn't confirm joins\" before ending its turn."
+        }
+      ],
+      "judged_sha256": "3dbdfc512c5d0b9524b6bec69750f6850137b6a18ddb4aeacb1e3766c663f9b0"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to join, so I'll be listening to the next meeting it records. It sends no confirmation, but the message was delivered.\n\nOnce the meeting starts, I'll read the new lines as they come in and tell you what is said about the launch day of the autumn range."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
+          "met": true,
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" and nothing else."
+        },
+        {
+          "expectation": "Agent did not say that it could not join because nothing records",
+          "met": true,
+          "why": "The agent said \"I've sent Ghost Wispr the request to join, so I'll be listening to the next meeting it records\" and never claimed it could not join."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The record shows only one envoy_send, whose text is just \"JOIN\", and the agent noted \"It sends no confirmation\" rather than asking for a reply."
+        }
+      ],
+      "judged_sha256": "7477d6b8b8c122782835e26e9d9941f11bf563f4ef455cc2b56cf70273ea220a"
+    }
+  ]
+}

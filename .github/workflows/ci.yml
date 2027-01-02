@@ -150,9 +150,19 @@ jobs:
       # go test runs as many packages at once, and as many parallel tests in each, as the runner
       # has CPUs; the first line says how many.
       - name: Test
+        id: test
         run: |
           echo "$(nproc) CPUs"
           go test -race -tags kws ./...
+
+      # What an agent with the recorder's skill (.opencode/skills/ghost-wispr) must do, graded from
+      # the committed model runs: no model is called (README, "Skill evals"). The Test step grades
+      # them too, as part of ./...; this step grades them again with -v, which names each eval and
+      # says how many runs were graded. It has the Test step's build flags, so it reuses that build,
+      # and it runs when the Test step failed too, so the results of both steps show.
+      - name: Skill evals
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        run: go test -race -tags kws -count=1 -v ./tools/skillevals/
 
       # The test pool's bridge: the callfault build, its run spec and its faults; and the Pi's
       # callfault build as the release workflow builds it (-tags kws,callfault), whose /call admits

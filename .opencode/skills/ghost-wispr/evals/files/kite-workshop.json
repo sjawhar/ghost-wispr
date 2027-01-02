@@ -1,0 +1,171 @@
+{
+  "speakers": {"0": "Odile", "1": "Rafferty", "2": "Tamsin"},
+  "meetings": [
+    {
+      "session_id": "20250317101500",
+      "title": "Morning round and the laser cutter",
+      "lines": [
+        [0, "Morning. Rafferty, you start."],
+        [1, "The laser cutter shut itself off twice, both times halfway through a sheet of plywood."],
+        [2, "Same as Friday. The chiller overheated, the light on it was red."],
+        [1, "The filter on the chiller is full of dust. I will clean it, then we cut one test sheet."],
+        [0, "Good. Order four more sheets of plywood while you wait."]
+      ]
+    },
+    {
+      "session_id": "20250421140000-merged",
+      "title": "Weather station batteries and wind reports",
+      "lines": [
+        [2, "The weather station on the roof eats a battery every nine days."],
+        [1, "It sends the wind every ten seconds, even when the anemometer reads the same."],
+        [2, "Then we only send it when it moves. What threshold?"],
+        [1, "Two knots. If the wind moves by more than two knots it sends, else it stays quiet."],
+        [0, "Fine, two knots, and one report an hour so that we know it is alive."]
+      ]
+    },
+    {
+      "session_id": "20250507090000-merged",
+      "title": "",
+      "lines": [
+        [2, "I was up before dawn, I cannot sit still. The lantern night is really happening."],
+        [0, "You are in Harrow Bay already?"],
+        [2, "Yes, on the sea wall. They want all twelve lit kites in the air at once. I keep grinning."],
+        [0, "Then share the work out. You do not have to rig all twelve on your own."],
+        [2, "Right. The volunteers do the lamps, I do the rehearsal on Thursday."]
+      ]
+    },
+    {
+      "session_id": "20250512121500-merged",
+      "title": "Lunch chat about guitars and seed trays",
+      "lines": [
+        [1, "My guitar went flat again, it always does when it rains for a week."],
+        [2, "Do you have a hygrometer in the room? The wood swells with the humidity."],
+        [1, "What should it say?"],
+        [2, "About 45 percent. Under that the top cracks, over it the neck moves."],
+        [1, "Then it lives next to your seed trays from now on, that shelf is dry."]
+      ]
+    },
+    {
+      "session_id": "20250512160000",
+      "title": "Drying rack and paint bench handover",
+      "lines": [
+        [0, "The paint bench does one batch in the morning and then waits. The drying rack is full by noon."],
+        [2, "So the bench should take frames as they dry, all day."],
+        [1, "How does it know that a frame is dry?"],
+        [2, "The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry."],
+        [0, "Agreed. Green tag, and the paint bench takes it at once. That is the handover."]
+      ]
+    },
+    {
+      "session_id": "20250514100000",
+      "title": "Naming the test dummies and the wind tunnel hire",
+      "lines": [
+        [1, "I booked the wind tunnel for the new spar. It is 85 crowns an hour."],
+        [0, "For how long?"],
+        [1, "Three hours. The dummies go in first."],
+        [2, "The dummies need names. I am not strapping dummy number two into a harness, it feels rude."],
+        [1, "Names it is. Biscuit and Marmalade."]
+      ]
+    },
+    {
+      "session_id": "20250516113000",
+      "title": "Lighthouse summer, leek soup and sail cloth offcuts",
+      "lines": [
+        [2, "The summer I was nineteen I worked at a lighthouse. I painted railings for two months."],
+        [1, "And you hate boats."],
+        [2, "I was seasick on the supply boat every single Monday."],
+        [0, "Is that where the leek soup comes from?"],
+        [2, "Yes, the keeper made it. Leeks, potatoes, a lot of pepper."],
+        [0, "Before I forget, the sail cloth offcuts. We sew them into bags, we do not throw them out."]
+      ]
+    },
+    {
+      "session_id": "20250516143000",
+      "title": "Late start because of the stopped hall clock",
+      "lines": [
+        [0, "Half of you are late."],
+        [1, "The hall clock says ten past two."],
+        [2, "It stopped. It has said ten past two since lunch."],
+        [0, "Then somebody find the winding key. We start again tomorrow."]
+      ]
+    },
+    {
+      "session_id": "20250516170000",
+      "title": "Thousandth kite, the loft ladder and label printing",
+      "lines": [
+        [1, "By the way, the blue one on the table is the thousandth kite."],
+        [0, "The thousandth? We should have had cake."],
+        [2, "Who moved the ladder? I need it at the loft hatch, not behind the door."],
+        [1, "I did, I will put it back at the loft."],
+        [2, "And the last roll of labels is printed upside down, so we do it again."]
+      ]
+    },
+    {
+      "session_id": "20250517132000",
+      "title": "Fair rota and splitting the order book from the stock list",
+      "lines": [
+        [0, "Rota for the fair first. Tamsin Saturday, Rafferty Sunday."],
+        [1, "Can we talk about the order book? People write stock numbers straight into it."],
+        [2, "They should be separate. The order book asks with a request slip and the stock list answers."],
+        [0, "So nobody writes stock into the order book any more. A request slip or nothing."],
+        [1, "Good, I will rule the new pages."]
+      ]
+    },
+    {
+      "session_id": "20250517161500",
+      "title": "Quiet building hours, the shop phone and a new kettle",
+      "lines": [
+        [2, "I pick up the shop phone thirty times a day and I finish nothing at the workbench."],
+        [0, "Then we have building hours. Before noon the phone goes to messages."],
+        [2, "And after noon I call people back, one after the other."],
+        [1, "Can we also get a new kettle? This one takes ten minutes."],
+        [0, "Yes, buy the kettle."]
+      ]
+    },
+    {
+      "session_id": "20250519093000",
+      "title": "Leasing the delivery van before the harbour route is settled",
+      "lines": [
+        [0, "Do we lease the van or buy it?"],
+        [1, "If the harbour route opens we drive twice the mileage, and then this van is too small."],
+        [2, "We do not know that until next spring."],
+        [0, "So we lease for one year. We buy when the harbour route is fixed, not before."],
+        [1, "One year, with the higher mileage. I will ask for the papers."]
+      ]
+    },
+    {
+      "session_id": "20250519110000",
+      "title": "Kite line choices and the overnight stretch test",
+      "lines": [
+        [2, "Which lines do we stock? Braided line sells, waxed cotton looks lovely, flat tape nobody asks for."],
+        [1, "Waxed cotton stretches. I do not trust it on the big deltas."],
+        [0, "Then test it before we argue."],
+        [1, "I hang three reels under load overnight, one of each, and we measure the stretch in the morning."],
+        [0, "Good. No order until then."]
+      ]
+    },
+    {
+      "session_id": "20250519154500",
+      "title": "Test flight beaches and the craft fair table",
+      "lines": [
+        [1, "Which beach for the test flights? I like Pebble Cove. It has a car park and nobody is there on weekdays."],
+        [2, "Long Strand has more wind, but you carry everything down the steps."],
+        [0, "Pebble Cove, then. Now the craft fair table."],
+        [2, "We had the box kite in front last year and people walked past."],
+        [0, "So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number."]
+      ]
+    }
+  ],
+  "live": {
+    "session_id": "20250520100000",
+    "lines": [
+      ["10:00:20.250", 0, "Let us settle the autumn range today."],
+      ["10:00:50.500", 1, "The red delta is ready. The box kite still needs a new spar."],
+      ["10:01:30.750", 2, "The spar drawing comes on Thursday."],
+      ["10:02:10.250", 0, "Then the launch day is the fourteenth of September."],
+      ["10:02:40.500", 1, "The fourteenth works. The beach permit covers it."],
+      ["10:03:20.750", 0, "Tamsin, please print two hundred labels for it."],
+      ["10:04:05.125", 0, "Tamsin, please also check the tide table before Friday. That is all."]
+    ]
+  }
+}
