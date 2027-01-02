@@ -18,7 +18,7 @@ import (
 // scriptTrials is how many scripts TestTheNoticesTheEndOwesMatchTheScript
 // runs, each generated from its own fixed seed (scriptSeed, trial).
 const (
-	scriptTrials = 48
+	scriptTrials = 2
 	scriptSeed   = 9984
 )
 
@@ -163,8 +163,9 @@ type scriptStep struct {
 
 // noticeScript is one meeting: what the agents send, what the voice says
 // and decides, what the store refuses, the deletes of another session, and
-// how the meeting ends. next says whether the next meeting starts during
-// the end: 1 before the end's hook, 2 after it, before the clearing write.
+// how the meeting ends after its steps (cut). next says whether the next
+// meeting starts during the end: 1 before the end's hook, 2 after it, before
+// the clearing write.
 type noticeScript struct {
 	trial     int
 	messages  []scriptMessage
@@ -258,11 +259,7 @@ func newNoticeScript(trial int) *noticeScript {
 			steps[i].advance = time.Duration(1+rng.IntN(40)) * time.Millisecond
 		}
 	}
-	s.steps = steps[:len(steps)/3+rng.IntN(len(steps)-len(steps)/3+1)]
-	s.end = midSpeechEnds[rng.IntN(len(midSpeechEnds))]
-	if !s.crash() {
-		s.next = rng.IntN(3)
-	}
+	s.steps = steps
 	return s
 }
 
@@ -424,10 +421,29 @@ func scriptSend(t *testing.T, m *midSpeech, e *TalkEvent) {
 	}
 }
 
+// cut is s ended after its first k steps as end says, the next meeting
+// starting during the end as next says; a crash has no next meeting.
+func (s *noticeScript) cut(k int, end string, next int) *noticeScript {
+	c := *s
+	c.steps = slices.Clone(s.steps[:k])
+	c.end, c.next = end, next
+	if c.crash() {
+		c.next = 0
+	}
+	return &c
+}
+
 // run runs s's steps on m and ends the meeting as s says. It returns the
 // agents the store owes a notice, as the store that ends the meeting holds
 // them: the crash image's for a crash.
 func (s *noticeScript) run(t *testing.T, m *midSpeech) []string {
+	s.play(t, m, nil)
+	return s.finish(t, m)
+}
+
+// play runs s's steps on m, noting when each ran, and calls after, if set,
+// after each: after(k) follows the first k steps.
+func (s *noticeScript) play(t *testing.T, m *midSpeech, after func(k int)) {
 	refused := false
 	for i := range s.steps {
 		st := &s.steps[i]
@@ -462,7 +478,47 @@ func (s *noticeScript) run(t *testing.T, m *midSpeech) []string {
 			m.r.l.SessionsDeleted([]string{"other"})
 		}
 		m.r.clock.Advance(st.advance)
+		if after != nil {
+			after(i + 1)
+		}
 	}
+}
+
+// crashImage is what a crash at this instant leaves: a copy of m's store
+// with the writes the loop has queued done, and nothing else, as no pause,
+// no end and no time passes first. It returns the agents to whom the next
+// start's recovery of the copy owes a notice.
+func crashImage(t *testing.T, m *midSpeech) []string {
+	t.Helper()
+	m.c.barrier(t)
+	drainRecord(t, m.r)
+	image := filepath.Join(t.TempDir(), "crash.db")
+	if _, err := m.store.DB().Exec(`VACUUM INTO ?`, image); err != nil {
+		t.Fatal(err)
+	}
+	next, err := storage.NewSQLiteStore(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = next.Close() }()
+	// The disk that refused the rows before the crash takes the start's
+	// writes.
+	dropRefusals(t, next)
+	ended, err := next.RecoverStaleSessions(t.TempDir(), "")
+	if err != nil || !slices.Equal(ended, []string{"sess-1"}) {
+		t.Fatalf("control: the recovery ended %v, %v; want the meeting sess-1", ended, err)
+	}
+	var owed []string
+	for _, notice := range owedNotices(t, next) {
+		owed = append(owed, notice.Target)
+	}
+	slices.Sort(owed)
+	return owed
+}
+
+// finish ends the meeting on m as s says, once its steps ran, and returns
+// the agents the store owes a notice: the crash image's for a crash.
+func (s *noticeScript) finish(t *testing.T, m *midSpeech) []string {
 	m.c.barrier(t)
 	startNext := func() {
 		recordMeeting(t, m.store, "sess-2")
@@ -629,10 +685,14 @@ type scriptTally struct {
 // before, during or after the voice's speech; the voice's speeches, in one
 // exchange or two, saying a message whole, in part, not at all, or before it
 // came, cut into fragments anywhere; the voice's outcome for each fragment,
-// in any order, or none; refusals of the said rows the loop writes; deletes
-// of another session; and one of the ways a meeting ends, at any step, the
-// next meeting starting during the end, or a crash whose image the next
-// start recovers.
+// in any order, or none; refusals of the said rows the loop writes; and
+// deletes of another session. The meeting ends after every step of the
+// script, each time in a run of its own, in each of three ways: with the
+// gate open, at a pause and at a stop, with the next meeting starting before
+// the end's hook, after it, or not at all, in turn. A crash after a pause
+// ends it once, after a step that the seed picks. One more run takes a crash
+// image after every step, as a crash there leaves the store, with no pause
+// and no end first, and the next start recovers each image.
 //
 // The oracle never asks the loop or the store what it decided. A message is
 // said when, in some one exchange, the counted fragments said after it came,
@@ -646,19 +706,49 @@ func TestTheNoticesTheEndOwesMatchTheScript(t *testing.T) {
 	t.Cleanup(func() { tally.check(t) })
 	for trial := range scriptTrials {
 		t.Run(fmt.Sprintf("seed_%02d", trial), func(t *testing.T) {
-			runParallel(t)
-			s := newNoticeScript(trial)
-			t.Cleanup(func() {
-				if t.Failed() {
-					t.Logf("the script:\n%s", s.describe())
-				}
+			t.Parallel() // its runs take the slots (runParallel): a seed that held one while they wait would deadlock
+			script := newNoticeScript(trial)
+			tally.seed()
+			t.Run("a crash image after each step", func(t *testing.T) {
+				runParallel(t)
+				s := script.cut(len(script.steps), scriptCrashImage, 0)
+				m := newMidSpeech(t)
+				s.play(t, m, func(k int) {
+					owed := crashImage(t, m)
+					c := s.cut(k, scriptCrashImage, 0)
+					failed := t.Failed()
+					c.compare(t, tally, owed)
+					if !failed && t.Failed() {
+						t.Fatalf("the crash image after step %d of the script:\n%s", k, c.describe())
+					}
+				})
 			})
-			m := newMidSpeech(t)
-			owed := s.run(t, m)
-			s.compare(t, tally, owed)
+			crashAt := (7*trial + 3) % (len(script.steps) + 1)
+			for k := range len(script.steps) + 1 {
+				for e, end := range midSpeechEnds {
+					if strings.HasPrefix(end, "crash") && k != crashAt {
+						continue
+					}
+					t.Run(fmt.Sprintf("ended after step %02d by %s", k, end), func(t *testing.T) {
+						runParallel(t)
+						s := script.cut(k, end, (trial+k+e)%3)
+						t.Cleanup(func() {
+							if t.Failed() {
+								t.Logf("the script:\n%s", s.describe())
+							}
+						})
+						m := newMidSpeech(t)
+						owed := s.run(t, m)
+						s.compare(t, tally, owed)
+					})
+				}
+			}
 		})
 	}
 }
+
+// scriptCrashImage names the end of a script that a crash image cuts short.
+const scriptCrashImage = "crash image after a step"
 
 // compare fails the trial where the owed notices differ from the oracle's.
 func (s *noticeScript) compare(t *testing.T, tally *scriptTally, owed []string) {
@@ -783,10 +873,17 @@ func (s *noticeScript) coverage(h *scriptHeard, c *scriptCounts) {
 	c.next = boolInt(s.next > 0)
 }
 
-func (tally *scriptTally) add(s *noticeScript, c *scriptCounts) {
+// seed counts a trial's script.
+func (tally *scriptTally) seed() {
 	tally.mu.Lock()
 	defer tally.mu.Unlock()
 	tally.trials++
+}
+
+// add counts what one run of a trial's script, cut at a step, reached.
+func (tally *scriptTally) add(s *noticeScript, c *scriptCounts) {
+	tally.mu.Lock()
+	defer tally.mu.Unlock()
 	tally.ends[s.end]++
 	tally.texts += c.texts
 	tally.said += c.said
@@ -819,9 +916,9 @@ func (tally *scriptTally) check(t *testing.T) {
 	if tally.trials < scriptTrials {
 		return
 	}
-	for _, end := range midSpeechEnds {
+	for _, end := range append(slices.Clone(midSpeechEnds), scriptCrashImage) {
 		if tally.ends[end] == 0 {
-			t.Errorf("control: no trial ended by %q", end)
+			t.Errorf("control: no run ended by %q", end)
 		}
 	}
 	for name, n := range map[string]int{
