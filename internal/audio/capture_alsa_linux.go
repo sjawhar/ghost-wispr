@@ -54,11 +54,14 @@ fail:
 }
 
 // gw_read reads up to frames samples into buf, and recovers once from an
-// overrun, which drops what the card captured meanwhile.
-static snd_pcm_sframes_t gw_read(snd_pcm_t *pcm, short *buf, snd_pcm_uframes_t frames) {
+// overrun, which drops what the card captured meanwhile and starts the
+// capture again; it sets *recovered then.
+static snd_pcm_sframes_t gw_read(snd_pcm_t *pcm, short *buf, snd_pcm_uframes_t frames, int *recovered) {
 	snd_pcm_sframes_t n = snd_pcm_readi(pcm, buf, frames);
+	*recovered = 0;
 	if (n == -EPIPE || n == -ESTRPIPE) {
 		if (snd_pcm_recover(pcm, (int)n, 1) < 0) return n;
+		*recovered = 1;
 		n = snd_pcm_readi(pcm, buf, frames);
 	}
 	return n;
@@ -77,7 +80,10 @@ import (
 // own process: no PortAudio, whose initialization opens every capture device,
 // and no outside process. The paused listener reads the microphone with it.
 // Read and Close never run at the same time: its caller orders them.
-type ALSACapture struct{ pcm *C.snd_pcm_t }
+type ALSACapture struct {
+	pcm       *C.snd_pcm_t
+	restarted bool // the last Read recovered from an overrun
+}
 
 // ALSACapturePeriod is how much audio one Read waits for.
 const ALSACapturePeriod = 100 * time.Millisecond
@@ -109,9 +115,30 @@ func (c *ALSACapture) Read(pcm []int16) (int, error) {
 	if len(pcm) == 0 {
 		return 0, nil
 	}
-	n := C.gw_read(c.pcm, (*C.short)(unsafe.Pointer(&pcm[0])), C.snd_pcm_uframes_t(len(pcm)))
+	var recovered C.int
+	n := C.gw_read(c.pcm, (*C.short)(unsafe.Pointer(&pcm[0])), C.snd_pcm_uframes_t(len(pcm)), &recovered)
+	c.restarted = recovered != 0
 	if n < 0 {
 		return 0, fmt.Errorf("ALSA capture read: %s", C.GoString(C.snd_strerror(C.int(n))))
+	}
+	return int(n), nil
+}
+
+// Restarted reports whether the last Read recovered from an overrun: the
+// PCM dropped what it held and started its capture again during that Read,
+// so the frames it read were captured from then on.
+func (c *ALSACapture) Restarted() bool { return c.restarted }
+
+// Available is how many frames the PCM has captured that no Read has taken
+// (snd_pcm_avail): none before the first Read starts the capture. It fails
+// after an overrun, which the next Read recovers from.
+func (c *ALSACapture) Available() (int, error) {
+	if c.pcm == nil {
+		return 0, errors.New("ALSA capture closed")
+	}
+	n := C.snd_pcm_avail(c.pcm)
+	if n < 0 {
+		return 0, fmt.Errorf("ALSA capture avail: %s", C.GoString(C.snd_strerror(C.int(n))))
 	}
 	return int(n), nil
 }

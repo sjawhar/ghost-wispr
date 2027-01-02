@@ -208,7 +208,26 @@ type captureGate struct {
 	// closing has come since. Guarded by mu.
 	openMark   int
 	openMarked bool
+	// sampleRate is the rate, in frames a second, of the microphone whose
+	// audio passes the gate (SetSampleRate); 0 before it is set.
+	sampleRate atomic.Int64
+	// now is the clock the gate times audio by (gatedWriter.WriteCaptured):
+	// time.Now when nil, a test's clock otherwise. Set before the gate is
+	// shared.
+	now func() time.Time
 }
+
+// markTime is the time now by the clock the gate times audio by.
+func (g *captureGate) markTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+// SetSampleRate tells the gate the rate of the microphone whose audio it
+// passes, which gives each buffer's length in time (gatedWriter.captureTime).
+func (g *captureGate) SetSampleRate(rate int) { g.sampleRate.Store(int64(rate)) }
 
 // audioStallAfter is how long the microphone may deliver nothing to the
 // recording, with the gate and the device open, before the unit counts as not
@@ -1264,7 +1283,16 @@ func (g *captureGate) Writer(dst io.Writer) io.Writer {
 type gatedWriter struct {
 	gate *captureGate
 	dst  io.Writer
+
+	// marked is the time the writer last marked a buffer captured
+	// (captureTime), zero before the first. Guarded by mu.
+	mu     sync.Mutex
+	marked time.Time
 }
+
+// captureStepTolerance is how much less than its length after the buffer
+// before the gate may time a buffer (gatedWriter.captureTime).
+const captureStepTolerance = time.Millisecond
 
 // gateStampedWriter receives the gate closing count captured when its Write
 // passed the capture gate. It uses the same count to refuse side effects once
@@ -1284,12 +1312,17 @@ type gateStampedWriter interface {
 // errClosedSinceMicOpen. Some of that audio, and whatever the microphone still
 // holds, may have been captured with the light off or during the pause, so
 // the mic loop closes the microphone and opens it again under a new red
-// confirmation.
-func (w *gatedWriter) Write(p []byte) (int, error) {
-	// The microphone read p just now: its time, before the light's read can
-	// hold p back, times p's words for the voice.
-	if m, ok := w.dst.(readMarker); ok {
-		m.markRead(time.Now())
+// confirmation. p is timed as captured when the microphone read it: Write is
+// WriteCaptured for a microphone that does not say when it captured p.
+func (w *gatedWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, time.Time{}) }
+
+// WriteCaptured is Write for p, whose last frame the microphone captured at
+// captured (audio.Mic.Stream), or zero when it does not say. That time, marked
+// before the light's read can hold p back, times p's words and p's audio for
+// the voice (captureMarker), as captureTime corrects it.
+func (w *gatedWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
+	if m, ok := w.dst.(captureMarker); ok {
+		m.markCaptured(w.captureTime(p, captured))
 	}
 	g := w.gate
 	g.mu.Lock()
@@ -1325,6 +1358,36 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 		g.noteRecording(closings)
 	}
 	return n, err
+}
+
+// captureTime is the time WriteCaptured marks p captured at: captured, now
+// for a zero one, but no earlier than the time it marked the buffer before
+// plus p's length less captureStepTolerance, so no two buffers' audio share a
+// time, and a microphone time that steps back cannot put a wake word in the
+// buffer before its own; and above all no later than now, when the
+// microphone read p: no buffer is timed after its read. Before the gate has
+// the microphone's rate (SetSampleRate), p's length counts as nothing.
+func (w *gatedWriter) captureTime(p []byte, captured time.Time) time.Time {
+	now := w.gate.markTime()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if captured.IsZero() {
+		captured = now
+	}
+	if !w.marked.IsZero() {
+		var length time.Duration
+		if rate := w.gate.sampleRate.Load(); rate > 0 {
+			length = time.Duration(len(p)/2) * time.Second / time.Duration(rate)
+		}
+		if least := w.marked.Add(max(length-captureStepTolerance, 0)); captured.Before(least) {
+			captured = least
+		}
+	}
+	if captured.After(now) {
+		captured = now
+	}
+	w.marked = captured
+	return captured
 }
 
 // noteRecording runs onRecording at the first audio that reached the

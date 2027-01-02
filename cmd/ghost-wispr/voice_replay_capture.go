@@ -49,7 +49,7 @@ func (alsaLoopback) Playback(card string) (audio.PlaybackStream, int, error) {
 // names (audio.CaptureDevice): the loopback's device 0, through ALSA's plug
 // layer, which converts to rate.
 func (alsaLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
-	mic := &loopbackMic{device: audio.CaptureDevice(card), rate: rate, frames: frames, lock: make(chan struct{}, 1)}
+	mic := &loopbackMic{device: audio.CaptureDevice(card), rate: rate, frames: frames, lock: make(chan struct{}, 1), open: openALSALoopback, now: time.Now, capture: audio.NewCaptureClock(rate)}
 	if err := mic.Open(); err != nil {
 		return nil, err
 	}
@@ -80,13 +80,24 @@ var errLoopbackClosed = errors.New("the loopback's capture is closed")
 type loopbackMic struct {
 	device       string
 	rate, frames int
+	// open opens the capture PCM (openALSALoopback), and now reads the clock
+	// the PCM captures by: a test's fakes, or ALSA's PCM and the system's
+	// clock.
+	open func(device string, rate int) (capturePCM, error)
+	now  func() time.Time
+	// capture times each buffer by its capture (audio.CaptureClock), from
+	// the capture's start, at the PCM's first read or the first read after
+	// an overrun, and the looks at what the PCM holds; started says the
+	// first read came since the PCM opened. Guarded by lock.
+	capture *audio.CaptureClock
+	started bool
 
 	// lock is held through each read of pcm, and while pcm opens or
 	// closes, so a read and a close never run at the same time
 	// (audio.ALSACapture). It is a one-slot channel, so a Close can stop
 	// waiting for it.
 	lock chan struct{}
-	pcm  *audio.ALSACapture
+	pcm  capturePCM
 	// closes counts the Close calls; a Stream ends once it moves.
 	closes atomic.Uint64
 }
@@ -99,12 +110,33 @@ func (m *loopbackMic) Open() error {
 	}
 	m.lock <- struct{}{}
 	defer func() { <-m.lock }()
-	pcm, err := audio.OpenALSACapture(m.device, m.rate)
+	pcm, err := m.open(m.device, m.rate)
 	if err != nil {
 		return err
 	}
-	m.pcm = pcm
+	m.pcm, m.started = pcm, false
 	return nil
+}
+
+// capturePCM is the part of an ALSA capture PCM the loopback reads
+// (audio.ALSACapture).
+type capturePCM interface {
+	Read(pcm []int16) (int, error)
+	Available() (int, error)
+	// Restarted reports whether the last Read recovered from an overrun,
+	// which starts the capture again.
+	Restarted() bool
+	Close() error
+}
+
+// openALSALoopback opens device's capture PCM through ALSA alone
+// (audio.OpenALSACapture).
+func openALSALoopback(device string, rate int) (capturePCM, error) {
+	pcm, err := audio.OpenALSACapture(device, rate)
+	if err != nil {
+		return nil, err
+	}
+	return pcm, nil
 }
 
 // Reopen is Open: ALSA opens the PCM by its name, so a card plugged in again
@@ -144,7 +176,11 @@ func (m *loopbackMic) Close() error {
 
 // Stream reads the PCM one ALSA period at a time, and writes each buffer of
 // frames samples, as PCM16-LE, to w, until a read or a write fails, or a
-// Close ends it (errLoopbackClosed).
+// Close ends it (errLoopbackClosed). Each buffer goes with when its last frame
+// was captured to a writer that takes that (audio.WriteCaptured), as the
+// capture clock times it from the capture's start and the looks at what the
+// PCM holds, before each read and once each buffer is full: by its capture,
+// not by its read, whatever held the Stream up.
 func (m *loopbackMic) Stream(w io.Writer) error {
 	closes := m.closes.Load()
 	period := max(1, m.rate*int(audio.ALSACapturePeriod/time.Millisecond)/1000)
@@ -161,21 +197,70 @@ func (m *loopbackMic) Stream(w io.Writer) error {
 		for i, sample := range samples {
 			binary.LittleEndian.PutUint16(out[2*i:], uint16(sample))
 		}
-		if _, err := w.Write(out); err != nil {
+		captured, err := m.stamp(closes)
+		if err != nil {
+			return err
+		}
+		if _, err := audio.WriteCaptured(w, out, captured); err != nil {
 			return err
 		}
 	}
 }
 
 // read reads into pcm under the lock, unless a Close has come since the
-// Stream that reads began (closes).
+// Stream that reads began (closes). The PCM's first read since it opened
+// starts the capture, and the capture clock with it; each read after looks
+// at what the PCM holds first. A read that recovers from an overrun drops
+// what the card held and starts the capture again, and says so (Restarted),
+// whether a look found the overrun first or it came after the look: the
+// capture clock starts again from the read's start.
 func (m *loopbackMic) read(closes uint64, pcm []int16) (int, error) {
 	m.lock <- struct{}{}
 	defer func() { <-m.lock }()
 	if m.closes.Load() != closes || m.pcm == nil {
 		return 0, errLoopbackClosed
 	}
-	return m.pcm.Read(pcm)
+	if m.started {
+		m.lookLocked()
+	} else {
+		m.capture.Start(m.now())
+		m.started = true
+	}
+	began := m.now()
+	n, err := m.pcm.Read(pcm)
+	if m.pcm.Restarted() {
+		m.capture.Start(began)
+	}
+	if n > 0 {
+		m.capture.Took(n)
+	}
+	return n, err
+}
+
+// stamp looks at what the PCM holds, under the lock, and gives when the last
+// frame read was captured, unless a Close has come since the Stream that
+// reads began (closes).
+func (m *loopbackMic) stamp(closes uint64) (time.Time, error) {
+	m.lock <- struct{}{}
+	defer func() { <-m.lock }()
+	if m.closes.Load() != closes || m.pcm == nil {
+		return time.Time{}, errLoopbackClosed
+	}
+	m.lookLocked()
+	return m.capture.Stamp(), nil
+}
+
+// lookLocked tells the capture clock what the PCM holds, between the times
+// read on either side of the look. A look that fails (snd_pcm_avail after
+// an overrun) tells it nothing: the next read recovers, and starts the
+// capture clock again (read).
+func (m *loopbackMic) lookLocked() {
+	began := m.now()
+	available, err := m.pcm.Available()
+	if err != nil {
+		return
+	}
+	m.capture.Look(began, available, m.now())
 }
 
 // replayCapture is the unit's capture, as a replay runs it on the
@@ -221,6 +306,7 @@ func startReplayCapture(ctx context.Context, store interface{ Get() config.Confi
 		return nil, fmt.Errorf("open the loopback %s's capture: %w", card, openErr)
 	}
 	tap.SetRate(rate)
+	gate.SetSampleRate(rate)
 	recorder := audio.NewRecorder(scratch)
 	if err := recorder.SetSampleRate(rate); err != nil {
 		_ = mic.Close()

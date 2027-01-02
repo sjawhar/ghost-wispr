@@ -82,7 +82,7 @@ func TestANamedMicrophoneOpensOnlyThatCardsInput(t *testing.T) {
 	})
 	// No case may reach a real input device: the default input is a stub too.
 	defaultOpened := 0
-	paOpenDefaultInput = func(int, int, *[]int16) (inputStream, error) {
+	paOpenDefaultInput = func(int, int, *[]int16) (InputStream, error) {
 		defaultOpened++
 		return newHeldStream(), nil
 	}
@@ -92,7 +92,7 @@ func TestANamedMicrophoneOpensOnlyThatCardsInput(t *testing.T) {
 	jabra := &portaudio.DeviceInfo{Name: "Jabra Speak2 75: USB Audio (plughw:0,0)", MaxInputChannels: 1}
 	defaultInput := &portaudio.DeviceInfo{Name: "default", MaxInputChannels: 32}
 	var opened []string
-	paOpenInput = func(params portaudio.StreamParameters, _ *[]int16) (inputStream, error) {
+	paOpenInput = func(params portaudio.StreamParameters, _ *[]int16) (InputStream, error) {
 		opened = append(opened, params.Input.Device.Name)
 		return newHeldStream(), nil
 	}
@@ -129,7 +129,7 @@ func TestANamedMicrophoneOpensOnlyThatCardsInput(t *testing.T) {
 	}
 
 	// Unset, the default input opens as before, and not the named-device path.
-	paOpenInput = func(portaudio.StreamParameters, *[]int16) (inputStream, error) {
+	paOpenInput = func(portaudio.StreamParameters, *[]int16) (InputStream, error) {
 		return nil, errors.New("the named-device path ran for an unset mic_device")
 	}
 	if stream, err := openInputStream("", 16000, 4000, new([]int16)); err != nil || stream == nil || defaultOpened != 1 {

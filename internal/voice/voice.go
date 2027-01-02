@@ -151,8 +151,7 @@ func wakeWord(t *Transcript, m transcript.Match) *Word {
 	return &t.Words[i]
 }
 
-// wakeLag is how far back from the end of t's audio the wake word started:
-// the tap replays that much, so the voice hears no audio from before it.
+// wakeLag is how far back from the end of t's audio the wake word started.
 func wakeLag(t *Transcript, m transcript.Match) time.Duration {
 	if len(t.Words) == 0 {
 		return 0

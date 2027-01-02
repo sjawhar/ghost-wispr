@@ -43,7 +43,7 @@ func newHeldStream() *heldStream {
 }
 
 // open is an openInputStreamFn that opens s.
-func (s *heldStream) open(_ string, _, _ int, window *[]int16) (inputStream, error) {
+func (s *heldStream) open(_ string, _, _ int, window *[]int16) (InputStream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.window = window
@@ -303,7 +303,7 @@ func TestNewMicUsesOpenInputStreamFn(t *testing.T) {
 	})
 
 	wantErr := errors.New("boom")
-	openInputStreamFn = func(_ string, sampleRate, framesPerBuffer int, window *[]int16) (inputStream, error) {
+	openInputStreamFn = func(_ string, sampleRate, framesPerBuffer int, window *[]int16) (InputStream, error) {
 		if sampleRate != 16000 {
 			t.Fatalf("unexpected sample rate: %d", sampleRate)
 		}
@@ -321,7 +321,7 @@ func TestNewMicUsesOpenInputStreamFn(t *testing.T) {
 		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 
-	openInputStreamFn = func(string, int, int, *[]int16) (inputStream, error) { return newHeldStream(), nil }
+	openInputStreamFn = func(string, int, int, *[]int16) (InputStream, error) { return newHeldStream(), nil }
 	mic, err := NewMic("", 16000, 4000)
 	if err != nil {
 		t.Fatalf("NewMic: %v", err)
@@ -349,7 +349,7 @@ func TestMicReopenFailureClearsStreamAndMarksInactive(t *testing.T) {
 	})
 	stubPortAudioLifecycle(t)
 
-	openInputStreamFn = func(string, int, int, *[]int16) (inputStream, error) {
+	openInputStreamFn = func(string, int, int, *[]int16) (InputStream, error) {
 		return nil, errors.New("open failed")
 	}
 
@@ -427,7 +427,7 @@ func TestMicIsOpenIsSafeDuringReopen(t *testing.T) {
 	})
 	stubPortAudioLifecycle(t)
 	// A stream that opens but cannot start: each Reopen opens and closes one.
-	openInputStreamFn = func(string, int, int, *[]int16) (inputStream, error) {
+	openInputStreamFn = func(string, int, int, *[]int16) (InputStream, error) {
 		return &portaudio.Stream{}, nil
 	}
 
@@ -461,7 +461,7 @@ func TestMicOpenDoesNotReinitializePortAudio(t *testing.T) {
 	})
 	opens := 0
 	// A stand-in stream opens but cannot start.
-	openInputStreamFn = func(string, int, int, *[]int16) (inputStream, error) {
+	openInputStreamFn = func(string, int, int, *[]int16) (InputStream, error) {
 		opens++
 		return &portaudio.Stream{}, nil
 	}

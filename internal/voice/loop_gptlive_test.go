@@ -766,7 +766,9 @@ func (r *liveRig) count(event string) int {
 	return n
 }
 
-// writeTap writes n samples of marker base to the tap, in 250 ms buffers.
+// writeTap writes n samples of marker base to the tap, in 250 ms buffers, as
+// the microphone loop gives them: each marked captured when its audio ends,
+// the last now on the rig's clock, which times the words too.
 func (r *liveRig) writeTap(n int, base int16) {
 	r.t.Helper()
 	for off := 0; off < n; off += voice.TapRate / 4 {
@@ -775,6 +777,7 @@ func (r *liveRig) writeTap(n int, base int16) {
 		for i := range size {
 			binary.LittleEndian.PutUint16(b[2*i:], uint16(base+int16(i%1000)))
 		}
+		r.tap.MarkCaptured(r.clock.Now().Add(-time.Duration(n-off-size) * time.Second / voice.TapRate))
 		if _, err := r.tap.Write(b); err != nil {
 			r.t.Fatal(err)
 		}

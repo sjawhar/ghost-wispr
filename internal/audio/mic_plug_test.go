@@ -34,7 +34,7 @@ func fakePortAudioJabra(t *testing.T) *[]string {
 			{Name: "Loopback: PCM (" + prefix + ":3,0)", MaxInputChannels: 32},
 		}, nil
 	}
-	paOpenInput = func(params portaudio.StreamParameters, _ *[]int16) (inputStream, error) {
+	paOpenInput = func(params portaudio.StreamParameters, _ *[]int16) (InputStream, error) {
 		name, rate := params.Input.Device.Name, int(params.SampleRate)
 		if strings.Contains(name, "(hw:0,0)") && rate != 32000 {
 			return nil, errors.New("Invalid sample rate")

@@ -370,15 +370,16 @@ func TestCapturedAtTimesAPointByWhenItsAudioWasCaptured(t *testing.T) {
 		within(t, "0.25s", at, ok, lo.Add(-250*time.Millisecond), hi.Add(-250*time.Millisecond))
 	})
 	t.Run("a buffer held back after its capture", func(t *testing.T) {
-		// The microphone's read time, marked before the light check, is the
-		// buffer's: the words in it keep it however long the check held it.
+		// The buffer's mark, here the microphone's read time, marked before
+		// the light check, is the buffer's: the words in it keep it however
+		// long the check held it.
 		socket := &mockWriter{}
 		rc := NewResilientClient(t.Context(), func(context.Context) (io.WriteCloser, error) { return socket, nil }, ResilientConfig{}, nil, nil)
 		rc.reconnect(0)
 		sender := NewAsyncSender(t.Context(), rc, 4, nil)
 		const quarter = secondOfAudio / 4
 		read := time.Now()
-		sender.MarkRead(read)
+		sender.MarkCaptured(read)
 		time.Sleep(time.Second) // a slow read of the light
 		_, _ = sender.Write(make([]byte, quarter))
 		at, _, ok := rc.CapturedAt(125 * time.Millisecond) // halfway through it

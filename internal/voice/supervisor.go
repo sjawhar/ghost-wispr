@@ -1123,14 +1123,14 @@ func fromWake(t *Transcript, m transcript.Match) string {
 	return strings.Join(tokens[i:], " ")
 }
 
-// replayOf is how much of the tap's ring a wake's voice hears: from the wake
-// word's capture to now, as its words were said before their result came.
-func replayOf(t *Transcript, m transcript.Match, now time.Time) time.Duration {
-	lag := wakeLag(t, m) + now.Sub(t.At)
+// hearsFrom is when the audio that a wake's voice hears begins: when the wake
+// word was captured, as its words were said before their result came. When t
+// does not time its words, the result's own time less the words' length.
+func hearsFrom(t *Transcript, m transcript.Match) time.Time {
 	if at := wakeSaidAt(t, m); !at.IsZero() {
-		lag = now.Sub(at)
+		return at
 	}
-	return min(max(lag, 0), tapRing)
+	return t.At.Add(-wakeLag(t, m))
 }
 
 // wakeLocked opens an exchange on the wake m in t: the wake sound plays, and
@@ -1197,7 +1197,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	// what it is sent, and a new session that keeps itself only once it was
 	// told its held results (talkForLocked). The tap queues it meanwhile.
 	ex.tapDrops = l.cfg.Tap.Dropped()
-	stream := l.cfg.Tap.Open(replayOf(t, m, now))
+	stream := l.cfg.Tap.OpenFrom(hearsFrom(t, m))
 	stopped := tk.stopped
 	l.gs.spawn(func() {
 		if unmuted != nil {
