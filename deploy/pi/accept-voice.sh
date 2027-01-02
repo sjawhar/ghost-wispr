@@ -3376,6 +3376,7 @@ step_late_answer() {
 # began after the call's result, which came after the last read that found the call waiting. late is
 # every row that is not inside, and untimed a row whose time the step cannot read (at, RFC 3339 on
 # the wall clock in UTC, as time_ms reads it), which only $spoken can place.
+# shellcheck disable=SC2016 # A jq program: $spoken and $cutoff are jq's variables, not the shell's.
 readonly wake_text_jq='
   def spoke: (.text // "") | test("\\S");
   def at_ms: (.at // "")
