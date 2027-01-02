@@ -541,6 +541,7 @@ func TestTheVoiceHasOnlyTheFunctionsNamed(t *testing.T) {
 	for _, tc := range []struct{ names, declared, missing []string }{
 		{[]string{"inbox", "dispatch_read", "no_such"}, []string{"dispatch_read", "inbox"}, []string{"no_such"}},
 		{[]string{"inbox"}, []string{"inbox"}, nil},
+		{nil, nil, nil},
 	} {
 		f := testFunctions(t, s)
 		records, err := dispatch.NewClient("http://dispatch.test", "token", nil)
@@ -548,8 +549,8 @@ func TestTheVoiceHasOnlyTheFunctionsNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.cfg.Set = tools.New(&tools.Config{Records: records})
-		if all := f.Only(nil); all != nil || len(f.Functions()) < 15 {
-			t.Fatalf("control: with no name, %q is missing and %d are declared", all, len(f.Functions()))
+		if n := len(f.Functions()); n < 15 {
+			t.Fatalf("control: %d functions are declared before any is left out", n)
 		}
 		missing := f.Only(tc.names)
 		var declared []string

@@ -2022,7 +2022,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
 		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
-			slog.Warn("voice.tools names functions the unit cannot give the voice", "names", missing)
+			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
 		}
 		if err := startVoice(&voiceDeps{
 			output:      output,

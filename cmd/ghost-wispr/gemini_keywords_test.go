@@ -41,10 +41,25 @@ func unitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
 		names[i] = functions[i].Name
 	}
 	t.Logf("the unit's %d functions: %s", len(functions), strings.Join(names, " "))
-	if len(functions) != 14 || !slices.Contains(names, "wispr_state") {
-		t.Fatalf("the unit's function set declares %d functions (%s), want the 14 the Pi's declares, wispr_state among them", len(functions), strings.Join(names, " "))
-	}
 	return functions
+}
+
+// TestTheMeetingNamesEveryFunctionOfTheUnit fails if the unit has a function
+// that internal/config/meeting.yaml does not name, which no voice would then
+// have, or if the file names one the unit does not have.
+func TestTheMeetingNamesEveryFunctionOfTheUnit(t *testing.T) {
+	meeting, _, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range unitFunctions(t, &meeting) {
+		names = append(names, f.Name)
+	}
+	slices.Sort(names)
+	if want := slices.Sorted(slices.Values(meeting.Voice.Tools)); len(want) == 0 || !slices.Equal(names, want) {
+		t.Fatalf("the unit has the functions %q, and the voice of a meeting is given %q: name each in internal/config/meeting.yaml", names, want)
+	}
 }
 
 // keywordsOutside lists each keyword of each function's parameters that is
