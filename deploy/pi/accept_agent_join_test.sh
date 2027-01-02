@@ -722,8 +722,9 @@ want_rc 1
 want_line 'usage'
 name='no socket'
 rc=0
-PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_JOIN_AGENTS="$TEST_AGENTS" \
-  bash "$repo/deploy/pi/accept-agent-join.sh" --runs 1 >"$work/out" 2>&1 </dev/null || rc=$?
+# Not the socket of the caller's environment either.
+env -u GHOST_WISPR_TAILSCALE_SOCKET PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" \
+  GHOST_WISPR_JOIN_AGENTS="$TEST_AGENTS" bash "$repo/deploy/pi/accept-agent-join.sh" --runs 1 >"$work/out" 2>&1 </dev/null || rc=$?
 want_rc 1
 want_line 'socket'
 [[ ! -s $TEST_LOG/tailscale ]] || fail 'it reached the Pi with no socket'
