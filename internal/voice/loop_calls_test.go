@@ -637,12 +637,6 @@ func TestTheEndOfADeleteLeavesTheExchangesOfOtherRecordingsAlone(t *testing.T) {
 func TestAHeldCallKeepsItsRowAsItsConversationCloses(t *testing.T) {
 	runParallel(t)
 	refused, cancelled := string(tools.StatusRefused), string(tools.StatusCancelled)
-	seconds := func(r *loopRig, n int) {
-		for range n {
-			r.clock.Advance(time.Second)
-			synctest.Wait()
-		}
-	}
 	for _, tc := range []struct {
 		name, status string
 		keeps        []bool
@@ -651,8 +645,7 @@ func TestAHeldCallKeepsItsRowAsItsConversationCloses(t *testing.T) {
 		{"a pause", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.closeGate() }},
 		{"the Mute button", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.Stop("Jabra button") }},
 		{"the shutdown", refused, []bool{true, false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.Close() }},
-		{"the end of its recording", rowDropped, []bool{true}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.SessionEnded("sess-1") }},
-		{"its cap", rowDropped, []bool{false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { seconds(r, 190) }},
+		{"the end of its voice's session", rowDropped, []bool{true, false}, func(_ *testing.T, _ *loopRig, c *fakeTalk) { c.endEvents() }},
 		{"a deletion of its words", refused, []bool{false}, func(_ *testing.T, r *loopRig, _ *fakeTalk) { r.l.SegmentsDeleted("sess-1") }},
 		{"a pause, once the voice withdrew it", cancelled, []bool{true, false}, func(t *testing.T, r *loopRig, c *fakeTalk) {
 			c.deliver(TalkEvent{Kind: Cancelled, CallID: "c1"})

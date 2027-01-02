@@ -3,9 +3,11 @@ package voice
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,10 +20,8 @@ import (
 // a held call (HoldCalls) joins its exchange where it would open its own if no delete had
 // held the call, or the other way round. The same events run with the hold and without
 // it, with the wake at each second. The delete fails, so that only the time differs, and
-// the loop is not told that the recording ended. No hold is as long as the quiet: in one
-// that is, the answer that is still to come could have kept the exchange open. The loop
-// looks once a second whether the voice still works, so the second in which the exchange
-// ends without the hold is not compared.
+// the loop is not told that the recording ended. Where the wake goes counts once it no
+// longer waits (waitingWake).
 func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 	runParallel(t)
 	type timing struct {
@@ -30,24 +30,25 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 		function, pause, answer int  // how long the function takes, the voice thinks and then speaks
 		silent                  bool // it says nothing after its function
 		more                    int  // how long after that it calls a function that takes 12 s, 0 for never
-		again                   int  // when it says one more thing, 0 for never
+		again                   int  // when it says one more thing, 0 for never; not within heldPause after an answer that the hold delayed
 		word                    int  // when the room says a word with no wake, 0 for never
 	}
 	// opens reports whether a wake opens its own exchange, as a delete held the call for
 	// so many seconds.
-	opens := func(t *testing.T, keeps bool, now string, held, wake int, d timing) (own bool) {
+	opens := func(t *testing.T, keeps bool, held, wake int, d timing) (own bool) {
 		synctest.Test(t, func(t *testing.T) {
 			r := bubbleRig(t, keeps, func(_ *LoopConfig, r *loopRig) { r.tools.hold = true })
-			open := func() *loopExchange {
-				r.l.mu.Lock()
-				defer r.l.mu.Unlock()
-				return r.l.ex
-			}
 			c := r.wake("what is happening?")
 			c.barrier(t)
-			first := open()
+			first := r.exchangeWith("what is happening?")
 			release := func() {}
-			r.setSession(now)
+			result := func(id string) func() {
+				return sync.OnceFunc(func() {
+					r.tools.release(id, tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+				})
+			}
+			r1, r2 := result("c1"), result("c2")
+			r.setSession("sess-2")
 			say := func(text string) {
 				speech := c.nextSpeech()
 				c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
@@ -57,7 +58,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 			answer := uint64(0)
 			released := d.call + held
 			ran := released + d.function
-			for second := 0; second <= wake; second++ {
+			for second := 0; ; second++ {
 				if second > 0 {
 					passSeconds(r, 1)
 				}
@@ -65,7 +66,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 					say("One moment.")
 				}
 				if second == d.call {
-					release = r.l.HoldCalls([]string{"sess-1"})
+					release = sync.OnceFunc(r.l.HoldCalls([]string{"sess-1"}))
 					c.call(t, "c1", time.Time{})
 				}
 				if second == released {
@@ -73,7 +74,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 				}
 				if second == ran {
 					c.setPending(1) // the voice thinks about what to say
-					r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+					r1()
 				}
 				synctest.Wait()
 				if second == ran+d.pause {
@@ -90,7 +91,7 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 				if calls := ran + d.pause + d.answer + d.more; d.more > 0 && second == calls {
 					c.call(t, "c2", time.Time{})
 				} else if d.more > 0 && second == calls+12 {
-					r.tools.release("c2", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+					r2()
 				}
 				if second == d.word && second > 0 {
 					r.hear("and so on", true)
@@ -100,67 +101,81 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 					say("As I said.")
 				}
 				synctest.Wait()
+				if second == wake {
+					r.hear("Wispr, what is next?", true)
+					synctest.Wait()
+				}
+				if second < wake {
+					continue
+				}
+				if ex := r.exchangeWith("what is next?"); ex != nil {
+					own = ex != first
+					break
+				}
+				if second > max(wake, ran)+45 {
+					t.Errorf("held for %d s, the wake at %d s still waits at %d s", held, wake, second)
+					break
+				}
 			}
-			r.hear("Wispr, what is next?", true)
-			synctest.Wait()
-			own = open() != first
-			if wake < released {
-				release()
-			}
-			if wake < ran {
-				r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
-			}
-			if wake < ran+d.pause+d.answer+d.more+12 {
-				r.tools.release("c2", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
-			}
+			release()
+			r1()
+			r2()
 		})
 		return own
 	}
 	for _, lc := range lifecycles {
-		for _, now := range []string{"sess-2", ""} {
-			for _, held := range []int{1, 4, 8} {
-				for _, d := range []timing{
-					{answer: 1}, {word: 3, answer: 1}, {word: 12, answer: 1}, {word: 14, answer: 1},
-					{function: 6, answer: 1}, {word: 3, function: 6, answer: 1}, {word: 12, function: 6, answer: 1},
-					{pause: 1, answer: 12}, {word: 3, pause: 1, answer: 12}, {word: 12, pause: 1, answer: 12},
-					{function: 12, pause: 3, answer: 1}, {word: 12, pause: 14, answer: 1},
-					{answer: 1, more: 1}, {word: 10, answer: 1, again: 14},
-					{silent: true}, {function: 6, silent: true}, {word: 3, function: 6, silent: true},
-					{function: 12, silent: true}, {word: 12, function: 14, silent: true}, {function: 4, pause: 3, silent: true},
-					{early: 5, call: 6, function: 6, silent: true}, {early: 5, call: 6, function: 1, answer: 5, word: 11},
-					{call: 9, silent: true}, {call: 9, answer: 1}, {call: 5, word: 8, function: 3, silent: true},
-				} {
-					t.Run(fmt.Sprintf("%s/recording %q/held for %d s/%+v", lc.name, now, held, d), func(t *testing.T) {
-						joined, owned := 0, 0
-						for wake := 1; wake <= 35; wake++ {
-							want := opens(t, lc.keeps, now, 0, wake, d)
-							ends := want && owned == 0
-							known := !d.silent || wake > d.call+held+d.function+d.pause // until then the voice could still speak
-							if got := opens(t, lc.keeps, now, held, wake, d); got != want && !ends && known {
-								t.Errorf("the wake at %d s opened its own exchange: %v, and without the hold: %v", wake, got, want)
-							}
-							if want {
-								owned++
-							} else {
-								joined++
-							}
+		for _, d := range []timing{
+			{answer: 1}, {word: 3, answer: 1}, {word: 12, answer: 1}, {word: 14, answer: 1},
+			{function: 6, answer: 1}, {word: 3, function: 6, answer: 1}, {word: 12, function: 6, answer: 1},
+			{pause: 1, answer: 12}, {word: 3, pause: 1, answer: 12}, {word: 12, pause: 1, answer: 12},
+			{function: 12, pause: 3, answer: 1}, {word: 12, pause: 14, answer: 1},
+			{answer: 1, more: 1}, {word: 10, answer: 1, again: 16},
+			{silent: true}, {function: 6, silent: true}, {word: 3, function: 6, silent: true},
+			{function: 12, silent: true}, {word: 12, function: 14, silent: true}, {function: 4, pause: 3, silent: true},
+			{early: 5, call: 6, function: 6, silent: true}, {early: 5, call: 6, function: 1, answer: 5, word: 11},
+			{call: 9, silent: true}, {call: 9, answer: 1}, {call: 5, word: 8, function: 3, silent: true},
+		} {
+			t.Run(fmt.Sprintf("%s/%+v", lc.name, d), func(t *testing.T) {
+				const wakes = 35
+				joined := 0
+				for wake := 1; wake <= wakes; wake++ {
+					want := opens(t, lc.keeps, 0, wake, d)
+					if !want {
+						joined++
+					}
+					for _, held := range []int{1, 4, 8, 12, 20} {
+						if got := opens(t, lc.keeps, held, wake, d); got != want {
+							t.Errorf("held for %d s, the wake at %d s opened its own exchange: %v, and without the hold: %v", held, wake, got, want)
 						}
-						if joined == 0 || owned == 0 {
-							t.Errorf("control: without the hold %d wakes joined and %d opened their own exchange, want some of each", joined, owned)
-						}
-					})
+					}
 				}
-			}
+				if joined == 0 || joined == wakes {
+					t.Errorf("control: without the hold %d of %d wakes joined, want some and not all", joined, wakes)
+				}
+			})
 		}
 	}
+}
+
+// exchangeWith is the open exchange if it has words, else nil: a wake can wait to know
+// which one is its own (waitingWake).
+func (r *loopRig) exchangeWith(words string) *loopExchange {
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	if r.l.ex != nil {
+		if heard, _, _ := r.l.ex.heardText(); strings.Contains(heard, words) {
+			return r.l.ex
+		}
+	}
+	return nil
 }
 
 // TestAWakeAfterAHoldIsAnswered fails if a wake outside the recording of a held call
 // loses its question once that call's exchange is open only because of the hold: the
 // quiet ran out during it, or its answer came late, or, at once, as the recording is
-// deleted. The question gets its own exchange and runs its function for the next
-// recording, which runs by then or starts after the wake. The loop is not told yet that
-// the recording of the held calls ended, and as it hears that, the old exchange closes.
+// deleted. The question gets its own exchange, in a new conversation, and runs its
+// function for the next recording, which runs by then or starts after the wake. During
+// the hold, it waits for the end of the delete: if that fails, the held calls run first.
 func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -185,8 +200,9 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 								release()
 								synctest.Wait()
 							}
-							passSeconds(r, 3)
-							c.call(t, "c1b", time.Time{}) // the hold began with the first
+							passSeconds(r, 1)
+							c.call(t, "c1b", time.Time{})
+							passSeconds(r, 7)
 							if !during {
 								end()
 								speech := c.nextSpeech() // the answer, or the refusal
@@ -195,21 +211,36 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 								c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
 							}
 							if during || !deleted {
-								passSeconds(r, 8) // else the deletion alone keeps the wake out
+								passSeconds(r, 5) // else the deletion alone keeps the wake out
 							}
 							if closed := !during && deleted && !lc.keeps; r.exchangeOpen() == closed { // the delete closes that voice
 								t.Fatalf("control: before the wake the exchange of the held call is open: %v", !closed)
 							}
-							r.wake("what is next?").call(t, "c2", time.Time{})
-							r.l.SessionEnded("sess-1")
+							r.hear("Wispr, what is next?", true)
+							time.Sleep(2 * time.Second) // the speaker's time
+							synctest.Wait()
 							if !runs {
 								r.setSession("sess-2")
 							}
-							r.l.SessionStarted("sess-2", 2)
+							r.l.SessionStarted("sess-2", 2) // the timing line names it, and waits for it
 							synctest.Wait()
-							if during {
-								end()
+							if n := r.count("wake_chime_queued"); n != 2 {
+								t.Errorf("the wake sound played %d times by the second wake, want twice", n)
 							}
+							if during {
+								passSeconds(r, 4)
+								if len(r.voice.opened) > 0 || len(r.tools.runsNow()) > 0 {
+									t.Error("the question had its exchange, or a function ran, before the delete ended")
+								}
+								end()
+								if !deleted {
+									passSeconds(r, 3) // heldPause, and the loop looks once a second
+								}
+							}
+							next := r.waitOpen()
+							next.call(t, "c2", time.Time{})
+							r.l.SessionEnded("sess-1")
+							synctest.Wait()
 							first, second := 0, 0
 							for _, run := range r.tools.runsNow() {
 								switch {
@@ -221,26 +252,30 @@ func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 									t.Errorf("the function %+v ran", run)
 								}
 							}
-							want := 0 // a kept conversation closes, and the calls that are still held with it
-							if !deleted && (!during || !lc.keeps) {
-								want = 2
+							want := 2
+							if deleted {
+								want = 0
 							}
 							if first != want || second != 1 {
 								t.Errorf("%d of the held calls ran and the next recording's ran %d times, want %d and once", first, second, want)
 							}
+							passSeconds(r, 30)
 							drainRecord(t, r)
-							var got []string // what the exchange of the held call heard: it ended at the wake
+							heard := map[string][]string{}
 							for _, row := range r.rec.rows("heard") {
-								if row.SessionID == "sess-1" {
-									got = append(got, row.Text)
-								}
+								heard[row.SessionID] = append(heard[row.SessionID], row.Text)
 							}
-							kept := []string{"Wispr, what is happening?"}
-							if deleted && !during { // the recording was deleted before the exchange ended
-								kept = nil
+							wanted := map[string][]string{"sess-1": {"Wispr, what is happening?"}, "sess-2": {"Wispr, what is next?"}}
+							if deleted {
+								delete(wanted, "sess-1")
 							}
-							if !slices.Equal(got, kept) {
-								t.Errorf("the record of the held call's exchange heard %q, want %q", got, kept)
+							if !maps.EqualFunc(heard, wanted, slices.Equal) {
+								t.Errorf("the record heard %q, want %q", heard, wanted)
+							}
+							time.Sleep(2 * time.Second)
+							synctest.Wait()
+							if n := r.count("wake_chime_queued"); n != 2 || len(r.voice.opened) > 0 {
+								t.Errorf("the wake sound played %d times, and %d more conversations opened, want twice and none", n, len(r.voice.opened))
 							}
 						})
 					})
@@ -384,11 +419,11 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 	for _, order := range []struct {
 		seed        int
 		keeps       bool
-		next, heard string // the next recording, and what its record had of the question without the hold
-		runs        int    // its functions then
+		next, heard string // the next recording, and what its record must have of the questions
+		runs        int    // how many of the functions called for them must run
 		events      string
 	}{
-		{2262, true, "s4", "Wispr, tell me word7", 0, "start s1; wake; call c1; call c2; hear; wake; end s1; start s2; hooks; hold s1; failed s1; hold s1; call c3; end s2; call c4; wake; hold s2; call c5; commit s1; told s1; release s1; commit s2; told s2; hold s2; start s3; end s3; hold s3; wake; hold s3; hold s2; clock 1s; call c6; hold s3; withdraw c5; call c7; call c8; hold s2; wake; hold s2; call c9; clock 5s; call c10; call c11; hold s2; clock 10.1s; hold s2; start s4; wake; release s2; failed s2; commit s3; told s3; release s3; failed s3; failed s2; failed s3; failed s2; failed s2; failed s2; failed s2; hook; hook; hook; hook"},
+		{2262, true, "s4", "Wispr, tell me word6 Wispr, tell me word7", 3, "start s1; wake; call c1; call c2; hear; wake; end s1; start s2; hooks; hold s1; failed s1; hold s1; call c3; end s2; call c4; wake; hold s2; call c5; commit s1; told s1; release s1; commit s2; told s2; hold s2; start s3; end s3; hold s3; wake; hold s3; hold s2; clock 1s; call c6; hold s3; withdraw c5; call c7; call c8; hold s2; wake; hold s2; call c9; clock 5s; call c10; call c11; hold s2; clock 10.1s; hold s2; start s4; wake; release s2; failed s2; commit s3; told s3; release s3; failed s3; failed s2; failed s3; failed s2; failed s2; failed s2; failed s2; hook; hook; hook; hook"},
 		{2532, true, "s2", "Wispr, tell me word9 Wispr, tell me word10 and word11 Wispr, tell me word12", 2, "wake; wake; wake; gone; clock 5s; call c1; start s1; call c2; wake; hook; end s1; call c3; withdraw c2; hold s1; wake; start s2; call c4; call c5; say; hold s1; commit s1; call c6; failed s1; withdraw c6; say; hook 1; call c7; hear; clock 10.1s; wake; wake; hear; wake; call c8; told s1; call c9; hold s1; clock 1m1s; hold s1; release s1; hold s1; failed s1; failed s1; failed s1; hook"},
 		{379, false, "s2", "Wispr, tell me word9", 0, "clock 3m10s; clock 2s; hear; start s1; hear; wake; wake; call c1; hear; hook; wake; end s1; call c2; say; hold s1; commit s1; wake; withdraw c1; call c3; withdraw c3; call c4; hold s1; withdraw c4; start s2; clock 5s; call c5; call c6; clock 5s; call c7; withdraw c7; hold s1; wake; told s1; release s1; failed s1; failed s1; hook; hook"},
 	} {
@@ -399,12 +434,16 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 				var told []func()
 				releases := map[string][]func(){}
 				word, started := 0, 0
+				asked, calls := "", []string{} // the voice calls once it has the last question
 				for event := range strings.SplitSeq(order.events, "; ") {
 					what, arg, _ := strings.Cut(event, " ")
 					switch what {
 					case "wake", "hear":
 						word++
 						r.hear(fmt.Sprintf(map[string]string{"wake": "Wispr, tell me word%d", "hear": "and word%d"}[what], word), true)
+						if what == "wake" {
+							asked = fmt.Sprintf("word%d", word)
+						}
 					case "say":
 						word++
 						speech := conv.nextSpeech()
@@ -412,7 +451,7 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 						conv.send(TalkEvent{Kind: Said, Text: fmt.Sprintf("answer%d.", word), Speech: speech})
 						conv.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
 					case "call":
-						conv.deliver(TalkEvent{Kind: Call, Call: tools.Call{ID: arg, Name: "dispatch_read", Args: json.RawMessage(`{}`)}})
+						calls = append(calls, arg)
 					case "withdraw":
 						conv.deliver(TalkEvent{Kind: Cancelled, CallID: arg})
 					case "gone":
@@ -460,6 +499,11 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 					synctest.Wait()
 					for len(r.voice.opened) > 0 {
 						conv = <-r.voice.opened
+					}
+					for len(calls) > 0 && (asked == "" || !r.exchangeOpen() || r.exchangeWith(asked) != nil) {
+						conv.deliver(TalkEvent{Kind: Call, Call: tools.Call{ID: calls[0], Name: "dispatch_read", Args: json.RawMessage(`{}`)}})
+						calls = calls[1:]
+						synctest.Wait()
 					}
 				}
 				for range 4 {

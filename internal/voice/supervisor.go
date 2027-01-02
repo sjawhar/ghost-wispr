@@ -243,6 +243,7 @@ type Loop struct {
 	off            bool
 	closings       int
 	ex             *loopExchange // the open exchange; at most one is
+	wake           *waitingWake  // a wake that waits to know if ex is its exchange
 	floor          chan struct{} // closed once no exchange is open
 	talks          []*talk       // the voice's conversations, open or closing
 	unstarted      []*talk       // those that are gone and whose answers wait for a start (awaitStartLocked)
@@ -366,30 +367,21 @@ type loopExchange struct {
 
 	// The quiet that ends it.
 	wordAfterWake bool
-	// The wake word that opened it: its capture time (zero untimed) and its
-	// start on the socket, which an interim and its final share; wakeWords
-	// says its result had words at all.
-	wakeSaid   time.Time
-	wakeStart  float64
-	wakeWords  bool
-	lastRoom   time.Time
-	voiceLast  time.Time
-	voiceSpoke bool
+	wakePlace     // of the wake that opened it
+	lastRoom      time.Time
+	voiceLast     time.Time
+	voiceSpoke    bool
 	// working says its quiet last found its voice's work in flight;
 	// workedAt is when work was last seen, or when it was first seen ended:
 	// the 10 s quiet counts from there.
 	working  bool
 	workedAt time.Time
 	timer    loopTimer
-	// heldFor is how long deletes of its session have held calls of it since the
-	// room last spoke, up to heldAt while one still holds a call (HoldCalls).
-	// Without these holds, the voice would last have spoken or worked at unheld, and
-	// the quiet would first have looked for the work that goes on at looksAt.
-	// outlived says that it is open only because of a hold (outlive).
-	heldFor         time.Duration
-	heldAt          time.Time
-	unheld, looksAt time.Time
-	outlived        bool
+	// unheld is its quiet without the deletes that held calls of it, nil if none did.
+	// apart says that its recording is that of the exchange before it, for want of its
+	// own (ownExchangeLocked): the end of that recording does not end it.
+	unheld *unheldQuiet
+	apart  bool
 	// tapDrops is the tap's count of dropped frames when its room audio
 	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
 	tapDrops uint64
@@ -667,6 +659,9 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	if ex == nil {
 		return
 	}
+	if l.wake != nil { // it can be the recording of the wake
+		l.lookSoonLocked(ex)
+	}
 	if !ex.bound && sessionID != "" {
 		l.takeSessionLocked(ex, sessionID)
 	}
@@ -685,7 +680,8 @@ func (l *Loop) MidAnswerGaps() int64 {
 // saved conversation and the recent text, so the next meeting gets none of
 // this one's words. Its kept session closes with its conversation
 // discarded; a session an exchange of it runs on until its work is done and
-// joins nothing.
+// joins nothing. If a delete held a call of its exchange, this one ends later, by as long
+// as its voice is behind (unheldQuiet).
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
@@ -707,16 +703,24 @@ func (l *Loop) SessionEnded(sessionID string) {
 		})
 	}
 	l.recent, l.saved, l.savedFor = nil, nil, ""
+	ex, now := l.ex, l.now()
+	its := ex != nil && ex.bound && ex.sessionID == sessionID
+	behind := its && !ex.apart && l.behindLocked(ex, now)
 	for _, tk := range slices.Clone(l.talks) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
 		}
 		tk.ended = true
-		if tk.keeps {
+		if tk.keeps && !behind && !(its && ex.apart && ex.talk == tk) {
 			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
 		}
 	}
-	if ex := l.ex; ex != nil && ex.bound && ex.sessionID == sessionID {
+	switch {
+	case behind: // it only says what it would have said by now
+		ex.unheldNow().ends = now
+		ex.talk.muteLocked()
+		l.lookSoonLocked(ex)
+	case its && !ex.apart:
 		l.endExchangeLocked(ex, "its recording session ended")
 	}
 }
@@ -738,6 +742,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 	if l.savedFor == sessionID {
 		l.saved, l.savedFor = nil, ""
 	}
+	l.forgetWaitingLocked(sessionID)
 	l.takeStartsLocked() // an answer that waits needs its session to be written below
 	for _, tk := range l.talks {
 		if l.sessionOfTalkLocked(tk) != sessionID {
@@ -788,6 +793,10 @@ func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
 				}
 			}
 		}
+		if ex := l.ex; ex != nil && ex.unheld != nil {
+			l.lookSoonLocked(ex)
+		}
+		l.later = append(l.later, l.openEnded)
 	}
 }
 
@@ -796,7 +805,8 @@ func (l *Loop) HoldCalls(sessionIDs []string) (release func()) {
 // start or the end of the delete, is refused, with no row and one line in the log.
 // An exchange can be one of theirs with no word of its start to the loop yet
 // (SessionStarted): it takes the session later, deleted. An answer that waits for a
-// start that is one of them goes with it, and the log of the deletion is its trace.
+// start that is one of them goes with it, and the log of the deletion is its trace. A
+// wake that waits for the end of the delete (waitingWake) opens its own exchange.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
@@ -806,6 +816,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
+	l.forgetWaitingLocked(sessionIDs...)
 	var waiting []*loopCall
 	forget := func(ex *loopExchange) {
 		id := ex.sessionID
@@ -818,7 +829,9 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 			ex.dropHeard()
 			waiting = append(waiting, ex.waiting...)
 			ex.waiting = nil // or the close of its conversation starts them (bindLocked)
-			ex.outlived = ex.outlived || !ex.heldAt.IsZero()
+			if q := ex.unheld; q != nil && !q.heldAt.IsZero() {
+				q.now = late // a wake after this opens its own exchange
+			}
 		}
 	}
 	for _, tk := range l.talks {
@@ -846,6 +859,13 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		if !c.cancelled {
 			l.refuseDeletedLocked(c)
 		}
+	}
+	if l.wake != nil && slices.Contains(sessionIDs, l.wake.from.sessionID) {
+		l.wake.from.deleted = true // also if its conversation is gone
+		l.openWaitingLocked()
+	}
+	if ex := l.ex; ex != nil && ex.deleted && ex.unheld != nil && !ex.unheld.ends.IsZero() {
+		l.recordingEndedLocked(ex)
 	}
 }
 
@@ -942,6 +962,7 @@ type consentEvent struct{ reason string }
 // (takeStartsLocked, awaitStartLocked).
 func (l *Loop) consentLocked(reason string, keep bool) {
 	l.takeStartsLocked()
+	l.settleWaitingLocked(reason)
 	l.consent.reason = reason
 	l.consent = &consentEvent{}
 	for _, tk := range l.unstarted {
@@ -998,6 +1019,7 @@ func (l *Loop) offLocked() bool {
 	}
 	if !l.off {
 		l.off = true
+		l.settleWaitingLocked("voice turned off")
 		l.clearHeldLightLocked()
 		for _, tk := range slices.Clone(l.talks) {
 			if tk.closing {
@@ -1113,9 +1135,8 @@ func (l *Loop) cutAnswerSoundsLocked() {
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
 // result while one is open is its heard text and keeps its input open. But a wake
-// outside the recording of an exchange that outlived its quiet (outlive) ends it and
-// opens its own, as it would without the hold: its question would be refused with the
-// deleted recording, or lost as the old exchange closes.
+// outside the recording of an exchange whose calls a delete holds can wait to know which
+// exchange is its own (waitingWake), and what the room says meanwhile waits with it.
 func (l *Loop) OnTranscript(t *Transcript) {
 	// A Finalize reply, or a result that arrived while the gate was closed,
 	// is about audio from before a stop.
@@ -1135,29 +1156,28 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	if !own {
 		m, wake := l.wakeOf(t)
 		ex := l.ex
-		if ex != nil && ex.outlive(now) && wake && !ex.isOwnWake(t, m) && ex.sessionID != l.sessionNow() {
-			l.endExchangeLocked(ex, "a wake outside its recording")
-			ex = nil
+		if ex != nil {
+			l.bindLocked(ex)
 		}
 		switch {
+		case l.wake != nil && (!wake || l.wake.last().isOwnWake(t, m)):
+			l.wake.last().add(t, now)
+			l.wake.from.unheld.heard(now, nil)
+		case l.wake != nil:
+			l.waitLocked(l.wake.from, t, m, now)
+		case ex != nil && wake && !ex.isOwnWake(t, m) && ex.sessionID != l.sessionNow() && l.mustWaitLocked(ex, now):
+			l.waitLocked(ex, t, m, now)
+		case ex != nil && ex.unheld != nil && !ex.unheld.ends.IsZero() && !ex.isOwnWake(t, m):
+			// Its recording's end was told: it goes on only for an answer (SessionEnded).
 		case ex != nil:
-			l.bindLocked(ex)
-			// The exchange's own wake result (the final of the interim that
-			// opened it) is heard from its wake word on, and with nothing after
-			// the wake it is no word after the wake: the 4 s rule still holds.
-			// Any other result is the room's, words before a wake in it too.
-			ownWake := wake && ex.isOwnWake(t, m)
-			text := t.Text
-			if ownWake && len(ex.finals) == 0 {
-				text = fromWake(t, m)
-			}
-			ex.hear(t, text)
-			if !ownWake || strings.TrimSpace(m.Rest) != "" {
-				ex.wordAfterWake = true
-			}
+			ex.hearResult(t, m, wake)
 			ex.lastRoom = now
-			if !ex.busy() {
-				ex.heldFor = 0 // what the voice does from now on answers these words, and no hold delays it
+			if q := ex.unheld; q != nil {
+				if q.now != inTime {
+					q.owed = now.Add(ExchangeQuietWait) // else a wake can cut its answer
+				}
+				q.heard(now, nil)
+				l.lookSoonLocked(ex)
 			}
 			l.armQuietLocked(ex)
 		case wake:
@@ -1178,18 +1198,31 @@ func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
 	return l.cfg.Detector.Find(t.Text)
 }
 
-// isOwnWake reports whether the wake m in t is the one that opened ex, as the
-// final of its interim is: its wake word was captured when ex's was, within
-// finalMoves, or, untimed, starts where ex's did on the socket. A result with
-// no words cannot be placed, and is not.
-func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
-	if len(t.Words) == 0 || !ex.wakeWords {
+// wakePlace is where a wake word is: its capture time (zero untimed) and its start on
+// the socket, which an interim and its final share; wakeWords says its result had words
+// at all.
+type wakePlace struct {
+	wakeSaid  time.Time
+	wakeStart float64
+	wakeWords bool
+}
+
+func placeOf(t *Transcript, m transcript.Match) wakePlace {
+	return wakePlace{wakeSaidAt(t, m), wakeStart(t, m), len(t.Words) > 0}
+}
+
+// isOwnWake reports whether the wake m in t is the one at p, as the final of its
+// interim is: its wake word was captured when p's was, within finalMoves, or, untimed,
+// starts where p's did on the socket. A result with no words cannot be placed, and is
+// not.
+func (p *wakePlace) isOwnWake(t *Transcript, m transcript.Match) bool {
+	if len(t.Words) == 0 || !p.wakeWords {
 		return false
 	}
-	if said := wakeSaidAt(t, m); !said.IsZero() && !ex.wakeSaid.IsZero() {
-		return said.Sub(ex.wakeSaid).Abs() <= finalMovesDuration
+	if said := wakeSaidAt(t, m); !said.IsZero() && !p.wakeSaid.IsZero() {
+		return said.Sub(p.wakeSaid).Abs() <= finalMovesDuration
 	}
-	return sameStart(ex.wakeStart, wakeStart(t, m))
+	return sameStart(p.wakeStart, wakeStart(t, m))
 }
 
 // fromWake is t's text from the wake phrase m on.
@@ -1218,6 +1251,27 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	// The wake sound plays within 300 ms of the wake (R4): an answer sound
 	// still playing gives way, also when no exchange opens.
 	l.cutAnswerSoundsLocked()
+	v := l.voiceLocked()
+	if v == nil {
+		return
+	}
+	sessionID, starts := l.sessionMark()
+	ex := l.newExchangeLocked(t, m, now, sessionID, starts)
+	// The wake goes to /ws now, naming ex's session, or none before it has
+	// one: an exchange that starts its recording session gets it only at the
+	// question's first final transcript, a second or more after the wake.
+	l.notifyLocked(EventWakeHeard, ex.sessionID)
+	l.playLocked(WakeChime(), func(at monoclock.Stamp) {
+		l.mu.Lock()
+		defer l.unlock()
+		l.exTimingLocked(ex, "wake_chime_queued", at)
+	})
+	ex.tapDrops = l.cfg.Tap.Dropped()
+	l.talkLocked(v, ex, l.roomAudioLocked(replayOf(t, m, now)))
+}
+
+// voiceLocked is the voice for a wake, or nil, with the error sound, if there is none.
+func (l *Loop) voiceLocked() Voice {
 	v, err := l.cfg.Voice()
 	if err == nil && v == nil {
 		err = errors.New("no voice")
@@ -1229,10 +1283,15 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 			defer l.unlock()
 			l.timingLocked("error_sound", l.sessionNow(), at)
 		})
-		return
+		return nil
 	}
-	sessionID, starts := l.sessionMark()
-	ex := &loopExchange{openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
+	return v
+}
+
+// newExchangeLocked opens the exchange of the wake m in t, which came at at, when the
+// recorder's session was sessionID, "" for none, after starts starts.
+func (l *Loop) newExchangeLocked(t *Transcript, m transcript.Match, at time.Time, sessionID string, starts uint64) *loopExchange {
+	ex := &loopExchange{openSeq: starts, openedAt: at, lastRoom: at, notified: map[string]bool{}}
 	l.ex = ex
 	l.floor = make(chan struct{})
 	if out := l.cfg.Output; out != nil {
@@ -1243,16 +1302,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		l.settleLocked(ex, sessionID)
 	}
 	l.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
-	// The wake goes to /ws now, naming ex's session, or none before it has
-	// one: an exchange that starts its recording session gets it only at the
-	// question's first final transcript, a second or more after the wake.
-	l.notifyLocked(EventWakeHeard, ex.sessionID)
-	l.playLocked(WakeChime(), func(at monoclock.Stamp) {
-		l.mu.Lock()
-		defer l.unlock()
-		l.exTimingLocked(ex, "wake_chime_queued", at)
-	})
-	ex.wakeSaid, ex.wakeStart, ex.wakeWords = wakeSaidAt(t, m), wakeStart(t, m), len(t.Words) > 0
+	ex.wakePlace = placeOf(t, m)
 	ex.heardFrom = ex.wakeSaid
 	if ex.heardFrom.IsZero() {
 		ex.heardFrom = t.From
@@ -1262,7 +1312,14 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	}
 	ex.hear(t, fromWake(t, m))
 	ex.wordAfterWake = strings.TrimSpace(m.Rest) != ""
+	return ex
+}
 
+// talkLocked gives ex its conversation of v. The tap's replay, from the wake word, and
+// what follows go there on to: a kept session gets them only once its unmute is done, as
+// a muted session drops what it is sent, and a new session that keeps itself only once
+// it was told its held results (talkForLocked). The tap queues them meanwhile.
+func (l *Loop) talkLocked(v Voice, ex *loopExchange, a *roomAudio) {
 	tk, unmuted := l.talkForLocked(v, ex)
 	ex.talk = tk
 	tk.exchanges = append(tk.exchanges, ex)
@@ -1271,25 +1328,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		tk.timer.Stop()
 	}
 	l.holdLocked(tk)
-	// The tap's replay starts now, from the wake word; a kept session gets it,
-	// and what follows, only once its unmute is done, as a muted session drops
-	// what it is sent, and a new session that keeps itself only once it was
-	// told its held results (talkForLocked). The tap queues it meanwhile.
-	ex.tapDrops = l.cfg.Tap.Dropped()
-	stream := l.cfg.Tap.Open(replayOf(t, m, now))
-	stopped := tk.stopped
-	l.gs.spawn(func() {
-		if unmuted != nil {
-			select {
-			case <-unmuted:
-			case <-stopped:
-				return
-			}
-		}
-		for f := range stream {
-			tk.push(f)
-		}
-	})
+	a.to <- hearingVoice{tk: tk, unmuted: unmuted}
 	l.armQuietLocked(ex)
 }
 
@@ -1316,15 +1355,10 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	l.wakeCutsLocked(ex.session())
 	if tk := l.keptLocked(); tk != nil {
 		if v.KeepsSession() && tk.source == v && sameSession(tk, ex) {
-			tk.muted = false
 			// The held results first: the room's words reach the voice once
 			// its unmute is done, and "Wispr, go ahead" asks for them.
 			l.tellHeldLocked(tk, ex)
-			done := make(chan struct{})
-			tk.ops.push(func() {
-				_ = tk.conv.Mute(false)
-				close(done)
-			})
+			done := tk.unmuteLocked()
 			l.noteLocked(ex, EventExchangeStarted)
 			return tk, done
 		}
@@ -1353,6 +1387,25 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	}
 	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
 	return tk, unmuted
+}
+
+// muteLocked closes tk's input: its voice hears the room no more.
+func (tk *talk) muteLocked() {
+	if !tk.muted {
+		tk.muted = true
+		tk.ops.push(func() { _ = tk.conv.Mute(true) })
+	}
+}
+
+// unmuteLocked opens tk's input again. The channel closes once that is done.
+func (tk *talk) unmuteLocked() <-chan struct{} {
+	tk.muted = false
+	done := make(chan struct{})
+	tk.ops.push(func() {
+		_ = tk.conv.Mute(false)
+		close(done)
+	})
+	return done
 }
 
 // keptLocked is the open conversation of a voice that keeps its session.
@@ -1634,6 +1687,9 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		}
 		if inExchange {
 			l.armQuietLocked(ex)
+			if ex.unheld != nil {
+				l.lookSoonLocked(ex)
+			}
 		}
 	case SpeechEnded:
 		tk.speaking = false
@@ -1643,10 +1699,12 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		last := now
 		if !e.At.IsZero() && e.At.Before(now) {
 			last = e.At
-			if started, ok := tk.startedAt[e.Speech]; ok && last.Before(started) {
-				last = started
-			}
 		}
+		from, ok := tk.startedAt[e.Speech]
+		if !ok {
+			from = last
+		}
+		last = later(last, from)
 		delete(tk.startedAt, e.Speech)
 		// Only a speech the room heard can echo back: a held one's end
 		// opens no echo window.
@@ -1656,10 +1714,13 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		delete(tk.audible, e.Speech)
 		if inExchange {
 			ex.voiceLast = later(ex.voiceLast, last)
-			ex.unheld = later(ex.unheld, last.Add(-ex.held(now)))
 			ex.voiceSpoke = true
 			l.noteLocked(ex, EventSpoken)
 			l.armQuietLocked(ex)
+			if q := ex.unheld; q != nil {
+				q.spoke(from, last)
+				l.lookSoonLocked(ex)
+			}
 		}
 	case Call:
 		l.callLocked(tk, e, now)
@@ -1878,6 +1939,9 @@ func (l *Loop) leaveUndecidedLocked(tk *talk, words func(*loopFragment) bool) {
 // flushSaidLocked writes each run, preserving the row of its first fragment. A
 // run decided to wait can hold what the room heard meanwhile (endHeardLocked).
 func (l *Loop) flushSaidLocked(ex *loopExchange) {
+	if ex.talk == nil { // no voice ever had it (settleWaitingLocked)
+		return
+	}
 	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
 		l.abandonSaidLocked(ex)
 		return
@@ -2593,16 +2657,18 @@ func (l *Loop) holdLocked(tk *talk) {
 }
 
 // push queues f for tk's voice, or drops it when the voice reads too slowly
-// or tk is closed.
-func (tk *talk) push(f audio.Frame) {
+// (false) or tk is closed.
+func (tk *talk) push(f audio.Frame) bool {
 	tk.audioMu.Lock()
 	defer tk.audioMu.Unlock()
 	if tk.audioShut {
-		return
+		return true
 	}
 	select {
 	case tk.audio <- f:
+		return true
 	default:
+		return false
 	}
 }
 
@@ -2631,16 +2697,36 @@ drain:
 // voice speaks. While its voice works it checks every loopCheckEvery, so the
 // quiet starts as the work ends.
 func (l *Loop) armQuietLocked(ex *loopExchange) {
-	if ex.timer != nil {
-		ex.timer.Stop()
-		ex.timer = nil
-	}
 	if ex.ended || ex.talk != nil && ex.talk.speaking {
+		ex.stopTimer()
 		return
 	}
 	d := max(ex.deadline().Sub(l.now()), 0)
 	if ex.working {
 		d = min(d, loopCheckEvery)
+	}
+	l.lookInLocked(ex, d)
+}
+
+func (ex *loopExchange) stopTimer() {
+	if ex.timer != nil {
+		ex.timer.Stop()
+		ex.timer = nil
+	}
+}
+
+// lookInLocked makes ex's quiet timer look in d: sooner if a hold would have let the
+// quiet run out sooner, and each loopCheckEvery while it is not known yet if what the
+// room said came before that (unheldQuiet).
+func (l *Loop) lookInLocked(ex *loopExchange, d time.Duration) {
+	ex.stopTimer()
+	if q := ex.unheld; q != nil {
+		if left := q.runsOut().Sub(l.now()); left > 0 {
+			d = min(d, left)
+		}
+		if len(q.said) > 0 || l.wake != nil || !q.ends.IsZero() || q.heldFor > 0 && q.idle.IsZero() {
+			d = min(d, loopCheckEvery)
+		}
 	}
 	ex.timer = l.after(d, weakly(ex, l.quietWaited))
 }
@@ -2650,13 +2736,21 @@ func (l *Loop) armQuietLocked(ex *loopExchange) {
 // last speech and the end of its voice's work.
 func (ex *loopExchange) deadline() time.Time {
 	if ex.noWord() {
-		return ex.openedAt.Add(loopNoWordWait)
+		d := loopNoWordWait
+		if ex.unheld != nil {
+			d += ex.unheld.heldFor // its voice hears the wake, or answers, later by that
+		}
+		return ex.openedAt.Add(d)
 	}
 	last := ex.lastSpeech()
 	if ex.workedAt.After(last) {
 		last = ex.workedAt
 	}
-	return last.Add(ExchangeQuietWait)
+	end := last.Add(ExchangeQuietWait)
+	if ex.unheld != nil {
+		end = later(end, ex.unheld.runsOut()) // an answer that a hold delayed still comes
+	}
+	return end
 }
 
 // noWord reports whether nothing followed ex's wake: no word of the room, no
@@ -2671,40 +2765,6 @@ func (ex *loopExchange) lastSpeech() time.Time {
 		return ex.voiceLast
 	}
 	return ex.lastRoom
-}
-
-// outlive reports whether ex is open at now only because a delete held a call of it
-// (HoldCalls): without the hold, its voice would have worked and spoken sooner, and the
-// quiet after that would be over. Once so, it stays so. An exchange whose recording is
-// deleted under such a call counts too (SessionsDeleted).
-func (ex *loopExchange) outlive(now time.Time) bool {
-	held := ex.held(now)
-	last := later(ex.lastRoom, ex.unheld)
-	if ex.busy() {
-		last = later(last, now.Add(-held))
-	}
-	ex.outlived = ex.outlived || held > 0 && now.Sub(last) >= ExchangeQuietWait
-	return ex.outlived
-}
-
-// held is how long deletes have held calls of ex since the room last spoke.
-func (ex *loopExchange) held(now time.Time) time.Duration {
-	if ex.heldAt.IsZero() {
-		return ex.heldFor
-	}
-	return ex.heldFor + now.Sub(ex.heldAt)
-}
-
-func later(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
-
-// busy reports whether the voice of ex speaks or works now, as far as the quiet saw it.
-func (ex *loopExchange) busy() bool {
-	return ex.working || ex.calling() || ex.talk != nil && ex.talk.speaking
 }
 
 // calling reports whether a call of ex has not settled: it runs (a write the
@@ -2760,32 +2820,38 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	pending := conv != nil && conv.Pending() > 0
 	l.mu.Lock()
 	defer l.unlock()
-	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
+	if l.closed || ex.ended || l.ex != ex {
 		return
 	}
 	now := l.now()
 	working := ex.calling() || pending
+	l.lookLocked(ex, working)
+	if ex.ended || ex.talk != nil && ex.talk.speaking {
+		return
+	}
 	if ex.working && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
-		if end := now.Add(-ex.held(now)); end.After(ex.looksAt) {
-			ex.unheld = later(ex.unheld, end) // work that ends sooner keeps nothing open
-		}
 	}
-	if !ex.working {
+	if !ex.working && (ex.unheld == nil || !ex.unheld.sees) {
 		if d := ex.deadline().Sub(now); d > 0 {
-			ex.timer = l.after(d, weakly(ex, l.quietWaited))
+			l.lookInLocked(ex, d)
 			return
 		}
+	}
+	wait := loopWorkWait
+	if ex.unheld != nil {
+		wait += now.Sub(ex.unheld.at(now)) // the voice did no work as its call was held
+	}
+	if working && now.Before(ex.lastSpeech().Add(wait)) {
+		ex.working, ex.workedAt = true, now
+		l.lookInLocked(ex, loopCheckEvery)
+		return
+	}
+	if l.wake != nil { // it waits for ex, which stays open for it
+		l.lookInLocked(ex, loopCheckEvery)
+		return
 	}
 	if working {
-		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
-			if !ex.working {
-				ex.looksAt = later(ex.lastRoom, ex.unheld).Add(ExchangeQuietWait)
-			}
-			ex.working, ex.workedAt = true, now
-			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
-			return
-		}
 		l.endExchangeLocked(ex, "its voice worked a minute with no speech")
 		return
 	}
@@ -2817,11 +2883,15 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
+	if l.wake == nil {
+		l.cfg.Tap.CloseOut()
+	} else { // the tap is the waiting wake's: it waited for ex, and opens its own exchange
+		l.later = append(l.later, l.openEnded)
+	}
 	if l.ex == ex {
 		l.ex = nil
 		close(l.floor)
 	}
-	l.cfg.Tap.CloseOut()
 	if dropped := l.cfg.Tap.Dropped() - ex.tapDrops; dropped > 0 {
 		l.logf("voice: the tap dropped %d frames of room audio the voice read too slowly", dropped)
 	}
@@ -2838,10 +2908,7 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	tk.inExchange = false
 	tk.idleSince = ex.endedAt
 	l.holdLocked(tk)
-	if !tk.muted {
-		tk.muted = true
-		tk.ops.push(func() { _ = tk.conv.Mute(true) })
-	}
+	tk.muteLocked()
 	if why := tk.closeAtEnd; why != "" {
 		tk.refusal = why
 		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: why})
@@ -3240,6 +3307,9 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	default:
 		l.startCallLocked(c)
 	}
+	if ex.unheld != nil {
+		l.lookSoonLocked(ex)
+	}
 }
 
 // lateCallLocked refuses a call of a conversation that is closing: after a
@@ -3276,7 +3346,7 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	if l.deleting[ex.sessionID] > 0 {
-		ex.heldAt = l.now() // heldFor has the time before (startWaitingLocked)
+		ex.unheldNow().hold(l.now())
 		ex.waiting = append(ex.waiting, c)
 		return
 	}
@@ -3425,6 +3495,9 @@ func (l *Loop) answerLocked(c *loopCall) {
 		if !tk.inExchange && !tk.closing {
 			l.checkSoonLocked(tk)
 		}
+		if c.ex.unheld != nil {
+			l.lookSoonLocked(c.ex)
+		}
 	})
 	if !tk.inExchange {
 		l.checkSoonLocked(tk)
@@ -3441,6 +3514,10 @@ func (l *Loop) cancelledLocked(tk *talk, callID string) {
 	}
 	c.settled, c.cancelled = true, true
 	delete(tk.calls, callID)
+	if q := c.ex.unheld; q != nil && slices.Contains(c.ex.waiting, c) { // without the hold, its answer could have been said by now
+		now := l.now()
+		c.ex.workedAt, q.may = later(c.ex.workedAt, now), later(q.may, now)
+	}
 	if c.cancel != nil {
 		c.cancel()
 	}
@@ -3627,9 +3704,14 @@ func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 // startWaitingLocked starts the calls that wait for ex's session, or refuses
 // them when it has none.
 func (l *Loop) startWaitingLocked(ex *loopExchange) {
+	if q := ex.unheld; q != nil {
+		if l.deleting[ex.sessionID] > 0 && !q.heldAt.IsZero() {
+			return // a delete holds them on
+		}
+		q.release(l.now())
+	}
 	waiting := ex.waiting
 	ex.waiting = nil
-	ex.heldFor, ex.heldAt = ex.held(l.now()), time.Time{}
 	for _, c := range waiting {
 		if ex.sessionID != "" {
 			l.startCallLocked(c)
@@ -3964,6 +4046,22 @@ func (l *Loop) onAudible(e *audio.AudibleEvent) {
 }
 
 // --- what the room said ---
+
+// hearResult takes t, with the wake m in it if wake, into ex. Its own wake result (the
+// final of the interim that opened it) is heard from its wake word on, and with nothing
+// after the wake it is no word after the wake: the 4 s rule still holds. Any other result
+// is the room's, words before a wake in it too.
+func (ex *loopExchange) hearResult(t *Transcript, m transcript.Match, wake bool) {
+	ownWake := wake && ex.isOwnWake(t, m)
+	text := t.Text
+	if ownWake && len(ex.finals) == 0 {
+		text = fromWake(t, m)
+	}
+	ex.hear(t, text)
+	if !ownWake || strings.TrimSpace(m.Rest) != "" {
+		ex.wordAfterWake = true
+	}
+}
 
 // hear takes t's text into ex's heard text: a final joins it, an interim
 // stands for what follows the last final.
