@@ -307,7 +307,7 @@ func TestReadingClipRefuses(t *testing.T) {
 			if _, err := os.Stat(out); err == nil {
 				existed = true
 			}
-			flags := []string{"-out", out, "-paragraph-seconds", "1"}
+			flags := []string{"-out", out, "-paragraphs", "4", "-paragraph-seconds", "1"}
 			code, stdout, stderr := runReadingClip(t, append(flags, args...)...)
 			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.want) {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want 1, nothing, and a message with %q", code, stdout, stderr, tc.want)
