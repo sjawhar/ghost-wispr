@@ -333,3 +333,83 @@ func TestTwoIndexRunsOfTheSameTextLeaveEachChunkOnce(t *testing.T) {
 		})
 	}
 }
+
+// heldOnceSummarizer summarizes each text it is given. Once armed, it holds
+// its next call until release closes.
+type heldOnceSummarizer struct {
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *heldOnceSummarizer) Summarize(_ context.Context, _, transcript string) (string, string, string, string, error) {
+	if s.armed.CompareAndSwap(true, false) {
+		close(s.entered)
+		<-s.release
+	}
+	return "A title", "About " + transcript, "default", "{}", nil
+}
+
+// TestARefinementPublishedAfterTheSummaryReadTheLiveWordsIsIndexed fails if
+// a session whose refinement is published after its summary read the live
+// words ends without a completed summary, or without its refined text's
+// chunks and only those. The end's summary reads the live words (an end
+// that started no refinement, generateSummary); the refinement, late,
+// publishes other words at the same transcript generation, during the
+// summarizer call or during the index of the live words, and the summary
+// the publication started is made as the refinement's commit makes it
+// (refineFence). Then the end's summary, or its index, goes on.
+func TestARefinementPublishedAfterTheSummaryReadTheLiveWordsIsIndexed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// start starts the end's summary of session s and returns once the
+		// refinement may publish: the summary or its index is held in its
+		// call, and release lets it go on.
+		start func(t *testing.T, store *storage.SQLiteStore) (manager *Manager, release func())
+	}{
+		{"published during the summarizer call", func(t *testing.T, store *storage.SQLiteStore) (*Manager, func()) {
+			summarizer := &heldOnceSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+			summarizer.armed.Store(true)
+			manager := NewManager(store, nil, summarizer, nil, nil, 0)
+			manager.SetIndexer(embedding.NewIndexer(&wordCountEmbedder{}, store, fenceChunkWords))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if err := manager.generateSummary(context.Background(), "s", fenceStarted); err != nil {
+					t.Error(err)
+				}
+			}()
+			waitForFence(t, "the summarizer call", summarizer.entered)
+			return manager, func() {
+				close(summarizer.release)
+				waitForFence(t, "the summary of the live words to end", done)
+			}
+		}},
+		{"published during the index of the live words", func(t *testing.T, store *storage.SQLiteStore) (*Manager, func()) {
+			embedder := &wordCountEmbedder{entered: make(chan struct{}), release: make(chan struct{})}
+			embedder.armed.Store(true)
+			manager := NewManager(store, nil, summarizerMock{}, nil, nil, 0)
+			manager.SetIndexer(embedding.NewIndexer(embedder, store, fenceChunkWords))
+			summarizeFence(t, manager, "s")
+			waitForFence(t, "the index of the live words to embed its first chunk", embedder.entered)
+			return manager, func() { close(embedder.release) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFenceSession(t, fenceLongText)
+			manager, release := tc.start(t, store)
+			refineFence(t, manager, store, "s", fenceShortText)
+			release()
+			stopFenceManager(t, manager)
+
+			session, err := store.GetSession("s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fenceChunksOf(fenceShortText)
+			if got := fenceStoredChunks(t, store, "s"); session.SummaryStatus != storage.SummaryCompleted || !maps.Equal(got, want) {
+				t.Fatalf("the session's summary is %q and it has chunks %v; want a completed summary and the refined text's chunks, %v (the live words' are %v)", session.SummaryStatus, got, want, fenceChunksOf(fenceLongText))
+			}
+		})
+	}
+}
