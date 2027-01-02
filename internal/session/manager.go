@@ -1134,13 +1134,24 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		end = sessionEnd{sessionID: sessionID, endedAt: time.Now().UTC()}
 	}
 	end.wordsWaited = false
+	// recordingClosed is where the recording of a retried end closed, at
+	// its first attempt, when retried.
+	recordingClosed, retried := time.Duration(0), false
 	if end.sessionID == sessionID && end.closeStored {
 		// A retry of an end whose recording closed already: a word
 		// captured before this claim is the session's, and a word captured
 		// after it waits for the next one (placeLocked, takeWordsLocked).
+		// The recording closed at the first attempt, read in the same hold:
+		// a word said between that close and this claim that Deepgram
+		// finalizes only once this end has returned is in no recording of
+		// the session, which can no longer take it, and opens the next one
+		// (raiseFloorToCloseLocked).
 		m.split, m.splitSet = 0, true
 		if m.stream != nil {
 			m.split = m.stream.Captured()
+		}
+		if since, closed := m.sinceCloseLocked(); closed {
+			recordingClosed, retried = m.split-since, true
 		}
 	}
 	// Claim the end, so a second caller cannot end the same session again and
@@ -1286,7 +1297,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.failedEnd = sessionEnd{}
 	m.endManualLocked()
 	// No word captured before the recording closed reaches a later session.
-	closing := m.closeLocked(sessionID)
+	closing := m.closeLocked(sessionID, recordingClosed, retried)
 	m.endingSession = false
 	m.sealedSession = ""
 	m.splitSet = false
@@ -2820,11 +2831,15 @@ func (m *Manager) ResumeCapture() {
 // split point (splitLocked), which placed and took the words: the stream's
 // count less the audio the recorder has taken since, read once; it is never
 // early, as live transcription gets each chunk before the recorder. A
-// buffered word is placed by its middle, read when its result came
-// (timeCapturedLocked). It returns the close, and the words it dropped, or
-// false when no recording has closed. It must be called with m.mu held; the
-// recorder and the live stream never take m.mu.
-func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []heldWord, ok bool) {
+// retried end splits at its claim instead, past where its recording closed
+// at the first attempt (recordingClosed, when retried): the floor stands at
+// that close, and the words between the two, which the end took, go to the
+// session only while its end has not returned (closing). A buffered word is
+// placed by its middle, read when its result came (timeCapturedLocked). It
+// returns the split, and the words it dropped, or false when no recording
+// has closed. It must be called with m.mu held; the recorder and the live
+// stream never take m.mu.
+func (m *Manager) raiseFloorToCloseLocked(recordingClosed time.Duration, retried bool) (closedAt time.Duration, dropped []heldWord, ok bool) {
 	if m.stream == nil {
 		return 0, nil, false
 	}
@@ -2832,7 +2847,10 @@ func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []h
 	if !closed {
 		return 0, nil, false
 	}
-	m.floor = max(m.floor, closedAt)
+	if !retried {
+		recordingClosed = closedAt
+	}
+	m.floor = max(m.floor, recordingClosed)
 	words := m.buffer.Flush()
 	var kept []heldWord
 	for _, word := range words {
@@ -2847,16 +2865,20 @@ func (m *Manager) raiseFloorToCloseLocked() (closedAt time.Duration, dropped []h
 }
 
 // closing is a session whose end has ended it and not yet returned. The
-// words Deepgram finalizes meanwhile that were captured before its
-// recording closed, from from to at on stream's count, fall under the floor
-// the end raised; they wait in words for the end to store instead
-// (keptLocked, finishClosing), as do those it finalizes while capture is
-// paused (givePausedLocked).
+// words Deepgram finalizes meanwhile that were captured before its split,
+// from from to at on stream's count, fall under the floor the end raised;
+// they wait in words for the end to store instead (keptLocked,
+// finishClosing), as do those it finalizes while capture is paused
+// (givePausedLocked). For a retried end, the floor stands at its
+// recording's close, before at (raiseFloorToCloseLocked): aboveFloor says
+// the closing holds the words from the floor to at as the floor would, until
+// the end returns (beforeFloorLocked).
 type closing struct {
-	id       string
-	stream   LiveStream
-	from, at time.Duration
-	words    []heldWord
+	id         string
+	stream     LiveStream
+	from, at   time.Duration
+	aboveFloor bool
+	words      []heldWord
 }
 
 // take returns the words waiting for c and empties it. It must be called
@@ -2909,18 +2931,20 @@ func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word, carry any)
 }
 
 // closeLocked raises the floor to the close of session id's recording
-// (raiseFloorToCloseLocked) as its end ends it, and returns the session's
-// closing: until the end returns, the words from before that close, and
-// from after the floor it found, go to it, as do those finalized while
-// capture is paused. It must be called with m.mu held.
-func (m *Manager) closeLocked(id string) *closing {
+// (raiseFloorToCloseLocked; recordingClosed, when its end is retried) as its
+// end ends it, and returns the session's closing: until the end returns,
+// the words from before the end's split, and from after the floor it found,
+// go to it, as do those finalized while capture is paused. It must be
+// called with m.mu held.
+func (m *Manager) closeLocked(id string, recordingClosed time.Duration, retried bool) *closing {
 	c := &closing{id: id, stream: m.stream, from: m.floor}
 	m.closings = append(m.closings, c)
-	closedAt, dropped, ok := m.raiseFloorToCloseLocked()
+	closedAt, dropped, ok := m.raiseFloorToCloseLocked(recordingClosed, retried)
 	if !ok || closedAt <= c.from {
 		return c
 	}
 	c.at = closedAt
+	c.aboveFloor = closedAt > m.floor
 	for _, word := range dropped {
 		m.keepLocked(c.stream, word.Word, word.carry)
 	}
@@ -2928,11 +2952,13 @@ func (m *Manager) closeLocked(id string) *closing {
 }
 
 // finishClosing is the last take of the end of c's session, which seals it:
-// it stores the words from before the close that Deepgram finalized since
+// it stores the words from before the split that Deepgram finalized since
 // the end ended the session, until a take finds none, and in that hold stops
-// them going to it: from then the floor drops them. It logs the words the
-// end's stores lost (loss), and returns how many segments it stored or left
-// to the flush ahead of it (storeLateLocked).
+// them going to it: from then the floor drops those from before the
+// recording's close, and those of a retried end from after it open the next
+// session. It logs the words the end's stores lost (loss), and returns how
+// many segments it stored or left to the flush ahead of it
+// (storeLateLocked).
 func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) (stored int) {
 	m.mu.Lock()
 	stored = m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
@@ -2983,12 +3009,23 @@ func (m *Manager) storeLateLocked(ctx context.Context, id string, take func() []
 }
 
 // beforeFloorLocked reports whether the point at seconds into stream was
-// captured before the floor. It must be called with m.mu held.
+// captured before the floor, or before the split of a retried end on stream
+// that has not returned, which holds the words from its floor to its split
+// (closing). It must be called with m.mu held.
 func (m *Manager) beforeFloorLocked(stream LiveStream, at float64) bool {
-	if stream == nil || m.floor <= 0 {
+	if stream == nil {
 		return false
 	}
-	return stream.CapturedBefore(time.Duration(at*float64(time.Second))) < m.floor
+	floor := m.floor
+	for _, c := range m.closings {
+		if c.aboveFloor && c.stream == stream {
+			floor = max(floor, c.at)
+		}
+	}
+	if floor <= 0 {
+		return false
+	}
+	return stream.CapturedBefore(time.Duration(at*float64(time.Second))) < floor
 }
 
 // afterFloorLocked returns result mr, timed in stream, without its words
@@ -2996,7 +3033,8 @@ func (m *Manager) beforeFloorLocked(stream LiveStream, at float64) bool {
 // nothing else, and else a copy that keeps only the later words, with its
 // Transcript rebuilt from them (MessageKeptOn). The floor is the latest
 // capture resume, or the close of the last recording whose session has
-// ended, whichever is later. Deepgram lags the microphone after an outage, so
+// ended, whichever is later, or, until a retried end returns, its split
+// (beforeFloorLocked). Deepgram lags the microphone after an outage, so
 // a pause's Finalize finalizes only what it has reached, and its results for
 // the last words before a pause or a close can come after it, even in one
 // result with the first words after it. A word is placed by its middle. A

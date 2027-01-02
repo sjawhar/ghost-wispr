@@ -285,10 +285,7 @@ func (m *Manager) splitLocked() (time.Duration, bool) {
 	if m.splitSet {
 		return m.split, true
 	}
-	if m.recorder == nil {
-		return 0, false
-	}
-	since, closed := m.recorder.SinceClose()
+	since, closed := m.sinceCloseLocked()
 	if !closed {
 		return 0, false
 	}
@@ -298,6 +295,16 @@ func (m *Manager) splitLocked() (time.Duration, bool) {
 	}
 	m.split, m.splitSet = captured-since, true
 	return m.split, true
+}
+
+// sinceCloseLocked is how much audio the recorder has taken since the
+// recording that closed last closed; false while a recording is open, or
+// with no recorder. m.mu is held; the recorder never takes it.
+func (m *Manager) sinceCloseLocked() (time.Duration, bool) {
+	if m.recorder == nil {
+		return 0, false
+	}
+	return m.recorder.SinceClose()
 }
 
 // decideEpochLocked appends settled, with the current epoch, as the one fact

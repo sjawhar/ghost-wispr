@@ -521,6 +521,96 @@ func TestAWordAfterAFailedEndGoesToTheFailedMeetingAtItsRetry(t *testing.T) {
 	}
 }
 
+// TestAWordFinalizedAfterARetriedEndReturnsOpensTheNextMeeting fails if a
+// word said after a session's end failed, and before the end is retried, is
+// dropped when Deepgram finalizes it only once the retried end has returned:
+// the floor stood at the retry's split, though the word's audio is in no
+// recording of the session, which can no longer take it. It opens the next
+// session, as a word said after the close does when no end failed. Finalized
+// while the retried end has not returned, it is the session's (the retry's
+// split); captured before the recording closed, it is in the session's
+// recording, and dropped.
+func TestAWordFinalizedAfterARetriedEndReturnsOpensTheNextMeeting(t *testing.T) {
+	const (
+		next    = "the next session"
+		failed  = "the session whose end failed"
+		dropped = "no session"
+	)
+	for _, tc := range []struct {
+		name   string
+		at     time.Duration // where the word starts on the stream
+		during bool          // finalized while the retried end counts the segments
+		want   string
+	}{
+		{name: "said after the failure, finalized once the retry returned", at: 4200 * time.Millisecond, want: next},
+		{name: "said after the failure, finalized before the retry returned", at: 4200 * time.Millisecond, during: true, want: failed},
+		{name: "captured before the recording closed, finalized once the retry returned", at: 3200 * time.Millisecond, want: dropped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &gateStore{countEntered: make(chan struct{}), countRelease: make(chan struct{})}
+			var rec *windowRecorder
+			r := newOwnerRig(t, store.on, func(dir string, real *audio.Recorder) Recorder {
+				rec = newWindowRecorder(dir, real, true, 1)
+				return rec
+			})
+			r.manager.SetMinSessionSegments(1)
+			r.say(1, 2)
+			r.mustHear(true, true, 0, "Bye.")
+			first := r.active()
+			r.say(3, 4)
+			ended := r.endInBackground()
+			rec.waitClosed(t) // the recording closed at 4 s
+			rec.release <- struct{}{}
+			if err := receive(t, ended, "the end whose save fails"); err == nil {
+				t.Fatal("control: the end whose save failed succeeded")
+			}
+			r.say(11) // after the failure, before the retry: 4 s to 5 s
+			retried := r.endInBackground()
+			<-store.countEntered // the retry ended the session and has not returned
+			if !tc.during {
+				close(store.countRelease)
+				if err := receive(t, retried, "the retried end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			kept, err := r.take(timedResult(t, true, true, tc.at, "LATE"), "LATE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.during {
+				close(store.countRelease)
+				if err := receive(t, retried, "the retried end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			stored, in := r.storedIn()["LATE"]
+			switch tc.want {
+			case next:
+				current := r.active()
+				if current == "" || current == first {
+					t.Fatalf("the current session is %q; want the next one, opened by LATE (LATE stored in %q)", current, stored)
+				}
+				if stored != current {
+					t.Errorf("LATE is stored in %q; want %s, which it opened", stored, current)
+				}
+				if kept == nil {
+					t.Error("the manager kept nothing of LATE's result; the voice hears it, as the next session's")
+				}
+				r.wantStoredWhereOwned()
+			case failed:
+				if stored != first {
+					t.Errorf("LATE is stored in %q; want %s, said before its retried end claimed it", stored, first)
+				}
+			case dropped:
+				if in || kept != nil {
+					t.Errorf("LATE is stored in %q (kept %v); want it dropped: its audio is in %s's recording", stored, kept != nil, first)
+				}
+			}
+		})
+	}
+}
+
 // TestAResumeGivesTheBufferToTheCurrentMeeting fails if a final whose
 // utterance had not ended when capture paused is dropped when capture
 // resumes before the pause's end ends the meeting: the meeting voice holds
