@@ -102,7 +102,7 @@ type opened struct {
 }
 
 // openWith opens a conversation of an Agent made from cfg (its URL set, its
-// key and OpenBound filled in when unset) for start (its Out and Audio
+// key, OpenBound and instructions filled in when unset) for start (its Out and Audio
 // filled in when nil), plays the handshake, and releases its audio as the
 // loop does in an exchange.
 //
@@ -127,6 +127,9 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	}
 	if cfg.OpenBound == nil {
 		cfg.OpenBound = dgagenttest.NoOpenBound
+	}
+	if cfg.Instructions == "" {
+		cfg.Instructions = roomWords
 	}
 	agent, err := New(&cfg)
 	if err != nil {
