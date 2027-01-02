@@ -170,7 +170,6 @@ def setup(flags):
         agents[ids[2]]["behaviour"]["reads"] = False
     if "agent-reads-as-other" in flags:
         agents[ids[3]]["behaviour"]["reader"] = ids[4]
-        agents[ids[4]]["behaviour"]["reads"] = False
     if "agent-reads-other-meeting" in flags:
         agents[ids[5]]["behaviour"]["read_session"] = "20270101090000"
     if "agent-never-leaves" in flags:
@@ -748,10 +747,14 @@ want_rc 1
 want_line "^PASS: run 1: ${ids[2]} is in the list"
 want_line "^FAIL: run 1: ${ids[2]} read no range of 20270102100000 as the reader within 3 s of the join request"
 
+# An agent that reads with another agent's id as the reader: the log holds no read by it. The log
+# names the reader the caller gives (the reader grants nothing), so the other agent, which reads too,
+# passes on its own read.
 setup agent-reads-as-other
 run_driver --runs 1 --window 3
 want_rc 1
-want_line "^FAIL: run 1: ${ids[4]} read no range of 20270102100000 as the reader"
+want_line "^FAIL: run 1: ${ids[3]} read no range of 20270102100000 as the reader within 3 s of the join request"
+want_line "^PASS: run 1: ${ids[4]} read a range of 20270102100000 as the reader"
 
 setup agent-reads-other-meeting
 run_driver --runs 1 --window 3
