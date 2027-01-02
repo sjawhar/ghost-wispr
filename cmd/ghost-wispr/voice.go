@@ -17,6 +17,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -28,16 +30,15 @@ import (
 // voiceControl is the voice as the rest of the unit drives it: the exchange
 // loop (voice.Loop).
 type voiceControl interface {
-	SessionStarted(sessionID string, seq uint64)
-	SessionEnded(sessionID string)
+	Heard(t *voice.Transcript)
+	Apply(f any)
 	EnabledChanged()
 	SessionsDeleted(sessionIDs []string)
-	SegmentsDeleted(sessionID string)
+	SegmentsDeleted(sessionID string, spans []storage.ErasedSpan)
 	GateClosed(closings int)
 	Stop(reason string)
 	Started()
 	RedCheckFailed()
-	OnTranscript(t *voice.Transcript)
 	OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp)
 	WithFloor(ctx context.Context, start func()) error
 	Deliver(ctx context.Context, message *envoy.Message) error
@@ -120,9 +121,19 @@ func followVoiceEnabled(link *voiceLink, session *envoyLifetime) func(*config.Co
 	}
 }
 
-func (l *voiceLink) OnTranscript(t *voice.Transcript) {
+// Heard hands the voice a result the session manager kept, in its place in
+// the manager's stream of meeting facts (deliverMeetingFact).
+func (l *voiceLink) Heard(t *voice.Transcript) {
 	if v := l.get(); v != nil {
-		v.OnTranscript(t)
+		v.Heard(t)
+	}
+}
+
+// Apply hands the voice a start, settle, end, close, discard, loss or barrier
+// of the session manager's stream, in its place (deliverMeetingFact).
+func (l *voiceLink) Apply(f any) {
+	if v := l.get(); v != nil {
+		v.Apply(f)
 	}
 }
 
@@ -149,21 +160,6 @@ func (l *voiceLink) Close() {
 	}
 }
 
-// SessionStarted writes the timing lines the voice held for a session as it
-// starts; seq is the start's sequence number.
-func (l *voiceLink) SessionStarted(sessionID string, seq uint64) {
-	if v := l.get(); v != nil {
-		v.SessionStarted(sessionID, seq)
-	}
-}
-
-// SessionEnded drops the held results of an ended session.
-func (l *voiceLink) SessionEnded(sessionID string) {
-	if v := l.get(); v != nil {
-		v.SessionEnded(sessionID)
-	}
-}
-
 // SessionsDeleted forgets deleted sessions.
 func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	if v := l.get(); v != nil {
@@ -171,10 +167,12 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript after a segment delete.
-func (l *voiceLink) SegmentsDeleted(sessionID string) {
+// SegmentsDeleted tells the voice that a line delete of session sessionID
+// erased its record's words in spans, as the store keeps them
+// (wireVoiceSegmentDeletion).
+func (l *voiceLink) SegmentsDeleted(sessionID string, spans []storage.ErasedSpan) {
 	if v := l.get(); v != nil {
-		v.SegmentsDeleted(sessionID)
+		v.SegmentsDeleted(sessionID, spans)
 	}
 }
 
@@ -250,13 +248,12 @@ type voiceDeps struct {
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
-// recordingSessions is what the voice reads of the recorder's sessions: the
-// session.Manager.
-type recordingSessions interface {
-	SettledSession() string
-	SessionMark() (sessionID string, starts uint64)
-	SessionOfStart(seq uint64) string
-	StartSettledAt(seq uint64) time.Time
+// meetingStream is what the voice asks of the recorder's sessions: a place in
+// the session manager's stream of meeting facts, after every fact appended
+// before it (session.Manager.Barrier). The voice reads the manager nowhere
+// else: the stream tells it every start, end and owner.
+type meetingStream interface {
+	Barrier(run func())
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -267,37 +264,34 @@ func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
 // startVoice starts the exchange loop over the speaker output and the
-// recorder's sessions, and sets it on deps.link. voice.enabled and voice.engine
-// are read at each wake, so it starts whatever they say; it returns why it
-// cannot start.
-func startVoice(deps *voiceDeps, recordings recordingSessions) error {
+// recorder's stream of meeting facts, and sets it on deps.link. voice.enabled
+// and voice.engine are read at each wake, so it starts whatever they say; it
+// returns why it cannot start.
+func startVoice(deps *voiceDeps, stream meetingStream) error {
 	if deps.output == nil {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
-	deps.link.set(voice.NewLoop(voiceLoopConfig(deps, recordings)))
+	deps.link.set(voice.NewLoop(voiceLoopConfig(deps, stream)))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
 }
 
-// voiceLoopConfig is the exchange loop's configuration from deps and recordings.
-func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopConfig {
+// voiceLoopConfig is the exchange loop's configuration from deps and stream.
+func voiceLoopConfig(deps *voiceDeps, stream meetingStream) *voice.LoopConfig {
 	return &voice.LoopConfig{
-		Voice:          deps.live,
-		Enabled:        deps.enabled,
-		Tools:          deps.functions,
-		Recorder:       deps.recorder,
-		Tap:            deps.tap,
-		Output:         deps.output,
-		Detector:       transcript.New(deps.wakePhrases),
-		Session:        recordings.SettledSession,
-		SessionMark:    recordings.SessionMark,
-		SessionOfStart: recordings.SessionOfStart,
-		StartSettledAt: recordings.StartSettledAt,
-		Waiting:        deps.waiting,
-		Red:            deps.red,
-		Timing:         deps.timing,
-		Notify:         deps.notify,
-		Notice:         deps.notice,
+		Voice:    deps.live,
+		Enabled:  deps.enabled,
+		Tools:    deps.functions,
+		Recorder: deps.recorder,
+		Tap:      deps.tap,
+		Output:   deps.output,
+		Detector: transcript.New(deps.wakePhrases),
+		Barrier:  stream.Barrier,
+		Waiting:  deps.waiting,
+		Red:      deps.red,
+		Timing:   deps.timing,
+		Notify:   deps.notify,
+		Notice:   deps.notice,
 	}
 }
 
@@ -497,21 +491,36 @@ func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
 	return engines.Deepgram(cfg, unitProviders.of(cfg), transcript.Keyterms(cfg.Voice.WakePhrases, nil))
 }
 
-// wireVoiceSessionHooks makes every session start and end reach the voice,
-// and returns what a session delete (the API's and the GC's) calls to make it
-// forget them.
-func wireVoiceSessionHooks(manager interface {
-	SetSessionStartedHook(func(string, uint64))
-	SetSessionEndedHook(func(string))
-}, link *voiceLink) func([]string) {
-	manager.SetSessionStartedHook(link.SessionStarted)
-	manager.SetSessionEndedHook(link.SessionEnded)
-	return link.SessionsDeleted
+// wireVoiceMeetingFacts makes the session manager's facts reach the voice in
+// the order the manager decided them: its sink is a pump (session.FactPump)
+// that hands them on outside its lock (deliverMeetingFact). The facts queue
+// from now, and tell starts handing them on, as background work of the
+// manager (Go), so the stop waits for the facts appended before it. main
+// calls tell once the voice is in place, or cannot be: the voice then hears
+// every fact from the manager's first, the start of a session that started
+// before the voice was built included, and knows the meeting that records.
+func wireVoiceMeetingFacts(manager interface {
+	SetMeetingSink(func(session.Fact))
+	Go(func(context.Context))
+}, link *voiceLink) (tell func()) {
+	pump := session.NewFactPump(deliverMeetingFact(link))
+	manager.SetMeetingSink(pump.Append)
+	return func() { manager.Go(pump.Run) }
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
+// voiceErasures reads back the spans the line deletes of a session erased
+// its voice record's words in (storage.SQLiteStore.VoiceErasures).
+type voiceErasures interface {
+	VoiceErasures(sessionID string) ([]storage.ErasedSpan, error)
+}
+
+// wireVoiceSegmentDeletion tells the voice of each segment delete or cut once
+// it returned, with every span the session's line deletes erased, as the
+// store keeps them: the voice drops its recent transcript, and what it holds
+// of the session in those spans. Where the spans cannot be read it is told
+// of none, and drops its recent transcript; the store refuses the voice's
+// rows of the erased words, and the voice reads the spans again then.
+func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink, erasures voiceErasures) {
 	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
 		deleteSegment := *hook
 		if deleteSegment == nil {
@@ -519,7 +528,11 @@ func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
 		}
 		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
 			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
+			spans, readErr := erasures.VoiceErasures(sessionID)
+			if readErr != nil {
+				slog.Warn("voice: could not read the spans a line delete erased; the voice drops only its recent transcript", "session_id", sessionID, "error", readErr)
+			}
+			link.SegmentsDeleted(sessionID, spans)
 			return err
 		}
 	}

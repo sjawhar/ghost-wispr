@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/indicator"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/server"
@@ -436,66 +438,149 @@ func (c transcriptCallback) admit(kind string, streamSeconds float64) bool {
 	return false
 }
 
-// voiceListener is the voice as the transcript reader feeds it: the
-// exchange loop.
+// voiceListener is the voice as the transcript reader feeds it directly: it
+// hears Deepgram's UtteranceEnd at once. A result reaches it only through the
+// session manager's stream of meeting facts (deliverMeetingFact).
 type voiceListener interface {
-	OnTranscript(t *voice.Transcript)
 	OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp)
 }
 
 // keptMessager is a session manager that takes each result with the stream
-// of the socket that heard it and reports what of it its transcript keeps
-// (session.Manager.MessageKeptOn): words from before the latest pause are
-// dropped, and the voice reads exactly what is left.
+// of the socket that heard it and the voice's carry
+// (session.Manager.MessageKeptOn): it places the result's words, drops those
+// from before the latest pause, and hands the voice what its transcript kept
+// in its stream of meeting facts, in its place among the starts and ends.
 type keptMessager interface {
 	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error)
 }
 
-// The build fails if the session manager stops reporting what its transcript
-// keeps: the voice would then read every live result, a late wake from before
-// a pause included (contract 4, R4).
+// The build fails if the session manager stops taking the voice's carry: the
+// voice would then read no result, or every live result, a late wake from
+// before a pause included (contract 4, R4).
 var _ keptMessager = (*session.Manager)(nil)
 
+// voiceCarry is what the voice reads a result with besides its words, taken
+// as the transcript callback began handing the result on (Message): the
+// capture gate's closings count and whether it was open, the time on both
+// clocks, and how the socket that heard it times a point of its stream by
+// capture (transcribe.Stream.CapturedAt); nil heardAt times nothing.
+type voiceCarry struct {
+	closings int
+	gateOpen bool
+	entered  monoclock.Stamp
+	heardAt  func(time.Duration) (time.Time, bool, bool)
+}
+
 // Message hands a Deepgram result to the session manager, with the stream of
-// the socket that heard it, then what the manager's transcript kept of it to
-// the voice, with the capture gate's stamp and the time this callback began
-// handing it on, before the manager's work: the SDK runs the callbacks in
-// turn off the socket's one receive loop, so this is callback time, not
-// Deepgram's transport time. On the first words of a recording session the
-// manager's work starts the session.
+// the socket that heard it and the voice's carry: the capture gate's stamp
+// and the time this callback began handing it on, before the manager's work.
+// The SDK runs the callbacks in turn off the socket's one receive loop, so
+// this is callback time, not Deepgram's transport time. It hands the voice
+// nothing itself: the manager's stream does, with the words' place among the
+// meetings (deliverMeetingFact). On the first words of a recording session
+// the manager's work starts the session.
 func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if !c.admit("result", mr.Start) {
 		return nil
 	}
-	entered := monoclock.Now()
-	var closings int
-	open := true
+	carry := &voiceCarry{entered: monoclock.Now(), gateOpen: true, heardAt: c.heardAt}
 	if c.stamp != nil {
-		closings, open = c.stamp()
+		carry.closings, carry.gateOpen = c.stamp()
 	}
-	kept := mr
-	var err error
+	var stream session.LiveStream // nil: the live stream's current socket
+	if c.stream != nil {
+		stream = c.stream
+		carry.heardAt = c.stream.CapturedAt
+	}
 	switch manager := c.manager.(type) {
 	case nil:
+		return nil
 	case keptMessager:
-		var stream session.LiveStream // nil: the live stream's current socket
-		if c.stream != nil {
-			stream = c.stream
-		}
-		kept, err = manager.MessageKeptOn(stream, mr, nil)
+		_, err := manager.MessageKeptOn(stream, mr, carry)
+		return err
 	default:
-		err = manager.Message(mr)
+		return manager.Message(mr)
 	}
-	if c.voice != nil && kept != nil {
-		heardAt := c.heardAt
-		if c.stream != nil {
-			heardAt = c.stream.CapturedAt
-		}
-		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
-			c.voice.OnTranscript(t)
+}
+
+// deliverMeetingFact hands each fact of the session manager's stream to the
+// voice, in the stream's order, outside the manager's lock
+// (session.FactPump): a result the manager kept, with the carry Message gave
+// it, as the voice reads it (heardTranscript); a store's loss of a meeting's
+// words as the spans of the capture clock they were said in (lostSpans); and
+// a start, settle, end, close, discard or barrier as it is. The pump hands on
+// only a result the manager kept. A result or lost word whose carry is not
+// the voice's never reached the voice, and is left out.
+func deliverMeetingFact(link *voiceLink) func(session.Fact) {
+	return func(f session.Fact) {
+		switch f := f.(type) {
+		case *session.ResultFact:
+			kept, placement, carry, _ := f.Result()
+			if t := heardTranscript(kept, placement, carry); t != nil {
+				link.Heard(t)
+			}
+		case session.LostFact:
+			if spans := lostSpans(f.Words); len(spans) > 0 {
+				link.Apply(meeting.Lost{Session: f.Session, Spans: spans})
+			}
+		default:
+			link.Apply(f)
 		}
 	}
-	return err
+}
+
+// heardTranscript is kept, a result the session manager kept and placed so,
+// as the voice reads it (voiceTranscript), with the stamp and timing its
+// carry holds; nil when the carry is not the voice's or the result holds no
+// text.
+func heardTranscript(kept *api.MessageResponse, placement meeting.Placement, carry any) *voice.Transcript {
+	vc, ok := carry.(*voiceCarry)
+	if !ok {
+		return nil
+	}
+	t := voiceTranscript(kept, vc.entered, func() (int, bool) { return vc.closings, vc.gateOpen }, vc.heardAt)
+	if t != nil {
+		t.Placement = placement
+	}
+	return t
+}
+
+// lostSpans are the spans of the capture clock that the words a store lost
+// were said in, each timed as the voice times a word (voiceTranscript, and
+// the loop's read of an untimed word): from when its start was captured,
+// or, where its socket cannot time that, when its result reached the
+// callback, for the word's length. Spans that overlap or touch are joined.
+// A word whose carry is not the voice's never reached the voice, and is left
+// out.
+func lostSpans(words []session.LostWord) []meeting.Span {
+	var spans []meeting.Span
+	for _, w := range words {
+		vc, ok := w.Carry.(*voiceCarry)
+		if !ok {
+			continue
+		}
+		from := vc.entered.Wall
+		if vc.heardAt != nil {
+			// Rounded, as voiceTranscript rounds a word's start.
+			if at, _, ok := vc.heardAt(time.Duration(math.Round(w.Start * float64(time.Second)))); ok {
+				from = at
+			}
+		}
+		to := from.Add(time.Duration(math.Round((w.End - w.Start) * float64(time.Second))))
+		spans = append(spans, meeting.Span{From: from, To: to})
+	}
+	slices.SortFunc(spans, func(a, b meeting.Span) int { return a.From.Compare(b.From) })
+	var joined []meeting.Span
+	for _, s := range spans {
+		if n := len(joined); n > 0 && !s.From.After(joined[n-1].To) {
+			if s.To.After(joined[n-1].To) {
+				joined[n-1].To = s.To
+			}
+			continue
+		}
+		joined = append(joined, s)
+	}
+	return joined
 }
 
 // voiceTranscript is mr, which arrived at at (on both clocks), as the voice
@@ -1159,11 +1244,12 @@ func main() {
 	}
 
 	manager := session.NewManager(store, audioRecorder, sessionSummarizer, hub, detector, cfg.MinSessionSegments, appLogger)
-	// The meeting voice, once it runs, drops what an ended session still
-	// holds and forgets a deleted session. The voice link is wired to the
-	// capture gate below, before anything can close it.
+	// The meeting voice, once it runs, hears the manager's results, starts,
+	// ends and losses in the order the manager decided them (tellVoice, once
+	// the voice is built). The voice link is wired to the capture gate below,
+	// before anything can close it.
 	var voiceHooks voiceLink
-	sessionsForgotten := wireVoiceSessionHooks(manager, &voiceHooks)
+	tellVoice := wireVoiceMeetingFacts(manager, &voiceHooks)
 
 	// exitCode is the recorder's exit status, set when it stops on a fault
 	// (its web server failed), so systemd starts it again. Registered before
@@ -1298,7 +1384,7 @@ func main() {
 		// below.
 		OnSessionDeleted: func(sessionIDs []string) {
 			sessionsDeletedHook(store, warningRegistry)(sessionIDs)
-			sessionsForgotten(sessionIDs)
+			voiceHooks.SessionsDeleted(sessionIDs)
 		},
 		OnSessionsMerged: func(sessionIDs []string) {
 			warningRegistry.WithRecordingMismatch(func() {
@@ -1461,7 +1547,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		pollSummaryBatch:   pollSummaryBatch,
 	})
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
-	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
+	wireVoiceSegmentDeletion(controlHooks, &voiceHooks, store)
 
 	// The light has a context of its own, which shutdown ends only once the
 	// mic loops have closed every microphone: the light is never off while
@@ -1957,6 +2043,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}
 	}
+	// The voice is in place, or cannot be: the stream of meeting facts now
+	// hands it every fact from the manager's first.
+	tellVoice()
 
 	// Wire up the mic diagnostic hook. A paused instance opens the mic only on
 	// resume, so until then there is none to diagnose.
@@ -2009,7 +2098,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	recovery.retryRefused = deletion.automaticRetryRefused
 	recovery.retry(ctx, warningRegistry, deletion.retryRefinement)
 	if cfg.GCEnabled {
-		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
+		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: voiceHooks.SessionsDeleted}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
 	}
 
 	// Create health checker with actual component references. With no Deepgram

@@ -10,19 +10,24 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
 // TestTheVoiceLinkIsInertUntilTheVoiceStarts fails if a gate closing, a
-// Jabra press, a transcript, the floor or shutdown reaching the link before
-// the voice is built panics or blocks.
+// Jabra press, a transcript, a fact of the meeting stream, a line delete, the
+// floor or shutdown reaching the link before the voice is built panics or
+// blocks.
 func TestTheVoiceLinkIsInertUntilTheVoiceStarts(t *testing.T) {
 	var link voiceLink
 	link.GateClosed(1)
 	link.Stop("Jabra button")
-	link.OnTranscript(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
+	link.Heard(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
+	link.Apply(meeting.Ended{Session: "s1"})
+	link.SegmentsDeleted("s1", []storage.ErasedSpan{{To: time.Now()}})
 	link.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
 	if err := link.WithFloor(t.Context(), func() {}); err != nil {
 		t.Fatalf("WithFloor with no voice: %v", err)
@@ -101,21 +106,26 @@ func (c *closingsHeard) Stop(reason string) {
 	defer c.mu.Unlock()
 	c.stops = append(c.stops, reason)
 }
-func (*closingsHeard) OnTranscript(*voice.Transcript)                       {}
+func (*closingsHeard) Heard(*voice.Transcript) {}
+
+// Apply runs a barrier in its place, as the loop does, and keeps no other fact.
+func (*closingsHeard) Apply(f any) {
+	if b, ok := f.(meeting.Barrier); ok {
+		b.Run()
+	}
+}
 func (*closingsHeard) OnUtteranceEnd(int, bool, time.Time, monoclock.Stamp) {}
 func (*closingsHeard) WithFloor(_ context.Context, start func()) error      { start(); return nil }
 func (*closingsHeard) Close()                                               {}
-func (*closingsHeard) SessionStarted(string, uint64)                        {}
-func (*closingsHeard) SessionEnded(string)                                  {}
 func (c *closingsHeard) EnabledChanged() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.enabledChanges++
 }
-func (*closingsHeard) SessionsDeleted([]string) {}
-func (*closingsHeard) SegmentsDeleted(string)   {}
-func (*closingsHeard) Started()                 {}
-func (*closingsHeard) RedCheckFailed()          {}
+func (*closingsHeard) SessionsDeleted([]string)                     {}
+func (*closingsHeard) SegmentsDeleted(string, []storage.ErasedSpan) {}
+func (*closingsHeard) Started()                                     {}
+func (*closingsHeard) RedCheckFailed()                              {}
 func (*closingsHeard) Deliver(context.Context, *envoy.Message) error {
 	return nil
 }

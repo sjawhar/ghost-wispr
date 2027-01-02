@@ -305,16 +305,25 @@ func TestVoiceTimingIsLogged(t *testing.T) {
 	}
 }
 
-// stampsHeard is the voice as the transcript callback feeds it, keeping what
-// it was given.
+// stampsHeard is the voice as the transcript callback and the session
+// manager's stream of meeting facts feed it, keeping what it was given.
 type stampsHeard struct {
+	closingsHeard
+	mu           sync.Mutex
 	transcripts  []*voice.Transcript
 	ends         []monoclock.Stamp
 	lastWordEnds []time.Time
 }
 
-func (h *stampsHeard) OnTranscript(t *voice.Transcript) { h.transcripts = append(h.transcripts, t) }
+func (h *stampsHeard) Heard(t *voice.Transcript) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.transcripts = append(h.transcripts, t)
+}
+
 func (h *stampsHeard) OnUtteranceEnd(_ int, _ bool, lastWordEnd time.Time, at monoclock.Stamp) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.ends = append(h.ends, at)
 	h.lastWordEnds = append(h.lastWordEnds, lastWordEnd)
 }
@@ -352,7 +361,8 @@ func TestTheVoicesUtteranceEndCarriesItsLastWordsEnd(t *testing.T) {
 }
 
 // TestVoiceTranscriptCarriesTheMonotonicClockReadWithAt fails if the voice's
-// transcript of a Deepgram result, or its UtteranceEnd, does not carry
+// transcript of a Deepgram result, which reaches it through the session
+// manager's stream of meeting facts, or its UtteranceEnd, does not carry
 // CLOCK_MONOTONIC read with its wall time, when the callback began handling
 // it: the voice logs them as wake_heard's and turn_signal's at_mono_ns, which
 // the acceptance driver compares with its own reads of that clock.
@@ -361,7 +371,7 @@ func TestVoiceTranscriptCarriesTheMonotonicClockReadWithAt(t *testing.T) {
 	mr.IsFinal = true
 	mr.Channel.Alternatives = []api.Alternative{{Transcript: "Wispr, hello"}}
 	heard := &stampsHeard{}
-	c := transcriptCallback{voice: heard}
+	c := transcriptCallback{manager: voiceThroughAManager(t, heard), voice: heard}
 	base := monoclock.Now()
 	before := monoclock.Read()
 	if err := c.Message(&mr); err != nil {
@@ -371,6 +381,13 @@ func TestVoiceTranscriptCarriesTheMonotonicClockReadWithAt(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := monoclock.Read()
+	waitUntil(t, "the transcript at the voice", func() bool {
+		heard.mu.Lock()
+		defer heard.mu.Unlock()
+		return len(heard.transcripts) > 0
+	})
+	heard.mu.Lock()
+	defer heard.mu.Unlock()
 	if len(heard.transcripts) != 1 || len(heard.ends) != 1 {
 		t.Fatalf("the voice heard %d transcripts and %d UtteranceEnds, want 1 of each", len(heard.transcripts), len(heard.ends))
 	}

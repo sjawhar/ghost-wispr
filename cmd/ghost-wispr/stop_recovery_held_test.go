@@ -10,13 +10,17 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// The real shutdown closes voice before forcing the recorder session to end.
+// The real shutdown closes voice before forcing the recorder session to end:
+// the end still reaches the closed loop through the session manager's stream
+// of meeting facts, which the stop waits for, and clears its held results.
 func TestShutdownClearsHeldAfterTheVoiceLoopCloses(t *testing.T) {
 	runParallel(t)
 	store := openResumeStore(t, t.TempDir()+"/voice.db")
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	loop := voice.NewLoop(&voice.LoopConfig{Recorder: store})
-	manager.SetSessionEndedHook(loop.SessionEnded)
+	var link voiceLink
+	link.set(loop)
+	wireVoiceMeetingFacts(manager, &link)()
 	id, err := manager.ManualStartSession(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)

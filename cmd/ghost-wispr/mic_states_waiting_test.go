@@ -77,9 +77,9 @@ func (r *micStatesRig) requireDark(t *testing.T, state micState) {
 
 // TestLeavingRecordingEndsTheSessionForTheVoice fails if moving the unit from
 // recording to listening, or to closed, does not end the recording session
-// and tell the voice, wired as main wires it (wireVoiceSessionHooks). The
+// and tell the voice, wired as main wires it (wireVoiceMeetingFacts). The
 // voice then drops the session's held results and turns its waiting light off
-// (voice.Loop.SessionEnded), as after a pause before the listener.
+// (the loop's Apply of meeting.Ended), as after a pause before the listener.
 func TestLeavingRecordingEndsTheSessionForTheVoice(t *testing.T) {
 	for _, state := range []micState{micListening, micClosed} {
 		t.Run(state.String(), func(t *testing.T) {
@@ -87,7 +87,7 @@ func TestLeavingRecordingEndsTheSessionForTheVoice(t *testing.T) {
 			var link voiceLink
 			v := &forgetting{}
 			link.set(v)
-			wireVoiceSessionHooks(r.sessions, &link)
+			wireVoiceMeetingFacts(r.sessions, &link)()
 			id, err := r.sessions.ManualStartSession(t.Context(), "")
 			if err != nil {
 				t.Fatal(err)

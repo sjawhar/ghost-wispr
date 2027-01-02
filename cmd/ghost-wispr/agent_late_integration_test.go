@@ -99,7 +99,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			spoken := make(chan struct{}, 1)
 			loop := voice.NewLoop(&voice.LoopConfig{
 				Voice: func() (voice.Voice, error) { return v, nil }, Tools: set, Recorder: store,
-				Session: func() string { return "meeting" }, Output: out, Tap: voice.NewTap(),
+				Output: out, Tap: voice.NewTap(),
 				Detector: transcript.New([]string{"Wispr"}), Clock: clock,
 				Notify: func(kind, _ string) {
 					switch kind {
@@ -111,13 +111,14 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 				},
 			})
 			defer loop.Close()
+			oneMeeting("meeting").tell(loop)
 			from := clock.Now().UTC().Add(-time.Second).Truncate(time.Millisecond)
 			first := roomResult("Wispr check the fictional bridge")
 			first.At = from.Add(time.Second)
 			for i := range first.Words {
 				first.Words[i].At = from.Add(time.Duration(i) * 100 * time.Millisecond)
 			}
-			loop.OnTranscript(first)
+			loop.Heard(first)
 			var c *lateIntegrationConversation
 			select {
 			case c = <-v.opened:
@@ -152,7 +153,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 				t.Fatal("control: first exchange did not end")
 			}
 			second := roomResult("Wispr the unrelated budget is purple")
-			loop.OnTranscript(second)
+			loop.Heard(second)
 			select {
 			case <-started:
 			case <-time.After(3 * time.Second):

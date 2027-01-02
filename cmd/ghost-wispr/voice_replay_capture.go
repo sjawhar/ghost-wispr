@@ -17,6 +17,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -257,23 +258,39 @@ func (c *replayCapture) close() {
 // while a session plays goes into the scratch ledger as a segment of it, as
 // the session manager stores it, so the voice's transcript read sees what was
 // said so far and nothing later; and into the replay's log, for the report.
-// Its warnings go to logf, the replay's redacted output.
+// Each result then reaches the loop placed in that session (MessageKeptOn),
+// as the manager's stream hands it on. Its warnings go to logf, the replay's
+// redacted output.
 type transcriptKeeper struct {
-	store   *storage.SQLiteStore
-	log     *replayLog
-	session func() string // the recorder session that plays, "" between sessions
-	logf    func(string, ...any)
+	store    *storage.SQLiteStore
+	log      *replayLog
+	sessions *replaySessions // the recorder sessions that play
+	logf     func(string, ...any)
 }
 
+// MessageKeptOn keeps mr in the session that plays, and hands it to the loop
+// there with carry (replaySessions.heard); it keeps every word.
+func (k *transcriptKeeper) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
+	k.sessions.heard(mr, carry, func(id string) { k.keep(mr, id) })
+	return mr, nil
+}
+
+// Message keeps mr, with no carry: the loop reads none of it.
 func (k *transcriptKeeper) Message(mr *api.MessageResponse) error {
+	_, err := k.MessageKeptOn(nil, mr, nil)
+	return err
+}
+
+// keep stores a final of mr as a segment of session id, and logs it; "" keeps
+// nothing.
+func (k *transcriptKeeper) keep(mr *api.MessageResponse, id string) {
 	if !mr.IsFinal || len(mr.Channel.Alternatives) == 0 {
-		return nil
+		return
 	}
 	alt := &mr.Channel.Alternatives[0]
 	text := strings.TrimSpace(alt.Transcript)
-	id := k.session()
 	if text == "" || id == "" {
-		return nil
+		return
 	}
 	speaker := 0
 	if len(alt.Words) > 0 && alt.Words[0].Speaker != nil {
@@ -284,7 +301,6 @@ func (k *transcriptKeeper) Message(mr *api.MessageResponse) error {
 		k.logf("the scratch ledger did not keep a segment of session %s: %v", id, err)
 	}
 	k.log.heard(&heardSegment{At: seg.Timestamp, Session: id, Speaker: speaker, Text: text})
-	return nil
 }
 
 func (*transcriptKeeper) UtteranceEnd(*api.UtteranceEndResponse) error { return nil }

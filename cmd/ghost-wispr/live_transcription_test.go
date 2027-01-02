@@ -1019,7 +1019,7 @@ func TestAnOptionsChangeKeepsTheOldSocketsFinalResult(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{voice: heard}, newWarningsRegistry(), nil, log.Printf)
+		transcriptCallback{manager: voiceThroughAManager(t, heard), voice: heard}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitForHardwareWithin(t, 3*time.Second, "the first socket", rc.IsConnected)
 	_, _ = rc.Write(make([]byte, 3200)) // audio the old socket accepts
