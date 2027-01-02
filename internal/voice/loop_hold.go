@@ -253,9 +253,10 @@ func later(a, b time.Time) time.Time {
 // waitingWake is a wake outside the recording of the open exchange from, as a delete of
 // that recording is under way, or held a call of from. If from would still be open
 // without the hold, the wake is one more question in it. If not, or if that cannot be
-// known, or if the delete succeeds, from's words were deleted or its recording's end was
-// told since, it opens its own exchange. So it waits for the end of the delete, and then
-// until the function that was held ran and its answer is said, or from is known to go on.
+// known, or if the delete succeeds, its recording's end was told since, or its words were
+// deleted and the wake has a recording, it opens its own exchange. So it waits for the end
+// of the delete, and then until the function that was held ran and its answer is said, or
+// from is known to go on.
 // It has no time limit of its own. Meanwhile from's voice does not hear the room, or two
 // voices could answer one question, and the room's audio is kept for the voice that will.
 type waitingWake struct {
@@ -477,7 +478,9 @@ func (l *Loop) lookLocked(ex *loopExchange, works bool) {
 		l.openWaitingLocked()
 	case l.deleting[ex.sessionID] > 0 || slices.ContainsFunc(q.said, func(s heardSpan) bool { return s.wake == w }):
 		// It can still succeed, or what the voice says can still show that w was in time.
-	case w.late == inTime && q.ends.IsZero() && !ex.talk.noRows: // that one would not record w's words
+	case w.late == inTime && q.ends.IsZero() && (!ex.talk.noRows || l.sessionOfWakeLocked(w) == ""):
+		// An exchange with noRows would not record w's words, so it takes them only if w has
+		// no recording.
 		l.joinWaitingLocked(!speaks && !works && !now.Before(q.owed))
 	case w.late == perhapsLate && l.sessionOfWakeLocked(w) == "" && now.Before(w.asked().Add(wordsStart)):
 		// Its words can still start a recording.

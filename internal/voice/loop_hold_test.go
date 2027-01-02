@@ -808,44 +808,58 @@ func TestAWakeDoesNotWaitOnceTheRecordingIsDeleted(t *testing.T) {
 // TestAWakeKeepsItsWordsIfThoseBeforeItAreDeleted fails if a wake of the next recording,
 // which waits for a delete, joins an exchange whose own words were deleted in the
 // meantime. The record takes nothing more of that exchange, so the question would be in no
-// record. The held function still runs, and its answer is said.
+// record. The held function still runs, and its answer is said. A wake with no recording
+// of its own has nothing to lose there: it joins, and is answered at once.
 func TestAWakeKeepsItsWordsIfThoseBeforeItAreDeleted(t *testing.T) {
 	runParallel(t)
 	for _, first := range []bool{true, false} {
-		t.Run(fmt.Sprintf("before the wake %v", first), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r, c, release := heldWake(t, true, true, nil) // the other voice closes at once
-				if first {
-					r.l.SegmentsDeleted("sess-1")
-				}
-				r.hear("Wispr, what is next?", true)
-				passSeconds(r, 1)
-				if !first {
-					r.l.SegmentsDeleted("sess-1")
-				}
-				release()
-				synctest.Wait()
-				if runs := r.tools.runsNow(); len(runs) != 1 || c.isClosed() {
-					t.Fatalf("the functions %+v ran, and the voice is closed %v; want the held one, and its voice open for the answer", runs, c.isClosed())
-				}
-				answerNow(c, "All is well.")
-				passSeconds(r, 15)
-				next := r.talkNow()
-				if r.exchangeWith("what is next?") == nil || next == nil || next == c {
-					t.Fatal("15 s after the answer, the question has no voice of its own")
-				}
-				next.call(t, "c2", time.Time{})
-				synctest.Wait()
-				if runs := r.tools.runsNow(); len(runs) != 2 || runs[1].SessionID != "sess-2" || runs[1].Heard != "Wispr, what is next?" {
-					t.Errorf("the functions %+v ran, want the second for sess-2 with its question only", runs)
-				}
-				passSeconds(r, 90)
-				drainRecord(t, r)
-				if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].SessionID != "sess-2" || rows[0].Text != "Wispr, what is next?" {
-					t.Errorf("the record heard %+v, want the question, in sess-2", rows)
-				}
+		for _, runs := range []bool{true, false} {
+			t.Run(fmt.Sprintf("before the wake %v/the next recording runs %v", first, runs), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, c, release := heldWake(t, true, runs, nil) // the other voice closes at once
+					if first {
+						r.l.SegmentsDeleted("sess-1")
+					}
+					r.hear("Wispr, what is next?", true)
+					passSeconds(r, 1)
+					if !first {
+						r.l.SegmentsDeleted("sess-1")
+					}
+					release()
+					synctest.Wait()
+					if runs := r.tools.runsNow(); len(runs) != 1 || c.isClosed() {
+						t.Fatalf("the functions %+v ran, and the voice is closed %v; want the held one, and its voice open for the answer", runs, c.isClosed())
+					}
+					answerNow(c, "All is well.")
+					wantIn, wantHeard := "sess-1", []string(nil)
+					next := c
+					if runs {
+						passSeconds(r, 15)
+						wantIn, wantHeard = "sess-2", []string{"sess-2: Wispr, what is next?"}
+						if next = r.talkNow(); next == nil || next == c {
+							t.Fatal("15 s after the answer, the question has no voice of its own")
+						}
+					}
+					if r.exchangeWith("what is next?") == nil {
+						t.Fatal("the question is in no exchange")
+					}
+					next.call(t, "c2", time.Time{})
+					synctest.Wait()
+					if got := r.tools.runsNow(); len(got) != 2 || got[1].SessionID != wantIn || got[1].Heard != "Wispr, what is next?" {
+						t.Errorf("the functions %+v ran, want the second for %s with its question only", got, wantIn)
+					}
+					passSeconds(r, 90)
+					drainRecord(t, r)
+					var heard []string
+					for _, row := range r.rec.rows("heard") {
+						heard = append(heard, row.SessionID+": "+row.Text)
+					}
+					if !slices.Equal(heard, wantHeard) {
+						t.Errorf("the record heard %q, want %q", heard, wantHeard)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
