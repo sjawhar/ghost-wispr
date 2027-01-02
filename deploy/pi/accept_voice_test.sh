@@ -3877,6 +3877,11 @@ SEAL_HOLD = "accept_voice_seal_retry_hold"
 SEAL_REFINE_MS = 2000
 SEAL_CLAIM_MS = 2500
 SEAL_RUNNING_CUT_MS = 600000
+# seal-sync-cut: the sync after a meeting's summary records its Drive folder this long after its
+# refinement completed; a stop in between cuts the sync off, and the first sweep after the next
+# start records the folder SEAL_SWEEP_MS after that start (cmd/ghost-wispr, sweepDriveSync).
+SEAL_SYNC_MS = 30000
+SEAL_SWEEP_MS = 300000
 
 
 def seal_state(fn):
@@ -3909,6 +3914,14 @@ def seal_status(entry, t):
     if state == "failed" or (state == "retrying" and t < entry["claim_at"]):
         return "failed"
     return "running" if t < entry["refined_at"] else "completed"
+
+
+def seal_synced(entry, t):
+    """seal-sync-cut: whether ENTRY's meeting has its Drive folder recorded at T: SEAL_SYNC_MS after
+    its refinement completed, or, when a stop cut that sync off, at the sweep after the next start."""
+    if entry.get("sync_cut"):
+        return entry.get("sweep_at") is not None and t >= entry["sweep_at"]
+    return seal_status(entry, t) == "completed" and t >= entry["refined_at"] + SEAL_SYNC_MS
 
 
 def seal_log(due, level, msg, tag=None, generation=None, **fields):
@@ -4014,6 +4027,12 @@ def seal_stop():
             elif entry["state"] in ("refining", "retrying") and t < entry["refined_at"]:
                 emit(kind="cut", tag=entry["tag"], generation=entry["generation"], at=t, sound_end=t)
                 entry.update(state="running-cut", was="running")
+            elif ("seal-sync-cut" in SCENARIO and entry["state"] in ("refining", "retrying")
+                  and not entry.get("sync_cut") and t < entry["refined_at"] + SEAL_SYNC_MS):
+                # seal-sync-cut: the refinement completed and its sync had not yet recorded the
+                # meeting's Drive folder: the stop cuts the sync off (seal_synced).
+                entry["sync_cut"] = True
+                log_to("seal-sync-cut.log", entry["session"])
 
     seal_state(cut)
 
@@ -4034,6 +4053,11 @@ def seal_start():
     generation = int(read("starts", "0").strip() or 0)
 
     def recover(entries):
+        for entry in entries:
+            # seal-sync-cut: the first sweep after this start records the folders whose sync a
+            # stop cut off.
+            if entry.get("sync_cut") and entry.get("sweep_at") is None:
+                entry["sweep_at"] = t + SEAL_SWEEP_MS
         owed = [e for e in entries if e["state"] in ("owed", "running-cut")]
         if "seal-lost" in SCENARIO:
             for entry in owed:
@@ -4208,6 +4232,13 @@ def echo_api(method, path, body, answer):
                     if read("folder-reads.log").split().count(session_id) < 2:
                         folder = ""
                     log_to("folder-reads.log", session_id)
+                # seal-sync-cut: the folder is there only once the meeting's sync recorded it
+                # (seal_synced); each read that finds none is logged.
+                if folder and "seal-sync-cut" in SCENARIO:
+                    entry = seal_entry(session_id)
+                    if entry is not None and not seal_synced(entry, t):
+                        folder = ""
+                        log_to("seal-folder-absent.log", session_id)
                 return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
                                                 "test_session": s.get("test", False),
                                                 "refinement_status": refinement_status(s, sessions, t),
@@ -9583,14 +9614,16 @@ check_agent_join_cases() {
 # once its hold is in, as a Ctrl-C that ends the tee the output goes through does: the driver's next
 # write finds no reader, and its exit still drops the hold and puts the unit back. seal-term-stopped
 # sends the driver SIGTERM once its first stop with the hold in has stopped the unit: its exit drops
-# the hold, starts the unit again, deletes the step's meetings through it, and puts the .env back. The
+# the hold, starts the unit again, deletes the step's meetings through it, and puts the .env back.
+# seal-sync-cut records each meeting's Drive folder 30 s after its refinement completed, and a stop
+# before then leaves it unrecorded past the cleanup's wait: the step waits for each folder. The
 # step's waits for the fake are the driver's 60 s, as in agent-join, and real, as these cases run at
 # the Pi's pace (pi_pace); a case whose step waits for a wait line or a recovery line that never
 # comes waits all of them.
 readonly seal_args='--step seal-retry --speech @speech.wav --event-timeout 60 --answer-timeout 60'
 readonly seal_scenarios=(no-roster no-hold running-cut stop-before-hook out-of-order lost retry-twice retry-fails
   owes-completed twice-refined no-recovery-line env-restore-fails delete-refused other-refining busy-at-stop
-  restarted control-retried no-retry no-completion-line term-stopped)
+  restarted control-retried no-retry no-completion-line term-stopped sync-cut)
 run_seal_retry_cases() {
   local scenario
   device_certificate seal-retry
@@ -9855,6 +9888,18 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   # SIGTERM once the step's stop has stopped the unit, with the hold in: the exit drops the hold,
   # starts the unit again so that the cleanup deletes the step's meetings through it, and then the
   # restore puts the .env back and restarts it (the checks below).
+  # A meeting's Drive folder comes 30 s after its refinement completed, and a stop before then cuts
+  # the sync off until a sweep 300 s after the next start, past the cleanup's 120 s wait: the step
+  # waits for each meeting's folder before its next stop, so the cleanup finds and deletes both.
+  expect_rc seal-sync-cut 0
+  expect_exact_line seal-sync-cut 'PASS: seal-retry: control: an ordinary end: recorder session echo-1 names its Drive folder, before the next stop'
+  expect_exact_line seal-sync-cut 'PASS: seal-retry: run 1 of 1: recorder session echo-2 names its Drive folder, before the next stop'
+  [[ $(sort "$root/seal-sync-cut/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2' ]] \
+    || check_failed "seal-sync-cut: the step deleted the Drive folders $(tr '\n' ' ' <"$root/seal-sync-cut/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 and folder-echo-2"
+  [[ -s $root/seal-sync-cut/state/seal-folder-absent.log ]] \
+    || check_failed 'seal-sync-cut: no read of a meeting found its folder not yet recorded, so the case shows nothing'
+  [[ ! -s $root/seal-sync-cut/state/seal-sync-cut.log ]] \
+    || check_failed "seal-sync-cut: a stop of the step cut off the sync of $(tr '\n' ' ' <"$root/seal-sync-cut/state/seal-sync-cut.log"), whose folder the step had not waited for"
   expect_rc seal-term-stopped 143
   [[ -s $root/seal-term-stopped/state/seal-term-sent ]] \
     || check_failed 'seal-term-stopped: the fake sent the driver no SIGTERM at its stop, so the case shows nothing'
@@ -9898,6 +9943,9 @@ PY
     || check_failed "seal-retry: the driver's usage of seal-retry does not say it reads a refinement for 15 minutes"
   awk '/^seal_wait_completed\(\) \{$/, /^\}$/' "$driver" | grep -Fq 'refine_seconds * 1000' \
     || check_failed 'seal-retry: seal_wait_completed does not wait refine_seconds'
+  # The wait for the unit's other meetings before the first restart is the same 15 minutes.
+  awk '/^seal_others_settled\(\) \{$/, /^\}$/' "$driver" | grep -Fq 'refine_seconds * 1000' \
+    || check_failed 'seal-retry: seal_others_settled does not wait refine_seconds'
 }
 
 # ---- the run ----
@@ -9926,13 +9974,13 @@ PY
 # almost nothing. In part 3, 5 at a time beside write-acts and delivery, it made that part's job take
 # 18 minutes on CI, against about 3 without it (2027-01-02).
 # Part 6 holds the seal-retry section alone, at the Pi's pace (pi_pace), and runs voice_part_jobs[5]
-# of its cases at once, all 24 of them: each waits on the fake's refinements and restarts, six wait
+# of its cases at once, all 25 of them: each waits on the fake's refinements and restarts, six wait
 # 60 s for a line that never comes, and each computes little beside its driver's reads of the
 # journal.
 # GW_TEST_JOBS overrides any of them.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join seal-retry)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state' 'agent-join' 'seal-retry')
-readonly voice_part_jobs=('' 9 5 '' 10 24)
+readonly voice_part_jobs=('' 9 5 '' 10 25)
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
