@@ -110,8 +110,33 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != nil && fail(w, r) {
 		return
 	}
+	if r.Method == http.MethodPost && (path == "/issues" || strings.HasPrefix(path, "/issues/") &&
+		(strings.HasSuffix(path, "/comments") || strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/status-change"))) {
+		actor, _ := got.Body["actor"].(map[string]any)
+		id, _ := actor["id"].(string)
+		if actor["kind"] != "session" || strings.TrimSpace(id) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"code":"ACTOR_KIND","error":"bearer callers require actor.kind session"}`)
+			return
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/") {
+		for i, original := range s.writes {
+			if original.Method != http.MethodPost || !strings.HasSuffix(original.Path, "/comments") || path != fmt.Sprintf("/comments/comment-%d", i+1) {
+				continue
+			}
+			author, _ := original.Body["actor"].(map[string]any)
+			actor, _ := got.Body["actor"].(map[string]any)
+			if author["kind"] != actor["kind"] || author["id"] != actor["id"] {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"code":"NOT_AUTHOR","error":"only the comment author may delete it"}`)
+				return
+			}
+			break
+		}
+	}
 	if strings.HasSuffix(path, "/answer") {
 		for i := range s.asks {
 			a := &s.asks[i]

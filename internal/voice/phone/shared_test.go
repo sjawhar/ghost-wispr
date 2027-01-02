@@ -30,6 +30,24 @@ func TestPhoneFilesAndUndoesATitleOnlyIssue(t *testing.T) {
 	}
 }
 
+func TestPhoneClosesAnIssueAsTheVoiceSession(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	if err := (personWriter{f}).CloseIssue(t.Context(), "WORK-7", "Withdrawn."); err != nil {
+		t.Fatalf("close the issue: %v", err)
+	}
+	got := s.took()
+	if len(got) != 2 || got[0].Path != "/issues/WORK-7/messages" || got[1].Path != "/issues/WORK-7/status-change" {
+		t.Fatalf("close sent %+v, want a withdrawal message followed by a status change", got)
+	}
+	const want = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
+	for _, write := range got {
+		if actor, _ := json.Marshal(write.Body["actor"]); string(actor) != want {
+			t.Errorf("%s actor = %s, want %s", write.Path, actor, want)
+		}
+	}
+}
+
 func TestPhoneSentIncludesRefusedAndUnknownWrites(t *testing.T) {
 	s := newStandIn()
 	s.fail = func(w http.ResponseWriter, r *http.Request) bool {

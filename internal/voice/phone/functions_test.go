@@ -20,6 +20,7 @@ import (
 // from that result alone.
 func TestAWriteIsMadeInItsCall(t *testing.T) {
 	const watch = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
+	const sessionActor = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
 	for _, tc := range []struct {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
@@ -29,12 +30,18 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/answer", map[string]string{"selected": `["Approve"]`}},
 		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/answer",
 			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(by voice)"`}},
-		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`}},
-		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
+			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
+		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
 		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(by voice)"`}},
 		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
-		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"WORK"`, "title": `"Fix the page"`}},
-		{"any other route", "dispatch_api", `{"method":"post","path":"/api/v1/issues/WORK-7/status-change","body":"{\"status\":\"done\"}"}`, "/issues/WORK-7/status-change", map[string]string{"status": `"done"`}},
+		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues",
+			map[string]string{"project": `"WORK"`, "title": `"Fix the page"`, "actor": sessionActor}},
+		{"a declined ask", "decline_ask", `{"ask":"a1","note":"Later."}`, "/asks/ask-0001/decline", map[string]string{"note": `"Later.\n\n(by voice)"`}},
+		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v1/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
+			map[string]string{"body": `"Updated."`}},
+		{"a caller-supplied actor", "dispatch_api", `{"method":"post","path":"/api/v1/issues/WORK-7/status-change","body":{"status":"done","actor":{"id":"example-session","kind":"session"}}}`,
+			"/issues/WORK-7/status-change", map[string]string{"status": `"done"`, "actor": `{"id":"example-session","kind":"session"}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStandIn()
@@ -51,6 +58,11 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 			for field, want := range tc.body {
 				if got, _ := json.Marshal(took[0].Body[field]); string(got) != want {
 					t.Errorf("%s = %s, want %s", field, got, want)
+				}
+			}
+			if _, wantActor := tc.body["actor"]; !wantActor {
+				if actor, ok := took[0].Body["actor"]; ok {
+					t.Errorf("unexpected actor on a person write: %v", actor)
 				}
 			}
 		})
@@ -140,6 +152,12 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	took := s.took()
 	if len(took) != 5 || took[3].Method != http.MethodDelete || took[3].Path != "/comments/comment-3" {
 		t.Fatalf("Dispatch took %+v, want the comment deleted fourth", took)
+	}
+	if actor, _ := json.Marshal(took[3].Body["actor"]); string(actor) != `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}` {
+		t.Errorf("comment delete actor = %s, want the session that posted the comment", actor)
+	}
+	if _, ok := took[4].Body["actor"]; ok {
+		t.Errorf("unexpected actor on the agent withdrawal: %+v", took[4].Body["actor"])
 	}
 	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-2" {
 		t.Errorf("the agent was told %+v, want the message withdrawn in its conversation", took[4].Body)

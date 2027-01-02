@@ -18,7 +18,7 @@ type personWriter struct{ f *Functions }
 //nolint:gocritic // Writer takes NewIssue by value.
 func (p personWriter) CreateIssue(ctx context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
 	key, err := sendWrite(ctx, p.f, "", false, func(ctx context.Context) (string, error) {
-		return p.f.cfg.Dispatch.CreateIssue(ctx, &n)
+		return p.f.cfg.Dispatch.CreateIssue(ctx, &n, p.f.cfg.Signature)
 	})
 	if key == "" {
 		return dispatch.Created{}, err
@@ -53,7 +53,7 @@ func (p personWriter) Comment(ctx context.Context, issue, text string) (dispatch
 
 func (p personWriter) CommentThread(ctx context.Context, on *tools.CommentTarget, text string) (dispatch.Created, error) {
 	id, err := sendWrite(ctx, p.f, "", false, func(ctx context.Context) (string, error) {
-		return p.f.cfg.Dispatch.Comment(ctx, on.Issue, text, on.Ask, on.ReplyTo)
+		return p.f.cfg.Dispatch.Comment(ctx, on.Issue, text, on.Ask, on.ReplyTo, p.f.cfg.Signature)
 	})
 	if err != nil {
 		return dispatch.Created{}, err
@@ -63,7 +63,7 @@ func (p personWriter) CommentThread(ctx context.Context, on *tools.CommentTarget
 
 func (p personWriter) DeleteComment(ctx context.Context, id string) error {
 	_, err := sendWrite(ctx, p.f, "", true, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, p.f.cfg.Dispatch.DeleteComment(ctx, id)
+		return struct{}{}, p.f.cfg.Dispatch.DeleteComment(ctx, id, p.f.cfg.Signature)
 	})
 	return err
 }
@@ -75,14 +75,15 @@ func (p personWriter) CloseIssue(ctx context.Context, key, reason string) error 
 	d := p.f.cfg.Dispatch
 	base := "/api/v1/issues/" + key
 	noteKey := uuid.NewSHA1(uuid.NameSpaceURL, []byte("dispatch://"+key+"/voice-withdrawal-reason")).String()
+	actor := voiceActor(p.f.cfg.Signature)
 	_, err := sendWrite(ctx, p.f, noteKey, false, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, d.call(ctx, http.MethodPost, "issue_message", base+"/messages", map[string]string{"body": reason}, nil)
+		return struct{}{}, d.call(ctx, http.MethodPost, "issue_message", base+"/messages", map[string]any{"body": reason, "actor": actor}, nil)
 	})
 	if err != nil {
 		return err
 	}
 	_, err = sendWrite(ctx, p.f, "", false, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, d.call(ctx, http.MethodPost, "status_change", base+"/status-change", map[string]string{"status": "done"}, nil)
+		return struct{}{}, d.call(ctx, http.MethodPost, "status_change", base+"/status-change", map[string]any{"status": "done", "actor": actor}, nil)
 	})
 	return err
 }
