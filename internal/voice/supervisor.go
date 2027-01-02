@@ -396,12 +396,10 @@ type loopExchange struct {
 	apart  bool
 	waited bool // it opened after its wake had waited (openWaitingLocked)
 	// saving is the recorder session that was ending at its wake, whose recording had closed
-	// by then: ex gets that one if no start comes (lendLocked), and the answer from a function
-	// that its voice called can be late (behindLocked). savedAt is when no start was first
-	// seen on its way.
+	// by then: ex gets that one if no start comes (lendLocked), and its answer can be late
+	// (behindLocked). savedAt is when no start was first seen on its way.
 	saving  string
 	savedAt time.Time
-	called  bool
 	// tapDrops is the tap's count of dropped frames when its room audio
 	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
 	tapDrops uint64
@@ -3402,7 +3400,6 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		l.refuseDeletedLocked(c)
 		return
 	}
-	ex.called = true
 	c.hears(ex)
 	l.bindLocked(ex)
 	tk.calls[c.call.ID] = c

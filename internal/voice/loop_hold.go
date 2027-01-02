@@ -526,11 +526,11 @@ func (l *Loop) lookLocked(ex *loopExchange, works bool) {
 }
 
 // behindLocked reports whether the voice of the open exchange ex can be late because of a
-// hold, or because it called a function for a question that was said as a recording was being
-// saved (saving), and has not said all that it would have said without that.
+// hold, or because its question was said as a recording was being saved (saving), and has
+// not said all that it would have said without that.
 func (l *Loop) behindLocked(ex *loopExchange, now time.Time) bool {
 	q := ex.unheld
-	return l.wake != nil || ex.saving != "" && ex.called || q != nil && q.saidTo(now).Before(now) && !q.rested(now)
+	return l.wake != nil || ex.saving != "" || q != nil && q.saidTo(now).Before(now) && !q.rested(now)
 }
 
 // recordingEndedLocked ends ex, whose recording has ended (endsAt). Its conversation closes

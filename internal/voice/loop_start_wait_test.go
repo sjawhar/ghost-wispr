@@ -385,9 +385,8 @@ func TestNoFunctionRunsForASessionDeletedInItsSave(t *testing.T) {
 }
 
 // TestACallAfterTheQuestionsOwnSessionEnded fails if a call that the voice makes only after
-// the session of its question has started and ended goes another way than before sessions
-// took the words said in a save: a voice with a session for each exchange still runs it,
-// for the question's session, and one that keeps its session has closed by then.
+// the session of its question has started and ended does not run, for that session: the
+// question was said in a save, and its voice still works on it.
 func TestACallAfterTheQuestionsOwnSessionEnded(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -401,14 +400,46 @@ func TestACallAfterTheQuestionsOwnSessionEnded(t *testing.T) {
 				passSeconds(r, 30)
 				r.endSession()
 				synctest.Wait()
-				if lc.keeps {
-					if runs := r.tools.runsNow(); !c.isClosed() || len(runs) > 0 {
-						t.Fatalf("the voice's session is closed %v and the functions %+v ran, want it closed and none", c.isClosed(), runs)
-					}
-					return
-				}
 				c.call(t, "c2", time.Time{})
 				wantRun(t, r, c, "c2", "sess-2")
+			})
+		})
+	}
+}
+
+// TestTheNextQuestionIsAnsweredThoughTheExchangeBeforeItEnds fails if a question is lost that
+// comes just after the end of a short recording, before the loop is told of that end. The
+// question before it was said in a save and got that recording, and its voice called no
+// function: the exchange is open, takes the next question, and the told end closed it.
+func TestTheNextQuestionIsAnsweredThoughTheExchangeBeforeItEnds(t *testing.T) {
+	runParallel(t)
+	const answer = "Nothing after that."
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, s, _ := askAfterTheClose(t, lc.keeps)
+				passSeconds(r, 2)
+				s.done()
+				r.endSession()
+				r.startSession("sess-2")
+				r.setSession("")
+				r.setSession("sess-3")
+				r.hear("Wispr, and after that?", true)
+				r.l.SessionEnded("sess-2")
+				r.l.SessionStarted("sess-3", 3)
+				synctest.Wait()
+				c := r.talkNow()
+				c.call(t, "c3", time.Time{})
+				synctest.Wait()
+				if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].ID != "c3" {
+					t.Fatalf("the functions %+v ran, want c3 once", runs)
+				}
+				c.send(TalkEvent{Kind: Said, Text: answer})
+				c.setPending(0)
+				passSeconds(r, 30)
+				if in := inRecords(t, r, "said", answer); len(in) != 1 {
+					t.Errorf("the answer is in the records of %q, want one", in)
+				}
 			})
 		})
 	}
