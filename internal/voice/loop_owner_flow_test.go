@@ -32,8 +32,8 @@ func (r *loopRig) logged(parts ...string) bool {
 
 // placed is a placement of every word of a result, and the exchange a wake
 // in it opens, in o.
-func placed(o meeting.Owner) meeting.Placement {
-	return meeting.Placement{Meeting: o, Before: o, After: o}
+func placed(o meeting.Owner) *meeting.Placement {
+	return &meeting.Placement{Meeting: o, Before: o, After: o}
 }
 
 // TestAResultOfNoOwnerPanicsAsItIsHeard fails if the loop takes a result
@@ -54,7 +54,7 @@ func TestAResultOfNoOwnerPanicsAsItIsHeard(t *testing.T) {
 		}()
 		r.l.Heard(tr)
 	}()
-	r.heard(r.result("the bridge is open", true), r.placement())
+	r.l.Heard(r.result("the bridge is open", true)) // placed as the rig places it
 	r.l.mu.Lock()
 	n := len(r.l.recent)
 	r.l.mu.Unlock()
@@ -152,7 +152,7 @@ func TestAStartEndsOnlyTheOpenExchangeOfAnotherMeeting(t *testing.T) {
 			if !r.logged("voice: exchange ended (another meeting started)") {
 				t.Fatalf("the log holds %q, want the exchange of sess-1 ended by the start", r.logsNow())
 			}
-			r.heard(r.result("the bridge is open", true), r.placement())
+			r.l.Heard(r.result("the bridge is open", true)) // placed as the rig places it
 			r.l.mu.Lock()
 			var joined bool
 			for _, tk := range r.l.talks {
@@ -523,7 +523,7 @@ func TestACallIsRefusedOnceTheWordsItHeardAreNoMeetingsWords(t *testing.T) {
 				r.tools.hold = true
 				// A wake said while sess-1 is saved: its exchange is sess-1's,
 				// its words wait for the end's outcome.
-				r.heard(r.result("Wispr, what is happening?", true), meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
+				r.heard(r.result("Wispr, what is happening?", true), &meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
 				c := r.waitOpen()
 				c.call(t, "c1", r.clock.Now())
 				r.tools.waitRun(t)
@@ -564,7 +564,7 @@ func TestASeedHoldsOnlyWordsItsMeetingKeeps(t *testing.T) {
 	t.Run("a result split between two owners", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		tr := r.result("ALPHA-MARK budget BRAVO-MARK launch", true)
-		r.heard(tr, meeting.Placement{Meeting: decided("sess-1"), Before: decided("sess-1"), After: undecided("", 1), Split: 2})
+		r.heard(tr, &meeting.Placement{Meeting: decided("sess-1"), Before: decided("sess-1"), After: undecided("", 1), Split: 2})
 		c := r.wake("what is happening?")
 		if !seedHas(c.start.Seed, "ALPHA-MARK") || seedHas(c.start.Seed, "BRAVO-MARK") {
 			t.Errorf("the seed of sess-1 is %+v, want the words before the split and none after it", c.start.Seed)
@@ -1095,7 +1095,7 @@ func TestAnExchangeRecordsOnlyWordsOfItsMeeting(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newLoopRig(t, false, nil)
 			tr := r.result("Wispr, what is happening?", true)
-			r.heard(tr, splitWake)
+			r.heard(tr, &splitWake)
 			conv := r.waitOpen()
 			conv.say(t, "It is in review.")
 			r.quiet()
@@ -1134,7 +1134,7 @@ func TestAnExchangeWhoseWordsAreAllUndecidedRecordsThemOnlyInTheirMeeting(t *tes
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	tr := r.result("Wispr, what is happening?", true)
-	r.heard(tr, meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
+	r.heard(tr, &meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
 	c := r.waitOpen()
 	c.say(t, "It is in review.")
 	r.quiet()

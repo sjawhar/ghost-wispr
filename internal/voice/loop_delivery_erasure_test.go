@@ -459,9 +459,10 @@ func (s *writeFailRecorder) SetVoiceDelivery(id int64, text, status string, held
 		s.failed.Add(1)
 		if s.eraseDecisions.Load() {
 			// As the store refuses it: a line delete erased the span.
-			for _, item := range s.all() {
-				if item.ID == id {
-					s.addErasure(item.SessionID, storage.ErasedSpan{From: from, To: to})
+			items := s.all()
+			for i := range items {
+				if items[i].ID == id {
+					s.addErasure(items[i].SessionID, storage.ErasedSpan{From: from, To: to})
 				}
 			}
 			return false, storage.ErrVoiceItemErased

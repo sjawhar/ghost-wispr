@@ -1170,7 +1170,7 @@ func (l *Loop) Heard(t *Transcript) {
 	if !own {
 		m, wake := l.wakeOf(t)
 		ex := l.ex
-		joins := ex != nil && l.joinsLocked(ex, t.Placement)
+		joins := ex != nil && l.joinsLocked(ex, &t.Placement)
 		switch {
 		case joins:
 			l.bindLocked(ex)
@@ -1251,7 +1251,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	// still playing gives way, also when no exchange opens.
 	l.cutAnswerSoundsLocked()
 	parts := partsOf(t, wakeIndex(t, m), fromWake(t, m))
-	if l.wakeRefusedLocked(t.Placement.Meeting, parts[0]) {
+	if l.wakeRefusedLocked(t.Placement.Meeting, &parts[0]) {
 		return
 	}
 	v, err := l.cfg.Voice()
@@ -1440,7 +1440,7 @@ func (l *Loop) staleWakeLocked(t *Transcript) {
 // stores them, the meeting was deleted, or the line the wake word was said in
 // was deleted or lost. It opens no voice, and the error sound plays. The
 // journal line holds no word.
-func (l *Loop) wakeRefusedLocked(o meeting.Owner, part heardPart) bool {
+func (l *Loop) wakeRefusedLocked(o meeting.Owner, part *heardPart) bool {
 	switch why := l.dropReasonLocked(o, part.from, part.to); why {
 	case "":
 		return false
@@ -1473,7 +1473,8 @@ func (l *Loop) seedLocked(c meeting.Owner) (Seed, []heardPart) {
 		}
 	}
 	var recent []TurnText
-	for _, rt := range l.recent {
+	for i := range l.recent {
+		rt := &l.recent[i]
 		if l.sameMeetingLocked(rt.owner, c) && l.dropReasonLocked(rt.owner, rt.from, rt.to) == "" {
 			recent = append(recent, rt.TurnText)
 			parts = append(parts, heardPart{owner: rt.owner, from: rt.from, to: rt.to})

@@ -187,7 +187,7 @@ func (l *Loop) partOfLocked(exchange, part meeting.Owner) bool {
 // decided every epoch still open and ended every open exchange of another
 // meeting: the open exchange is its meeting's. Any other case is a broken
 // claim, and panics. An undecided result joins an exchange of its own epoch.
-func (l *Loop) joinsLocked(ex *loopExchange, p meeting.Placement) bool {
+func (l *Loop) joinsLocked(ex *loopExchange, p *meeting.Placement) bool {
 	rm, re := l.resolveLocked(p.Meeting), l.resolveLocked(ex.meeting)
 	switch rm.Kind {
 	case meeting.Decided:
@@ -599,7 +599,7 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 	}
 	text, from, to, n := l.heardOfLocked(ex, func(p heardPart) bool {
 		pid, pd := l.meetingOfLocked(p.owner)
-		return pd && pid == id && l.dropReasonLocked(p.owner, p.from, p.to) == "" && !(noInterim && slices.Contains(ex.interim, p))
+		return pd && pid == id && l.dropReasonLocked(p.owner, p.from, p.to) == "" && (!noInterim || !slices.Contains(ex.interim, p))
 	})
 	done()
 	if n > 0 {
