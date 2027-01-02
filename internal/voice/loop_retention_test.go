@@ -156,6 +156,42 @@ func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	}
 }
 
+// TestAWaitingExchangeKeepsItsHeardRowButNotItsConversation fails if an
+// exchange whose heard row waits for its meeting keeps its conversation
+// reachable once the start limit let that go, or if the limit drops the row
+// with the answer: the limit drops what the voice said, not what the room
+// heard. The start after the limit writes the heard row in its meeting.
+func TestAWaitingExchangeKeepsItsHeardRowButNotItsConversation(t *testing.T) {
+	runParallel(t)
+	r, _, c := waitingRig(t, true, false)
+	r.clock.KeepStopped()
+	w, gone := weakTalk(r.talkOf(t, c))
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	r.clock.Advance(loopIdleClose)
+	<-gone
+	drainRecord(t, r)
+	r.l.mu.Lock()
+	waiting, unstarted := len(r.l.heardWaiting), len(r.l.unstarted)
+	r.l.mu.Unlock()
+	if waiting != 1 || unstarted != 0 {
+		t.Fatalf("control: %d heard rows wait and %d gone conversations are kept after the limit, want 1 and 0", waiting, unstarted)
+	}
+	if reachable(r, func() int {
+		if w.Value() != nil {
+			return 1
+		}
+		return 0
+	}) != 0 {
+		t.Errorf("the waiting exchange keeps its conversation reachable %v after the limit", testWait)
+	}
+	r.startSession("sess-1")
+	drainRecord(t, r)
+	if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].SessionID != "sess-1" {
+		t.Errorf("heard rows after the start = %+v, want one in sess-1", rows)
+	}
+}
+
 // The words of a conversation that is gone are written loopSaidSettle after the
 // last of them was decided, as those of an open one are, when the write at its
 // close failed. Only the loop's settling keeps them until then, also while the timer

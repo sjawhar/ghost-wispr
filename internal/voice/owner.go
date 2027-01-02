@@ -402,7 +402,8 @@ func (l *Loop) walkLocked() {
 		}
 		ex := l.unbound[i]
 		l.settleLocked(ex, d.session) // takes ex out of unbound
-		if !slices.Contains(took, ex.talk) {
+		// A talk let go is not settled again (letGoLocked).
+		if ex.talk != nil && !slices.Contains(took, ex.talk) {
 			took = append(took, ex.talk)
 		}
 	}
@@ -572,7 +573,7 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 		ex.heardDone = true
 		l.heardWaiting = slices.DeleteFunc(l.heardWaiting, func(w *loopExchange) bool { return w == ex })
 	}
-	if id == "" || ex.deleted || ex.talk != nil && ex.talk.noRows {
+	if id == "" || ex.deleted || ex.rowless() {
 		done()
 		return
 	}

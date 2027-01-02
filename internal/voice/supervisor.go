@@ -363,6 +363,7 @@ type loopExchange struct {
 	ended     bool
 	deleted   bool // its session was deleted
 	heardDone bool // its heard row was written, or will never be
+	noRows    bool // its conversation held deleted words when the loop let it go (letGoLocked)
 	openedAt  time.Time
 	endedAt   time.Time
 
@@ -922,6 +923,7 @@ func (l *Loop) consentLocked(reason string, keep bool) {
 	l.consent = &consentEvent{}
 	for _, tk := range l.unstarted {
 		l.dropAnswerLocked(tk, reason)
+		l.letGoLocked(tk)
 	}
 	l.unstarted = nil
 	sessionID := l.current
@@ -1913,7 +1915,7 @@ func (l *Loop) leaveUndecidedLocked(tk *talk, words func(*loopFragment) bool) {
 // flushSaidLocked writes each run, preserving the row of its first fragment. A
 // run decided to wait can hold what the room heard meanwhile (endHeardLocked).
 func (l *Loop) flushSaidLocked(ex *loopExchange) {
-	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
+	if ex.deleted || ex.rowless() || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
 		l.abandonSaidLocked(ex)
 		return
 	}
@@ -3117,6 +3119,9 @@ func (l *Loop) talkGoneLocked(tk *talk) {
 		tk.isGone = true
 		close(tk.gone)
 		l.awaitStartLocked(tk)
+		if !slices.Contains(l.unstarted, tk) {
+			l.letGoLocked(tk)
+		}
 	}
 }
 
@@ -3194,7 +3199,35 @@ func (l *Loop) forgetAnswerLocked(tk *talk) {
 // letGoStartedLocked lets go of the gone conversations in which nothing waits for
 // a start any more.
 func (l *Loop) letGoStartedLocked() {
-	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool { return !tk.awaitsStart() })
+	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool {
+		if tk.awaitsStart() {
+			return false
+		}
+		l.letGoLocked(tk)
+		return true
+	})
+}
+
+// letGoLocked lets go of tk, gone, which the loop keeps for no start: an
+// exchange of it still waits for its meeting (unbound) or to write its heard
+// row (heardWaiting) with what those need, not with tk. One with said rows
+// keeps tk while they are written (settling), as they tell tk's tellings.
+func (l *Loop) letGoLocked(tk *talk) {
+	for _, ex := range tk.exchanges {
+		if ex.talk == tk && len(ex.said) == 0 {
+			ex.noRows = tk.noRows
+			ex.talk = nil
+		}
+	}
+}
+
+// rowless says whether nothing ex holds is recorded: its conversation holds
+// deleted words (talk.noRows).
+func (ex *loopExchange) rowless() bool {
+	if ex.talk == nil {
+		return ex.noRows
+	}
+	return ex.talk.noRows
 }
 
 // cutNote is for one cut word: the last conversation that set out to tell its
