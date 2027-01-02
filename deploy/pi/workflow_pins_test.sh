@@ -3,7 +3,8 @@
 # The release workflow builds the binary the Pi's nightly update installs, so a moved tag must not
 # change what runs there. A workflow can also use an action of this repository
 # (uses: ./.github/actions/<name>), which the commit itself pins: it must name an action that is
-# there, and that action's own uses: lines must be pinned as a workflow's are.
+# there, that action must be a composite action, whose steps this test can read, and its own uses:
+# lines must be pinned as a workflow's are.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,10 +21,25 @@ actions=("$repo_root"/.github/actions/*/action.yml "$repo_root"/.github/actions/
 checked=0
 local_actions=0
 failed=0
+# A docker or JavaScript action runs what its image or script says, which no uses: line shows.
+for action in "${actions[@]}"; do
+  if ! grep -Eq '^[[:space:]]+using:[[:space:]]*["'\'']?composite["'\'']?[[:space:]]*$' "$action"; then
+    printf '%s: not a composite action, so this test cannot read what it runs\n' \
+      "${action#"$repo_root"/}" >&2
+    failed=$((failed + 1))
+  fi
+done
 for file in "${workflows[@]}" "${actions[@]}"; do
   line_number=0
-  while IFS= read -r line; do
+  # The || reads a last line that has no newline.
+  while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
+    if [[ $line =~ [{,][[:space:]]*uses: ]]; then
+      printf '%s:%d: a uses: in flow style, which this test cannot read: %s\n' \
+        "${file#"$repo_root"/}" "$line_number" "$line" >&2
+      failed=$((failed + 1))
+      continue
+    fi
     [[ $line =~ ^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*(.*)$ ]] || continue
     checked=$((checked + 1))
     reference=${BASH_REMATCH[1]}
@@ -52,7 +68,7 @@ if ((checked == 0)); then
   exit 1
 fi
 if ((failed > 0)); then
-  printf '%d of %d action references are not pinned or name no action here\n' "$failed" "$checked" >&2
+  printf 'workflow pin test failed: %d problems above, in %d action references read\n' "$failed" "$checked" >&2
   exit 1
 fi
 printf 'workflow pin test passed: %d action references in %d workflow files and %d actions, %s\n' \

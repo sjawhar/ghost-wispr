@@ -1386,6 +1386,12 @@ go test ./...
 deploy/sherpa/fetch.sh
 go test -tags kws ./...
 
+# A test run too heavy for your machine, on GitHub's runners: the Heavy workflow runs one command
+# at a pushed commit in 1 to 20 jobs side by side, each with HEAVY_SHARD (0 to runs-1) and
+# HEAVY_SHARDS set, and keeps each job's output as an artifact for 3 days
+gh workflow run heavy.yml -f ref="$(git rev-parse HEAD)" -f runs=4 \
+  -f cmd='go test -race -count=20 ./internal/voice'
+
 # Run frontend tests
 cd web && npm test
 
