@@ -447,13 +447,19 @@ start_probe() {
 }
 
 # probe_line STEP SECONDS: the next line the test Envoy session printed, which must be STEP, in
-# probe_json.
+# probe_json. A received line, which the probe prints for each message its session gets (after the
+# JOIN, the voice's pointers), comes between the others at any time, so it is passed over.
 probe_json=''
 probe_line() {
-  local line step
-  IFS= read -r -t "$2" -u "$probe_out" line \
-    || fail "control: the test Envoy session printed no $1 line within $2 s ($(tail -n 1 "$work/probe.err" 2>/dev/null)); the check stops"
-  step=$(jq -r '.step // empty' <<<"$line" 2>/dev/null)
+  local line step left deadline=$((SECONDS + $2))
+  while :; do
+    left=$((deadline - SECONDS))
+    if ((left <= 0)) || ! IFS= read -r -t "$left" -u "$probe_out" line; then
+      fail "control: the test Envoy session printed no $1 line within $2 s ($(tail -n 1 "$work/probe.err" 2>/dev/null)); the check stops"
+    fi
+    step=$(jq -r '.step // empty' <<<"$line" 2>/dev/null)
+    [[ $step == received ]] || break
+  done
   [[ $step != error ]] || unknown "control: on the Pi, $(jq -r '.error' <<<"$line")"
   [[ $step == "$1" ]] || fail "control: the test Envoy session printed a $step line, not $1; the check stops"
   probe_json=$line

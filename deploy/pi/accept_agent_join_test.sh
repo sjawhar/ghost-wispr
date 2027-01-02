@@ -449,6 +449,9 @@ def probe(args):
                 elif text == "LEAVE" and not has(s, "probe-leave-ignored"):
                     leave(s, session, time.time())
         emit("told", to=tell_to)
+        # The listening probe prints a received line for each message its session gets, between its
+        # other lines: after the JOIN, the voice points the new agent at the meeting's first line.
+        emit("received", **{"from": tell_to, "event": "evt-" + uuid.uuid4().hex[:8]})
     return 0
 
 
