@@ -207,7 +207,7 @@ jobs:
           log=$RUNNER_TEMP/heavy.log
           if [[ $CMD_OUTCOME == skipped ]]; then
             echo "the command did not run; the steps before it: $STEPS" | tee -a "$log"
-          elif [[ ! -f $RUNNER_TEMP/heavy.exit ]]; then
+          elif [[ ! -s $RUNNER_TEMP/heavy.exit ]]; then
             printf '\nthe command did not end, or its exit code could not be written: its step stopped (%s) at its timeout of %s minutes or because the run was cancelled, or the write failed\n' \
               "$CMD_OUTCOME" "$TIMEOUT" | tee -a "$log"
           elif [[ $CMD_OUTCOME != success ]]; then
