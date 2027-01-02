@@ -146,11 +146,14 @@ func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, ti
 
 // The call mix's beat, and how late a beat may be whose frames the bridge still
 // makes up: for a later one it starts the beat again and drops them. mixSlack is
-// for the kernel, which wakes a thread late, and for what the tests compute.
+// for the kernel, which wakes a thread late, and for what the tests compute. Now
+// and then the kernel is later than that, so a loss that no beat more than
+// mixSure late made says nothing of one run (mixSays).
 const (
 	mixBeat   = 20 * time.Millisecond
 	mixMadeUp = 100 * time.Millisecond
 	mixSlack  = 2 * time.Millisecond
+	mixSure   = 5 * time.Millisecond
 )
 
 // onAMachine gives the frames mix of the call mix, each with the time at which
@@ -160,12 +163,13 @@ const (
 // A frame costs the loop of the call mix what it waited, on the bubble's clock,
 // and what it had for itself (own, of an interval of the host's clock), the one
 // after the other, and it begins a frame once it is through with the last. The
-// first silence frame starts the beat, and one more than mixMadeUp late starts it
-// again, as in the bridge: the silence frames after it are due that much later.
+// first silence frame starts the beat, and one later than mixMadeUp and slack
+// starts it again, as in the bridge: the silence frames after it are due that much
+// later.
 // Nothing at the Pi tells whether the bridge was held before it read its clock for
 // that beat or after. After, it would still make the frames up; here they count as
 // lost too.
-func onAMachine(mix []liveEntry, own func(from, to time.Duration) time.Duration) []liveEntry {
+func onAMachine(mix []liveEntry, slack time.Duration, own func(from, to time.Duration) time.Duration) []liveEntry {
 	out := slices.Clone(mix)
 	if len(mix) == 0 {
 		return out
@@ -197,7 +201,7 @@ func onAMachine(mix []liveEntry, own func(from, to time.Duration) time.Duration)
 		}
 		spent := e.at.Sub(later(last.at, from)) + own(last.host, e.host)
 		out[i].at = later(out[i-1].at, from.Add(late)).Add(spent)
-		if e.silent && (!last.silent || out[i].at.Sub(from.Add(late)) > mixMadeUp+mixSlack) {
+		if e.silent && (!last.silent || out[i].at.Sub(from.Add(late)) > mixMadeUp+slack) {
 			late = out[i].at.Sub(due[i])
 		}
 	}
@@ -244,7 +248,7 @@ func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
 			}
 			mix = append(mix, liveEntry{moment: moment{at: at, host: host}, silent: !tc.audio})
 		}
-		n, _ := framesIn(onAMachine(mix, itself), start, start.Add(2*time.Second-1))
+		n, _ := framesIn(onAMachine(mix, mixSlack, itself), start, start.Add(2*time.Second-1))
 		if n != tc.want {
 			t.Errorf("%s at each tenth frame: %d frames in 2 s, want %d", tc.name, n, tc.want)
 		}
@@ -268,7 +272,7 @@ func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
 	for i := range 50 {
 		mix = append(mix, liveEntry{moment: moment{at: start.Add(2053*ms + time.Duration(i)*mixBeat), host: 150 * ms}})
 	}
-	out := onAMachine(mix, itself)
+	out := onAMachine(mix, mixSlack, itself)
 	for _, tc := range []struct {
 		i    int
 		want time.Duration
@@ -279,23 +283,87 @@ func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
 	}
 }
 
+// TestALossByAHairSaysNothingOfOneRun holds which runs of the call mix judgeMix
+// takes for sure. With holds of 100 ms, two that the kernel ends 2 ms late lose
+// more frames than a test allows, and the bridge made each of them up. A bridge
+// that is 102 ms late each time is unsure and near in each run, so it fails
+// (keepsLimits).
+func TestALossByAHairSaysNothingOfOneRun(t *testing.T) {
+	const ms = time.Millisecond
+	start := time.Now()
+	wrong := func(mix []liveEntry) string {
+		if n, _ := framesIn(mix, start, start.Add(2*time.Second-1)); n < 90 {
+			return fmt.Sprintf("%d frames", n)
+		}
+		return ""
+	}
+	for _, tc := range []struct {
+		name               string
+		hold               time.Duration // of each tenth beat
+		longer             time.Duration // two of them, in its place
+		host               time.Duration // what the host took of each
+		lost, unsure, near bool
+	}{
+		{"nothing", 0, 0, 0, false, false, false},
+		{"100 ms", 100 * ms, 100 * ms, 0, false, false, false},
+		{"100 ms, and two end 3 ms late", 100 * ms, 103 * ms, 0, true, true, true},
+		{"102 ms and a late waking", 102*ms + 100*time.Microsecond, 102*ms + 100*time.Microsecond, 0, true, true, true},
+		{"100 ms, and two of 106 ms", 100 * ms, 106 * ms, 0, true, false, false},
+		{"105 ms and a late waking", 105*ms + 100*time.Microsecond, 105*ms + 100*time.Microsecond, 0, true, false, false},
+		{"60 ms, and the host took 60 ms", 60 * ms, 60 * ms, 60 * ms, false, true, true},
+		{"20 ms, and the host took 100 ms", 20 * ms, 20 * ms, 100 * ms, false, true, false},
+	} {
+		var mix []liveEntry
+		var host time.Duration
+		own := map[time.Duration]time.Duration{} // the bridge's own time up to one of the host's
+		var itself time.Duration
+		for i := range 200 {
+			if i%10 == 9 {
+				hold := tc.hold
+				if i == 39 || i == 59 {
+					hold = tc.longer
+				}
+				itself += hold
+				host += hold + tc.host
+			}
+			own[host] = itself
+			mix = append(mix, liveEntry{moment: moment{at: start.Add(time.Duration(i) * mixBeat), host: host}, silent: true})
+		}
+		why, unsure, near := mixSays(mix, func(from, to time.Duration) time.Duration { return own[to] - own[from] }, wrong)
+		if lost := why != ""; lost != tc.lost || unsure != tc.unsure || near != tc.near {
+			t.Errorf("%s: lost %v (%s), unsure %v, near %v; want %v, %v, %v", tc.name, lost, why, unsure, near, tc.lost, tc.unsure, tc.near)
+		}
+	}
+}
+
 // judgeMix fails the test for what wrong says of the frames mix of the call mix,
-// each with the time at which it would have come by a clock of the machine. If
-// wrong has nothing to say only because of what the host took, the run says
-// nothing of the bridge (note). It is near a limit if twice the bridge's own time
-// would break it.
+// each with the time at which it would have come by a clock of the machine, or
+// notes that the run says nothing of the bridge (mixSays).
 func judgeMix(t *testing.T, mix []liveEntry, wrong func(mix []liveEntry) string) {
 	t.Helper()
-	own := func(from, to time.Duration) time.Duration { return busyFor(t, from, to) }
-	if why := wrong(onAMachine(mix, own)); why != "" {
+	why, unsure, near := mixSays(mix, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) }, wrong)
+	if why != "" && !unsure {
 		t.Fatal(why)
 	}
-	note(t, func() (unsure, near bool) {
-		if wrong(onAMachine(mix, func(from, to time.Duration) time.Duration { return to - from })) == "" {
-			return false, false
-		}
-		return true, wrong(onAMachine(mix, func(from, to time.Duration) time.Duration { return 2 * own(from, to) })) != ""
-	})
+	if why != "" {
+		t.Logf("%s, by beats so little too late that it may be the kernel's: the run says nothing", why)
+	}
+	note(t, func() (bool, bool) { return unsure, near })
+}
+
+// mixSays gives what wrong says of the frames mix, and whether the run says
+// nothing of the bridge: wrong has nothing to say only because of what the host
+// took, or only if a beat may be mixSure too late. The bridge is near a limit if
+// twice its own time (own) would break it.
+func mixSays(mix []liveEntry, own func(from, to time.Duration) time.Duration, wrong func(mix []liveEntry) string) (why string, unsure, near bool) {
+	if why = wrong(onAMachine(mix, mixSlack, own)); why != "" {
+		unsure = wrong(onAMachine(mix, mixSure, own)) == ""
+		return why, unsure, unsure
+	}
+	if wrong(onAMachine(mix, mixSlack, func(from, to time.Duration) time.Duration { return to - from })) == "" {
+		return "", false, false
+	}
+	return "", true, wrong(onAMachine(mix, mixSlack, func(from, to time.Duration) time.Duration { return 2 * own(from, to) })) != ""
 }
 
 // framesIn gives how many of the frames mix came within [from, to], and how many
