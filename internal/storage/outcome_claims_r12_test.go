@@ -97,7 +97,6 @@ func openClaimStore(t *testing.T) *SQLiteStore {
 // nothing. Its control is the same write under the current claim, which must
 // change the row, or this test could not see a write at all.
 func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
-	runParallel(t)
 	for _, m := range claimWriters(t) {
 		typ := claimType(&m)
 		t.Run(m.Name+"/stale", func(t *testing.T) {
@@ -133,7 +132,6 @@ func TestEveryClaimWriteRefusesAStaleOrZeroClaim(t *testing.T) {
 // TestAClaimWritesOnce: a second write under the same claim changes no
 // outcome column and no delivery column.
 func TestAClaimWritesOnce(t *testing.T) {
-	runParallel(t)
 	for _, m := range claimWriters(t) {
 		typ := claimType(&m)
 		t.Run(m.Name, func(t *testing.T) {
@@ -158,7 +156,6 @@ func TestAClaimWritesOnce(t *testing.T) {
 // bind only the one pooled connection that made it. Every pooled connection
 // must refuse a decrease.
 func TestAnOwnerNumberDecreaseRaises(t *testing.T) {
-	runParallel(t)
 	s := openClaimStore(t)
 	for _, number := range seamOwnerNumbers() {
 		if _, err := s.db.Exec(`CREATE TRIGGER ` + number + `_never_decreases BEFORE UPDATE OF ` + number + ` ON sessions

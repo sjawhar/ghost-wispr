@@ -1629,7 +1629,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			case errors.Is(err, storage.ErrRefinementRunning):
 				status, text = http.StatusConflict, fmt.Sprintf("Session %s's refinement is running. Retry refinement is offered again when it ends.", sessionID)
 			case errors.Is(err, storage.ErrSplicePending):
-				status, text = http.StatusConflict, fmt.Sprintf("Session %s's recording is being cut for a deletion. Try Retry refinement again when the cut is done.", sessionID)
+				status, text = http.StatusConflict, fmt.Sprintf("Session %s's recording is still being cut for a deletion, and still holds the deleted words. The deletion refines the session when the cut is done.", sessionID)
 			case errors.Is(err, stopping.ErrStopped):
 				status = http.StatusServiceUnavailable
 			case errors.Is(err, sql.ErrNoRows):

@@ -23,7 +23,6 @@ import (
 // that failed with no stop is recorded failed, with the page's Retry (the
 // control).
 func TestARestoreTheStopCutOffIsNotRecordedFailed(t *testing.T) {
-	runParallel(t)
 	const id = "20261120080131"
 	for _, stopped := range []bool{true, false} {
 		t.Run(map[bool]string{true: "cut off by the app's stop", false: "failed with no stop (control)"}[stopped], func(t *testing.T) {

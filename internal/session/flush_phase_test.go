@@ -17,7 +17,6 @@ import (
 // only one that reaches it. No state of the manager gives such a phase, so
 // the test sets the one phaseLocked reports (phaseOverride).
 func TestAFlushInAPhaseNoCaseNamesPanicsAndStoresNothing(t *testing.T) {
-	runParallel(t)
 	store := newStoreMock()
 	manager := NewManager(store, &recorderMock{}, nil, &hubMock{}, NewDetector(time.Hour), 0)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })

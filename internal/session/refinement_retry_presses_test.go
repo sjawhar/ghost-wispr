@@ -33,7 +33,6 @@ func (s *signalledMarks) StartRefinement(id string, opts ...storage.EndOption) (
 // a RefineSession of its own. The older attempt gives way to the newer one,
 // and returns ErrRefinementSuperseded; the session is refined once.
 func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "retries.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -105,7 +104,6 @@ func TestTwoRetriesDuringTheSealedWaitRunOneRefinement(t *testing.T) {
 // way, returning ErrRefinementSuperseded. The second Retry's one refinement
 // is the control that the session is refined.
 func TestARetryThatOvertakesAnAttemptBetweenItsSealAndItsClaimRunsOnce(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "overtaken-at-claim.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)

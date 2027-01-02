@@ -17,7 +17,6 @@ import (
 // pending refinement that no attempt holds reads off, in the list and in the
 // session's own response, and the read does not fail.
 func TestARefinementReadsOffWithNoControlHooks(t *testing.T) {
-	t.Parallel()
 	day := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	id := day.Format("20060102150405")
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "refinement-off.db"))

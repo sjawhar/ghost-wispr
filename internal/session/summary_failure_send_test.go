@@ -72,7 +72,6 @@ func (s repairThenFailSummarizer) Summarize(context.Context, string, string) (st
 // the repaired text, and the failure sends it at once, so Envoy does not
 // wait for the next sweep.
 func TestAFailedSummarySendsTheRepairedSummaryItKeeps(t *testing.T) {
-	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)

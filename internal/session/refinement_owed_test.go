@@ -168,7 +168,6 @@ func endedWithWords(t *testing.T, store *storage.SQLiteStore, id, words string, 
 // writes the attempt's own mark): an end that marked its refinement only in
 // its start would leave it pending, not running and not marked.
 func TestAnEndTheStopRefusedIsOwedThoughItsFirstWriteFailed(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "refused.db")
 	store := &writeFaultStore{SQLiteStore: db}
 	store.endFailures.Store(1)
@@ -211,7 +210,6 @@ const crashAtClaimExit = 23
 // transcription on and exits where the refinement claims its recording; the
 // next start must owe it one automatic retry.
 func TestACrashBetweenTheEndsWriteAndTheClaimLeavesTheRefinementOwed(t *testing.T) {
-	runParallel(t)
 	if path := os.Getenv(crashChildEnv); path != "" {
 		endThenExitAtTheClaim(t, path)
 		return
@@ -284,7 +282,6 @@ func endThenExitAtTheClaim(t *testing.T, path string) {
 // offers a Retry for it, and the next start owes no automatic retry for a
 // failure that is recorded. RefineSession returns ErrRefinementFailed.
 func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
-	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		later bool // RefineSession, not the end's refinement
@@ -365,7 +362,6 @@ func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
 // with an earlier deletion, whose generation is not 0 and whose refinement
 // had completed, keeps its row too.
 func TestARefinementWhoseMarkCannotBeWrittenWritesNothing(t *testing.T) {
-	runParallel(t)
 	for _, deleted := range []bool{false, true} {
 		name := "pending"
 		if deleted {
@@ -445,7 +441,6 @@ func TestARefinementWhoseMarkCannotBeWrittenWritesNothing(t *testing.T) {
 // write must mark it, as an end that owes a refinement does
 // (storage.OwesRefinement).
 func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "merged.db")
 	const merged = "20261120090000"
 	sources := []string{"20261120080131", "20261120081500"}
@@ -476,7 +471,6 @@ func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // with nothing to run it: an ordinary shutdown is enough, since that work
 // runs inside Manager.Run, which admits none once StopBackground has run.
 func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "kept.db")
 	const id = "20261120081500"
 	started := time.Date(2026, 11, 20, 8, 15, 0, 0, time.UTC)
@@ -519,7 +513,6 @@ func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // marks what the caller did not ask it to, or leaves unmarked a refinement
 // the caller owes.
 func TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings(t *testing.T) {
-	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		refines bool   // the unit refines a recording it keeps
@@ -591,7 +584,6 @@ func TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings(t *testing.T) {
 // next start owes the refinement a retry, where failed, which the restore
 // replaced, offered a Retry.
 func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "restored.db")
 	const id = "20261120080131"
 	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
@@ -633,7 +625,6 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // refinement is owed: dropped, the refinement is pending, not running and
 // not marked, which no start runs and the page offers no Retry for.
 func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "retry-restore.db")
 	const id = "20261120080131"
 	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
@@ -695,7 +686,6 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 // next start owes the press's refinement, which a stop cut off before its
 // claim, one automatic retry, as it owes any other.
 func TestTheEndOfARetryKeepsTheMarkOfAPressThatOvertookIt(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "retry-end.db")
 	const id = "20261120080131"
 	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
@@ -749,7 +739,6 @@ func TestTheEndOfARetryKeepsTheMarkOfAPressThatOvertookIt(t *testing.T) {
 // and tell a person it was lost (RecoverStaleRefinements, exhausted), for a
 // refinement that is done.
 func TestTheEndOfARetryClearsTheRecordOfARefinementThatRan(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "retry-ran.db")
 	const id = "20261120080131"
 	recording := endedWithRecording(t, store, id, storage.OwesRefinement)

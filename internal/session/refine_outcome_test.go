@@ -51,7 +51,6 @@ func refinementRow(t *testing.T, db *storage.SQLiteStore, id string) string {
 // reads a nil return as "refined" (the Retry route, a merge's fallback
 // summary) would otherwise act on a refinement that failed.
 func TestRefineSessionReturnsItsOutcome(t *testing.T) {
-	runParallel(t)
 	const id = "20261120080131"
 	for _, tc := range []struct {
 		name       string
@@ -181,7 +180,6 @@ func TestRefineSessionReturnsItsOutcome(t *testing.T) {
 // ErrClaimForAnotherSession and leave both rows and the transcriber
 // untouched.
 func TestARefinementClaimForAnotherSessionIsRefused(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "another.db")
 	const a, b = "20261120080131", "20261120090000"
 	endedWithRecording(t, db, a)

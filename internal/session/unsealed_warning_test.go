@@ -17,7 +17,6 @@ import (
 // The end that owes a refinement is the control: its warning says the
 // refinement waits, and the wait calls the hook again.
 func TestAnEndsUnsealedWarningSaysWhatFollows(t *testing.T) {
-	runParallel(t)
 	const (
 		waits      = "the session's lines are not sealed for everything that counts them; its refinement waits until they are"
 		notRefined = "the session's lines are not sealed for everything that counts them; the end starts no refinement (no batch transcription, or no recording) and does not call the hook again; a later refinement calls it first"

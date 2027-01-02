@@ -45,7 +45,6 @@ func (s *reviewBlockedMark) StartRefinement(id string, opts ...storage.EndOption
 // wait for it, completes, and the older attempt returns its start's error
 // with no outcome written.
 func TestReviewFailedMarkCannotOverwriteACompletedRetry(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "concurrent.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -101,7 +100,6 @@ func refinementStatuses(hub *hubMock, id string) []string {
 // start that fails writes and announces nothing, so the newer attempt's
 // completion is the one announcement.
 func TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "announced.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -155,7 +153,6 @@ func (h *heldFirstTranscriber) Transcribe(ctx context.Context, audioPath string)
 // start is now refused while the refinement runs (decision D2), so the
 // running attempt's outcome stands, recorded and announced once.
 func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "transcription.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -195,7 +192,6 @@ func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *t
 // running attempt by a segment deletion is
 // TestARefinementFromBeforeADeletionLeavesTheNewerRefinement's.
 func TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "older-failure.db")
 	const id = "20261120080131"
 	audio := endedWithWords(t, db, id, "the live words")
@@ -248,7 +244,6 @@ func (h *heldFirstSuccess) Transcribe(ctx context.Context, audioPath string) (tr
 // runs (decision D2), so the running attempt's outcome stands
 // (TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary).
 func TestAnOlderSuccessfulRefinementCannotReplaceANewerCompletion(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "older-success.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -312,7 +307,6 @@ func (h *heldTwoTranscriptions) Transcribe(ctx context.Context, audioPath string
 // transcript generation the older attempt claimed at, and owes the session a
 // refinement), and the older attempt's commit is refused.
 func TestANewerFailureSurvivesAnOlderSuccessfulRefinement(t *testing.T) {
-	runParallel(t)
 	store, segmentID := r3SessionStore(t)
 	deleteSegment := r3Deletion(t, store, segmentID)
 	summarizer := &countingSummarizer{}
@@ -386,7 +380,6 @@ func (s *heldFirstMarkStore) StartRefinement(id string, opts ...storage.EndOptio
 // attempt completed, so it is the session's newest attempt: it refines the
 // session again, and its own commit ends its mark.
 func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "late-mark.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
@@ -525,7 +518,6 @@ func (s *sequentialTranscripts) Transcribe(ctx context.Context, audioPath string
 // summary's write is refused, while the older attempt's refinement commit,
 // made before, was its own and returns nil (RefineSession's published exit).
 func TestAnOlderAttemptsSummaryCannotReplaceANewerAttemptsSummary(t *testing.T) {
-	runParallel(t)
 	db := openStore(t, "older-summary.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)

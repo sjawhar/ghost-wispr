@@ -25,7 +25,6 @@ import (
 // refinement of such a unit. It breaks if either route stops reading the
 // hook, or the app stops setting it.
 func TestTheMergeRouteOwesTheRefinementOnlyWhenTheUnitRefines(t *testing.T) {
-	t.Parallel()
 	started := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	ids := []string{"20261120090000", "20261120100000"}
 	for _, route := range []struct {

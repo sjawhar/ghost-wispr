@@ -24,7 +24,6 @@ import (
 // that started answers 202 and 200 and runs its work after the answer,
 // through GoStoreWork, which is each route's control.
 func TestTheSummaryRoutesAnswerTheStartsError(t *testing.T) {
-	t.Parallel()
 	for _, route := range []struct {
 		action, body string
 		started      int

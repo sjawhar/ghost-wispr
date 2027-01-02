@@ -13,7 +13,6 @@ import (
 // session whose recording never started is no meeting, so it is discarded,
 // and no meeting list, join or Drive sync counts it.
 func TestAFailedStartDiscardsTheSession(t *testing.T) {
-	runParallel(t)
 	store := openStore(t, "start.db")
 	manager := NewManager(store, &recorderMock{startErr: errors.New("synthetic recorder start failure")}, nil, nil, NewDetector(time.Hour), 0)
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err == nil {

@@ -424,7 +424,7 @@ func captureDefaultLog(t *testing.T) *defaultLog {
 // control. At the parent commit the routes answer 202 and 200 before the
 // start, whatever it does.
 func TestTheSummaryRoutesAnswerTheirStart(t *testing.T) {
-	runParallel(t)
+	// Not parallel: the unit's config store sets the environment (rtStart).
 	routes := []struct {
 		action, body string
 		started      int

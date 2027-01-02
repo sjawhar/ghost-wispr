@@ -25,7 +25,6 @@ import (
 // (endedWithRecording). A refinement that hears no words fails
 // (refineRecordings), so its summary is the failure's.
 func TestASessionWithNoWordsIsSummarizedEmptyWithNoModelCall(t *testing.T) {
-	runParallel(t)
 	const id = "20261120080131"
 	routes := []struct {
 		name string

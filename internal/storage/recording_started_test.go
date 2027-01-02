@@ -104,7 +104,6 @@ func TestASessionWhoseRecordingNeverStartedIsDiscardedWhateverIsOnDisk(t *testin
 // recording on disk. The column's default, which the migration gives every
 // old row, says it started.
 func TestARowFromBeforeTheMarkIsARecordingThatStarted(t *testing.T) {
-	runParallel(t)
 	path, old := oldDatabase(t)
 	const id = "20261130100000"
 	oldExec(t, old, `INSERT INTO sessions(id, started_at, status) VALUES(?, ?, 'active')`, id, migratedStarted.Format(time.RFC3339Nano))

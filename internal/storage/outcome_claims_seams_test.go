@@ -391,7 +391,6 @@ func seamCall(s *SQLiteStore, m *reflect.Method, args []reflect.Value) []reflect
 // nothing, but where notOnce says why not. A reader reports true under the
 // current claim and false under the others, and changes nothing.
 func TestEachClaimMethodLandsOnlyUnderTheCurrentClaim(t *testing.T) {
-	runParallel(t)
 	writes, readers, recorders := seamClaimWrites(), seamClaimReaders(), seamClaimRecorders()
 	st := reflect.TypeOf(&SQLiteStore{})
 	var found []string
