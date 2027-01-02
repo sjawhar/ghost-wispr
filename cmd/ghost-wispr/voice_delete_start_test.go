@@ -244,6 +244,7 @@ func (r *startRig) ask(t *testing.T, question string, at float64) *lateCallConve
 	}
 	select {
 	case c := <-r.voice.opened:
+		c.taken(t)
 		return c
 	case <-time.After(testWait):
 		t.Fatalf("the wake %q opened no session of the voice", question)

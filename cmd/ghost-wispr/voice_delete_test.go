@@ -52,16 +52,23 @@ func (c *lateCallConversation) Answer(_ context.Context, _ string, r tools.Resul
 // takes the next event, which withdraws no call, only then.
 func (c *lateCallConversation) call(t *testing.T) {
 	t.Helper()
-	events := []voice.TalkEvent{
-		{Kind: voice.Call, Call: tools.Call{ID: "late", Name: "dispatch_read", Args: json.RawMessage(`{}`)}},
-		{Kind: voice.Cancelled, CallID: "none"},
-	}
-	for i := range events {
-		select {
-		case c.events <- events[i]:
-		case <-time.After(testWait):
-			t.Fatal("the loop did not take the voice's event")
-		}
+	c.send(t, &voice.TalkEvent{Kind: voice.Call, Call: tools.Call{ID: "late", Name: "dispatch_read", Args: json.RawMessage(`{}`)}})
+	c.taken(t)
+}
+
+// taken returns once the loop has this conversation, and has taken the events before. Open
+// gives the conversation to the test before it gives it to the loop.
+func (c *lateCallConversation) taken(t *testing.T) {
+	t.Helper()
+	c.send(t, &voice.TalkEvent{Kind: voice.Cancelled, CallID: "none"})
+}
+
+func (c *lateCallConversation) send(t *testing.T, e *voice.TalkEvent) {
+	t.Helper()
+	select {
+	case c.events <- *e:
+	case <-time.After(testWait):
+		t.Fatal("the loop did not take the voice's event")
 	}
 }
 
