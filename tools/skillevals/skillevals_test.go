@@ -383,8 +383,8 @@ func TestAnAnswerHoldsMoreThanHalfOfTheKeyTerms(t *testing.T) {
 func padRequests(r *run, total int) {
 	made := 0
 	for _, st := range r.Steps {
-		for _, c := range st.Calls {
-			if c.Tool == toolHTTP {
+		for n := range st.Calls {
+			if st.Calls[n].Tool == toolHTTP {
 				made++
 			}
 		}
