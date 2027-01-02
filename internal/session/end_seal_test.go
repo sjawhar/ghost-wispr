@@ -315,27 +315,30 @@ func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (str
 // still go there, with a line that it came after the session's seal. The
 // end is a forced end or a stop, with no word to flush. The word, "Late", at
 // 5 s into a stream whose recording closes at 10 s, comes while the end is
-// held in a step after its last take, or once it has returned. The controls
-// get the loss line, and no session holds the word: a forced end that came
-// once the start had settled, and a stop during the start with a word to
-// flush, "Base", whose flush waits for the start before the end begins
+// held in a step after its last take, or once it has returned. A session
+// with no words gets an empty summary with no summarizer call, so its
+// summary step is the store's write of that summary ("empty summary"); a
+// run whose end never reaches its hold fails. The controls get the loss
+// line, and no session holds the word: a forced end that came once the
+// start had settled, and a stop during the start with a word to flush,
+// "Base", whose flush waits for the start before the end begins
 // (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged).
 func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		hold     string // "discard", "claim", "summary" or "returned"
+		hold     string // "discard", "claim", "summary", "empty summary" or "returned"
 		minSegs  int
 		stop     bool // a stop of the session, in place of a forced end
 		during   bool // the end comes while the start writes its row
 		buffered bool // a word waits in the buffer for the end to flush
 		moved    bool // the word goes to the next session, not lost
 	}{
-		{"control: the start settled before the end, the word during the summary", "summary", 0, false, false, false, false},
+		{"control: the start settled before the end, the word during the summary", "empty summary", 0, false, false, false, false},
 		{"the word during the discard of a short session", "discard", 3, false, true, false, true},
 		{"the word during the refinement's claim", "claim", 0, false, true, false, true},
-		{"the word during the summary", "summary", 0, false, true, false, true},
+		{"the word during the summary", "empty summary", 0, false, true, false, true},
 		{"the word once the end has returned", "returned", 0, false, true, false, true},
-		{"a stop during the start, the word during the summary", "summary", 0, true, true, false, true},
+		{"a stop during the start, the word during the summary", "empty summary", 0, true, true, false, true},
 		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true},
 		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false},
 	} {
@@ -399,7 +402,15 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 						entered = nil
 					}
 					if entered != nil {
-						<-entered
+						// An end that never reaches its hold fails the run,
+						// in place of a deadlock of the bubble.
+						select {
+						case <-entered:
+						case <-time.After(time.Hour):
+							close(store.release)
+							close(summarizer.release)
+							t.Fatalf("the end never reached its hold, %q, within an hour", tc.hold)
+						}
 					}
 					if _, err := manager.MessageKept(spokenBy(t, 1, 5*time.Second, "Late")); err != nil {
 						t.Error(err)
@@ -452,8 +463,9 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 
 // heldStartStore is storeMock whose first CreateSession waits for
 // startRelease, and which holds one call of an end once, after the call has
-// done its work, until release: "discard" (DiscardSession) or "claim"
-// (ClaimRefinement).
+// done its work, until release: "discard" (DiscardSession), "claim"
+// (ClaimRefinement) or "empty summary" (UpdateSummary of a summary with no
+// text).
 type heldStartStore struct {
 	*storeMock
 	startRelease     chan struct{}
@@ -484,4 +496,13 @@ func (s *heldStartStore) ClaimRefinement(claim storage.RefinementClaim, audioPat
 	running, claimed, err := s.storeMock.ClaimRefinement(claim, audioPath)
 	s.held("claim")
 	return running, claimed, err
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *heldStartStore) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error {
+	err := s.storeMock.UpdateSummary(claim, read, f)
+	if f.Summary == "" {
+		s.held("empty summary")
+	}
+	return err
 }
