@@ -196,6 +196,44 @@ func TestAStartEndsOnlyTheOpenExchangeOfAnotherMeeting(t *testing.T) {
 	})
 }
 
+// TestAnEndLeavesOpenAnExchangeItsEpochHasNotDecided fails if the end of a
+// meeting ends an exchange that is still undecided between that meeting and
+// the next one: a wake taken while the meeting's closing was live, whose
+// epoch a later fact gives to the meeting or to the next start. The exchange
+// stays open until that fact, and its call waits; once the next start takes
+// its words, it is that meeting's exchange: the start leaves it open, and its
+// call runs in that meeting.
+func TestAnEndLeavesOpenAnExchangeItsEpochHasNotDecided(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.mu.Lock()
+			epoch := r.epoch
+			r.mu.Unlock()
+			r.heard(r.result("Wispr, what is happening?", true), placed(undecided("sess-1", epoch)))
+			c := r.waitOpen()
+			c.call(t, "c1", r.clock.Now())
+			c.barrier(t)
+			r.ended("sess-1")
+			if !r.exchangeOpen() || r.logged("voice: exchange ended") {
+				t.Fatalf("the end of sess-1 ended the exchange whose epoch no fact decided (log %q)", r.logsNow())
+			}
+			never(t, "the call ran or was answered before its exchange's meeting was decided", 100*time.Millisecond, func() bool {
+				return len(r.tools.runsNow()) > 0 || len(c.answersNow()) > 0
+			})
+			r.started("sess-2") // decides the wake's epoch to sess-2
+			call := r.tools.waitRun(t)
+			if call.SessionID != "sess-2" || call.Heard != "Wispr, what is happening?" {
+				t.Errorf("the call ran as session %q hearing %q, want sess-2 hearing the question", call.SessionID, call.Heard)
+			}
+			if !r.exchangeOpen() || r.logged("voice: exchange ended") {
+				t.Errorf("the start that took the exchange's words ended it (log %q)", r.logsNow())
+			}
+		})
+	}
+}
+
 // startedAt has id start recording, as started does, its start settled at on
 // the manager's clock.
 func (r *loopRig) startedAt(id string, at time.Time) {
