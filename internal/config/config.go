@@ -1,6 +1,8 @@
 package config
 
 import (
+	"cmp"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -91,6 +93,15 @@ type Voice struct {
 	Enabled     bool     `yaml:"enabled"`
 	Engine      string   `yaml:"engine"`       // gptlive or dgagent
 	WakePhrases []string `yaml:"wake_phrases"` // said at the start of a sentence
+	// Instructions are what the voice is told: what it is, and how it works
+	// and speaks. Blank, they are the meeting's (meeting.yaml).
+	Instructions string `yaml:"instructions,omitempty"`
+	// Tools are the functions the voice has, by name: by default the
+	// meeting's (meeting.yaml). An empty list leaves it none.
+	Tools []string `yaml:"tools,omitempty"`
+	// Keyterms are words the phone voice's speech-to-text listens for, beside
+	// the names of the agents that run.
+	Keyterms []string `yaml:"keyterms,omitempty"`
 	// PausedListener makes a pause from the power button or the page go to
 	// listening, where a listener in the process holds the microphone for
 	// "Wispr, start recording" alone, in a build that has it (-tags kws) and
@@ -111,8 +122,11 @@ type Voice struct {
 	// DGAgent is voice C's provider and the model that keeps its turns.
 	DGAgent DGAgent `yaml:"dgagent"`
 	// DispatchURL is Dispatch's API, which the voice's functions read and
-	// write with the unit's own token (GHOST_WISPR_DISPATCH_TOKEN).
+	// write with the token that DispatchTokenEnv's variable holds.
 	DispatchURL string `yaml:"dispatch_url"`
+	// DispatchTokenEnv is that variable's name, and so whom the voice acts
+	// as; "" is the unit's own, GHOST_WISPR_DISPATCH_TOKEN.
+	DispatchTokenEnv string `yaml:"dispatch_token_env,omitempty"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
 }
@@ -130,6 +144,9 @@ type GPTLive struct {
 	// requests: one of ServiceTiers. priority is Fast mode, at twice the
 	// price; auto follows the OpenAI project's setting.
 	ServiceTier string `yaml:"service_tier"`
+	// BackendInstructions are what the backend model is told; blank,
+	// voice.instructions.
+	BackendInstructions string `yaml:"backend_instructions,omitempty"`
 }
 
 // The values voice.gptlive.reasoning_effort and voice.gptlive.service_tier
@@ -409,7 +426,7 @@ type Config struct {
 }
 
 func defaults() Config {
-	return Config{
+	cfg := Config{
 		DBPath:                "data/ghost-wispr.db",
 		AudioDir:              "data/audio",
 		LogLevel:              "info",
@@ -454,7 +471,17 @@ func defaults() Config {
 		// 80 ms is the target before the link is measured.
 		Call: Call{JitterTargetMS: defaultJitterTargetMS},
 	}
+	if err := yaml.Unmarshal(meetingSetUp, &cfg); err != nil {
+		panic("meeting.yaml: " + err.Error())
+	}
+	return cfg
 }
+
+// meetingSetUp is the voice's set-up for a meeting, the default of the voice
+// section.
+//
+//go:embed meeting.yaml
+var meetingSetUp []byte
 
 // oldDefaultDeepgramBufferSize is deepgram_buffer_size's default before it
 // followed the microphone's rate: 60 s at 16000 Hz, which a settings save
@@ -865,7 +892,7 @@ func loadSecrets(cfg *Config, envFile map[string]string) {
 			cfg.ProviderKeys[name] = v
 		}
 	}
-	cfg.DispatchToken = os.Getenv(EnvPrefix + "DISPATCH_TOKEN")
+	cfg.DispatchToken = os.Getenv(cmp.Or(strings.TrimSpace(cfg.Voice.DispatchTokenEnv), EnvPrefix+"DISPATCH_TOKEN"))
 }
 
 type googleCredentialInfo struct {
@@ -906,6 +933,9 @@ func validate(cfg *Config) []string {
 	var removedEngine string
 	if cfg.Voice.Engine, removedEngine = NormalizeVoiceEngine(cfg.Voice.Engine); removedEngine != "" {
 		warnings = append(warnings, removedEngine)
+	}
+	if strings.TrimSpace(cfg.Voice.Instructions) == "" {
+		cfg.Voice.Instructions = defaults().Voice.Instructions
 	}
 	if strings.TrimSpace(cfg.BatchTranscription.Model) == "" {
 		cfg.BatchTranscription.Model = cfg.Transcription.Model

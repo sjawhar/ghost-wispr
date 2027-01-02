@@ -1971,7 +1971,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get, namesProject: projectReview(cfgStore)})
+		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get, namesProject: projectReview(cfgStore), requestStands: requestStands(cfgStore)})
+		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
+			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
+		}
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -1982,14 +1985,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
 			timing:      voiceTiming(appLogger),
-			session:     manager.SettledSession,
-			mark:        manager.SessionMark,
-			ofStart:     manager.SessionOfStart,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
 			waiting:     waitingLED{hardware},
-		}); err != nil {
+		}, manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}

@@ -102,12 +102,9 @@ type Config struct {
 	ReasoningEffort string
 	ServiceTier     string
 	Token           func(context.Context) (string, error)
-	// Instructions and BackendInstructions, unless blank, replace the
-	// meeting voice's own part of GPT-Live's instructions (liveMeeting) and
-	// of its backend's (backendMeeting), for a voice that is not in a
-	// meeting, such as a phone call. The engine's parts (liveEngine,
-	// backendEngine) and the backend's routes to the functions follow
-	// either. The unit sets neither.
+	// Instructions are what GPT-Live is told, and BackendInstructions what
+	// its backend is. The engine's parts (liveEngine, backendEngine) and the
+	// backend's routes to the functions follow them.
 	Instructions        string
 	BackendInstructions string
 	// Trace, when set, is given each output audio delta and each output
@@ -244,11 +241,11 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: liveInstructionsWith(v.cfg.Instructions),
+			Instructions: v.cfg.Instructions + "\n\n" + liveEngine,
 			Store:        false,
 			Delegation: delegation{Type: "responses", Responses: responses{
 				Model:             v.cfg.BackendModel,
-				Instructions:      backendInstructionsWith(v.cfg.BackendInstructions, start.Functions),
+				Instructions:      backendInstructions(v.cfg.BackendInstructions, start.Functions),
 				Tools:             delegationTools(start.Functions),
 				ToolChoice:        "auto",
 				ParallelToolCalls: true,
@@ -1869,20 +1866,19 @@ func (s *session) Answer(ctx context.Context, callID string, result tools.Result
 	}
 
 	s.mu.Lock()
+	call.answering, call.answered = false, true
 	response := s.responses[call.responseID]
 	if response == nil || response.failed {
-		call.answering = false
+		// The output went, but a failed response, or one the close cleared, is not continued.
 		s.mu.Unlock()
 		return nil
 	}
-	call.answering, call.answered = false, true
 	response.calls[callID] = true
 	continueResponse := response.terminal && s.continueLocked(response)
 	s.mu.Unlock()
 	if continueResponse {
 		if err := s.sendContext(ctx, responseCreate{Type: evResponseCreate}); err != nil {
-			s.finish(err)
-			return err
+			s.finish(err) // no error of Answer's: the output went
 		}
 	}
 	return nil

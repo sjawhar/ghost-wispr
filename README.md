@@ -791,9 +791,14 @@ The words that had come of an answer stay a held result then as well, unless the
 that line.
 
 An answer can also come while no recording session has started. It becomes a held result when one
-starts. A wake before the start tells the voice nothing of it. When the voice's own session has
-closed before the start, the answer is lost. What the room heard before the start ends the answer
-only while the voice session that said it is open. After that, a wake can tell the answer again.
+starts. A wake before the start tells the voice nothing of it. When the voice's own session closes
+before the start, the answer waits on, for a recording that starts before 2 minutes have passed. Else
+it is dropped: it is on no page, and the journal says that an answer was dropped, without its words. A
+pause, a light hold, the Jabra's Mute button or a stop of the unit before the start drops it at once,
+in the same way. A full journal queue can lose that line, as it can any other, and then only counts it
+in the line `voice: journal dropped N lines`. What the room heard before the start ends the answer only
+while the voice session that said it is open, or has an answer that waits for the start itself. After
+that, a wake can tell the answer again.
 
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
@@ -1166,13 +1171,18 @@ What the voice hears, and where the room's words go:
 | `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` | The voice: `gptlive` (OpenAI GPT-Live, which the unit's log and warnings call voice B) or `dgagent` (Deepgram's Voice Agent, voice C there). A change takes effect at the next wake; an exchange already open ends on the voice it began with |
 | `voice.dgagent.think_model` | `open_ai/gpt-5.6-luna` | The Deepgram voice's model as Deepgram's provider/model; `google/gemini-3.5-flash` stands behind it if it fails. `deepgram/think-fast` is refused: it needs Deepgram's model training, which the Deepgram voice opts out of |
 | `voice.wake_phrases` | `[Wispr, Ghost Wispr]` | The phrases that call Wispr; the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms, with "Whisper" right after "Wispr", since Nova-3 knows how that word sounds. Besides "Whisper", the wake phrase reads "Lispr" and a few other spellings Deepgram writes for the name; never "Mister" and the like |
+| `voice.instructions` | the meeting's, in [`internal/config/meeting.yaml`](internal/config/meeting.yaml) | What the voice is told: what it is, and how it works and speaks; blank, the meeting's. [`deploy/inbox/inbox.yaml`](deploy/inbox/inbox.yaml) has the text of the voice on a phone |
+| `voice.tools` | the meeting's, in the same file | The functions the voice has, by name; `[]` leaves it none. The unit's log names those it has no access for |
+| `voice.keyterms` | — | Words the speech-to-text of the voice on a phone listens for, beside the names of the agents that run |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
 | `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
 | `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions. On either voice, it also reviews whether the room named the project of an issue before the unit files it, on the provider of `voice.gptlive.model` |
 | `voice.gptlive.reasoning_effort` (`GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT`) | `low` | GPT-Live's backend model's reasoning effort, `none`, `low`, `medium` or `high`; lower answers sooner. Another value warns at start and uses `low` |
 | `voice.gptlive.service_tier` (`GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER`) | `auto` | GPT-Live's backend model's OpenAI service tier, `auto` (the OpenAI project's setting), `default`, `flex` or `priority` (Fast mode, at twice the price). Another value warns at start and uses `auto` |
+| `voice.gptlive.backend_instructions` | the meeting's, in `internal/config/meeting.yaml` | What the backend model is told; blank, `voice.instructions`. A file that sets `voice.instructions` sets or blanks this too |
 | `voice.dgagent.provider` | `deepgram` with no `providers` | The Deepgram voice's provider, a `deepgram` one, whose key opens the Voice Agent |
 | `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
+| `voice.dispatch_token_env` | `GHOST_WISPR_DISPATCH_TOKEN` | The variable that holds the Dispatch token, and so whom the voice acts as |
 | `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
 
 ### Agents that speak up
@@ -1216,7 +1226,7 @@ release run; to keep the Pi on an older release, revert the change on main.
   from the release. A run that finds the release current reads its files from the copy of the
   release's tarball that the update keeps, and downloads them only when it has no such copy. Once a
   run of the timer installs the release or finds it current, the timer's later runs that night end
-  before they ask GitHub anything.
+  before they ask GitHub anything, as long as the installed files are still the verified set.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).

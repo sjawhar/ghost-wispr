@@ -19,14 +19,18 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 					t.Fatal("control: newer exchange did not open")
 				}
 			}
-			release()
-			barrier := make(chan struct{})
-			tk.ops.push(func() { close(barrier) })
-			select {
-			case <-barrier:
-			case <-time.After(testWait):
-				t.Fatal("queue did not drain")
+			drain := func() {
+				t.Helper()
+				barrier := make(chan struct{})
+				tk.ops.push(func() { close(barrier) })
+				select {
+				case <-barrier:
+				case <-time.After(testWait):
+					t.Fatal("queue did not drain")
+				}
 			}
+			release()
+			drain()
 			if newer {
 				if got := c.deliveredAnswersNow(); len(got) != 0 {
 					t.Fatalf("old answer delivered during newer exchange: %+v", got)
@@ -40,6 +44,8 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 				r.quiet()
 			}
 			eventually(t, "old answer delivered after exchange", func() bool { return len(c.deliveredAnswersNow()) == 1 })
+			drain()
+			c.wantAsked(t, 1)
 		})
 	}
 }
@@ -76,6 +82,11 @@ func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
 			if got := c.deliveredAnswersNow(); len(got) != 0 {
 				t.Errorf("delivered answers after cap: %+v", got)
 			}
+			if inFlight {
+				c.wantAsked(t, 1)
+			} else {
+				c.wantAsked(t, 0)
+			}
 		})
 	}
 }
@@ -105,4 +116,5 @@ func TestPerExchangeCapInterruptsGracefulClose(t *testing.T) {
 	if got := c.deliveredAnswersNow(); len(got) != 0 {
 		t.Errorf("delivered answers after cap: %+v", got)
 	}
+	c.wantAsked(t, 0)
 }
