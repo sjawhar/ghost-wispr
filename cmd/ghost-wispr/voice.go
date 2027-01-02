@@ -368,29 +368,42 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 // to the unit: at once when nothing records (LoopConfig.Answer), and as the
 // queued notice of one held and cleared unheard (startUnheardNotices). It
 // alone decides which failures can pass. It returns only those (no answer
-// from Dispatch, a 5xx or 429, no open Envoy session to answer as), so that
-// Envoy delivers the message again, or the outbox keeps the notice for a
-// later round. It logs every other one, such as the refusal for a message
-// its writer deleted, and ends the message or the notice: Dispatch would
-// refuse each redelivery too, and each would hold the Envoy session's resume
-// point back. Without a Dispatch client it logs that nobody is told.
+// from Dispatch, a 5xx or 429, a reply address Dispatch no longer serves, no
+// open Envoy session to answer as), so that Envoy delivers the message again,
+// or the outbox keeps the notice for a later round. It logs every other one,
+// such as the refusal for a message its writer deleted, and ends the message
+// or the notice: Dispatch would refuse each redelivery too, and each would
+// hold the Envoy session's resume point back. Without a Dispatch client it
+// logs that nobody is told.
 func dispatchAnswer(records *dispatch.Client, logger *slog.Logger) voice.DispatchAnswer {
 	return func(ctx context.Context, to *envoy.DispatchDelivery, text string) error {
 		if records == nil {
 			logger.Warn("the unit has no Dispatch client, so nobody is told that nobody heard their Dispatch message", "id", to.ID)
 			return nil
 		}
-		err := records.Answer(ctx, to.Comment, to.ID, to.Target, to.Attempt, text)
+		err := records.Answer(ctx, to.ID, to.Target, to.Attempt, text)
 		if err == nil || errors.Is(err, dispatch.ErrUnreachable) || errors.Is(err, dispatch.ErrNoActor) {
 			return err
 		}
 		var refused *dispatch.Refusal
-		if errors.As(err, &refused) && (refused.Status >= http.StatusInternalServerError || refused.Status == http.StatusTooManyRequests) {
+		if errors.As(err, &refused) && answerCanPass(refused) {
 			return err
 		}
 		logger.Warn("Dispatch did not take the voice's answer to a message nobody heard, and will not", "id", to.ID, "error", err)
 		return nil
 	}
+}
+
+// answerCanPass says whether Dispatch may take an answer it refused now,
+// later: it was busy (a 5xx or 429), or it refused the address, not the
+// message (Refusal.RouteGone): the route, and the one Client.Answer tried in
+// its place, had ended or was not served yet. The message is still there, and
+// a unit that sends the answer to the route that replaced them can still
+// answer it. Every other refusal is final, such as a reply that mentions
+// somebody in a direct conversation (400 MENTION_INPUT), which Dispatch
+// refuses each time.
+func answerCanPass(refused *dispatch.Refusal) bool {
+	return refused.Status >= http.StatusInternalServerError || refused.Status == http.StatusTooManyRequests || refused.RouteGone()
 }
 
 type voiceFunctionOptions struct {

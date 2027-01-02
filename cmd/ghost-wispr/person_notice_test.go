@@ -37,7 +37,8 @@ type answerCall struct {
 // Dispatch client and agent sender as main wires them, while nothing records.
 // Its Dispatch answers each request with status and, as Dispatch's server
 // does, keeps only the first reply to an attempt: "A repeated reply returns
-// the first stored reply" (the reply routes' own text, read 2027-01-02).
+// the first stored reply" (the reply routes' own text, read 2027-01-02). A
+// refusal carries code at the top of its body, as Dispatch's refusals do.
 type nobodyHeardRig struct {
 	link   voiceLink
 	store  *storage.SQLiteStore
@@ -47,6 +48,8 @@ type nobodyHeardRig struct {
 
 	mu      sync.Mutex
 	status  int
+	code    string // a refusal's code; "" refuses with REFUSED
+	ended   bool   // the comments' reply route has ended: 410 API_ROUTE_ENDED
 	meeting string
 	calls   []answerCall
 	stored  map[string]answerCall // the replies Dispatch keeps, by route and attempt
@@ -63,9 +66,18 @@ func newNobodyHeardRig(t *testing.T, status int) *nobodyHeardRig {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.calls = append(r.calls, call)
+		if r.ended && strings.HasPrefix(call.route, "POST /api/v2/comments/") {
+			w.WriteHeader(http.StatusGone)
+			_, _ = io.WriteString(w, `{"code":"API_ROUTE_ENDED","error":"this route has ended"}`)
+			return
+		}
 		if r.status < 200 || r.status > 299 {
+			code := r.code
+			if code == "" {
+				code = "REFUSED"
+			}
 			w.WriteHeader(r.status)
-			_, _ = io.WriteString(w, `{"error":{"code":"REFUSED"}}`)
+			_, _ = fmt.Fprintf(w, `{"code":%q,"error":"refused"}`, code)
 			return
 		}
 		attempt := fmt.Sprint(call.route, " attempt ", call.body["attempt"])
@@ -126,6 +138,13 @@ func (r *nobodyHeardRig) dispatchCalls() []answerCall {
 	return append([]answerCall(nil), r.calls...)
 }
 
+// refuseWith makes Dispatch's refusals carry code.
+func (r *nobodyHeardRig) refuseWith(code string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.code = code
+}
+
 // storedReplies are the replies Dispatch keeps.
 func (r *nobodyHeardRig) storedReplies() []answerCall {
 	r.mu.Lock()
@@ -145,19 +164,22 @@ func fromDispatch(to envoy.DispatchDelivery) *envoy.Message {
 
 // TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere fails if, with
 // nothing recording, the unit does not answer a message Dispatch delivered on
-// that delivery's own reply route, as its own Envoy session, saying that
-// nobody heard it; if one delivery sent twice leaves Dispatch two replies; if
-// the voice takes the message when Dispatch could not take the answer (a
-// 503), so that Envoy never delivers it again; if it leaves a message whose
-// answer Dispatch refused (a 409, for a message its writer deleted) to come
-// again, or ends it without a log line; or if it calls Dispatch at all for a
-// message a recording meeting holds, or for an event the voice only follows
-// (INFRA-9984).
+// the reply route of the comment the delivery names, for the target it was
+// delivered for, as its own Envoy session, saying that nobody heard it; if
+// one delivery sent twice leaves Dispatch two replies; if the voice takes the
+// message when Dispatch could not take the answer (a 503), so that Envoy never
+// delivers it again; if it leaves a message whose answer Dispatch refused (a
+// 409, for a message its writer deleted) to come again, or ends it without a
+// log line; or if it calls Dispatch at all for a message a recording meeting
+// holds, or for an event the voice only follows (INFRA-9984). A direct
+// message is a comment with the same id, and its answer goes where a
+// comment's does: Dispatch ends the /api/v1 reply routes.
 func TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere(t *testing.T) {
 	runParallel(t)
 	actor := map[string]any{"kind": "session", "id": "unit-session"}
-	direct := envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1}
-	messageRoute := "POST /api/v1/messages/" + nobodyHeardMessage + "/reply"
+	direct := envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1, Target: "session:unit-session"}
+	messageRoute := "POST /api/v2/comments/" + nobodyHeardMessage + "/replies"
+	directBody := map[string]any{"attempt": 1.0, "actor": actor, "target": "session:unit-session"}
 	for _, tc := range []struct {
 		name       string
 		status     int
@@ -171,17 +193,17 @@ func TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere(t *testing.T) {
 		logged     bool           // a log line names the message
 	}{
 		{name: "a direct message", status: http.StatusCreated, message: fromDispatch(direct), sends: 1,
-			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, stored: 1},
+			route: messageRoute, body: directBody, stored: 1},
 		{name: "a comment that mentions the voice", status: http.StatusCreated, sends: 1,
-			message: fromDispatch(envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "session:unit-session"}),
-			route:   "POST /api/v1/comments/" + nobodyHeardComment + "/reply",
-			body:    map[string]any{"attempt": 2.0, "actor": actor, "target": "session:unit-session"}, stored: 1},
+			message: fromDispatch(envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "role:notes"}),
+			route:   "POST /api/v2/comments/" + nobodyHeardComment + "/replies",
+			body:    map[string]any{"attempt": 2.0, "actor": actor, "target": "role:notes"}, stored: 1},
 		{name: "the same delivery sent twice", status: http.StatusCreated, message: fromDispatch(direct), sends: 2,
-			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, stored: 1},
+			route: messageRoute, body: directBody, stored: 1},
 		{name: "Dispatch answers 503", status: http.StatusServiceUnavailable, message: fromDispatch(direct), sends: 1,
-			comesAgain: true, route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}},
+			comesAgain: true, route: messageRoute, body: directBody},
 		{name: "Dispatch refuses with 409", status: http.StatusConflict, message: fromDispatch(direct), sends: 1,
-			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, logged: true},
+			route: messageRoute, body: directBody, logged: true},
 		{name: "control: a meeting records", status: http.StatusCreated, message: fromDispatch(direct), records: true, sends: 1},
 		{name: "control: an event the voice only follows", status: http.StatusCreated, sends: 1,
 			message: &envoy.Message{EventID: "event-1", SourceSession: "agent-7", Text: "An agent wrote on the issue.", Followed: true}},
@@ -245,6 +267,9 @@ func TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere(t *testing.T) {
 // message whose answer Dispatch may still take later, so that its writer is
 // never told, or refuses to take one whose answer Dispatch will never take,
 // which would come back until Envoy drops it; or ends one without a log line.
+// A 410 API_V1_ENDED and a 404 NO_ROUTE say that the address is gone, not the
+// message: the answer can pass once the unit sends it to the address that
+// took its place.
 func TestOnlyAFailureThatCanPassBringsTheMessageBack(t *testing.T) {
 	runParallel(t)
 	sound := envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1}
@@ -262,7 +287,11 @@ func TestOnlyAFailureThatCanPassBringsTheMessageBack(t *testing.T) {
 		{"no open Envoy session to answer as", http.StatusCreated, sound, func(r *nobodyHeardRig) { r.envoy.id = "" }, true},
 		{"the token is refused", http.StatusUnauthorized, sound, nil, false},
 		{"the attempt was another session's", http.StatusForbidden, sound, nil, false},
-		{"the message is unknown", http.StatusNotFound, sound, nil, false},
+		{"the v1 address is gone (410 API_V1_ENDED)", http.StatusGone, sound, func(r *nobodyHeardRig) { r.refuseWith("API_V1_ENDED") }, true},
+		{"Dispatch serves no such route (404 NO_ROUTE)", http.StatusNotFound, sound, func(r *nobodyHeardRig) { r.refuseWith("NO_ROUTE") }, true},
+		{"the message is unknown", http.StatusNotFound, sound, func(r *nobodyHeardRig) { r.refuseWith("COMMENT_NOT_FOUND") }, false},
+		{"a 410 that is not of the route", http.StatusGone, sound, func(r *nobodyHeardRig) { r.refuseWith("POST_DELETED") }, false},
+		{"the reply mentions somebody (400 MENTION_INPUT)", http.StatusBadRequest, sound, func(r *nobodyHeardRig) { r.refuseWith("MENTION_INPUT") }, false},
 		{"the writer deleted the message", http.StatusConflict, sound, nil, false},
 		{"an id no path can hold", http.StatusCreated, envoy.DispatchDelivery{ID: "../me", Attempt: 1}, nil, false},
 	} {
@@ -279,6 +308,48 @@ func TestOnlyAFailureThatCanPassBringsTheMessageBack(t *testing.T) {
 				t.Errorf("log %q; want a line that names the message only where the voice gives up on it", r.logs.String())
 			}
 		})
+	}
+}
+
+// TestAnAnswerWhoseReplyRouteEndedStillReachesItsWriter fails if, once
+// Dispatch has ended the comments' reply route (410 API_ROUTE_ENDED), the
+// unit's answer to a message nobody heard does not reach the delivery's own
+// reply route, once for each delivery, with its words, attempt and actor; or
+// if the message comes again though Dispatch took the answer there. The unit
+// builds the address when it answers, so an answer sent after the route
+// ended still reaches its writer (INFRA-9984).
+func TestAnAnswerWhoseReplyRouteEndedStillReachesItsWriter(t *testing.T) {
+	runParallel(t)
+	r := newNobodyHeardRig(t, http.StatusCreated)
+	r.mu.Lock()
+	r.ended = true
+	r.mu.Unlock()
+	m := fromDispatch(envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 3, Target: "session:unit-session"})
+	for range 2 {
+		if err := r.link.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("Deliver: %v; want the message taken", err)
+		}
+	}
+	comments := "POST /api/v2/comments/" + nobodyHeardMessage + "/replies"
+	delivery := "POST /api/v2/deliveries/" + nobodyHeardMessage + ":session:unit-session/replies"
+	var routes []string
+	for _, call := range r.dispatchCalls() {
+		routes = append(routes, call.route)
+	}
+	if want := []string{comments, delivery, comments, delivery}; !reflect.DeepEqual(routes, want) {
+		t.Fatalf("calls %v, want %v", routes, want)
+	}
+	stored := r.storedReplies()
+	if len(stored) != 1 || stored[0].route != delivery {
+		t.Fatalf("Dispatch keeps %+v, want one reply on %s", stored, delivery)
+	}
+	if words, _ := stored[0].body["body"].(string); !strings.Contains(words, "nobody heard this message") {
+		t.Errorf("the answer says %q", words)
+	}
+	beside := maps.Clone(stored[0].body)
+	delete(beside, "body")
+	if want := map[string]any{"attempt": 3.0, "actor": map[string]any{"kind": "session", "id": "unit-session"}}; !reflect.DeepEqual(beside, want) {
+		t.Errorf("the answer carries %v beside its words, want %v", beside, want)
 	}
 }
 

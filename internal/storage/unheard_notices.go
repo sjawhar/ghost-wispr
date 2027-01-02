@@ -33,11 +33,13 @@ func unheardNoticeKey(eventID string) string {
 
 // DispatchAddress names one attempt of Dispatch's to deliver a message to
 // the unit's session, or a comment that mentions it (Comment): the message's
-// or comment's id, the attempt, and for a comment the mention it answers
-// (Target). Dispatch takes one answer to each attempt, on the delivery's
-// reply route (internal/dispatch, Client.Answer). A message Dispatch
-// delivered names no Envoy session, so this is the only way back to its
-// sender.
+// or comment's id, the attempt, and the target it was delivered for, a
+// comment's mention or a message's own target (Target). Dispatch takes one
+// answer to each attempt, on the comment's reply route, which a message
+// shares under its own id and which takes the target every time
+// (internal/dispatch, Client.Answer); an address stored before the target
+// was kept names none. A message Dispatch delivered names no Envoy session,
+// so this is the only way back to its sender.
 type DispatchAddress struct {
 	Comment bool
 	ID      string

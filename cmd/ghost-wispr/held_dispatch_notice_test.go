@@ -42,6 +42,7 @@ type replyingDispatch struct {
 
 	mu         sync.Mutex
 	status     int
+	code       string // a refusal's code, at the top of its body as Dispatch writes it; "" is REFUSED
 	keepsEvery bool
 	requests   []answerCall
 	stored     []answerCall
@@ -66,7 +67,12 @@ func newReplyingDispatch(t *testing.T) *replyingDispatch {
 			}
 			return
 		default:
+			code := d.code
+			if code == "" {
+				code = "REFUSED"
+			}
 			w.WriteHeader(d.status)
+			_, _ = fmt.Fprintf(w, `{"code":%q,"error":"refused"}`, code)
 			return
 		}
 		for i := range d.stored {
@@ -94,9 +100,14 @@ func (d *replyingDispatch) client(t *testing.T) *dispatch.Client {
 }
 
 func (d *replyingDispatch) answer(status int) {
+	d.refuse(status, "")
+}
+
+// refuse makes Dispatch answer status, and a refusal carry code.
+func (d *replyingDispatch) refuse(status int, code string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.status = status
+	d.status, d.code = status, code
 }
 
 // calls are the replies the unit sent, and those the fake stored.
@@ -378,10 +389,11 @@ type heldDelivery struct {
 }
 
 var (
-	unitActor       = map[string]any{"kind": "session", "id": "unit-session"}
-	aDirectMessage  = heldDelivery{"a direct message", envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1}, "POST /api/v1/messages/" + nobodyHeardMessage + "/reply", map[string]any{"attempt": 1.0, "actor": unitActor}}
-	aMentionComment = heldDelivery{"a comment that mentions the voice", envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "session:unit-session"},
-		"POST /api/v1/comments/" + nobodyHeardComment + "/reply", map[string]any{"attempt": 2.0, "actor": unitActor, "target": "session:unit-session"}}
+	unitActor      = map[string]any{"kind": "session", "id": "unit-session"}
+	aDirectMessage = heldDelivery{"a direct message", envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1, Target: "session:unit-session"},
+		"POST /api/v2/comments/" + nobodyHeardMessage + "/replies", map[string]any{"attempt": 1.0, "actor": unitActor, "target": "session:unit-session"}}
+	aMentionComment = heldDelivery{"a comment that mentions the voice", envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "role:notes"},
+		"POST /api/v2/comments/" + nobodyHeardComment + "/replies", map[string]any{"attempt": 2.0, "actor": unitActor, "target": "role:notes"}}
 )
 
 // message is the message the Envoy session gives the voice for the
@@ -572,15 +584,18 @@ func TestAHeldDispatchMessageNobodyHeardIsAnsweredInDispatch(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			status int
+			code   string
 		}{
-			{"Dispatch answers 500", http.StatusInternalServerError},
-			{"Dispatch answers 503", http.StatusServiceUnavailable},
-			{"Dispatch answers 429", http.StatusTooManyRequests},
-			{"Dispatch gives no answer", dropConnection},
+			{"Dispatch answers 500", http.StatusInternalServerError, ""},
+			{"Dispatch answers 503", http.StatusServiceUnavailable, ""},
+			{"Dispatch answers 429", http.StatusTooManyRequests, ""},
+			{"Dispatch gives no answer", dropConnection, ""},
+			{"the v1 address is gone (410 API_V1_ENDED)", http.StatusGone, "API_V1_ENDED"},
+			{"Dispatch serves no such route (404 NO_ROUTE)", http.StatusNotFound, "NO_ROUTE"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				d := newReplyingDispatch(t)
-				d.answer(tc.status)
+				d.refuse(tc.status, tc.code)
 				r := newHeldDispatchRig(t, d, rigOptions{})
 				r.unit.open(t)
 				meeting := r.startMeeting(t)
@@ -603,7 +618,7 @@ func TestAHeldDispatchMessageNobodyHeardIsAnsweredInDispatch(t *testing.T) {
 		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict} {
 			t.Run(http.StatusText(status), func(t *testing.T) {
 				d := newReplyingDispatch(t)
-				d.answer(status)
+				d.refuse(status, map[int]string{http.StatusNotFound: "COMMENT_NOT_FOUND"}[status])
 				r := newHeldDispatchRig(t, d, rigOptions{})
 				r.unit.open(t)
 				meeting := r.startMeeting(t)

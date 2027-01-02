@@ -9,12 +9,14 @@ import (
 
 // TestDispatchsPayloadsCarryTheAddressOfTheirAnswer fails if a delivery of
 // the shape Dispatch's server sends reaches the host without the reply route
-// an answer to it takes (the message, or the comment and its mention, and the
-// attempt), or if an event the session only follows is not marked as one or
-// names an address. A delivery names no sender session, so this address is
-// the only way back to its writer; an event the session follows was sent to
-// nobody, and nobody is owed an answer (INFRA-9984). The payloads are those
-// of TestDispatchsPayloadsAreDeliveredAsTheirWords.
+// an answer to it takes (the message or the comment, the target it was
+// delivered for, and the attempt), or if an event the session only follows is
+// not marked as one or names an address. A delivery names no sender session,
+// so this address is the only way back to its writer; an event the session
+// follows was sent to nobody, and nobody is owed an answer (INFRA-9984).
+// Dispatch's answer address names the target for a direct message too: the
+// message's own target, as its delivery names none. The payloads are those of
+// TestDispatchsPayloadsAreDeliveredAsTheirWords.
 func TestDispatchsPayloadsCarryTheAddressOfTheirAnswer(t *testing.T) {
 	_, server := newFakeListener(t)
 	var got []Message
@@ -24,7 +26,7 @@ func TestDispatchsPayloadsCarryTheAddressOfTheirAnswer(t *testing.T) {
 		want                         *DispatchDelivery
 		followed                     bool
 	}{
-		{"a direct message", liveDirectMessage, "", &DispatchDelivery{ID: liveMessageID, Attempt: 1}, false},
+		{"a direct message", liveDirectMessage, "", &DispatchDelivery{ID: liveMessageID, Attempt: 1, Target: liveVoice}, false},
 		{"a comment that mentions the voice", liveMention, "", &DispatchDelivery{Comment: true, ID: liveCommentID, Attempt: 1, Target: liveVoice}, false},
 		{"a comment the voice only follows", liveFollowedComment, "", nil, true},
 		{"an event an agent caused, which the voice only follows", liveFollowedNoBody, "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", nil, true},

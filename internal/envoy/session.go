@@ -257,7 +257,7 @@ type DispatchDelivery struct {
 	Comment bool // a comment that mentions the session, not a message
 	ID      string
 	Attempt int
-	Target  string // the mention a comment's delivery answers; empty for a message
+	Target  string // what the delivery was for: a comment's mention, or a message's target (session:<id> or role:<name>)
 }
 
 // SessionConfig configures the unit's Envoy session.
@@ -800,7 +800,10 @@ func askAnswered(event json.RawMessage) (askID, line string) {
 // where it names none, and whether it is an event the session only follows,
 // which is a payload of Dispatch's that names no delivery at all. A delivery
 // whose fields the reader cannot use gives no address, but is still a
-// delivery: someone addressed the session.
+// delivery: someone addressed the session. The address names the target the
+// delivery was for, which Dispatch's reply route takes for every answer: the
+// delivery's target, or, for a direct message, whose delivery names none, the
+// message's own target.
 func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
 	if source != "dispatch" || !frameShaped(payload) {
 		return nil, false
@@ -808,7 +811,8 @@ func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
 	var frame struct {
 		Event struct {
 			Payload struct {
-				ID string `json:"id"`
+				ID     string `json:"id"`
+				Target string `json:"target"`
 			} `json:"payload"`
 		} `json:"event"`
 		Delivery *struct {
@@ -832,7 +836,11 @@ func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
 	if frame.Event.Payload.ID == "" {
 		return nil, false
 	}
-	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt}, false
+	target := frame.Delivery.Target
+	if target == "" {
+		target = frame.Event.Payload.Target
+	}
+	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt, Target: target}, false
 }
 
 // frameShaped reports whether a Dispatch payload is shaped like a frame: a
