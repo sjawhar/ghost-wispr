@@ -395,6 +395,10 @@ def db_row(key):
 def set_row(key, value):
     import sqlite3
     connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10)
+    # The fake's database needs no durability. A pause saves its state here after it stopped the
+    # answer, and the step requires the answer heard until 150 ms before the pause's reply: with the
+    # case on a disk (TMPDIR), the commit's fsync of the WAL could hold that reply longer than that.
+    connection.execute("PRAGMA synchronous=OFF")
     with connection:
         connection.execute(
             "INSERT INTO app_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
