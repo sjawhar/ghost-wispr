@@ -208,6 +208,7 @@ func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 // a line, and then runs the hook, on the path that keeps the meeting and on
 // the one that discards it as too short.
 func TestAnEndAnnouncesItsEndOnceBeforeTheSealedHook(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		minSegs int
@@ -328,6 +329,7 @@ func failingSealedHook(t *testing.T, failures int, refining chan string) (hook f
 // breaks if the end starts the refinement whatever the hook answered, and if
 // the wait never calls the hook again.
 func TestARefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
 	refining := make(chan string, 1)
@@ -354,6 +356,7 @@ func TestARefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing.T) {
 // sealed, or waits for one that never will. It breaks if the wait for the
 // hook does not end with the stop.
 func TestARefinementTheStopFindsWaitingForTheSealedHookDoesNotStart(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
 	refining := make(chan string, 1)
@@ -399,6 +402,7 @@ func TestARefinementTheStopFindsWaitingForTheSealedHookDoesNotStart(t *testing.T
 // so nothing else holds this one. It breaks if RefineSession refines without
 // asking the hook.
 func TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	id, audioPath := lateSession(t, store)
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
@@ -433,6 +437,7 @@ func TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing
 // recording is gone (that attempt's commit records the failure,
 // ErrRefinementFailed), or if a stop during the wait ends the mark.
 func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		later    bool // RefineSession, not the end's refinement
@@ -605,6 +610,7 @@ func (h *recordedLog) operations(message string) []string {
 // the field. It breaks if awaitSessionSealed names one operation for both
 // paths, or one reason for both ends of the wait.
 func TestTheSealedWaitLogsThePathThatWaitsAndWhatEndedIt(t *testing.T) {
+	runParallel(t)
 	const (
 		first   = "the session's lines are not sealed for everything that counts them; its refinement waits until they are"
 		retry   = "the session's lines are still not sealed; its refinement waits"
@@ -730,6 +736,7 @@ func TestTheSealedWaitLogsThePathThatWaitsAndWhatEndedIt(t *testing.T) {
 // good. It breaks if the end marks a refinement owed (storage.OwesRefinement)
 // without checking that it has one to start, or does not mark one it has.
 func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name       string
 		recording  bool   // the recorder saves the session's recording

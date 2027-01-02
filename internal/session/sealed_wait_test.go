@@ -50,6 +50,7 @@ func (h *sealedHookIntervals) calls() []time.Duration {
 // 30 s. The stop is the control the wait must still keep: it ends the wait
 // with no further call of the hook, however long the wait has grown.
 func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
+	runParallel(t)
 	want := []time.Duration{
 		250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second,
 		8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second,
@@ -115,6 +116,7 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 // the older attempt's wait has ended. The newer attempt's calls, and the
 // stop that ends its wait, are the control that the hook still runs.
 func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
+	runParallel(t)
 	synctest.Test(t, func(t *testing.T) {
 		const id = "sess-overtaken"
 		store := newStoreMock()

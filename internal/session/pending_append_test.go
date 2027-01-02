@@ -22,6 +22,7 @@ func spokenWord(text string) []transcribe.Word {
 // stamps a segment outside beginAppend, and if endAppend drops the wrong
 // stamp.
 func TestTheEarliestPendingAppendIsTheOldestStampNotYetStored(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -101,6 +102,7 @@ func (s *appendRefusingStore) AppendSegment(string, transcribe.Segment) error {
 // range would stay capped below it for the rest of the run. It breaks if
 // flushBuffer returns from a refused insert without endAppend.
 func TestARefusedAppendLeavesNoStampPending(t *testing.T) {
+	runParallel(t)
 	store := &appendRefusingStore{storeMock: newStoreMock(), err: errors.New("the card is full")}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {

@@ -15,6 +15,7 @@ import (
 // running when a refinement attempt started can still release or write the
 // summary: the refinement's commit makes it (spec R1).
 func TestARefinementStartTakesARunningSummary(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	older, err := store.StartSummary("s", nil)
@@ -42,6 +43,7 @@ func TestARefinementStartTakesARunningSummary(t *testing.T) {
 // TestASummaryWriteUnderAnOlderAttemptChangesNothing fails if a summary
 // started before a newer one can store or fail the summary (spec R5).
 func TestASummaryWriteUnderAnOlderAttemptChangesNothing(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "")
 	older, err := store.StartSummary("s", nil)
@@ -78,6 +80,7 @@ func TestASummaryWriteUnderAnOlderAttemptChangesNothing(t *testing.T) {
 // TestAZeroClaimWritesNothing fails if the zero claim, which no start made,
 // changes a session no start has claimed (summary_attempt 0).
 func TestAZeroClaimWritesNothing(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	setRowForTest(t, store, "s", `summary_status = 'running', refinement_status = 'running'`)
@@ -113,6 +116,7 @@ func TestAZeroClaimWritesNothing(t *testing.T) {
 // takes a session whose refinement is running (decision D2): the running
 // attempt's outcome stands.
 func TestARefinementStartIsRefusedWhileTheRefinementRuns(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	running := claimedRefinementForTest(t, store, "s")
@@ -143,6 +147,7 @@ func TestARefinementStartIsRefusedWhileTheRefinementRuns(t *testing.T) {
 // TestARefinementStartNeedsARefinementOwed fails if a start writes on a
 // session this unit owes no refinement.
 func TestARefinementStartNeedsARefinementOwed(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	endedSessionForTest(t, store, "none", "")
@@ -173,6 +178,7 @@ func TestARefinementStartNeedsARefinementOwed(t *testing.T) {
 // start keeps the automatic retry's attempted mark (spec R7): the retry's
 // end would then clear the press's mark, and a stop would lose the press.
 func TestARefinementStartReplacesTheAutomaticRetrysMark(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	claimedRefinementForTest(t, store, "s")
@@ -216,6 +222,7 @@ func removedRecordingForTest(t *testing.T, store *SQLiteStore, id string) {
 // whose recording is not on the unit does not mark it held before its
 // restore, or the next start owes nothing for that mark (spec R11).
 func TestAnAttemptCutOffInItsRestoreIsOwedARetry(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")
 	if _, err := store.StartRefinement("s", OwesRefinement); err != nil {
@@ -239,6 +246,7 @@ func TestAnAttemptCutOffInItsRestoreIsOwedARetry(t *testing.T) {
 // restore failed loses no_audio or its reason (spec R3): the warning is the
 // row's, and must outlive a restart.
 func TestAFailedRestoreKeepsNoAudioAndItsReason(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")
 	completedSummaryForTest(t, store, "s", "title", "summary")
@@ -269,6 +277,7 @@ func TestAFailedRestoreKeepsNoAudioAndItsReason(t *testing.T) {
 // its commit (the live text's summary is the session's now), or one that
 // failed before its claim replaces a completed summary.
 func TestAFailedTranscriptionStartsTheSummaryOfTheLiveText(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	completedSummaryForTest(t, store, "s", "title", "summary")
@@ -290,6 +299,7 @@ func TestAFailedTranscriptionStartsTheSummaryOfTheLiveText(t *testing.T) {
 // test session, or a no_audio row with no reason, or leaves out a failed
 // row, a no_audio row with a reason, or an exhausted retry (plan 2.7).
 func TestRefinementWarningsListExactlyTheRowsThatWarn(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	for _, row := range []struct {
 		id, set string
@@ -331,6 +341,7 @@ func TestRefinementWarningsListExactlyTheRowsThatWarn(t *testing.T) {
 // TestGCTakesNoRecordingFromAHeldSession fails if GC removes the recording
 // of a session an attempt holds (spec R8).
 func TestGCTakesNoRecordingFromAHeldSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	setRowForTest(t, store, "s", `sync_state = 'SYNCED', sync_status = 'synced', gdrive_folder_id = 'folder'`)
@@ -353,6 +364,7 @@ func TestGCTakesNoRecordingFromAHeldSession(t *testing.T) {
 // automatic retry cut off while it restored a no_audio session's recording
 // leaves no reason and no warning (review finding D-1).
 func TestAnExhaustedRetryCutOffInItsRestoreWarnsWithItsReason(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")
 	setRowForTest(t, store, "s", `refinement_resume = 'pending', refinement_resume_generation = deletion_generation`)
@@ -378,6 +390,7 @@ func TestAnExhaustedRetryCutOffInItsRestoreWarnsWithItsReason(t *testing.T) {
 // restore on a unit that refines nothing writes a mark, takes an attempt or
 // makes the refinement pending (round 8 item 5).
 func TestARestoreOnAUnitThatRefinesNothingTakesNoAttempt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "no-audio")
 	endedSessionForTest(t, store, "failed", "f.mp3")
@@ -396,6 +409,7 @@ func TestARestoreOnAUnitThatRefinesNothingTakesNoAttempt(t *testing.T) {
 // build made lacks refinement_attempt or refinement_error after it is
 // opened, or an old row does not read 0 and "".
 func TestTheSessionsTableGainsTheOwnerColumns(t *testing.T) {
+	runParallel(t)
 	path, old := oldDatabase(t)
 	oldExec(t, old, `INSERT INTO sessions(id, started_at, status, refinement_status) VALUES('old', '2026-11-30T10:00:00Z', 'ended', 'failed')`)
 	_ = old.Close()
@@ -423,6 +437,7 @@ func TestTheSessionsTableGainsTheOwnerColumns(t *testing.T) {
 // version or queues Envoy again (review finding P-1): a run that stores no new
 // text would send Envoy a summary it already has.
 func TestAStartMovesNoDeliveryState(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	for _, id := range []string{"no-summarizer", "empty-backfill", "new-text"} {
 		endedSessionForTest(t, store, id, "")
@@ -486,6 +501,7 @@ func TestAStartMovesNoDeliveryState(t *testing.T) {
 // already running when a person edited the title replaces the edit
 // (decision D7), or one started after the edit does not set its title.
 func TestASummaryRunningAtATitleEditKeepsTheEdit(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "")
 	running, err := store.StartSummary("s", nil)
@@ -517,6 +533,7 @@ func TestASummaryRunningAtATitleEditKeepsTheEdit(t *testing.T) {
 // structured summary replaces a summary stored since it read, writes a
 // status, or does not queue Envoy at a higher version (review finding P-4).
 func TestTheStructuredRepairComparesTheTextItRead(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "")
 	completedSummaryForTest(t, store, "s", "title", `{"summary":"raw"}`)
@@ -557,6 +574,7 @@ func TestTheStructuredRepairComparesTheTextItRead(t *testing.T) {
 // start's title backfill replaces a title, or writes one made from text a
 // deletion removed since.
 func TestFillEmptyTitleFillsOnlyAnEmptyTitleOfTheTextItRead(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "")
 	generation, err := store.DeletionGeneration("s")
@@ -581,6 +599,7 @@ func TestFillEmptyTitleFillsOnlyAnEmptyTitleOfTheTextItRead(t *testing.T) {
 // owed an automatic retry that cannot run stays owed and silent
 // (review finding P-6).
 func TestDropRefinementResumeWarnsOfARetryThatCannotRun(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedRecordingForTest(t, store, "s")
 	setRowForTest(t, store, "s", `refinement_resume = 'pending', refinement_resume_generation = deletion_generation`)
@@ -600,6 +619,7 @@ func TestDropRefinementResumeWarnsOfARetryThatCannotRun(t *testing.T) {
 // that is no longer active: a second end of an ended row would replace the
 // mark of an attempt that holds it.
 func TestEndSessionEndsOnlyAnActiveSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "s", "s.mp3")
 	if _, err := store.StartRefinement("s", OwesRefinement); err != nil {
@@ -618,6 +638,7 @@ func TestEndSessionEndsOnlyAnActiveSession(t *testing.T) {
 // records a kept recording owed a refinement does not take the attempt in
 // its own statement, or one owed none takes one.
 func TestAKeptRecordingThatOwesARefinementStartsIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedSessionForTest(t, store, "owed", "")
 	endedSessionForTest(t, store, "unowed", "")

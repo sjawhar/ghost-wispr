@@ -25,6 +25,7 @@ import (
 // refines, every pending refinement reads pending. Other statuses read as
 // stored on both. No row is written: each still holds what it held.
 func TestAPendingRefinementReadsOffOnAUnitThatDoesNotRefine(t *testing.T) {
+	t.Parallel()
 	const off = "off"
 	day := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	rows := []struct {
