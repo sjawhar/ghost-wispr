@@ -16,7 +16,9 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 		keeps bool
 		close func(*loopRig)
 	}{
-		{"recording ended", true, func(r *loopRig) { r.endSession() }},
+		// A kept conversation still in its exchange runs on past its meeting's
+		// end to answer its calls; one out of its exchange closes at the end.
+		{"recording ended", true, func(r *loopRig) { r.quietPastWork(); r.endSession() }},
 		{"another voice", true, func(r *loopRig) {
 			r.quietPastWork()
 			r.voice = newFakeTalkVoice(true)
@@ -71,6 +73,7 @@ func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
 			t.Run(action.name+"/"+answerPhase(started), func(t *testing.T) {
 				r := newLoopRig(t, true, nil)
 				c, tk, release := queueCloseAnswers(t, r, started)
+				r.quietPastWork() // out of its exchange: the end closes it
 				r.endSession()
 				waitTalkClosing(t, tk)
 				action.run(r, c)
@@ -256,8 +259,15 @@ func TestDeferredDeletionBeforeImmediateCloseSendsNoAnswers(t *testing.T) {
 						t.Error("pending function was not cancelled")
 					}
 					if deletion.name == "segments" {
-						if rows := r.rec.rows("call"); len(rows) != 2 || rows[0].Status != event.status || rows[1].Status != event.status {
-							t.Errorf("call rows = %+v, want both %s", rows, event.status)
+						// The notice refuses at once each call that heard the
+						// deleted words and whose answer had not begun; the
+						// event settles the one in flight.
+						accepted := event.status
+						if !started {
+							accepted = "refused"
+						}
+						if rows := r.rec.rows("call"); len(rows) != 2 || rows[0].Status != accepted || rows[1].Status != "refused" {
+							t.Errorf("call rows = %+v, want accepted %s and pending refused", rows, accepted)
 						}
 					}
 				})

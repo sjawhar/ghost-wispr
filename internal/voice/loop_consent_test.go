@@ -370,11 +370,13 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 	}
 }
 
-// TestAMeetingsEndEndsItsVoiceStillOpening fails if the end of a meeting leaves
-// its voice's session still opening, in its exchange or after that exchange
-// ended: the session has said nothing yet, and its Open would run on past the
-// meeting. The control: while the meeting records on, the open runs on.
-func TestAMeetingsEndEndsItsVoiceStillOpening(t *testing.T) {
+// TestAMeetingsEndLetsItsWakesVoiceStillOpeningAnswer fails if the end of a
+// meeting cancels the Open of a voice that a wake of the meeting is still
+// opening, in its exchange or after that exchange ended by quiet: the room
+// asked it, and it opens and answers. Only a kept voice already out of its
+// exchange closes at the meeting's end, which ends its Open. The control:
+// while the meeting records on, the open runs on.
+func TestAMeetingsEndLetsItsWakesVoiceStillOpeningAnswer(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
 		for _, exchangeEnded := range []bool{false, true} {
@@ -383,7 +385,8 @@ func TestAMeetingsEndEndsItsVoiceStillOpening(t *testing.T) {
 					r := bubbleRig(t, lc.keeps, nil)
 					gate := make(chan struct{})
 					r.voice.openGate = gate
-					t.Cleanup(sync.OnceFunc(func() { close(gate) }))
+					release := sync.OnceFunc(func() { close(gate) })
+					t.Cleanup(release)
 					r.hear("Wispr, what is happening?", true)
 					eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
 					if exchangeEnded {
@@ -398,20 +401,28 @@ func TestAMeetingsEndEndsItsVoiceStillOpening(t *testing.T) {
 						t.Fatal("control: the open ended while its meeting records on")
 					case <-time.After(200 * time.Millisecond):
 					}
-					at := time.Now()
 					r.ended("sess-1")
+					closes := lc.keeps && exchangeEnded
 					select {
 					case e := <-r.voice.openEnded:
-						if e.err == nil {
-							t.Fatal("the open ran to its end after the meeting's end")
+						if !closes || e.err == nil {
+							t.Fatalf("the open ended at the meeting's end with %v; want it cancelled: %v", e.err, closes)
 						}
-						if d := e.at.Sub(at); d > 500*time.Millisecond {
-							t.Errorf("the open ended %v after the meeting's end, more than 500 ms", d)
+						return
+					case <-time.After(testWait):
+						if closes {
+							t.Fatal("a kept voice out of its exchange outlived its meeting's end")
+						}
+					}
+					release()
+					select {
+					case e := <-r.voice.openEnded:
+						if e.err != nil {
+							t.Fatalf("the open failed after the meeting's end: %v", e.err)
 						}
 					case <-time.After(testWait):
-						t.Fatal("the voice's open outlived its meeting's end")
+						t.Fatal("the open did not return once released")
 					}
-					r.noOpen("a session opened after the meeting's end", 100*time.Millisecond)
 				})
 			})
 		}
