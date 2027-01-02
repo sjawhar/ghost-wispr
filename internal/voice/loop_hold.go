@@ -477,7 +477,7 @@ func (l *Loop) lookLocked(ex *loopExchange, works bool) {
 		l.openWaitingLocked()
 	case l.deleting[ex.sessionID] > 0 || slices.ContainsFunc(q.said, func(s heardSpan) bool { return s.wake == w }):
 		// It can still succeed, or what the voice says can still show that w was in time.
-	case w.late == inTime && q.ends.IsZero():
+	case w.late == inTime && q.ends.IsZero() && !ex.talk.noRows: // that one would not record w's words
 		l.joinWaitingLocked(!speaks && !works && !now.Before(q.owed))
 	case w.late == perhapsLate && l.sessionOfWakeLocked(w) == "" && now.Before(w.asked().Add(wordsStart)):
 		// Its words can still start a recording.
