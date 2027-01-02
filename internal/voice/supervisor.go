@@ -1372,10 +1372,21 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	}
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
+	// One that keeps its session is told its held results. With no
+	// conversation closing, the record is read now, in the wake's hold: an end
+	// of the meeting after the wake clears them only after that read. Else
+	// the record is read once the closing ones are gone (open): it must hold
+	// what they decided as they closed, as whether the room heard an answer.
+	var told chan struct{}
 	if tk.keeps {
-		unmuted = l.tellHeldLocked(tk, ex)
+		if len(saving) == 0 {
+			unmuted = l.tellHeldLocked(tk, ex)
+		} else {
+			told = make(chan struct{})
+			unmuted = told
+		}
 	}
-	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
+	l.gs.spawn(func() { l.open(v, tk, ex, start, saving, told) })
 	return tk, unmuted
 }
 
@@ -1452,10 +1463,11 @@ func NewSeed(saved []SeedTurn, recent []TurnText, now time.Time) Seed {
 
 // open opens tk's conversation, for ex, and starts reading it. Its seed is read
 // in the write queue (readRecordLocked), once the conversations in saving
-// closed, up to loopSaveWait. A close of tk meanwhile (a consent event, a
-// delete) cancels its open context: no session opens, or the Open under way
-// ends.
-func (l *Loop) open(v Voice, tk *talk, ex *loopExchange, start *Start, saving []chan struct{}) {
+// closed, up to loopSaveWait. So is the telling of its held results when told
+// is not nil, which closes told once it is done (talkForLocked). A close of
+// tk meanwhile (a consent event, a delete) cancels its open context: no
+// session opens, or the Open under way ends.
+func (l *Loop) open(v Voice, tk *talk, ex *loopExchange, start *Start, saving []chan struct{}, told chan struct{}) {
 	deadline := time.After(loopSaveWait)
 wait:
 	for _, gone := range saving {
@@ -1474,6 +1486,9 @@ wait:
 		l.talkGoneLocked(tk)
 		l.unlock()
 		return
+	}
+	if told != nil {
+		l.tellHeldIntoLocked(tk, ex, told)
 	}
 	start.Seed, tk.seeded = l.seedLocked(ex.meeting)
 	record := l.readRecordLocked(tk, start.SessionID, nil)
@@ -2564,12 +2579,19 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 // writes queued before are done (heldContext). It tells nothing of what the
 // room heard. A record it cannot read, or that lacks an answer that waits, tells
 // nothing. told closes once it is done, told or not. ex is the exchange of the
-// wake that tells it. The read is queued in the wake's own hold of the loop's
-// lock: an end of the meeting that comes after the wake clears its
-// held results only after the read, whenever the voice's queue runs the
-// telling. A meeting not decided yet has no held result to tell.
+// wake that tells it. The read is queued in the hold of the loop's lock that
+// calls it, the wake's own unless conversations were closing (talkForLocked):
+// an end of the meeting that comes after that hold clears its held results
+// only after the read, whenever the voice's queue runs the telling. A meeting
+// not decided yet has no held result to tell.
 func (l *Loop) tellHeldLocked(tk *talk, ex *loopExchange) (told <-chan struct{}) {
 	done := make(chan struct{})
+	l.tellHeldIntoLocked(tk, ex, done)
+	return done
+}
+
+// tellHeldIntoLocked is tellHeldLocked, closing done once it is done.
+func (l *Loop) tellHeldIntoLocked(tk *talk, ex *loopExchange, done chan struct{}) {
 	var named []*loopFragment // the words not known heard that a held result has
 	record := l.readRecordLocked(tk, l.sessionOfTalkLocked(tk), func(items []storage.VoiceItem) {
 		waiting := make(map[int64]string, len(items)) // the texts of the rows that wait
@@ -2629,7 +2651,6 @@ func (l *Loop) tellHeldLocked(tk *talk, ex *loopExchange) (told <-chan struct{})
 		l.wakeToldLocked(tk, ex, len(held))
 		l.unlock()
 	})
-	return done
 }
 
 // wakeToldLocked writes the timing line of what the wake of ex told tk's voice:
