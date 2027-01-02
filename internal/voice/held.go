@@ -301,13 +301,20 @@ func (l *Loop) announceReply(item *storage.VoiceItem) error {
 	l.mu.Lock()
 	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
 	if !alreadyScheduled {
-		if !item.Held || item.AnnouncedAt != nil || l.closed || l.current != item.SessionID || l.offLocked() || l.cfg.Red == nil || !l.cfg.Red() {
+		if !item.Held || item.AnnouncedAt != nil || l.closed || l.offLocked() || l.cfg.Red == nil || !l.cfg.Red() {
 			l.unlock()
 			return nil
 		}
+		// A meeting that ended or was deleted while this delivery read its
+		// reply fails the delivery, though its end left no meeting current:
+		// the sender tries again, and that delivery reads the record as it is.
 		if l.heldChanged[item.SessionID] {
 			l.unlock()
 			return errors.New("voice: meeting changed while reading the held reply")
+		}
+		if l.current != item.SessionID {
+			l.unlock()
+			return nil
 		}
 		pending = pendingReplyAnnouncement{sessionID: item.SessionID, at: l.now()}
 		if l.pendingAnnouncements == nil {
