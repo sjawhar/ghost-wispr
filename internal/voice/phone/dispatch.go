@@ -148,11 +148,8 @@ func WithIdempotencyKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, idempotencyKey{}, key)
 }
 
-// Dispatch is the phone voice's Dispatch client. It acts with Sami's own
-// token, which holds the person and approve scopes. Dispatch takes such a
-// token as the person for the Inbox, an answer, and an edit or a deletion of a
-// post. It refuses a new comment or issue that names no session in actor (400
-// ACTOR_KIND), and this client names none.
+// Dispatch authenticates the phone with a personal token. Writes that
+// require a session actor name the phone session in the request body.
 type Dispatch struct {
 	base   string
 	token  string
@@ -484,6 +481,23 @@ func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	return a, nil
 }
 
+func (d *Dispatch) commentAuthor(ctx context.Context, id string) (Author, error) {
+	if !safeID(id) {
+		return Author{}, errors.New("a comment id is letters, digits and dashes")
+	}
+	var answer struct {
+		ID     string `json:"id"`
+		Author Author `json:"author"`
+	}
+	if err := d.call(ctx, http.MethodGet, "comment_author", "/api/v2/comments/"+id, nil, &answer); err != nil {
+		return Author{}, err
+	}
+	if answer.ID == "" || answer.Author.Kind == "" || answer.Author.ID == "" {
+		return Author{}, errors.New("GET comment: the answer has no comment or author")
+	}
+	return answer.Author, nil
+}
+
 // VersionText reads one version of a document as markdown.
 func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version int) (string, error) {
 	if !safeID(artifactID) || version <= 0 {
@@ -575,20 +589,37 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 	return d.call(ctx, http.MethodPut, "decline", "/api/v2/asks/"+askID+"/state", body, nil)
 }
 
-// Comment comments on issue key as the token's person, under ask askID or
-// comment replyTo when one is given, and returns the comment's id. An answer
-// that gives the comment's body must give the body sent; any other is
-// errNoReceipt.
-func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string) (string, error) {
+const phoneSessionID = "ghost-wispr-phone"
+
+// phoneActor is the member of a JSON body that names the phone session, for
+// the model to put in a body of its own.
+const phoneActor = `"actor":{"kind":"session","id":"` + phoneSessionID + `"}`
+
+func voiceActor(signature string) map[string]any {
+	return map[string]any{
+		"kind":   "session",
+		"id":     phoneSessionID,
+		"origin": map[string]string{"session_title": signature},
+	}
+}
+
+// Comment writes on an issue as the phone session and returns the comment
+// ID. It can write under an ask or reply to a comment. A receipt that includes
+// a body must match the text sent.
+func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signature, replySession string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
-	in := map[string]string{"body": body}
+	in := map[string]any{"body": body, "actor": voiceActor(signature)}
 	if askID != "" {
 		in["ask_id"] = askID
 	} else if replyTo != "" {
 		in["reply_to"] = replyTo
+		if replySession != "" {
+			in["mentions"] = []map[string]string{{"target": "session:" + replySession}}
+			in["delivery"] = "steer"
+		}
 	}
 	var answer struct {
 		ID   string `json:"id"`
@@ -606,9 +637,14 @@ func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string
 	return answer.ID, nil
 }
 
-// CreateIssue creates n as the token's person and returns its key.
-func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue) (string, error) {
-	in := map[string]string{"project": strings.ToUpper(strings.TrimSpace(n.Project)), "title": n.Title, "spec": n.Body}
+// CreateIssue files an issue as the phone session and returns its key.
+func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue, signature string) (string, error) {
+	in := map[string]any{
+		"project": strings.ToUpper(strings.TrimSpace(n.Project)),
+		"title":   n.Title,
+		"spec":    n.Body,
+		"actor":   voiceActor(signature),
+	}
 	if n.Parent != "" {
 		in["parent"] = strings.ToUpper(strings.TrimSpace(n.Parent))
 	}
@@ -661,12 +697,12 @@ func (d *Dispatch) API(ctx context.Context, method, path string, body json.RawMe
 	return out, err
 }
 
-// DeleteComment deletes a comment the token's person wrote.
-func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
+// DeleteComment deletes a comment the phone session wrote.
+func (d *Dispatch) DeleteComment(ctx context.Context, id, signature string) error {
 	if !safeID(id) {
 		return fmt.Errorf("%w: a comment id is letters, digits and dashes", errNotSent)
 	}
-	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, nil, nil)
+	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, map[string]any{"actor": voiceActor(signature)}, nil)
 }
 
 // SendToAgent sends a session a message as the token's person, with the

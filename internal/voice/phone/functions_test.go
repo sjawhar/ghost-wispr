@@ -20,6 +20,7 @@ import (
 // from that result alone.
 func TestAWriteIsMadeInItsCall(t *testing.T) {
 	const watch = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
+	const sessionActor = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
 	for _, tc := range []struct {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
@@ -30,12 +31,17 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/state",
 			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(by voice)"`}},
 		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/asks/ask-0001/state", map[string]string{"state": `"declined"`, "reason": `"Not mine.\n\n(by voice)"`}},
-		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`}},
-		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
+			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
+		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
 		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(by voice)"`}},
 		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
-		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"WORK"`, "title": `"Fix the page"`}},
-		{"any other route", "dispatch_api", `{"method":"patch","path":"/api/v2/issues/WORK-7","body":"{\"status\":\"done\"}"}`, "/issues/WORK-7", map[string]string{"status": `"done"`}},
+		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues",
+			map[string]string{"project": `"WORK"`, "title": `"Fix the page"`, "actor": sessionActor}},
+		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v2/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
+			map[string]string{"body": `"Updated."`}},
+		{"a caller-supplied actor", "dispatch_api", `{"method":"patch","path":"/api/v2/issues/WORK-7","body":{"status":"done","actor":{"id":"example-session","kind":"session"}}}`,
+			"/issues/WORK-7", map[string]string{"status": `"done"`, "actor": `{"id":"example-session","kind":"session"}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStandIn()
@@ -53,6 +59,68 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 				if got, _ := json.Marshal(took[0].Body[field]); string(got) != want {
 					t.Errorf("%s = %s, want %s", field, got, want)
 				}
+			}
+			if _, wantActor := tc.body["actor"]; !wantActor {
+				if actor, ok := took[0].Body["actor"]; ok {
+					t.Errorf("unexpected actor on a person write: %v", actor)
+				}
+			}
+		})
+	}
+}
+
+func TestPhoneCommentRecipients(t *testing.T) {
+	const callerText = "The caller confirms these words."
+	for _, tc := range []struct {
+		name, target, recipient string
+		steer                   bool
+	}{
+		{name: "under a session ask", target: `"ask":"ask-0001"`, recipient: "session:ask-author"},
+		{name: "reply to a session", target: `"issue":"ISSUE-1","reply_to":"agent-comment"`, recipient: "session:comment-author", steer: true},
+		{name: "reply to a person", target: `"issue":"ISSUE-1","reply_to":"person-comment"`},
+		{name: "reply to the phone's own comment", target: `"issue":"ISSUE-1","reply_to":"phone-comment"`},
+		{name: "ordinary issue comment", target: `"issue":"ISSUE-1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStandIn()
+			s.asks[0].Author = &Author{Kind: "session", ID: "ask-author"}
+			s.comments = map[string]standInComment{
+				"agent-comment":  {ID: "agent-comment", Author: Author{Kind: "session", ID: "comment-author"}},
+				"person-comment": {ID: "person-comment", Author: Author{Kind: "user", ID: "person@example.test"}},
+				"phone-comment":  {ID: "phone-comment", Author: Author{Kind: "session", ID: "ghost-wispr-phone"}},
+			}
+			f := testFunctions(t, s)
+			var heard []string
+			defer f.Listen(func(n *Note) bool {
+				heard = append(heard, n.Text)
+				return true
+			})()
+			r := call(t, f, "comment", `{`+tc.target+`,"body":"`+callerText+`"}`)
+			if r.Status != tools.StatusOK {
+				t.Fatalf("comment: %+v", r)
+			}
+			writes := s.took()
+			if len(writes) != 1 || writes[0].Path != "/issues/ISSUE-1/comments" {
+				t.Fatalf("expected one issue comment, got %+v", writes)
+			}
+			var want []string
+			if tc.recipient != "" {
+				want = []string{tc.recipient}
+			}
+			if !slices.Equal(writes[0].Recipients, want) {
+				t.Errorf("comment recipients = %q, want %q", writes[0].Recipients, want)
+			}
+			body := writes[0].Body
+			if tc.steer {
+				mentions, _ := json.Marshal(body["mentions"])
+				if string(mentions) != `[{"target":"session:comment-author"}]` || body["delivery"] != "steer" {
+					t.Errorf("mentions = %s, delivery = %v, want one steering mention to the author's session", mentions, body["delivery"])
+				}
+			} else if body["mentions"] != nil || body["delivery"] != nil {
+				t.Errorf("unexpected explicit delivery: mentions %v, delivery %v", body["mentions"], body["delivery"])
+			}
+			if body["body"] != callerText+"\n\n(by voice)" || !slices.Equal(heard, []string{"commented: " + callerText}) {
+				t.Errorf("unexpected caller text: sent %q, spoken %q", body["body"], heard)
 			}
 		})
 	}
@@ -141,6 +209,12 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	took := s.took()
 	if len(took) != 5 || took[3].Method != http.MethodDelete || took[3].Path != "/comments/comment-3" {
 		t.Fatalf("Dispatch took %+v, want the comment deleted fourth", took)
+	}
+	if actor, _ := json.Marshal(took[3].Body["actor"]); string(actor) != `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}` {
+		t.Errorf("comment delete actor = %s, want the session that posted the comment", actor)
+	}
+	if _, ok := took[4].Body["actor"]; ok {
+		t.Errorf("unexpected actor on the agent withdrawal: %+v", took[4].Body["actor"])
 	}
 	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-2" {
 		t.Errorf("the agent was told %+v, want the message withdrawn in its conversation", took[4].Body)

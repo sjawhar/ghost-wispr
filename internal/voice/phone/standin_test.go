@@ -25,16 +25,23 @@ import (
 type write struct {
 	Method, Path string
 	Body         map[string]any
+	Recipients   []string
+}
+
+type standInComment struct {
+	ID     string `json:"id"`
+	Author Author `json:"author"`
 }
 
 // standIn is a Dispatch the tests drive: an Inbox of two asks, four agent
 // sessions, and every write it was sent. As the real one, it serves no address
 // outside /api/v2 and refuses a query key that a route does not declare.
 type standIn struct {
-	mu      sync.Mutex
-	asks    []Ask
-	writes  []write
-	replies []ConversationReply // of agents, to each message
+	mu       sync.Mutex
+	asks     []Ask
+	comments map[string]standInComment
+	writes   []write
+	replies  []ConversationReply // of agents, to each message
 	// fail, when set, answers a write in the place of the stand-in, and
 	// reports whether it did.
 	fail func(w http.ResponseWriter, r *http.Request) bool
@@ -126,7 +133,12 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.noReplies()
 			refuse(w, http.StatusGone, "API_V1_ENDED")
 		case strings.HasPrefix(path, "/comments/"):
-			out(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "replies": append([]ConversationReply{}, s.replies...)})
+			id := strings.TrimPrefix(path, "/comments/")
+			if comment, ok := s.comments[id]; ok {
+				out(comment)
+				return
+			}
+			out(map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)})
 		case path == "":
 			recorded(w, "routes.json")
 		default:
@@ -146,11 +158,33 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != nil && fail(w, r) {
 		return
 	}
+	if strings.HasPrefix(path, "/issues") && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
+		actor, _ := got.Body["actor"].(map[string]any)
+		id, _ := actor["id"].(string)
+		if actor["kind"] != "session" || strings.TrimSpace(id) == "" {
+			refuse(w, http.StatusBadRequest, "ACTOR_KIND")
+			return
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !servedWrites.MatchString(r.Method + " " + path) {
 		refuse(w, http.StatusNotFound, "NO_ROUTE")
 		return
+	}
+	if r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/") {
+		for i, original := range s.writes {
+			if original.Method != http.MethodPost || !strings.HasSuffix(original.Path, "/comments") || path != fmt.Sprintf("/comments/comment-%d", i+1) {
+				continue
+			}
+			author, _ := original.Body["actor"].(map[string]any)
+			actor, _ := got.Body["actor"].(map[string]any)
+			if author["kind"] != actor["kind"] || author["id"] != actor["id"] {
+				refuse(w, http.StatusForbidden, "NOT_AUTHOR")
+				return
+			}
+			break
+		}
 	}
 	answers := got.Body["state"] == "answered"
 	if answers {
@@ -176,6 +210,9 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.State, a.Answer = "answered", &AskAnswer{At: &at}
 		}
 	}
+	if r.Method == http.MethodPost && strings.HasSuffix(path, "/comments") {
+		got.Recipients = s.commentRecipients(got.Body)
+	}
 	s.writes = append(s.writes, got)
 	n := len(s.writes)
 	switch {
@@ -184,7 +221,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/messages"):
 		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}})
 	case strings.HasSuffix(path, "/comments"):
-		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
+		out(map[string]any{"id": fmt.Sprintf("comment-%d", n), "body": got.Body["body"]})
 	case path == "/issues":
 		project, _ := got.Body["project"].(string)
 		out(map[string]any{"key": project + "-7", "route": nil, "assignee": nil})
@@ -213,6 +250,25 @@ func recorded(w http.ResponseWriter, name string) {
 		panic(err)
 	}
 	_, _ = w.Write(data)
+}
+
+func (s *standIn) commentRecipients(body map[string]any) []string {
+	var recipients []string
+	askID, _ := body["ask_id"].(string)
+	for i := range s.asks {
+		if id := s.asks[i].AuthorSession(); s.asks[i].ID == askID && id != "" {
+			recipients = append(recipients, "session:"+id)
+		}
+	}
+	mentions, _ := body["mentions"].([]any)
+	for _, mention := range mentions {
+		item, _ := mention.(map[string]any)
+		target, _ := item["target"].(string)
+		if target != "" && !slices.Contains(recipients, target) {
+			recipients = append(recipients, target)
+		}
+	}
+	return recipients
 }
 
 // took is the writes the stand-in took.
