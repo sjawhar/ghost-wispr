@@ -99,6 +99,36 @@ func TestSessionMarkSplitsWordsAtTheCloseAsTheTranscriptDoes(t *testing.T) {
 	}
 }
 
+// TestWordsWithNoEndOfASentencePromiseNoStart fails if Starting says that a start will
+// follow once an end is done, because words that came after it wait for the end of their
+// sentence. That can stay away, and a question of the voice would then wait for a start
+// that does not come. Control: once the sentence ends, the words start the next session.
+func TestWordsWithNoEndOfASentencePromiseNoStart(t *testing.T) {
+	c, slow := endingCapture(t)
+	c.manager.SetLiveStream(clockStream{c})
+	c.say(1, 2)
+	c.hear(timedResult(t, true, true, 0, "Bye."))
+	c.say(3)
+	ended := make(chan error, 1)
+	go func() { ended <- c.manager.endCurrentSession(context.Background()) }()
+	<-slow.closed
+	close(slow.release)
+	if err := <-ended; err != nil {
+		t.Fatal(err)
+	}
+	c.say(10, 11)
+	c.hear(timedResult(t, true, false, 10*time.Second, "Hello"))
+	if c.manager.Starting() {
+		t.Error("Starting() = true as words wait for the end of their sentence, want false")
+	}
+	if err := c.manager.UtteranceEnd(nil); err != nil {
+		t.Fatal(err)
+	}
+	if next, _ := c.manager.ActiveSession(); next == "" || !strings.Contains(strings.Join(c.textOf(next), " "), "Hello") {
+		t.Errorf("control: once the sentence ended, the session is %q with the words %q, want a new one with %q", next, c.textOf(next), "Hello")
+	}
+}
+
 // failingEndStore is a store whose next EndSession fails.
 type failingEndStore struct{ *storeMock }
 

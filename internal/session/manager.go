@@ -1368,16 +1368,16 @@ func (m *Manager) SessionMark(spoken time.Time) (sessionID string, starts uint64
 
 // Starting reports whether a session start is under way, or will follow: an end
 // is under way, after which the words said since its recording closed open the
-// next session (openWaitingSession), or no session is current and words wait in
-// the buffer to open one at their flush, as they do between an end and the start
-// it opens. An exchange of the voice whose words wait for the next start
+// next session (openWaitingSession), or that end has cleared the session and is
+// about to flush them. Words that came after it open one only at the end of their
+// sentence, and do not count. An exchange of the voice whose words wait for the next start
 // (SessionMark) waits for it only while this holds: an end that failed leaves its
 // session current, and words that no end keeps start no session. While capture
 // is paused, buffered words open none.
 func (m *Manager) Starting() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	waiting := m.currentSessionID == "" && m.buffer.Len() > 0 && !m.capturePaused
+	waiting := m.endsRunning > 0 && m.currentSessionID == "" && m.buffer.Len() > 0 && !m.capturePaused
 	return m.sessionStarts > 0 || m.endingSession || waiting
 }
 

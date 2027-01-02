@@ -391,6 +391,11 @@ type loopExchange struct {
 	// starts (borrowLocked).
 	unheld *unheldQuiet
 	apart  bool
+	// saving is the recorder session that was ending at its wake, whose recording had closed
+	// by then: ex gets that one if no start comes (lendLocked). savedAt is when none was
+	// first seen on its way.
+	saving  string
+	savedAt time.Time
 	// tapDrops is the tap's count of dropped frames when its room audio
 	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
 	tapDrops uint64
@@ -831,6 +836,14 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		l.saved, l.savedFor = nil, ""
 	}
 	l.forgetWaitingLocked(sessionIDs...)
+	for w := l.wake; w != nil; w = w.next {
+		if slices.Contains(sessionIDs, w.saving) {
+			w.saving = ""
+		}
+	}
+	if ex := l.ex; ex != nil && slices.Contains(sessionIDs, ex.saving) {
+		ex.saving = ""
+	}
 	if ex := l.ex; ex != nil && ex.apart && slices.Contains(sessionIDs, ex.sessionID) {
 		l.giveBackLocked(ex)
 	}
@@ -1278,8 +1291,10 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	if v == nil {
 		return
 	}
+	saving := l.sessionNow() // before the mark, as the end can be done between the two
 	sessionID, starts := l.sessionMark(t)
 	ex := l.newExchangeLocked(t, m, now, sessionID, starts)
+	ex.saving = saving
 	// The wake goes to /ws now, naming ex's session, or none before it has
 	// one: an exchange that starts its recording session gets it only at the
 	// question's first final transcript, a second or more after the wake.
@@ -2738,7 +2753,8 @@ func (ex *loopExchange) stopTimer() {
 
 // lookInLocked makes ex's quiet timer look in d: sooner if a hold would have let the
 // quiet run out sooner, and each loopCheckEvery while it is not known yet if what the
-// room said came before that (unheldQuiet).
+// room said came before that (unheldQuiet), or while ex can still need the session that
+// was ending at its wake (lendLocked).
 func (l *Loop) lookInLocked(ex *loopExchange, d time.Duration) {
 	ex.stopTimer()
 	if q := ex.unheld; q != nil {
@@ -2748,6 +2764,9 @@ func (l *Loop) lookInLocked(ex *loopExchange, d time.Duration) {
 		if len(q.said) > 0 || l.wake != nil || !q.ends.IsZero() || q.heldFor > 0 && q.idle.IsZero() {
 			d = min(d, loopCheckEvery)
 		}
+	}
+	if !ex.bound && ex.saving != "" {
+		d = min(d, loopCheckEvery)
 	}
 	ex.timer = l.after(d, weakly(ex, l.quietWaited))
 }
@@ -2850,6 +2869,10 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	if ex.ended || ex.talk != nil && ex.talk.speaking {
 		return
 	}
+	if !ex.bound {
+		l.bindLocked(ex) // a start the loop was not told of yet, or the end of the session failed (takeStartsLocked)
+		l.lendLocked(ex, now)
+	}
 	if ex.working && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
 	}
@@ -2867,12 +2890,10 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	if ex.unheld != nil {
 		wait += now.Sub(ex.unheld.saidTo(now)) - ex.unheld.before // the voice did no work as its call was held
 	}
-	if !ex.bound {
-		l.bindLocked(ex) // a start the loop was not told of yet, or the end of the session failed (takeStartsLocked)
-	}
-	if working && !ex.bound && l.startComing() {
+	if working && !ex.bound && (l.startComing() || ex.saving != "") {
 		// Its recording starts as the end or the start under way is done: its voice's
-		// work waits for that, however long it takes, and counts from it.
+		// work waits for that, however long it takes, and counts from it. If none starts,
+		// it gets the one that ended.
 		ex.working, ex.workedAt, ex.waitedTo = true, now, now
 		l.lookInLocked(ex, loopCheckEvery)
 		return
@@ -2912,9 +2933,12 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		return
 	}
 	// Its session settles as it ends: the start it waited for, if settled by
-	// now, else none, until that start settles if words said in it wait
-	// (takeStartsLocked).
+	// now, else the one that was ending at its wake, else none, until that start
+	// settles if words said in it wait (takeStartsLocked).
 	l.bindLocked(ex)
+	if !ex.bound && ex.saving != "" {
+		l.endInSavingLocked(ex)
+	}
 	if !ex.bound {
 		if len(ex.unsent) > 0 {
 			l.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))

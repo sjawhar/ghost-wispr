@@ -467,34 +467,34 @@ func TestAFollowUpAfterTheExchangeIsInTheNextRecordingsTranscript(t *testing.T) 
 				r.deleteBegins(first)
 				r.pass(1)
 				c.call(t, "c1")
-				r.pass(10)
-				r.endBegins(first) // 11 s
+				r.pass(3)
+				r.endBegins(first) // 4 s
 				r.pass(2)
-				r.deleteFails() // 13 s
+				r.deleteFails() // 6 s
 				c.waitAnswer(t, "c1")
 				c.endSaying(t, c.startSaying(t, "All is well."))
 				r.pass(3)
-				r.hear("Wispr, what is next?") // 16 s: its words wait for the next recording
+				r.hear("Wispr, what is next?") // 9 s, in time without the delete too: its words wait for the next recording
 				r.pass(1)
 				c.call(t, "c2")
 				c.waitAnswer(t, "c2")
 				c.endSaying(t, c.startSaying(t, "Next is the release."))
 				if !late {
 					r.pass(3)
-					r.hear(followUp) // 20 s
+					r.hear(followUp) // 13 s
 					r.pass(6)
 				} else {
 					r.pass(9)
 				}
-				r.endEnds() // 26 s: the next recording starts with the words that waited
+				r.endEnds() // 19 s: the next recording starts with the words that waited
 				r.word(r.hooks.ended, "ended").tell()
 				next := r.word(r.hooks.started, "started")
 				r.pass(15)
 				if late {
-					r.hear(followUp) // 41 s
+					r.hear(followUp) // 34 s
 				}
 				r.pass(1)
-				next.tell() // 42 s
+				next.tell() // 35 s
 				r.pass(60)
 				runs := r.functions.ran()
 				if len(runs) != 2 || runs[0].SessionID != first || runs[1].SessionID != first || !strings.Contains(runs[1].Heard, "what is next?") {

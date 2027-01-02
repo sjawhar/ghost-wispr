@@ -2,10 +2,14 @@ package voice
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // endingSessions stands for the session manager as its session ends
@@ -150,41 +154,136 @@ func TestAQuestionAfterTheCloseWaitsForItsOwnStart(t *testing.T) {
 	}
 }
 
-// TestAQuestionWhoseStartNeverComesEndsAfterAMinute fails if a question that waits for
-// the next session after its recording closed waits on once no start can come: the
-// end is done and no session started, as its words were dropped. Its exchange ends at
-// the next check, a minute after its last speech having passed, and its call is
-// refused, as when no start came before the wait. It fails too if the exchange ends
-// while the end still runs.
-func TestAQuestionWhoseStartNeverComesEndsAfterAMinute(t *testing.T) {
+// TestAQuestionWhoseStartNeverComesRunsInTheSessionThatEnded fails if a question that waits
+// for the next session after its recording closed is refused once that end is done and no
+// session starts: the final of the wake had no words, or words that no end of a sentence
+// follows, or the start fails after a second.
+// Its call, which came in the save or comes after it, then runs for the session that ended,
+// whose record gets the question, within 5 s. If that session is deleted in the save, the
+// call is refused. If its own session starts after all, the next call runs for that one.
+func TestAQuestionWhoseStartNeverComesRunsInTheSessionThatEnded(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
-		t.Run(lc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r, s, c := askAfterTheClose(t, lc.keeps)
-				c.call(t, "c2", time.Time{})
-				passSeconds(r, 70)
-				if r.exchangeWith("what is next?") == nil {
-					t.Fatal("control: the question's exchange ended while the end ran")
-				}
-				s.done()
-				r.endSession()
-				passSeconds(r, 2)
-				if r.exchangeWith("what is next?") != nil {
-					t.Fatal("the question's exchange still waits, though no start can come")
-				}
-				if runs := r.tools.runsNow(); len(runs) > 0 {
-					t.Fatalf("the functions %+v ran", runs)
-				}
-				refused := false
-				for _, a := range c.answersNow() {
-					refused = refused || a.callID == "c2" && a.result == Refusal(refusedUnbound)
-				}
-				if !refused {
-					t.Fatalf("the voice's answers are %+v, want c2 refused: %s", c.answersNow(), refusedUnbound)
-				}
+		for _, row := range []struct {
+			name                       string
+			comes                      int // how many seconds after the end a start can still come
+			early, deleted, startsLate bool
+		}{
+			{"no start can come/the voice calls in the save", 0, true, false, false},
+			{"no start can come/the voice calls after the save", 0, false, false, false},
+			{"no start can come/a save that ends after a second", 0, true, false, false},
+			{"the start fails/the voice calls in the save", 1, true, false, false},
+			{"the session that ends is deleted", 0, true, true, false},
+			{"the question's own session starts after all", 0, true, false, true},
+		} {
+			t.Run(lc.name+"/"+row.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, s, c := askAfterTheClose(t, lc.keeps)
+					if row.early {
+						c.call(t, "c2", time.Time{})
+					}
+					save := 70
+					if strings.HasSuffix(row.name, "after a second") {
+						save = 1
+					}
+					passSeconds(r, save)
+					if runs := r.tools.runsNow(); len(runs) > 0 || r.exchangeWith("what is next?") == nil {
+						t.Fatalf("control: in the save the functions %+v ran, or the question's exchange ended", runs)
+					}
+					r.endSession()
+					if row.deleted {
+						r.l.SessionsDeleted([]string{"sess-1"})
+					}
+					passSeconds(r, row.comes)
+					s.done()
+					if !row.early {
+						c.call(t, "c2", time.Time{})
+					}
+					passSeconds(r, 5)
+					if row.deleted {
+						passSeconds(r, 90)
+						refused := slices.ContainsFunc(c.answersNow(), func(a fakeAnswer) bool {
+							return a.callID == "c2" && a.result == Refusal(refusedUnbound)
+						})
+						if runs := r.tools.runsNow(); len(runs) > 0 || !refused {
+							t.Fatalf("the functions %+v ran, and the voice's answers are %+v; want none, and c2 refused: %s", runs, c.answersNow(), refusedUnbound)
+						}
+						return
+					}
+					wantRun(t, r, c, "c2", "sess-1")
+					want := []string{"sess-1: Wispr, what is happening?", "sess-1: Wispr, what is next?"}
+					if row.startsLate {
+						r.startSession("sess-2")
+						c.call(t, "c3", time.Time{})
+						synctest.Wait()
+						if runs := r.tools.runsNow(); len(runs) != 2 || runs[1].SessionID != "sess-2" {
+							t.Fatalf("the functions %+v ran, want c3 for sess-2, which started for the question", runs)
+						}
+						want[1] = "sess-2: Wispr, what is next?"
+					}
+					c.setPending(0)
+					passSeconds(r, 30)
+					wantHeard(t, r, want)
+				})
 			})
-		})
+		}
+	}
+}
+
+// wantHeard fails unless the record has the questions want, each with its session.
+func wantHeard(t *testing.T, r *loopRig, want []string) {
+	t.Helper()
+	drainRecord(t, r)
+	var heard []string
+	for _, row := range r.rec.rows("heard") {
+		heard = append(heard, row.SessionID+": "+row.Text)
+	}
+	if !slices.Equal(heard, want) {
+		t.Errorf("the record heard %q, want %q", heard, want)
+	}
+}
+
+// TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds fails if the exchange of a question
+// that waits for the next session ends while the save runs on, and the question is in no
+// record, or a call that its voice makes after that is refused: the session that ends gets
+// both, as if its recording had not closed. If a pause closes the conversation as a call
+// waits, the function does not run, and the record has the question and the call, refused.
+func TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, pause := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/a pause closes it %v", lc.name, pause), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, _, c := askAfterTheClose(t, lc.keeps)
+					if pause {
+						c.call(t, "c2", time.Time{})
+						passSeconds(r, 2)
+						r.l.Stop("capture paused")
+					} else {
+						c.setPending(0)
+						passSeconds(r, 15)
+						if r.exchangeWith("what is next?") != nil {
+							t.Fatal("control: the question's exchange did not end in the save")
+						}
+						if !lc.keeps { // its conversation closed with the exchange
+							wantHeard(t, r, []string{"sess-1: Wispr, what is happening?", "sess-1: Wispr, what is next?"})
+							return
+						}
+						c.call(t, "c2", time.Time{})
+						wantRun(t, r, c, "c2", "sess-1")
+					}
+					passSeconds(r, 5)
+					if runs := r.tools.runsNow(); pause && len(runs) > 0 {
+						t.Fatalf("the functions %+v ran after the pause", runs)
+					}
+					wantHeard(t, r, []string{"sess-1: Wispr, what is happening?", "sess-1: Wispr, what is next?"})
+					calls := r.rec.rows("call")
+					if len(calls) != 1 || calls[0].SessionID != "sess-1" || pause && calls[0].Status != string(tools.StatusRefused) {
+						t.Errorf("the record has the calls %+v, want c2's for sess-1, refused if a pause closed it", calls)
+					}
+				})
+			})
+		}
 	}
 }
 
