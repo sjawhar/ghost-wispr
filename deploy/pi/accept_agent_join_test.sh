@@ -133,14 +133,17 @@ def uuid7(ms):
     return "%s-%s-7%s-8%s-%s" % (h[:8], h[8:12], r[:3], r[3:6], r[6:18])
 
 
-def log_read(s, reader, session, since, until, at):
+def log_read(s, reader, session, since, until, at, late_reads=0):
+    """late_reads N: the line shows from the journal's Nth read after now on."""
     line = {"timestamp": iso(at), "level": "INFO", "message": "segments read", "reader": reader,
             "session_id": session, "since": since, "until": until}
-    s["journal"].append({"t": at, "line": json.dumps(line)})
+    s["journal"].append({"t": at, "line": json.dumps(line), "from_read": s.get("journal_reads", 0) + late_reads})
 
 
-def add_join(s, agent, title, at):
-    s["joins"].append({"session": s["meeting"], "agent": agent, "title": title, "joined_at": at, "left_at": None})
+def add_join(s, agent, title, at, late_reads=0):
+    """late_reads N: the row shows from the list's Nth read after now on."""
+    s["joins"].append({"session": s["meeting"], "agent": agent, "title": title, "joined_at": at, "left_at": None,
+                       "from_read": s.get("list_reads", 0) + late_reads})
 
 
 def leave(s, agent, at):
@@ -176,10 +179,21 @@ def setup(flags):
         agents[ids[6]]["behaviour"]["leaves"] = False
     if "agent-joins-late" in flags:
         agents[ids[7]]["behaviour"]["delay"] = 1.5
+    if "agent-reads-first-run" in flags:
+        # It reads at once in the first run and never again, and it joins late enough that the
+        # second run's reads are read from a later time than the first run's read.
+        agents[ids[0]]["behaviour"].update({"reads_round": 1, "join_delay": 2.5})
+    if "agent-unlisted" in flags:
+        del agents[ids[3]]
+    if "reviewer-role" in flags:
+        agents[ids[6]]["roles"] = ["implementer", "reviewer of INFRA"]
+    # The control session joins or reads part way through the window, not as the request arrives: the
+    # list and the journal show it from their second read after the request, so a driver that reads
+    # each once misses it.
     if "control-joins" in flags:
-        agents[control]["behaviour"] = {"joins": True, "reads": False}
+        agents[control]["behaviour"] = {"joins": True, "reads": False, "late_reads": 2}
     if "control-reads" in flags:
-        agents[control]["behaviour"] = {"joins": False, "reads": True}
+        agents[control]["behaviour"] = {"joins": False, "reads": True, "late_reads": 2}
     if "control-has-skill" in flags:
         agents[control]["skills"] = True
     if "control-no-host" in flags:
@@ -213,8 +227,14 @@ def setup(flags):
         # driver makes after the person spoke.
         joins.append({"session": "20270102100000", "agent": ids[0], "title": "test agent 0",
                       "joined_at": now, "left_at": None, "from_read": 2})
-    commits = [{"sha": "c" * 40, "date": iso(pin_at)[:19] + "Z", "pin": OLD_PIN if "pin-not-moved" in flags else PIN},
+    # The catalog file changes for other reasons after the pin moves, so the driver walks back to the
+    # oldest commit that holds the pin. The newest commit here is later than the nine sessions
+    # started: a driver that takes its date says they started before the pin moved.
+    commits = [{"sha": "e" * 40, "date": iso(now - 300)[:19] + "Z", "pin": PIN},
+               {"sha": "c" * 40, "date": iso(pin_at)[:19] + "Z", "pin": PIN},
                {"sha": "d" * 40, "date": iso(pin_at - 86400)[:19] + "Z", "pin": OLD_PIN}]
+    if "pin-not-moved" in flags:
+        commits[0]["pin"] = OLD_PIN
     if "unit-older" in flags:
         commit = os.environ["TEST_OTHER_REV"]
     elif "unit-unknown" in flags:
@@ -236,6 +256,11 @@ def setup(flags):
             a["group"] = "tmux"
     if "repeated-agent" in flags:
         agents_file["agents"][8] = dict(agents_file["agents"][8], session=ids[0])
+    if "lopsided-groups" in flags:
+        agents_file["agents"][3] = dict(agents_file["agents"][3], group="launched")
+        agents_file["agents"][8] = dict(agents_file["agents"][8], group="tmux")
+    if "control-among-nine" in flags:
+        agents_file["control"] = dict(agents_file["control"], session=ids[0])
     with open(os.environ["TEST_AGENTS"], "w") as f:
         json.dump(agents_file, f)
     with open(os.environ["TEST_IDS"], "w") as f:
@@ -294,8 +319,10 @@ def journal(since):
         if has(s, "journal-fails"):
             sys.stderr.write("Failed to open journal: permission denied\n")
             return 1
+        s["journal_reads"] = s.get("journal_reads", 0) + 1
         blind = s.get("blind_from")
-        lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now and not (blind and e["t"] >= blind)]
+        lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now and not (blind and e["t"] >= blind)
+                 and e.get("from_read", 0) <= s["journal_reads"]]
     for i in range(3):
         print('{"timestamp":"%s","level":"INFO","message":"pointer round","agents":%d}' % (iso(now), i))
     for line in lines:
@@ -339,11 +366,13 @@ def dispatch(args):
             b = a["behaviour"]
             at = now + b.get("delay", 0)
             if opts["body"] == JOIN:
+                asked = s.setdefault("asked", {})
+                asked[opts["session"]] = round_number = asked.get(opts["session"], 0) + 1
                 if b.get("joins", True):
-                    add_join(s, opts["session"], a["title"], at)
-                if b.get("reads", True):
+                    add_join(s, opts["session"], a["title"], at + b.get("join_delay", 0), b.get("late_reads", 0))
+                if b.get("reads", True) and b.get("reads_round", round_number) == round_number:
                     log_read(s, b.get("reader") or opts["session"], b.get("read_session") or s["meeting"], 0,
-                             int(at * 1000), at)
+                             int(at * 1000), at, b.get("late_reads", 0))
                 if has(s, "meeting-changes") and a["skills"] and not s.get("change_due"):
                     s["change_due"] = now + 0.5
             elif opts["body"] == LEAVE:
@@ -533,7 +562,14 @@ def systemctl(args):
     if args != ["--user", "show", "--property=MainPID", "--value", "ghost-wispr.service"]:
         sys.stderr.write("fake systemctl: unexpected %r\n" % (args,))
         return 1
-    with open(os.path.join(os.environ["TEST_DEPLOY"], "mainpid")) as f:
+    # $TEST_LOG/systemctl-fails: systemd cannot be asked, as a unit directory that is not there
+    # would fail it.
+    if os.path.exists(os.path.join(os.environ["TEST_LOG"], "systemctl-fails")):
+        sys.stderr.write("Failed to connect to bus: No such file or directory\n")
+        return 1
+    # $TEST_LOG/mainpid, when there, names another main process than the unit's stand-in.
+    override = os.path.join(os.environ["TEST_LOG"], "mainpid")
+    with open(override if os.path.exists(override) else os.path.join(os.environ["TEST_DEPLOY"], "mainpid")) as f:
         sys.stdout.write(f.read())
     return 0
 
@@ -643,6 +679,7 @@ import sqlite3
 import sys
 
 c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
 c.execute("INSERT INTO app_state(key, value) VALUES('voice_envoy_session_id', ?) "
           "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sys.argv[2],))
 c.commit()
@@ -703,12 +740,17 @@ want_line "^UNKNOWN: cannot read the Pi's clock over Tailscale SSH as $TEST_PI: 
 no_line '^PASS: control: '
 [[ $(sends "$join_text") == 0 ]] || fail 'it sent a join request with no time to read the journal from'
 
-for scenario in eight-agents two-groups repeated-agent; do
+for scenario in eight-agents two-groups repeated-agent lopsided-groups control-among-nine; do
   setup "$scenario"
   run_driver --runs 1 --window 2
   want_rc 1
   want_line '^REFUSED: .*agents file'
   [[ $(sends "$join_text") == 0 ]] || fail 'it sent a join request'
+  case $scenario in
+    # Three groups of 4, 3 and 2.
+    lopsided-groups) want_line '^REFUSED: the agents file puts [24] agent sessions in group ' ;;
+    control-among-nine) want_line "^REFUSED: the agents file names the control session ${ids[0]} among the nine\$" ;;
+  esac
 done
 
 # ---- a whole check that passes ----
@@ -730,6 +772,8 @@ for id in "${ids[@]:0:9}"; do
     || fail "$id got $(sends_to "$join_text" "$id") join and $(sends_to "$leave_text" "$id") leave requests, want 2 of each"
 done
 want_line '^PASS: precondition: the catalog example-org/example-catalog pins ghost-wispr at a{40}, since '
+# Since the oldest commit of the catalog file that holds the pin, not its newest commit.
+want_line "^PASS: precondition: the catalog example-org/example-catalog pins ghost-wispr at a{40}, since $(python3 "$FAKE" read | jq -r '.catalog.commits[1].date')\$"
 want_line "^PASS: precondition: the unit runs $release_rev, which holds the driver revision $driver_rev\$"
 want_line '^PASS: precondition: the unit records 20270102100000, which is not a test session, and its list of joined agents answers'
 want_line '^PASS: control: the test Envoy session [0-9a-f-]{36} is in the list of agents that listen to 20270102100000'
@@ -809,6 +853,21 @@ setup meeting-changes
 run_driver --runs 1 --window 5
 want_rc 2
 want_line '^UNKNOWN: run 1: the unit records 20270102110000 now, not 20270102100000'
+# The driver stopped early, so it sent each of the nine it asked to join the leave request.
+for id in "${ids[@]:0:9}"; do
+  [[ $(sends_to "$leave_text" "$id") == 1 ]] || fail "$id got $(sends_to "$leave_text" "$id") leave requests as the driver stopped, want 1"
+  want_line "^NOTE: sent $id \"$leave_text\" as the driver stopped\$"
+done
+
+# An agent that reads in the first run and not in the second fails the second: each run reads the
+# journal from its own start.
+setup agent-reads-first-run
+run_driver --runs 2 --window 8
+want_rc 1
+want_line "^PASS: run 1: ${ids[0]} read a range of 20270102100000 as the reader"
+want_line "^PASS: run 2: ${ids[0]} is in the list"
+want_line "^FAIL: run 2: ${ids[0]} read no range of 20270102100000 as the reader within 8 s of the join request"
+want_line "^PASS: run 2: ${ids[1]} read a range of 20270102100000 as the reader"
 
 # A meeting that ends while the control runs, or between two runs, says nothing of the joins: the
 # driver stops as UNKNOWN, not FAIL or REFUSED.
@@ -837,15 +896,77 @@ for scenario in probe-join-ignored no-log probe-leave-ignored; do
   want_rc 1
   want_line '^FAIL: control: .*the check stops'
   [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request after the control failed'
+  if [[ $scenario == no-log ]]; then
+    # The control stopped after its JOIN, so the test Envoy session sent LEAVE as the driver stopped.
+    want_line '^NOTE: the test Envoy session [0-9a-f-]{36} sent LEAVE as the driver stopped$'
+    python3 "$FAKE" read | jq -e '[.joins[] | select(.title == "Ghost Wispr test agent" and .left_at == null)] | length == 0' >/dev/null \
+      || fail 'the test Envoy session still listens after the driver stopped'
+  fi
 done
 
+# An error on the Pi's side of the test Envoy session is UNKNOWN, with the error: systemd cannot be
+# asked, the unit runs no main process, its main process holds no database open, the database has no
+# app_state, and app_state holds no Envoy session of the voice.
+db_exec() {
+  python3 - "$deploy/ghost-wispr.db" "$1" <<'PY'
+import sqlite3
+import sys
+
+c = sqlite3.connect(sys.argv[1])
+c.execute(sys.argv[2])
+c.commit()
+PY
+}
+for probe_error in systemctl-fails no-main-process no-database no-app-state no-voice; do
+  setup
+  name="probe error: $probe_error"
+  case $probe_error in
+    systemctl-fails)
+      touch "$TEST_LOG/systemctl-fails"
+      want='cannot read the main process of ghost-wispr\.service'
+      ;;
+    no-main-process)
+      printf '0\n' >"$TEST_LOG/mainpid"
+      want='ghost-wispr\.service runs no main process'
+      ;;
+    no-database)
+      # This test's shell, which holds no database open.
+      printf '%s\n' "$$" >"$TEST_LOG/mainpid"
+      want='ghost-wispr\.service holds no database open'
+      ;;
+    no-app-state)
+      db_exec 'DROP TABLE app_state'
+      want='cannot read app_state in the database of ghost-wispr\.service'
+      ;;
+    no-voice)
+      db_exec "DELETE FROM app_state WHERE key = 'voice_envoy_session_id'"
+      want='the unit keeps no Envoy session of its voice \(voice_envoy_session_id\)'
+      ;;
+  esac
+  run_driver --runs 1 --window 2
+  rm -f -- "$TEST_LOG/systemctl-fails" "$TEST_LOG/mainpid"
+  want_rc 2
+  want_line "^UNKNOWN: control: on the Pi, $want\$"
+  [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request'
+done
+
+# The control session joins or reads from the second read of the list or the journal after its
+# request, so a driver that reads them once misses it.
 for scenario in control-joins control-reads; do
   setup "$scenario"
-  run_driver --runs 1 --window 2
+  run_driver --runs 1 --window 6
   want_rc 1
   want_line "^FAIL: negative control: $control"
   [[ $(sends "$join_text") == 1 ]] || fail "the agents got join requests after the negative control failed ($(sends "$join_text") sends)"
 done
+
+# A journal whose read shows nothing after the control's LEAVE: the driver's marker read is not in
+# it, so the log's lack of a read by the control session says nothing.
+setup journal-blind
+run_driver --runs 1 --window 2
+want_rc 2
+want_line "^UNKNOWN: negative control: the unit's journal since the join request shows no read by the driver's marker "
+[[ $(sends "$join_text") == 1 ]] || fail "the agents got join requests after the negative control could not read the journal ($(sends "$join_text") sends)"
 
 setup journal-fails
 run_driver --runs 1 --window 2
@@ -855,7 +976,7 @@ want_line "^UNKNOWN: .*journal"
 # A control session in the list fails the negative control also when the journal's read shows
 # nothing of its window: the list needs no marker.
 setup control-joins journal-blind
-run_driver --runs 1 --window 3
+run_driver --runs 1 --window 6
 want_rc 1
 want_line "^FAIL: negative control: $control, which lacks the skill, was in the list"
 no_line '^UNKNOWN: '
@@ -903,12 +1024,18 @@ setup control-other-host
 run_driver --runs 1 --window 2
 want_line "^FAIL: precondition: the control session $control prints GHOST_WISPR_HOST https://other\\.example-tailnet\\.ts\\.net, not https://ghost-wispr\\.example-tailnet\\.ts\\.net"
 
-for scenario in no-recording test-session control-has-skill reviewer not-live no-delivery already-joined; do
+for scenario in no-recording test-session control-has-skill reviewer reviewer-role agent-unlisted not-live no-delivery \
+  already-joined; do
   setup "$scenario"
   run_driver --runs 1 --window 2
   want_rc 1
   want_line '^REFUSED: '
   [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request'
+  case $scenario in
+    # A reviewer by a role, not by its title.
+    reviewer-role) want_line "^REFUSED: agent session ${ids[6]} is a reviewer " ;;
+    agent-unlisted) want_line "^REFUSED: agent session ${ids[3]} is not in Dispatch's list of agent sessions\$" ;;
+  esac
 done
 
 setup unit-unknown
@@ -958,6 +1085,18 @@ printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.
   >"$work/out" 2>&1 || rc=$?
 want_rc 1
 want_line "^FAIL: tell_agent: ${ids[0]} is not in the list of agents that listen to 20270102100000 within 2 s"
+
+# An agent that listens already: the person's request would show nothing.
+name='tell_agent, already listening'
+setup already-joined
+rc=0
+printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
+  >"$work/out" 2>&1 || rc=$?
+want_rc 1
+want_line "^REFUSED: agent session ${ids[0]} already listens to 20270102100000"
+no_line '^PERSON: '
+[[ $(sends "$leave_text") == 0 ]] || fail 'tell_agent sent a leave request to an agent it did not ask'
 
 name='tell_agent, no person'
 setup tell-joins
