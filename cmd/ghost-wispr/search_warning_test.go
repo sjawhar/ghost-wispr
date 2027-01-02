@@ -92,8 +92,16 @@ func TestARefusedSearchIndexWarnsOnTheStatusPage(t *testing.T) {
 	}
 	waitUntil(t, "the backfill the index that worked asked for to clear the warning", func() bool { return len(warnings.List()) == 0 })
 
+	// The session's text changes at the same generation, as a refinement
+	// changes it, so the index has a chunk to embed: an index of a text the
+	// session does not have reads the session's text again, and embeds
+	// nothing once every chunk of it is stored.
+	changed := transcript + " more words"
+	if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 'session'`, changed); err != nil {
+		t.Fatal(err)
+	}
 	refuse.Store(true)
-	if err := indexer.IndexSessionAtGeneration(context.Background(), "session", transcript+" more words", generation); err == nil {
+	if err := indexer.IndexSessionAtGeneration(context.Background(), "session", changed, generation); err == nil {
 		t.Fatal("an index the provider refused succeeded")
 	}
 	if got := strings.Join(warnings.List(), "\n"); got != want {
