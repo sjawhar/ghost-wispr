@@ -21,7 +21,8 @@ import (
 // held the call, or the other way round. The same events run with the hold and without
 // it, with the wake at each second. The delete fails, so that only the time differs, and
 // the loop is not told that the recording ended. Where the wake goes counts once it no
-// longer waits (waitingWake).
+// longer waits (waitingWake). A word that the voice hears before its late answer makes that
+// unknown: the wake can then also open its own exchange in the recording that runs.
 func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 	runParallel(t)
 	type timing struct {
@@ -144,7 +145,11 @@ func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
 						joined++
 					}
 					for _, held := range []int{1, 4, 8, 12, 20} {
-						if got := opens(t, lc.keeps, held, wake, d); got != want {
+						got := opens(t, lc.keeps, held, wake, d)
+						if got && d.word > 0 && d.word <= wake && d.word < held+d.call+d.function+d.pause+d.answer {
+							continue // the voice heard the word before its late answer: it is not known what it answered, and sess-2 runs
+						}
+						if got != want {
 							t.Errorf("held for %d s, the wake at %d s opened its own exchange: %v, and without the hold: %v", held, wake, got, want)
 						}
 					}
@@ -411,7 +416,7 @@ func passSeconds(r *loopRig, n int) {
 	}
 }
 
-// TestTheNextRecordingKeepsItsQuestionInTheseOrders replays three random orders of
+// TestTheNextRecordingKeepsItsQuestionInTheseOrders replays random orders of
 // events in which a wake joined the exchange of a held call, and the next recording
 // lost its question: it must have its words in the record, and its functions run.
 func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
@@ -423,9 +428,11 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 		runs        int    // how many of the functions called for them must run
 		events      string
 	}{
-		{2262, true, "s4", "Wispr, tell me word6 Wispr, tell me word7", 3, "start s1; wake; call c1; call c2; hear; wake; end s1; start s2; hooks; hold s1; failed s1; hold s1; call c3; end s2; call c4; wake; hold s2; call c5; commit s1; told s1; release s1; commit s2; told s2; hold s2; start s3; end s3; hold s3; wake; hold s3; hold s2; clock 1s; call c6; hold s3; withdraw c5; call c7; call c8; hold s2; wake; hold s2; call c9; clock 5s; call c10; call c11; hold s2; clock 10.1s; hold s2; start s4; wake; release s2; failed s2; commit s3; told s3; release s3; failed s3; failed s2; failed s3; failed s2; failed s2; failed s2; failed s2; hook; hook; hook; hook"},
-		{2532, true, "s2", "Wispr, tell me word9 Wispr, tell me word10 and word11 Wispr, tell me word12", 2, "wake; wake; wake; gone; clock 5s; call c1; start s1; call c2; wake; hook; end s1; call c3; withdraw c2; hold s1; wake; start s2; call c4; call c5; say; hold s1; commit s1; call c6; failed s1; withdraw c6; say; hook 1; call c7; hear; clock 10.1s; wake; wake; hear; wake; call c8; told s1; call c9; hold s1; clock 1m1s; hold s1; release s1; hold s1; failed s1; failed s1; failed s1; hook"},
-		{379, false, "s2", "Wispr, tell me word9", 0, "clock 3m10s; clock 2s; hear; start s1; hear; wake; wake; call c1; hear; hook; wake; end s1; call c2; say; hold s1; commit s1; wake; withdraw c1; call c3; withdraw c3; call c4; hold s1; withdraw c4; start s2; clock 5s; call c5; call c6; clock 5s; call c7; withdraw c7; hold s1; wake; told s1; release s1; failed s1; failed s1; hook; hook"},
+		{2262, true, "s4", "Wispr, tell me word5 Wispr, tell me word6 Wispr, tell me word7", 6, "start s1; wake; call c1; call c2; hear; wake; end s1; start s2; hooks; hold s1; failed s1; hold s1; call c3; end s2; call c4; wake; hold s2; call c5; commit s1; told s1; release s1; commit s2; told s2; hold s2; start s3; end s3; hold s3; wake; hold s3; hold s2; clock 1s; call c6; hold s3; withdraw c5; call c7; call c8; hold s2; wake; hold s2; call c9; clock 5s; call c10; call c11; hold s2; clock 10.1s; hold s2; start s4; wake; release s2; failed s2; commit s3; told s3; release s3; failed s3; failed s2; failed s3; failed s2; failed s2; failed s2; failed s2; hook; hook; hook; hook"},
+		{2532, true, "s2", "Wispr, tell me word5 and word8 Wispr, tell me word9 Wispr, tell me word10 and word11 Wispr, tell me word12", 6, "wake; wake; wake; gone; clock 5s; call c1; start s1; call c2; wake; hook; end s1; call c3; withdraw c2; hold s1; wake; start s2; call c4; call c5; say; hold s1; commit s1; call c6; failed s1; withdraw c6; say; hook 1; call c7; hear; clock 10.1s; wake; wake; hear; wake; call c8; told s1; call c9; hold s1; clock 1m1s; hold s1; release s1; hold s1; failed s1; failed s1; failed s1; hook"},
+		{379, false, "s2", "Wispr, tell me word8 Wispr, tell me word9", 5, "clock 3m10s; clock 2s; hear; start s1; hear; wake; wake; call c1; hear; hook; wake; end s1; call c2; say; hold s1; commit s1; wake; withdraw c1; call c3; withdraw c3; call c4; hold s1; withdraw c4; start s2; clock 5s; call c5; call c6; clock 5s; call c7; withdraw c7; hold s1; wake; told s1; release s1; failed s1; failed s1; hook; hook"},
+		{2478, true, "s3", "Wispr, tell me word11 Wispr, tell me word12 Wispr, tell me word14 Wispr, tell me word15 and word16", 2, "hear; wake; wake; say; start s1; hooks; call c1; call c2; clock 5s; withdraw c1; wake; call c3; hear; call c4; end s1; hear; wake; start s2; hold s1; commit s1; call c5; wake; end s2; hooks; told s1; say; wake; wake; hold s2; say; commit s2; wake; start s3; hold s2; hold s2; told s2; failed s2; call c6; wake; call c7; hear; release s1; release s2; failed s2"},
+		{1631, false, "s3", "Wispr, tell me word6 and word7 Wispr, tell me word9 and word10", 5, "clock 3m10s; wake; call c1; call c2; call c3; call c4; start s1; call c5; withdraw c5; end s1; hold s1; wake; clock 1m1s; failed s1; say; hold s1; wake; clock 1m1s; start s2; hear; clock 5s; failed s1; end s2; wake; hear; start s3; hooks; call c6; hold s2; call c7; say; call c8; wake; hear; call c9; call c10; commit s2; told s2; release s2"},
 	} {
 		t.Run(fmt.Sprintf("order %d", order.seed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
