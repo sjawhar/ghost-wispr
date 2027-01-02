@@ -1212,6 +1212,29 @@ func TestAnExchangeEndedOnAnInterimRecordsWhatItsFinalDecides(t *testing.T) {
 	}
 }
 
+// TestACallAfterItsMeetingClosedHearsTheInterimItsExchangeEndedWith fails if
+// the close of a meeting takes from its exchange the words of the interim the
+// exchange ended with: a call of the exchange made after the close hears what
+// the room said, as no final replaced it, while no heard row holds those
+// words, as no final can take them to the meeting any more.
+func TestACallAfterItsMeetingClosedHearsTheInterimItsExchangeEndedWith(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, false, nil)
+	r.heard(r.result("Wispr, what is happening", false), placed(decided("sess-1")))
+	c := r.waitOpen()
+	r.ended("sess-1")
+	r.closed("sess-1")
+	drainRecord(t, r)
+	c.call(t, "c1", r.clock.Now())
+	if call := r.tools.waitRun(t); call.Heard != "Wispr, what is happening" {
+		t.Errorf("the call heard %q, want the interim's words", call.Heard)
+	}
+	drainRecord(t, r)
+	if rows := r.rec.rows("heard"); len(rows) != 0 {
+		t.Errorf("heard rows %+v, want none", rows)
+	}
+}
+
 // TestAnEndCutsOnlyItsOwnMeetingsSounds fails if the end of a meeting cuts an
 // answer sound of another meeting, or leaves its own playing.
 func TestAnEndCutsOnlyItsOwnMeetingsSounds(t *testing.T) {
