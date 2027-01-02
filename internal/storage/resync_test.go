@@ -19,8 +19,8 @@ func documentedSession(t *testing.T, store *SQLiteStore, id, summary string) {
 	if _, _, err := store.Canonicalize(id); err != nil {
 		t.Fatalf("Canonicalize %s: %v", id, err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", summary, SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration %s: %v", id, err)
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: "Standup", Summary: summary, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary of %s: %v", id, err)
 	}
 }
 
@@ -47,34 +47,36 @@ func TestADocumentChangeSendsASyncedSessionBackToSync(t *testing.T) {
 		resync bool
 	}{
 		{"summary made again", func(_ *testing.T, store *SQLiteStore, id string) error {
-			return store.UpdateSummaryAtGeneration(id, "Standup", "The summary, made again.", SummaryCompleted, "default", "{}", "", 0)
+			return storeSummaryForTest(store, id, SummaryFields{Title: "Standup", Summary: "The summary, made again.", Preset: "default", SpeakerNames: "{}", Model: ""})
 		}, true},
 		{"summary started again", func(_ *testing.T, store *SQLiteStore, id string) error {
-			_, err := store.StartSummary(id)
+			_, err := store.StartSummary(id, nil)
 			return err
 		}, false},
 		{"summary made again failed", func(t *testing.T, store *SQLiteStore, id string) error {
-			if _, err := store.StartSummary(id); err != nil {
+			claim, err := store.StartSummary(id, nil)
+			if err != nil {
 				t.Fatalf("StartSummary: %v", err)
 			}
-			_, err := store.FailSummaryAtGeneration(id, "summarization failed", 0)
+			_, err = store.FailSummary(claim, "summarization failed")
 			return err
 		}, false},
 		{"title edited", func(_ *testing.T, store *SQLiteStore, id string) error {
 			return store.UpdateTitle(id, "Planning")
 		}, true},
 		{"refinement retried", func(t *testing.T, store *SQLiteStore, id string) error {
-			if err := store.UpdateRefinementAtGeneration(id, "The refined transcript.", RefinementCompleted, "", 0); err != nil {
-				t.Fatalf("UpdateRefinementAtGeneration: %v", err)
+			if _, _, err := publishRefinementForTest(store, id, "The refined transcript.", "", nil, nil); err != nil {
+				t.Fatalf("publish the refinement: %v", err)
 			}
 			_, _, err := store.Canonicalize(id)
 			return err
 		}, true},
 		{"same summary stored again", func(_ *testing.T, store *SQLiteStore, id string) error {
-			return store.UpdateSummaryAtGeneration(id, "Standup", "The first summary.", SummaryCompleted, "default", "{}", "", 0)
+			return storeSummaryForTest(store, id, SummaryFields{Title: "Standup", Summary: "The first summary.", Preset: "default", SpeakerNames: "{}", Model: ""})
 		}, false},
-		{"refined, not yet canonicalized", func(_ *testing.T, store *SQLiteStore, id string) error {
-			return store.UpdateRefinementAtGeneration(id, "The refined transcript.", RefinementCompleted, "", 0)
+		{"refinement claimed, not yet published", func(_ *testing.T, store *SQLiteStore, id string) error {
+			_, err := startAndClaimRefinementForTest(store, id)
+			return err
 		}, false},
 		{"published to Envoy", func(_ *testing.T, store *SQLiteStore, id string) error {
 			return setEnvoyPublishStatus(store, id, EnvoyPublishPublished)

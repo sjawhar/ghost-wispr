@@ -56,10 +56,11 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 	}
 	t.Run("sealed on the tenth call", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 			hook := &sealedHookIntervals{previous: time.Now(), sealedOn: len(want)}
 			manager.SetSessionSealedHook(hook.hook)
-			if got := manager.awaitSessionSealed(context.Background(), "sess-sealed-late", "end_session", manager.beginRefinement("sess-sealed-late")); got != linesSealed {
+			if got := manager.awaitSessionSealed(context.Background(), "sess-sealed-late", "end_session", startedForTest(t, store, "sess-sealed-late")); got != linesSealed {
 				t.Fatalf("the wait ended with %d before the hook reported the lines sealed, with no stop; want linesSealed (%d)", got, linesSealed)
 			}
 			if got := hook.calls(); !slices.Equal(got, want) {
@@ -69,13 +70,15 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 	})
 	t.Run("the stop during a 30 s wait", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 			hook := &sealedHookIntervals{previous: time.Now()}
 			manager.SetSessionSealedHook(hook.hook)
 			ctx, stop := context.WithCancelCause(context.Background())
 			waited := make(chan sealWait, 1)
+			claim := startedForTest(t, store, "sess-never-sealed")
 			go func() {
-				waited <- manager.awaitSessionSealed(ctx, "sess-never-sealed", "end_session", manager.beginRefinement("sess-never-sealed"))
+				waited <- manager.awaitSessionSealed(ctx, "sess-never-sealed", "end_session", claim)
 			}()
 			// Eight calls in, the wait is the 30 s one.
 			for len(hook.calls()) < 8 {
@@ -102,7 +105,9 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 
 // TestAnOvertakenAttemptCallsTheSealedHookNoMore fails if an attempt at a
 // session's refinement that waits for the sealed hook goes on calling it
-// once a newer attempt has begun. The newer one waits for the hook itself,
+// once a newer attempt has started on the session's row (storage's
+// StartRefinement took the number the older one's claim names; the wait reads
+// the row before each call, D-4). The newer one waits for the hook itself,
 // so the hook, which does real work, would be called by both. The waits run
 // on the virtual clock of a synctest bubble: the older attempt waits from
 // the start, the newer one from 5 s in, and the hook never reports the lines
@@ -112,7 +117,8 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const id = "sess-overtaken"
-		manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
+		store := newStoreMock()
+		manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 		start := time.Now()
 		var mu sync.Mutex
 		var calls []time.Duration
@@ -138,7 +144,7 @@ func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
 		ctx, stop := context.WithCancelCause(context.Background())
 		defer stop(stopping.ErrStopped)
 
-		older := manager.beginRefinement(id)
+		older := startedForTest(t, store, id)
 		olderWaited := make(chan sealWait, 1)
 		go func() { olderWaited <- manager.awaitSessionSealed(ctx, id, "refine_session", older) }()
 		const overtaken = 5 * time.Second
@@ -148,7 +154,7 @@ func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
 			t.Fatalf("control: before the newer attempt began the hook was called at %v; want the older attempt's 4 calls", got)
 		}
 
-		newer := manager.beginRefinement(id)
+		newer := startedForTest(t, store, id)
 		newerWaited := make(chan sealWait, 1)
 		go func() { newerWaited <- manager.awaitSessionSealed(ctx, id, "refine_session", newer) }()
 		time.Sleep(10 * time.Second)
@@ -178,7 +184,5 @@ func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
 		default:
 			t.Error("control: the stop did not end the newer attempt's wait")
 		}
-		manager.endRefinement(id, newer)
-		manager.endRefinement(id, older)
 	})
 }

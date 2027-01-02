@@ -149,7 +149,7 @@ func TestEverySummaryPathFollowsTheSettingsSavedLast(t *testing.T) {
 		if resultCount() == before {
 			t.Errorf("%s: the manager's summarizer reported no result to the LLM health tracker", when)
 		}
-		if err := resummarize(ctx, "session", ""); err != nil {
+		if err := requestSummary(ctx, resummarize, nil, "session", ""); err != nil {
 			t.Errorf("%s: resummarize: %v", when, err)
 		}
 		if asked := api.take(); len(asked) != 1 || asked[0] != model {
@@ -191,7 +191,7 @@ func TestEverySummaryPathFollowsTheSettingsSavedLast(t *testing.T) {
 	if got, sets := manager.current(); got != nil || sets != 3 {
 		t.Errorf("summaries off: the session manager holds %v after %d settings, want none after 3", got, sets)
 	}
-	if err := resummarize(ctx, "session", ""); !errors.Is(err, errSummariesOff) {
+	if err := requestSummary(ctx, resummarize, nil, "session", ""); !errors.Is(err, errSummariesOff) {
 		t.Errorf("summaries off: resummarize = %v, want %v", err, errSummariesOff)
 	}
 	if err := summarizeMerged(ctx, store, summaries.summarizer, hub, func(string) {}, "session", started, fallback); err != nil || fallbacks != 1 {

@@ -18,14 +18,17 @@ var ErrCapturePaused = errors.New("capture is paused")
 var ErrCaptureNotPaused = errors.New("capture is not paused")
 
 // ErrRefinementSuperseded is in the error RefineSession returns when its
-// attempt at a session's refinement lost the refinement to a newer attempt
-// at it before it wrote its outcome: in the wait for the sealed lines, at
-// its owed mark or its claim, or at the write of its failure, its
-// transcript or its summary, once the newer one had begun. The newer
-// attempt owns the refinement, its outcome stands, and it makes the
-// summary. The manager records, announces and summarizes nothing for the
-// older attempt, and a caller must record no failure for it, and set or
-// clear no warning, either (RefinementAttempt.Owns): what the older one
+// attempt at a session's refinement no longer owned the outcome. The
+// session's row holds the number of the attempt that owns it
+// (refinement_attempt, which each start takes): a newer attempt's start had
+// taken it, which the attempt saw in its wait for the sealed lines or when
+// the row refused its claim or the write of its failure or its transcript
+// (storage.ErrSuperseded), or a segment deletion had changed the text since
+// its start or claim, and the row refused that write too. A refused write
+// changes nothing. The attempt whose number the row holds owns the outcome,
+// and its commit makes the summary. The manager records, announces and
+// summarizes nothing for the older attempt, and a caller must record no
+// failure for it, and set or clear no warning, either: what the older one
 // did is not the session's outcome.
 var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refinement began, and its outcome stands")
 
@@ -36,3 +39,11 @@ var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refin
 // retry runs. A caller records no failure for it, and sets or clears no
 // warning.
 var ErrRefinementWaitEnded = errors.New("the wait for the session's sealed lines ended before its refinement began; the refinement stays owed")
+
+// ErrRefinementFailed is in the error RefineSession returns when its attempt
+// at a session's refinement held the refinement and could not refine it, and
+// recorded the failure and its reason on the session's row
+// (storage.SQLiteStore.FailRefinement). That write started the summary when
+// one is owed, and the attempt made it: a caller records nothing more and
+// makes no second summary.
+var ErrRefinementFailed = errors.New("the session's refinement failed, and its failure is recorded")

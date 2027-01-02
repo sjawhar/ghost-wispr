@@ -13,6 +13,14 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
+// retryHook is a StartRetryRefinement hook whose start succeeds and whose
+// work is retry: the restore and the refinement a press runs.
+func retryHook(retry func(context.Context, string) error) func(context.Context, string) (func(context.Context), error) {
+	return func(_ context.Context, sessionID string) (func(context.Context), error) {
+		return func(ctx context.Context) { _ = retry(ctx, sessionID) }, nil
+	}
+}
+
 func TestRetryRefinementRespondsBeforeSlowRecordingRestore(t *testing.T) {
 	store := &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
@@ -25,12 +33,12 @@ func TestRetryRefinementRespondsBeforeSlowRecordingRestore(t *testing.T) {
 	releaseRestore := make(chan struct{})
 	refined := make(chan struct{})
 	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		RetryRefinement: func(context.Context, string) error {
+		StartRetryRefinement: retryHook(func(context.Context, string) error {
 			close(restoring)
 			<-releaseRestore
 			close(refined)
 			return nil
-		},
+		}),
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -76,10 +84,10 @@ func TestRetryRefinementReturnsRecordingAvailabilityError(t *testing.T) {
 		RefinementRecordingAvailable: func(context.Context, string) error {
 			return errors.New("the recording was removed from this unit and its Drive folder is deleted")
 		},
-		RetryRefinement: func(context.Context, string) error {
+		StartRetryRefinement: retryHook(func(context.Context, string) error {
 			retried <- struct{}{}
 			return nil
-		},
+		}),
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -113,10 +121,10 @@ func TestRetryRefinementRefusesNeverRecordedSession(t *testing.T) {
 		RefinementRecordingAvailable: func(context.Context, string) error {
 			return errors.New("no recording is available on this unit or Drive")
 		},
-		RetryRefinement: func(context.Context, string) error {
+		StartRetryRefinement: retryHook(func(context.Context, string) error {
 			retried <- struct{}{}
 			return nil
-		},
+		}),
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)

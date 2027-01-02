@@ -14,6 +14,7 @@ import (
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -256,7 +257,9 @@ func retryRefinementAfterRestoringRecording(ctx context.Context, sessionID strin
 // refinement reads and writes.
 type refinementAudioRestoreStore interface {
 	GetSession(id string) (storage.Session, error)
-	RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...storage.EndOption) (bool, error)
+	RestoreAudioForRefinement(claim storage.RefinementClaim, beforeAudioPath, restoredAudioPath string) (bool, error)
+	RestoreAudioUnrefined(id, beforeAudioPath, restoredAudioPath string) (bool, error)
+	RefinementHeld(claim storage.RefinementClaim) (bool, error)
 	DriveRestoreAllowed(sessionID string) (bool, error)
 	RefinementRecordingPaths(sessionID string) ([]string, error)
 }
@@ -281,6 +284,12 @@ func hasLocalRefinementRecording(session *storage.Session, audioDir string) (boo
 	return entries > 0, nil
 }
 
+// errDriveCopyNotSynced is why a session whose recording was removed from
+// this unit cannot be refined while its Drive copy is not synced
+// (refinementRecordingAvailable). Any write to the session makes the copy
+// pending until the next sync, while the recording stays on Drive.
+var errDriveCopyNotSynced = errors.New("the recording was removed from this unit and its Drive copy is not synced")
+
 func refinementRecordingAvailable(session *storage.Session, audioDir string) error {
 	local, err := hasLocalRefinementRecording(session, audioDir)
 	if err != nil {
@@ -299,7 +308,7 @@ func refinementRecordingAvailable(session *storage.Session, audioDir string) err
 		return errors.New("the recording was removed from this unit and its Drive folder is deleted")
 	}
 	if session.SyncStatus != storage.SyncSynced {
-		return errors.New("the recording was removed from this unit and its Drive copy is not synced")
+		return errDriveCopyNotSynced
 	}
 	return nil
 }
@@ -387,26 +396,34 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 		}
 		return errors.New("drive did not restore every recording removed from this unit")
 	}
-	// Only a unit that refines a recording owes the refinement this leaves
-	// pending; on one that refines none the refinement is left as it was
-	// found, but for a no_audio one, which becomes failed with its recording
-	// back (storage.SQLiteStore.RestoreAudioForRefinement). The write leaves
-	// the refinement pending and owed, so it is an outcome of the caller's
-	// attempt at it (refinementAttemptOf), made only while that attempt owns
-	// the refinement: once another attempt has begun, or one was under way
-	// when this one started, its outcome stands, and this restore records
-	// nothing over it.
-	owed := storage.RefinementOwed(d.refines != nil && d.refines())
+	// The restore is a step of the caller's attempt at the refinement, whose
+	// claim ctx carries (startRefinement): it writes only while that attempt
+	// holds the refinement, and leaves it pending, marked for that attempt
+	// (storage.SQLiteStore.RestoreAudioForRefinement). Once another attempt
+	// has begun its outcome stands, and this restore records nothing over
+	// it. With no claim (a unit that refines no recording, or a session it
+	// owes no refinement) the restore only brings the recording back, and
+	// the refinement is left as it was found, but for a no_audio one, which
+	// becomes failed with its recording back (RestoreAudioUnrefined).
 	var restored bool
-	if !refinementAttemptOf(ctx, session.ID).Owns(func() {
-		restored, err = store.RestoreAudioForRefinement(session.ID, session.AudioPath, restoredAudioPath, owed...)
-	}) {
-		return fmt.Errorf("record restored audio for refinement: %w", errRestoreSuperseded)
+	claim, carried, err := refinementClaimOf(ctx, session.ID)
+	if err != nil {
+		return err
+	}
+	if carried {
+		restored, err = store.RestoreAudioForRefinement(claim, session.AudioPath, restoredAudioPath)
+	} else {
+		restored, err = store.RestoreAudioUnrefined(session.ID, session.AudioPath, restoredAudioPath)
 	}
 	if err != nil {
 		return fmt.Errorf("record restored audio for refinement: %w", err)
 	}
 	if !restored {
+		if carried {
+			if held, err := store.RefinementHeld(claim); err == nil && !held {
+				return fmt.Errorf("record restored audio for refinement: %w", errRestoreSuperseded)
+			}
+		}
 		if current, err := store.GetSession(session.ID); err == nil {
 			cleanupDownloads = downloadsNotNamedBy(current.AudioPath, recordings.Downloaded)
 		}
@@ -436,71 +453,131 @@ func downloadsNotNamedBy(audioPath string, downloads []string) []string {
 // refinement recorded nothing: another attempt at the refinement owns it.
 var errRestoreSuperseded = fmt.Errorf("another attempt at the session's refinement began, or was under way, while the recording was restored: %w", session.ErrRefinementSuperseded)
 
-const refinementRetryWarningKeyPrefix = "retry-refinement-"
-
-// retryRefinementWithFailureWarning runs retry, as attempt (a caller's
-// attempt at session sessionID's refinement, StartRefinementAttempt), and
-// keeps on /api/status why it failed, until the session refines. Both the
-// warning and its clear when the retry succeeds are outcomes of attempt,
-// made only while it owns the refinement (session.RefinementAttempt.Owns):
-// a failure such as a restore that fails comes before the Retry's own
-// refinement begins, so its error carries no sign of another attempt, and
-// a success can return after a newer attempt began. A failure that attempt
-// no longer owns, because another attempt began since it started or one
-// was under way then, warns of nothing, and its error then wraps
-// session.ErrRefinementSuperseded, so its caller (a merge) records nothing
-// either. A retry that gave way (refinementGaveWay) warns and clears
-// nothing. A nil attempt warns every failure. The session manager also
-// clears the warning whenever a refinement of the session publishes,
-// whatever path made it (refinementWarningHook).
-func retryRefinementWithFailureWarning(ctx context.Context, registry *warningsRegistry, sessionID string, attempt *session.RefinementAttempt, retry func(context.Context, string) error) error {
+// retryOutcome runs retry, the attempt at session sessionID's refinement
+// whose claim ctx carries (startRefinement), and returns its error. The
+// attempt's outcome is on the session's row (its commit, or
+// failRefinement), where GET /api/status reads its warning
+// (refinementWarnings); this only logs. A failure the attempt no longer
+// holds (refinementHeld) is another attempt's to record: its error then
+// wraps session.ErrRefinementSuperseded, so its caller (a merge) makes no
+// fallback summary either. A retry that gave way (refinementGaveWay)
+// failed nothing, and neither did one the stop cut off (stopping.ErrStopped):
+// the next start retries it.
+func retryOutcome(ctx context.Context, store refinementHeldStore, sessionID string, retry func(context.Context, string) error) error {
 	err := retry(ctx, sessionID)
-	if err == nil {
-		attempt.Owns(func() { registry.Clear(refinementRetryWarningKeyPrefix + sessionID) })
+	switch {
+	case err == nil:
 		return nil
-	}
-	if refinementGaveWay(err) {
-		slog.Info("retry refinement gave way: a newer attempt's outcome stands, or the wait for the sealed lines ended and the refinement stays owed", "session_id", sessionID, "error", err)
+	case refinementGaveWay(err):
+		slog.Info("retry refinement gave way: another attempt's outcome stands, or the wait for the sealed lines ended and the refinement stays owed", "session_id", sessionID, "error", err)
 		return err
-	}
-	if !attempt.Owns(func() { recordRefinementRetryFailure(registry, sessionID, err) }) {
-		slog.Info("retry refinement failed, but another attempt at the session's refinement began since it started, or was under way then; its outcome stands, and no failure is warned", "session_id", sessionID, "error", err)
+	case errors.Is(err, stopping.ErrStopped):
+		slog.Info("retry refinement cut off by the stop; the next start retries it", "session_id", sessionID, "error", err)
+		return err
+	case !refinementHeld(ctx, store, sessionID):
+		slog.Info("retry refinement failed, but another attempt at the session's refinement began since it started; its outcome stands", "session_id", sessionID, "error", err)
 		return fmt.Errorf("%w: %w", err, session.ErrRefinementSuperseded)
 	}
+	slog.Warn("retry refinement failed", "session_id", sessionID, "error", err)
 	return err
 }
 
-// recordRefinementRetryFailure keeps on /api/status, until a Retry of session
-// sessionID's refinement succeeds or the service restarts, why a retry of it
-// failed, or why the start did not retry it (resumeStoppedRefinements).
-func recordRefinementRetryFailure(registry *warningsRegistry, sessionID string, err error) {
-	warning := fmt.Sprintf("Retry refinement failed for session %s: %v", sessionID, err)
-	slog.Warn("retry refinement failed", "session_id", sessionID, "error", err)
-	registry.Set(refinementRetryWarningKeyPrefix+sessionID, warning)
-}
-
 // retryRefinement is the "Retry refinement" action: it restores the
-// session's recordings this unit lacks (ensureRecordings), then refines it,
-// and keeps a status warning while the retry fails. It runs as work the stop
-// cuts off and waits for (d.background.Run), whoever calls it.
+// session's recordings this unit lacks (ensureRecordings), then refines it.
+// Its outcome is on the session's row, which GET /api/status warns of. It is one attempt at the
+// refinement, its restore included: the one whose claim ctx carries (the
+// start's automatic retry, a merge, or a person's press,
+// pressRetryRefinement), or else one it starts (startRefinement). A restore
+// that fails is that attempt's outcome, recorded with its reason
+// (failRefinement), which also makes the summary the session is owed. On a
+// unit that refines no recording, or for a session it owes none
+// (storage.ErrRefinementNotOwed), it starts nothing: the press only
+// restores the recording. It runs as work the stop cuts off and waits for
+// (d.background.Run), whoever calls it.
 func (d *segmentDeleteRunner) retryRefinement(ctx context.Context, sessionID string) error {
-	ensure := func(ctx context.Context, sessionID string) error {
-		session, err := d.store.GetSession(sessionID)
-		if err != nil {
-			return err
-		}
-		return d.restoreRefinementRecording(ctx, d.store, &session, d.audioDir(), d.ensureRecordings)
-	}
 	return d.background.Run(ctx, func(ctx context.Context) error {
-		// The Retry is one attempt at the refinement from here, its restore
-		// included (startRefinementAttempt).
-		ctx, attempt := d.startRefinementAttempt(ctx, sessionID)
-		return retryRefinementWithFailureWarning(ctx, d.warnings, sessionID, attempt, func(ctx context.Context, sessionID string) error {
-			return retryRefinementAfterRestoringRecording(ctx, sessionID, ensure, func(ctx context.Context, sessionID string) error {
-				return retryRefinementWithWarningClear(ctx, d.warnings, d.store, sessionID, d.refine)
+		ctx, err := d.startRefinement(ctx, sessionID)
+		if err != nil && !errors.Is(err, storage.ErrRefinementNotOwed) {
+			if refinementGaveWay(err) {
+				slog.Info("retry refinement not started: another attempt's refinement runs, and its outcome stands", "session_id", sessionID, "error", err)
+			}
+			return fmt.Errorf("retry the refinement of session %s: %w", sessionID, err)
+		}
+		restore := func(ctx context.Context, sessionID string) error {
+			session, err := d.store.GetSession(sessionID)
+			if err != nil {
+				return err
+			}
+			if err := d.restoreRefinementRecording(ctx, d.store, &session, d.audioDir(), d.ensureRecordings); err != nil {
+				if refinementGaveWay(err) {
+					return err
+				}
+				return d.failRefinement(ctx, sessionID, session.StartedAt, err.Error(), err)
+			}
+			return nil
+		}
+		return retryOutcome(ctx, d.store, sessionID, func(ctx context.Context, sessionID string) error {
+			return retryRefinementAfterRestoringRecording(ctx, sessionID, restore, func(ctx context.Context, sessionID string) error {
+				session, err := d.store.GetSession(sessionID)
+				if err != nil {
+					return fmt.Errorf("get session %s before retry refinement: %w", sessionID, err)
+				}
+				return d.refine(ctx, sessionID, session.AudioPath, session.StartedAt)
 			})
 		})
 	})
+}
+
+// pressRetryRefinement is a person's press of Retry refinement, the API's
+// control (decision D2): inside work the session manager admits, it starts
+// the attempt at session sessionID's refinement now and returns the start's
+// error (storage.ErrRefinementRunning while another attempt's refinement
+// runs, stopping.ErrStopped once the app stops), or else the rest of the
+// retry (retryRefinement, under that attempt's claim), which the route runs
+// as store work. On a unit that refines no recording it starts nothing, and
+// the rest only restores the recording. An attempt it started whose rest a
+// stop cuts off before it runs stays owed: the next start's recovery retries
+// it once.
+func (d *segmentDeleteRunner) pressRetryRefinement(ctx context.Context, sessionID string) (func(context.Context), error) {
+	var started context.Context
+	err := d.background.Run(ctx, func(ctx context.Context) error {
+		var err error
+		started, err = d.startRefinement(ctx, sessionID)
+		if errors.Is(err, storage.ErrRefinementNotOwed) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) {
+		_ = d.retryRefinement(withClaimOf(ctx, started, sessionID), sessionID)
+	}, nil
+}
+
+// automaticRetryRefused is the entry check of the start's automatic retry
+// of session sessionID's refinement (stopRecovery.retryRefused): why it
+// cannot run on this unit now, or nil. The unit refines no recording, or
+// the recording is on neither the unit nor Drive
+// (refinementRecordingAvailable). A failed read of the session refuses
+// nothing: the retry runs, and its own read fails. Nor does a Drive copy
+// that is not synced now (errDriveCopyNotSynced): a write to the session
+// since the stop, as the start's backfill of its summary, makes it pending
+// while the recording stays on Drive, and the retry's restore reads Drive
+// and records its own outcome.
+func (d *segmentDeleteRunner) automaticRetryRefused(_ context.Context, sessionID string) error {
+	if d.refines == nil || !d.refines() {
+		return errors.New("this unit no longer refines recordings")
+	}
+	session, err := d.store.GetSession(sessionID)
+	if err != nil {
+		return nil
+	}
+	if err := refinementRecordingAvailable(&session, d.audioDir()); err != nil && !errors.Is(err, errDriveCopyNotSynced) {
+		return err
+	}
+	return nil
 }
 
 // checkRefinementRecording returns why session sessionID has no recording a

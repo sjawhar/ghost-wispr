@@ -43,13 +43,13 @@ func TestACanonicalizeFailureAfterADeletionLeavesTheNewerRunRunning(t *testing.T
 			real, segmentID := r3SessionStore(t)
 			store := &canonicalizeFailingStore{SQLiteStore: real, before: func() {
 				deleteR3Session(t, real, segmentID)
-				if _, err := real.StartSummary("r3"); err != nil {
+				if _, err := real.StartSummary("r3", nil); err != nil {
 					t.Fatalf("start the deletion's summary run: %v", err)
 				}
 			}}
 			manager := NewManager(store, nil, run.summarizer, nil, nil, 0)
 
-			manager.generateSummary(context.Background(), "r3", time.Now())
+			_ = manager.generateSummary(context.Background(), "r3", time.Now())
 
 			sess, err := real.GetSession("r3")
 			if err != nil {
@@ -64,13 +64,19 @@ func TestACanonicalizeFailureAfterADeletionLeavesTheNewerRunRunning(t *testing.T
 
 // A summary run that cannot read the session's transcript generation does not
 // start: it could record a failure only over whatever run owns the summary.
+// The start reads the generation in its own statement (storage's
+// StartSummary), so a run that cannot read it is a start that fails, which
+// writes nothing, calls no model, and returns its error (D5).
 func TestASummaryRunThatCannotReadTheGenerationDoesNotStart(t *testing.T) {
 	store := newStoreMock()
-	store.deletionGenerationErr = errors.New("database is locked")
+	startErr := errors.New("database is locked")
+	store.startSummaryErr = startErr
 	called := make(chan string, 1)
 	manager := NewManager(store, nil, summarizerMock{called: called}, nil, NewDetector(time.Hour), 0)
 
-	manager.generateSummary(context.Background(), "session", time.Time{})
+	if err := manager.generateSummary(context.Background(), "session", time.Time{}); !errors.Is(err, startErr) {
+		t.Errorf("generateSummary = %v; want the start's error", err)
+	}
 
 	select {
 	case id := <-called:

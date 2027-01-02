@@ -24,7 +24,7 @@ func TestMarkSpliceCompleteAdvancesRevisionAndMatchesOnlyItsRecording(t *testing
 		{RecordingPath: "/audio/recording.mp3", RecordingSHA256: "before", Ordinal: 0, Text: "cut recording", Start: 3, End: 4},
 		{RecordingPath: "/audio/not-recording.mp3", RecordingSHA256: "before", Ordinal: 0, Text: "other recording", Start: 5, End: 6},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

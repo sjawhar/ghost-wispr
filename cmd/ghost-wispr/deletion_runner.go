@@ -43,6 +43,18 @@ type segmentDeleteRunner struct {
 	// refines none the row is left as the restore found it.
 	refines   func() bool
 	summarize func(context.Context, string, time.Time) error
+	// summarizes reports whether summaries are on now (session.Manager's
+	// Summarizes): the start's deletion recovery then also makes a summary
+	// that failed, or an empty one still owed (summarizeOwedAfterDeletion),
+	// which needs a summarizer when it is made.
+	summarizes func() bool
+	// backfillAtStart says whether this start runs the summary backfill,
+	// as main decided it before any of the start's passes ran (summaries
+	// on then): the start's deletion recovery leaves the summary of a
+	// session it does not own to that backfill only then
+	// (recoverPendingSplices). The setting may change after; the backfill
+	// ran or did not.
+	backfillAtStart bool
 	// transcribeCut transcribes a cut copy of a recording with the model the
 	// session was refined with, for the check after each cut of "Delete text
 	// and audio" (cutAndCheck).
@@ -57,9 +69,9 @@ type segmentDeleteRunner struct {
 	// refinement and the start's recovery whoever calls them, as work the
 	// stop cuts off and waits for (the session manager). A Retry, and each
 	// refinement the start's recovery runs, is a caller's attempt at the
-	// session's refinement that the manager starts
-	// (startRefinementAttempt), and its failure is warned of only while
-	// that attempt owns the refinement.
+	// session's refinement that the manager starts (refinementAttempts,
+	// startRefinement), and a failure before its refinement is committed
+	// under that attempt's claim (failRefinement).
 	background backgroundWork
 
 	locks sessionDeletionLocks
@@ -79,6 +91,7 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 		"refine":           r.refine == nil,
 		"refines":          r.refines == nil,
 		"summarize":        r.summarize == nil,
+		"summarizes":       r.summarizes == nil,
 		"transcribeCut":    r.transcribeCut == nil,
 		"refused":          r.refused == nil,
 		"warnings":         r.warnings == nil,
@@ -120,11 +133,12 @@ func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, mana
 				return syncer, nil
 			})
 		},
-		duration:  audio.Duration,
-		splice:    audio.Splice,
-		refine:    manager.RefineSession,
-		refines:   manager.RefinesRecordings,
-		summarize: manager.SummarizeSession,
+		duration:   audio.Duration,
+		splice:     audio.Splice,
+		refine:     manager.RefineSession,
+		refines:    manager.RefinesRecordings,
+		summarize:  manager.SummarizeSession,
+		summarizes: manager.Summarizes,
 		transcribeCut: func(ctx context.Context, model, path string) ([]transcribe.TimestampedWord, error) {
 			cfg := cfgStore.Get()
 			transcriber, err := makeBatchTranscriber(&cfg)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,23 +17,41 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
-// heldFirstMarkStore is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) waits until release is closed and then
-// fails, as a write that stalls on the database and errors does. It closes
-// entered when that first mark begins; every later mark is the store's own.
+// heldFirstMarkStore is a SQLite store whose first start of an attempt at
+// the refinement (StartRefinement) waits until release is closed and then
+// fails, writing nothing, as a write that stalls on the database and errors
+// does. It closes entered when that first start begins; every later start
+// is the store's own.
 type heldFirstMarkStore struct {
 	*storage.SQLiteStore
 	entered, release chan struct{}
 	calls            atomic.Int32
 }
 
-func (s *heldFirstMarkStore) MarkRefinementSealWait(id string) error {
+func (s *heldFirstMarkStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
 		close(s.entered)
 		<-s.release
-		return errors.New("synthetic failure of the older attempt's mark")
+		return storage.RefinementClaim{}, errors.New("synthetic failure of the older attempt's start")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
+}
+
+// startSignalStore is a SQLite store that calls started with the count of
+// starts of an attempt at the refinement (StartRefinement) it has written,
+// after each one.
+type startSignalStore struct {
+	*storage.SQLiteStore
+	started func(n int32)
+	calls   atomic.Int32
+}
+
+func (s *startSignalStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
+	claim, err := s.SQLiteStore.StartRefinement(id, opts...)
+	if err == nil {
+		s.started(s.calls.Add(1))
+	}
+	return claim, err
 }
 
 // oneLineTranscriber is a batch transcriber that hears one line in every
@@ -44,12 +64,14 @@ func (l oneLineTranscriber) Transcribe(context.Context, string) (transcribe.Batc
 
 // supersededRefinement is an ended session with its recording on this unit,
 // and a manager that refines it. Made by newSupersededRefinement, the
-// manager's store is store, whose first mark of the refinement stalls and
-// then fails (heldFirstMarkStore): a test lets the first attempt's mark fail
-// once a second attempt has returned, or waits to begin
-// (newerAttemptRanOrWaits). Made by newRefinedSession, store is nil.
+// manager's store is store, whose first start of an attempt at the
+// refinement stalls and then fails (heldFirstMarkStore): a test lets the
+// first attempt's start fail once a second attempt has returned, or waits
+// to begin (newerAttemptRanOrWaits). Made by newRefinedSession, store is
+// nil.
 type supersededRefinement struct {
 	db      *storage.SQLiteStore
+	dbPath  string
 	store   *heldFirstMarkStore
 	manager *session.Manager
 	dir     string
@@ -65,7 +87,8 @@ const supersededLine = "the newer attempt's line"
 func newRefinedSession(t *testing.T, store func(*storage.SQLiteStore) session.Store) *supersededRefinement {
 	t.Helper()
 	s := &supersededRefinement{dir: t.TempDir(), id: "20261120080131", started: time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)}
-	s.db = openTestStore(t, filepath.Join(t.TempDir(), "superseded.db"))
+	s.dbPath = filepath.Join(t.TempDir(), "superseded.db")
+	s.db = openTestStore(t, s.dbPath)
 	s.audio = filepath.Join(s.dir, s.id+".mp3")
 	if err := os.WriteFile(s.audio, []byte("recorded audio"), 0o600); err != nil {
 		t.Fatal(err)
@@ -78,7 +101,15 @@ func newRefinedSession(t *testing.T, store func(*storage.SQLiteStore) session.St
 	}
 	s.manager = session.NewManager(store(s.db), nil, nil, nil, session.NewDetector(time.Hour), 0)
 	s.manager.SetBatchTranscriber(oneLineTranscriber(supersededLine))
-	t.Cleanup(func() { _ = s.manager.StopBackground(context.Background()) })
+	t.Cleanup(func() {
+		// Bounded: background work that outlives its stop fails the test
+		// here instead of hanging the package.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := s.manager.StopBackground(ctx); err != nil {
+			t.Errorf("the manager's background work did not end within 30 s of its stop: %v", err)
+		}
+	})
 	return s
 }
 
@@ -101,6 +132,31 @@ func (s *supersededRefinement) refinement(t *testing.T) (status, transcript stri
 		t.Fatal(err)
 	}
 	return got.RefinementStatus, got.RefinedTranscript
+}
+
+// statusWarnings is what GET /api/status lists for s with no warning in the
+// registry: the warning read from the session's row (apiStatusWarnings,
+// refinementWarnings), if it has one.
+func (s *supersededRefinement) statusWarnings() []string {
+	return apiStatusWarnings(newWarningsRegistry(), newRefusedCuts(s.db), func() string { return s.dir })()
+}
+
+// moveRecordingAway moves the session's recording off the unit until undo
+// is called: a Retry then restores it (retryRefinement), and the test
+// runner's restore fails (withTestDefaults), so the Retry records that
+// failure on the session's row.
+func (s *supersededRefinement) moveRecordingAway(t *testing.T) (undo func()) {
+	t.Helper()
+	moved := s.audio + ".away"
+	if err := os.Rename(s.audio, moved); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Rename(moved, s.audio); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func waitSuperseded(t *testing.T, done <-chan struct{}, what string) {
@@ -147,70 +203,112 @@ func newerAttemptRanOrWaits(t *testing.T, newer func() error) (bool, <-chan erro
 
 // TestAMergeWhoseRefinementWasSupersededRecordsNoFailure fails if the merge
 // hook records a merged session's refinement failed, or makes its fallback
-// summary, when the merge's attempt at the refinement failed after a newer
-// attempt (a person's Retry) had begun and completed. The merge restores a
-// removed recording through retryRefinement, which ends in RefineSession;
-// its error comes back up, and the failure recorder
-// (newMergedRefinementFailureRecorder) wrote failed over the newer
-// attempt's completed transcript, past the manager's own check. The newer
-// attempt's outcome stands, and it makes the summary itself. The newer
-// attempt cannot begin while the merge's mark is held
-// (newerAttemptRanOrWaits): when it waited, the merge's attempt may fail
-// first, while it still owns the refinement, and record its failure and
-// make its fallback summary, which the newer attempt's completion follows.
+// summary, when the merge's attempt at the refinement gave way to a newer
+// attempt (a person's Retry) that began while the merge waited for the
+// session's sealed lines and then completed. The merge's attempt is the
+// start the hook made (mergedSessionHook); the newer start took the
+// refinement from it, so its wait ends superseded and it writes nothing. The
+// newer attempt's outcome stands, and its commit makes the one summary.
 func TestAMergeWhoseRefinementWasSupersededRecordsNoFailure(t *testing.T) {
 	runParallel(t)
-	s := newSupersededRefinement(t)
-	// A merge that took a recording removed from this unit restores it
-	// first, through retryRefinement (onSessionMerged).
-	if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
-		t.Fatal(err)
+	var sealed atomic.Bool
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store {
+		// The lines are sealed once the newer attempt has started: the
+		// merge's attempt, which started first, waited for them until then.
+		return &startSignalStore{SQLiteStore: db, started: func(n int32) {
+			if n == 2 {
+				sealed.Store(true)
+			}
+		}}
+	})
+	asked := make(chan struct{}, 1)
+	s.manager.SetSessionSealedHook(func(string) error {
+		if sealed.Load() {
+			return nil
+		}
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		return errors.New("the session's lines are not sealed yet")
+	})
+	summaries := &countingUnitSummarizer{}
+	s.manager.SetSummarizer(summaries)
+	retry := func(context.Context, string) error {
+		t.Error("the merge restored a recording this unit still has")
+		return nil
 	}
-	retry := func(ctx context.Context, id string) error {
-		return s.manager.RefineSession(ctx, id, s.audio, s.started)
-	}
-	var summaries atomic.Int32
-	summarize := func(context.Context, string, time.Time) error { summaries.Add(1); return nil }
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, retry)
 	merged := make(chan struct{})
 	go func() {
 		defer close(merged)
-		onSessionMerged(context.Background(), s.db, s.manager.RefineSession, summarize, retry, newMergedRefinementFailureRecorder(s.db), s.id)
+		hook(context.Background(), s.id)
 	}()
-	waitSuperseded(t, s.store.entered, "the merge's refinement did not try to mark itself owed")
-	newerFirst, newer := newerAttemptRanOrWaits(t, func() error { return s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) })
-	if newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("a person's Retry: %v", err)
-		}
-		if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
-			t.Fatalf("control: the person's Retry left the refinement %q with %q; want it completed with its line", status, transcript)
-		}
+	waitSuperseded(t, asked, "the merge's refinement did not wait for the sealed lines")
+	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+		t.Fatalf("a person's Retry: %v", err)
+	}
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Fatalf("control: the person's Retry left the refinement %q with %q; want it completed with its line", status, transcript)
+	}
+	waitSuperseded(t, merged, "the merge hook did not return")
+	t.Logf("summaries: %d", summaries.calls.Load())
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Errorf("the merge's attempt, which gave way to a person's Retry, left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
+	}
+	if got := summaries.calls.Load(); got != 1 {
+		t.Errorf("the merge and a person's Retry made %d summaries; want 1, the Retry's: the merge's attempt gave way and makes none", got)
+	}
+}
+
+// TestAMergeWhoseStartFailsWritesNothing fails if a merge whose start of
+// its attempt at the refinement failed writes an outcome over a person's
+// Retry that began and completed while that start was held. A start that
+// fails wrote no number, so the merge holds nothing; it makes its summary
+// at once, as a merge that starts no attempt does (onSessionMerged), from
+// the text the Retry refined.
+func TestAMergeWhoseStartFailsWritesNothing(t *testing.T) {
+	runParallel(t)
+	s := newSupersededRefinement(t)
+	summaries := &countingUnitSummarizer{}
+	s.manager.SetSummarizer(summaries)
+	retry := func(context.Context, string) error {
+		t.Error("the merge restored a recording this unit still has")
+		return nil
+	}
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, retry)
+	merged := make(chan struct{})
+	go func() {
+		defer close(merged)
+		hook(context.Background(), s.id)
+	}()
+	waitSuperseded(t, s.store.entered, "the merge did not start its attempt")
+	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+		t.Fatalf("a person's Retry: %v", err)
 	}
 	close(s.store.release)
 	waitSuperseded(t, merged, "the merge hook did not return")
-	if !newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("a person's Retry: %v", err)
-		}
+	got, err := s.db.GetSession(s.id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("the person's Retry ran first=%t; the merge's fallback summaries: %d", newerFirst, summaries.Load())
-	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
-		t.Errorf("the merge's attempt, whose mark failed, left the refinement %q with %q once a person's Retry completed; want it completed with %q: the merge's failure recorder wrote over the newer attempt", status, transcript, supersededLine)
+	t.Logf("refinement=%s error=%q summary=%s summaries=%d", got.RefinementStatus, got.RefinementError, got.SummaryStatus, summaries.calls.Load())
+	if got.RefinementStatus != storage.RefinementCompleted || got.RefinedTranscript != supersededLine || got.RefinementError != "" {
+		t.Errorf("the merge, whose start failed, left the refinement %q with %q and error %q; want the Retry's completed refinement", got.RefinementStatus, got.RefinedTranscript, got.RefinementError)
 	}
-	if got := summaries.Load(); (newerFirst && got != 0) || got > 1 {
-		t.Errorf("the merge made %d fallback summary(ies); want none once a newer attempt completed, which summarizes it, and at most its own one when its attempt failed before the newer one began", got)
+	if got.SummaryStatus != storage.SummaryCompleted {
+		t.Errorf("the summary is %q after the merge; want completed", got.SummaryStatus)
 	}
 }
 
 // TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning fails if a
-// Retry press whose attempt at the refinement failed after a newer press
-// had begun and completed leaves "Retry refinement failed" on /api/status.
-// Every press goes through retryRefinement, whose warning outlives the
-// newer press that cleared it: the page would warn of a failure the
-// session's refinement does not have. The newer press cannot begin while
-// the older press's mark is held (newerAttemptRanOrWaits): when it waited,
-// the older press may fail first and warn, and the newer press's
-// completion must then clear that warning.
+// Retry press whose start of its attempt at the refinement failed after a
+// newer press had begun and completed leaves a failure warning on
+// /api/status: the page would warn of a failure the session's refinement
+// does not have. The warning is read from the session's row, which the
+// failed start does not write. When the newer press waited
+// (newerAttemptRanOrWaits), the older press failed first, and the newer
+// press's completion is then on the row.
 func TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning(t *testing.T) {
 	runParallel(t)
 	s := newSupersededRefinement(t)
@@ -226,8 +324,8 @@ func TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning(t *testing.T) 
 		if err := <-newer; err != nil {
 			t.Fatalf("the newer press: %v", err)
 		}
-		if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 0 {
-			t.Fatalf("control: after the newer press completed, /api/status warns %v", warnings.List())
+		if got := s.statusWarnings(); len(got) != 0 {
+			t.Fatalf("control: after the newer press completed, /api/status warns %q", got)
 		}
 	}
 	close(s.store.release)
@@ -245,41 +343,26 @@ func TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning(t *testing.T) 
 		}
 	}
 	t.Logf("the newer press ran first=%t", newerFirst)
-	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 0 {
-		t.Errorf("after both presses, the older one's mark having failed, /api/status warns %v; want no warning: the newer press's refinement completed", warnings.List())
+	if got := s.statusWarnings(); len(got) != 0 {
+		t.Errorf("after both presses, the older one's start having failed, /api/status warns %q; want no warning: the newer press's refinement completed", got)
 	}
 	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
 		t.Errorf("the refinement is %q with %q after both presses; want it completed with %q", status, transcript, supersededLine)
 	}
 }
 
-// secondMarkFailsStore is a SQLite store whose second mark of an owed
-// refinement (MarkRefinementSealWait) fails, as a write that errors does.
-// Every other mark is the store's own.
-type secondMarkFailsStore struct {
-	*storage.SQLiteStore
-	calls atomic.Int32
-}
-
-func (s *secondMarkFailsStore) MarkRefinementSealWait(id string) error {
-	if s.calls.Add(1) == 2 {
-		return errors.New("synthetic failure of the newer press's mark")
-	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
-}
-
 // TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning fails if a
-// Retry press that gives way to a newer press clears the newer press's
-// "Retry refinement failed" warning from /api/status. The older press waits
-// for the session's lines to be sealed; the newer press cannot mark the
-// refinement owed, so it records the refinement failed and warns of it;
-// the older press then sees the newer one and gives way, refining nothing.
-// Its give-way returned nil, which the Retry wrapper
-// (retryRefinementWithFailureWarning) read as a refinement that succeeded:
-// it cleared the newer press's warning while the refinement stayed failed.
+// Retry press that gives way to a newer press takes the newer press's
+// failure warning off /api/status. The older press waits for the session's
+// lines to be sealed. The newer press starts its own attempt, which takes
+// the refinement from the older one, and fails: its restore of the
+// recording, moved off the unit meanwhile, fails (moveRecordingAway), and
+// it records the refinement failed on the session's row. The older press
+// then sees the newer one and gives way, writing nothing: the row, which
+// GET /api/status reads the warning from, keeps the newer press's failure.
 func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T) {
 	runParallel(t)
-	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return &secondMarkFailsStore{SQLiteStore: db} })
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
 	manager, id := s.manager, s.id
 	var sealed atomic.Bool
 	asked := make(chan struct{}, 1)
@@ -293,16 +376,22 @@ func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T
 		}
 		return errors.New("the session's lines are not sealed yet")
 	})
-	warnings := newWarningsRegistry()
-	retry := retryRunner(s.db, func() string { return s.dir }, nil, manager.RefineSession, warnings).retryRefinement
+	retry := retryRunner(s.db, func() string { return s.dir }, nil, manager.RefineSession, newWarningsRegistry()).retryRefinement
 	older := make(chan error, 1)
 	go func() { older <- retry(context.Background(), id) }()
 	waitSuperseded(t, asked, "the older press did not call the sealed hook")
-	if err := retry(context.Background(), id); err == nil {
-		t.Fatal("control: the newer press, whose mark failed, returned no error")
+	// Bounded: a newer press that waits for the sealed lines, which the hook
+	// does not report yet, ends with this context.
+	newerCtx, cancelNewer := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelNewer()
+	putBack := s.moveRecordingAway(t)
+	if err := retry(newerCtx, id); err == nil {
+		t.Fatal("control: the newer press, whose restore failed, returned no error")
 	}
-	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 1 {
-		t.Fatalf("control: after the newer press's mark failed, /api/status warns %v; want its Retry warning", warnings.List())
+	putBack()
+	failed := s.statusWarnings()
+	if len(failed) != 1 || !strings.HasPrefix(failed[0], "Session "+id+" is not refined: ") {
+		t.Fatalf("control: after the newer press's restore failed, /api/status warns %q; want its failure", failed)
 	}
 	sealed.Store(true)
 	select {
@@ -313,8 +402,8 @@ func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T
 	case <-time.After(60 * time.Second):
 		t.Fatal("the older press did not return within 60 s")
 	}
-	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 1 {
-		t.Errorf("after the older press gave way, /api/status warns %v; want the newer press's Retry warning, for a refinement that is still failed", warnings.List())
+	if got := s.statusWarnings(); !slices.Equal(got, failed) {
+		t.Errorf("after the older press gave way, /api/status warns %q; want the newer press's %q, for a refinement that is still failed", got, failed)
 	}
 	if status, _ := s.refinement(t); status != storage.RefinementFailed {
 		t.Errorf("the refinement is %q after both presses; want it failed, as the newer press recorded it", status)
@@ -323,17 +412,13 @@ func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T
 
 // TestASupersededSegmentDeletionRefinementLeavesNoWarning fails if the
 // refinement a segment deletion owes, which the start runs
-// (refineUnfinishedDeletion), leaves "Refinement after segment deletion
-// failed" on /api/status when its attempt failed after a newer attempt (a
-// person's Retry) had begun and completed. The deletion's refinement wraps
-// any error (refinementAfterSegmentDeletionError), and
-// applyPendingSpliceRecoveryWarnings warned of every one: the page would
-// warn of a failure the session's refinement does not have. The newer
-// attempt cannot begin while the deletion's mark is held
-// (newerAttemptRanOrWaits): when it waited, the deletion's refinement may
-// fail first, while it still owns the refinement, and report its own
-// failure, which the start, applying the outcomes after the newer attempt
-// began, warns of no more.
+// (refineUnfinishedDeletion), leaves a failure warning on /api/status when
+// its start of its attempt failed after a newer attempt (a person's Retry)
+// had begun and completed: the page would warn of a failure the session's
+// refinement does not have. The deletion's refinement wraps any error
+// (refinementAfterSegmentDeletionError), which the start's
+// applyPendingSpliceRecoveryWarnings only logs; the warning is read from the
+// session's row, which a failed start does not write.
 func TestASupersededSegmentDeletionRefinementLeavesNoWarning(t *testing.T) {
 	runParallel(t)
 	s := newSupersededRefinement(t)
@@ -364,16 +449,13 @@ func TestASupersededSegmentDeletionRefinementLeavesNoWarning(t *testing.T) {
 		}
 	}
 	t.Logf("the person's Retry ran first=%t; the deletion's refinement reported %v", newerFirst, got.Err)
-	if newerFirst && !errors.Is(got.Err, session.ErrRefinementSuperseded) {
-		t.Fatalf("control: the deletion's refinement, whose mark failed after a newer attempt began, reported %v; want an error that wraps session.ErrRefinementSuperseded", got.Err)
-	}
 	if got.Err == nil {
-		t.Fatal("control: the deletion's refinement, whose mark failed, reported no error")
+		t.Fatal("control: the deletion's refinement, whose start failed, reported no error")
 	}
 	registry := newWarningsRegistry()
 	applyPendingSpliceRecoveryWarnings(registry, []pendingSpliceOutcome{got})
-	if keys := registry.KeysWithPrefix(pendingSpliceRefinementKeyPrefix); len(keys) != 0 {
-		t.Errorf("after the deletion's refinement failed and a newer attempt completed, /api/status warns %v; want no warning: the newer attempt's refinement completed", registry.List())
+	if warnings := apiStatusWarnings(registry, newRefusedCuts(s.db), func() string { return s.dir })(); len(warnings) != 0 {
+		t.Errorf("after the deletion's refinement failed and a newer attempt completed, /api/status warns %q; want no warning: the newer attempt's refinement completed", warnings)
 	}
 	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
 		t.Errorf("the refinement is %q with %q; want it completed with %q", status, transcript, supersededLine)
@@ -424,12 +506,16 @@ func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
 				return errors.New("the session's lines are not sealed yet")
 			})
 			restoring, fail := make(chan struct{}), make(chan struct{})
-			runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+			runner := retryRunner(s.db, func() string { return s.dir }, func(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
 				close(restoring)
-				<-fail
+				select { // bounded: the stop ends a restore the test never failed
+				case <-fail:
+				case <-ctx.Done():
+				}
 				return deletionRecordingSet{}, errors.New("synthetic failure of the merge's restore")
 			}, s.manager.RefineSession, newWarningsRegistry())
-			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
+			runner.background = s.manager // as the app's runner has it
+			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 			merged := make(chan struct{})
 			go func() {
 				defer close(merged)
@@ -479,9 +565,11 @@ func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
 // own RefineSession begins an attempt, leaves "Retry refinement failed" on
 // /api/status while another attempt at the refinement completed it after the
 // Retry began, or is refining it. The restore's error carries no sign of the
-// other attempt, and the Retry wrapper (retryRefinementWithFailureWarning)
-// warned of it. A failure with no other attempt is still warned, also when
-// the refinement was completed before the Retry began.
+// other attempt; the Retry's failure is written only while its attempt holds
+// the refinement, and the warning is read from the row. A failure with no
+// other attempt is still warned, also when the refinement was completed
+// before the Retry began: the session keeps its earlier refinement, and the
+// row warns that the Retry failed.
 func TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt(t *testing.T) {
 	runParallel(t)
 	for _, test := range []struct {
@@ -552,8 +640,8 @@ func TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt(t *testing.T) {
 			case <-time.After(60 * time.Second):
 				t.Fatal("the Retry did not return within 60 s")
 			}
-			if warned := len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) == 1; warned != test.warned {
-				t.Errorf("after the Retry's restore failed, /api/status warns %v; want a Retry warning: %t", warnings.List(), test.warned)
+			if got := s.statusWarnings(); (len(got) == 1) != test.warned {
+				t.Errorf("after the Retry's restore failed, /api/status warns %q; want a failure warning: %t", got, test.warned)
 			}
 			if test.other != "completed" && test.other != "waiting" {
 				return
@@ -575,13 +663,12 @@ func TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt(t *testing.T) {
 }
 
 // TestARetryFailureWarningClearsWhenALaterRefinementPublishes fails if a
-// "Retry refinement failed" warning stays on /api/status after a later
-// refinement of the session that did not come through the Retry wrapper
-// (here a direct RefineSession, as a kept recording's or a merge's)
-// published: the page would tell of a failure the session no longer has.
-// The manager's warning hook is wired as the app wires it
-// (refinementWarningHook). Sol's probe N1 of the review of 31aeec8e, kept
-// as written apart from its format and that wiring.
+// failed Retry's warning stays on /api/status after a later refinement of
+// the session that did not come through the Retry (here a direct
+// RefineSession, as a kept recording's or a merge's) published: the page
+// would tell of a failure the session no longer has.
+// Sol's probe N1 of the review of 31aeec8e, kept as written apart from its
+// format.
 func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
@@ -589,7 +676,6 @@ func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	warnings := newWarningsRegistry()
-	s.manager.SetRefinementWarningHook(refinementWarningHook(warnings))
 	runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
 		return deletionRecordingSet{}, errors.New("the restore is refused")
 	}, s.manager.RefineSession, warnings)
@@ -597,8 +683,8 @@ func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 	if err := runner.retryRefinement(context.Background(), s.id); err == nil {
 		t.Fatal("control: the restore succeeded")
 	}
-	if n := len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)); n != 1 {
-		t.Fatalf("control: the failed restore left the warnings %v; want one Retry warning", warnings.List())
+	if got := s.statusWarnings(); len(got) != 1 {
+		t.Fatalf("control: the failed restore left the warnings %q; want one failure warning", got)
 	}
 	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
 		t.Fatal(err)
@@ -607,8 +693,9 @@ func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 	if status != storage.RefinementCompleted || text != supersededLine {
 		t.Fatalf("control: the later refinement left %q %q", status, text)
 	}
-	t.Logf("after the later refinement: status=%s transcript=%q warnings=%v", status, text, statusWarnings(t, warnings))
-	if len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) != 0 {
+	got := s.statusWarnings()
+	t.Logf("after the later refinement: status=%s transcript=%q warnings=%q", status, text, got)
+	if len(got) != 0 {
 		t.Error("the Retry failure warning survived a later refinement that published")
 	}
 }
@@ -636,13 +723,16 @@ func TestAMergeWhoseRestoreFailsAfterAnotherAttemptCompletedMakesNoSummary(t *te
 	summaries := &countingUnitSummarizer{}
 	s.manager.SetSummarizer(summaries)
 	restoring, fail := make(chan struct{}), make(chan struct{})
-	runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(s.db, func() string { return s.dir }, func(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
 		close(restoring)
-		<-fail
+		select { // bounded: the stop ends a restore the test never failed
+		case <-fail:
+		case <-ctx.Done():
+		}
 		return deletionRecordingSet{}, errors.New("the merge's restore is refused")
 	}, s.manager.RefineSession, newWarningsRegistry())
 	runner.background = s.manager
-	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
+	hook := mergedSessionHook(s.manager, s.db, func() unitSummarizer { return nil }, &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 	merged := make(chan struct{})
 	go func() {
 		defer close(merged)
@@ -669,12 +759,14 @@ func TestAMergeWhoseRestoreFailsAfterAnotherAttemptCompletedMakesNoSummary(t *te
 
 // TestACancelledOlderRetryKeepsTheNewerFailureWarning fails if a Retry
 // whose wait for the session's sealed lines is cancelled after a newer
-// Retry began and failed clears the newer one's failure warning: the page
-// would show a failed refinement with no word of why. Sol's probe N3 of
-// the review of 31aeec8e, kept as written apart from its format.
+// Retry began and failed takes the newer one's failure warning off
+// /api/status: the page would show a failed refinement with no word of why.
+// Sol's probe N3 of the review of 31aeec8e, kept as written apart from its
+// format, the newer Retry's failure, which is now its restore's after its
+// start (moveRecordingAway), and the warning, which is read from the row.
 func TestACancelledOlderRetryKeepsTheNewerFailureWarning(t *testing.T) {
 	runParallel(t)
-	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return &secondMarkFailsStore{SQLiteStore: db} })
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
 	asked := make(chan struct{}, 1)
 	s.manager.SetSessionSealedHook(func(string) error {
 		select {
@@ -683,19 +775,25 @@ func TestACancelledOlderRetryKeepsTheNewerFailureWarning(t *testing.T) {
 		}
 		return errors.New("the lines are still unsealed")
 	})
-	warnings := newWarningsRegistry()
-	runner := retryRunner(s.db, func() string { return s.dir }, nil, s.manager.RefineSession, warnings)
+	runner := retryRunner(s.db, func() string { return s.dir }, nil, s.manager.RefineSession, newWarningsRegistry())
 	runner.background = s.manager
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	older := make(chan error, 1)
 	go func() { older <- runner.retryRefinement(ctx, s.id) }()
 	waitSuperseded(t, asked, "the older Retry did not wait")
-	if err := runner.retryRefinement(context.Background(), s.id); err == nil {
-		t.Fatal("control: the newer Retry's mark did not fail")
+	// Bounded: a newer Retry that waits for the sealed lines, which the hook
+	// never reports here, ends with this context.
+	newerCtx, cancelNewer := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelNewer()
+	putBack := s.moveRecordingAway(t)
+	if err := runner.retryRefinement(newerCtx, s.id); err == nil {
+		t.Fatal("control: the newer Retry's restore did not fail")
 	}
-	if len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) != 1 {
-		t.Fatalf("control: the newer Retry's failure warning is missing: %v", warnings.List())
+	putBack()
+	failed := s.statusWarnings()
+	if len(failed) != 1 || !strings.HasPrefix(failed[0], "Session "+s.id+" is not refined: ") {
+		t.Fatalf("control: the newer Retry's failure warning is missing: %q", failed)
 	}
 	cancel()
 	var err error
@@ -705,31 +803,32 @@ func TestACancelledOlderRetryKeepsTheNewerFailureWarning(t *testing.T) {
 		t.Fatal("the cancelled Retry did not return")
 	}
 	status, _ := s.refinement(t)
-	t.Logf("cancelled older error=%v refinement=%s warnings=%v", err, status, statusWarnings(t, warnings))
+	got := s.statusWarnings()
+	t.Logf("cancelled older error=%v refinement=%s warnings=%q", err, status, got)
 	if status != storage.RefinementFailed {
 		t.Fatalf("control: the refinement is %s; want failed", status)
 	}
-	if len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) != 1 {
-		t.Error("the cancelled older Retry cleared the newer Retry's failure warning")
+	if !slices.Equal(got, failed) {
+		t.Errorf("the cancelled older Retry changed the newer Retry's failure warning %q to %q", failed, got)
 	}
-	if !errors.Is(err, session.ErrRefinementSuperseded) {
-		t.Errorf("the cancelled older Retry, which a newer one overtook, returned %v; want an error that wraps ErrRefinementSuperseded", err)
+	if !errors.Is(err, session.ErrRefinementWaitEnded) && !errors.Is(err, session.ErrRefinementSuperseded) {
+		t.Errorf("the cancelled older Retry, which a newer one overtook, returned %v; want an error that wraps ErrRefinementWaitEnded or ErrRefinementSuperseded: it gave way and recorded nothing", err)
 	}
 }
 
-// firstMarkFailsStore is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) fails; every later mark is the
-// store's own.
+// firstMarkFailsStore is a SQLite store whose first start of an attempt at
+// the refinement (StartRefinement) fails and writes nothing; every later
+// start is the store's own.
 type firstMarkFailsStore struct {
 	*storage.SQLiteStore
 	calls atomic.Int32
 }
 
-func (s *firstMarkFailsStore) MarkRefinementSealWait(id string) error {
+func (s *firstMarkFailsStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
-		return errors.New("the first owed mark fails")
+		return storage.RefinementClaim{}, errors.New("the first start fails")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
 
 // TestADelayedDeletionFailureWarnsNothingAfterASuccessfulRetry fails if the
@@ -763,8 +862,9 @@ func TestADelayedDeletionFailureWarnsNothingAfterASuccessfulRetry(t *testing.T) 
 		t.Fatalf("control: warnings before the outcomes are applied: %v", warnings.List())
 	}
 	applyPendingSpliceRecoveryWarnings(warnings, []pendingSpliceOutcome{outcome})
-	t.Logf("after the Retry and then the recovery's outcomes: refinement=%s warnings=%v", status, statusWarnings(t, warnings))
-	if len(warnings.KeysWithPrefix(pendingSpliceRefinementKeyPrefix)) != 0 {
+	got := apiStatusWarnings(warnings, newRefusedCuts(s.db), func() string { return s.dir })()
+	t.Logf("after the Retry and then the recovery's outcomes: refinement=%s warnings=%q", status, got)
+	if len(got) != 0 {
 		t.Error("the recovery's failure was warned of after a newer attempt, a Retry, refined the session")
 	}
 }

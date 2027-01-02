@@ -33,11 +33,7 @@ func TestDeleteRefinedSegmentScrubsOlderBackupSchema(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_generation = deletion_generation, status = 'ended' WHERE id = ?`, session.ID); err != nil {
 		t.Fatal(err)
 	}
-	generation, err := store.DeletionGeneration(session.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(session.ID, RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), generation)
+	revision, _, err := publishRefinementForTest(store, session.ID, RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

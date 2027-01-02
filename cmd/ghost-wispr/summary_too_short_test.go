@@ -13,7 +13,9 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/summary"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -154,7 +156,12 @@ func (u *summaryUnit) refined(t *testing.T, id, text string) {
 }
 
 // publishRefinement publishes on store a refinement of session id whose words
-// are text's, as a batch refinement does.
+// are text's, as a batch refinement does: a start, its claim of the
+// session's recording, and the publication under the claim. The publication
+// starts the summary the refinement's commit makes, and so takes the
+// summary from any summary that read the text before it; here no commit
+// makes it, so it is put back to pending, owed, as a stop before the commit
+// made it leaves it at the next start.
 func publishRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) {
 	t.Helper()
 	var words []storage.RefinedWord
@@ -162,12 +169,15 @@ func publishRefinement(t *testing.T, store *storage.SQLiteStore, id, text string
 		start := float64(i) / 2
 		words = append(words, storage.RefinedWord{RecordingPath: id + ".mp3", RecordingSHA256: "sha-" + id, Ordinal: i, Text: word, Start: start, End: start + 0.4})
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
+	// A refinement reads the session's recording, and only a session with
+	// one starts it: a session that ended with none names the recording the
+	// words are of (id.mp3).
+	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = ? WHERE id = ? AND audio_path = ''`, id+".mp3", id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), generation); err != nil {
-		t.Fatal(err)
+	_, summary := storagetest.Refine(t, store, id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
+	if released, err := store.ReleaseSummary(summary); err != nil || !released {
+		t.Fatalf("put the refinement's summary of session %s back to pending: %t, %v", id, released, err)
 	}
 }
 
@@ -207,6 +217,61 @@ func (u *summaryUnit) started(t *testing.T, summarizer unitSummarizer) (announce
 	return hub.events, published
 }
 
+// recoveredAtStart is what the start's deletion recovery does after the
+// backlog (main; segmentDeleteRunner.recoverAtStart): it makes the summary of
+// each session a deletion left owing one (storage's deletionRecoveryOwns),
+// with summarizer, through the session manager (SummarizeSession), on a unit
+// that refines no recording. It returns the manager's announcements of those
+// summaries and the sessions it published.
+func (u *summaryUnit) recoveredAtStart(t *testing.T, summarizer *summary.Summarizer) (announced []summaryEvent, published []string) {
+	t.Helper()
+	hub := unitHub{&recordingBroadcaster{}}
+	publisher := &unitPublisher{}
+	u.with(t, func(store *storage.SQLiteStore) {
+		manager := session.NewManager(store, nil, summarizer, hub, session.NewDetector(time.Hour), 0)
+		manager.SetEventPublisher(publisher)
+		deletionRunnerOf(t, store, manager, t.TempDir()).recoverAtStart(t.Context(), nil, newWarningsRegistry())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := manager.StopBackground(ctx); err != nil {
+			t.Fatalf("the session manager's background work did not stop: %v", err)
+		}
+	})
+	return hub.events, publisher.published()
+}
+
+// unitHub is the session manager's hub in a unit: it keeps the summary
+// announcements (recordingBroadcaster) and no other.
+type unitHub struct{ *recordingBroadcaster }
+
+func (unitHub) BroadcastLiveTranscript(string, transcribe.Segment)             {}
+func (unitHub) BroadcastSessionStarted(string)                                 {}
+func (unitHub) BroadcastSessionEnded(string, time.Duration)                    {}
+func (unitHub) BroadcastLiveTranscriptInterim(string, int, string, float64)    {}
+func (unitHub) BroadcastSessionComponentStatus(string, string, string, string) {}
+
+// unitPublisher is the session manager's Envoy publisher in a unit: it keeps
+// the sessions whose summary it sent.
+type unitPublisher struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (p *unitPublisher) PublishSessionStarted(context.Context, string) error { return nil }
+func (p *unitPublisher) PublishSessionEnded(context.Context, string) error   { return nil }
+func (p *unitPublisher) PublishSummaryReady(_ context.Context, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ids = append(p.ids, id)
+	return nil
+}
+
+func (p *unitPublisher) published() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.ids)
+}
+
 // startsTakeNothing fails unless each of two more starts leaves every
 // session as it is: no summary made, announced or published again, and the
 // summary version and Envoy delivery state of each of ids unchanged.
@@ -236,12 +301,7 @@ func (u *summaryUnit) startsTakeNothing(t *testing.T, summarizer unitSummarizer,
 // id made: announced running, then completed, and published once.
 func madeOnce(t *testing.T, what, id string, announced []summaryEvent, published []string) {
 	t.Helper()
-	var statuses []string
-	for _, event := range announced {
-		if event.sessionID == id {
-			statuses = append(statuses, event.status)
-		}
-	}
+	statuses := summaryStatusesOf(announced, id)
 	if strings.Join(statuses, ",") != storage.SummaryRunning+","+storage.SummaryCompleted || strings.Count(strings.Join(published, ","), id) != 1 {
 		t.Fatalf("%s announced session %s's summary %v and published %v; want it made once: running, completed, one publish", what, id, statuses, published)
 	}
@@ -293,6 +353,18 @@ func TestATooShortSummaryIsMadeOnceAndNotAgainAtTheNextStart(t *testing.T) {
 	}
 }
 
+// summaryStatusesOf is the statuses announced of session id's summary, in
+// order.
+func summaryStatusesOf(announced []summaryEvent, id string) []string {
+	var statuses []string
+	for _, event := range announced {
+		if event.sessionID == id {
+			statuses = append(statuses, event.status)
+		}
+	}
+	return statuses
+}
+
 // TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges fails if a session
 // whose summary a summarizer made from a transcript too short to summarize is
 // not summarized again, once, after its transcript changes: a merge or a
@@ -309,6 +381,10 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 		// returns the session whose summary the change owes and the summary
 		// text the next start makes of it.
 		change func(t *testing.T, u *summaryUnit) (id, summaryText string)
+		// recovery is set when the start's deletion recovery makes the
+		// summary the change owes (storage's deletionRecoveryOwns), and the
+		// start's backlog leaves it.
+		recovery bool
 	}{
 		{
 			name:     "merged with another into one with enough words",
@@ -353,8 +429,12 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 						t.Fatal(err)
 					}
 				})
+				// The deletion left "See you tomorrow.", too short to
+				// summarize; a stop before its summary leaves that to the
+				// next start's deletion recovery.
 				return "d", ""
 			},
+			recovery: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,7 +454,18 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 			id, summaryText := tc.change(t, u)
 
 			announced, published = u.started(t, summarizer)
-			madeOnce(t, "the start after the change", id, announced, published)
+			if tc.recovery {
+				if statuses := summaryStatusesOf(announced, id); len(statuses) != 0 || slices.Contains(published, id) {
+					t.Fatalf("the start's backlog after the change announced session %s's summary %v and published %v; want neither: the start's deletion recovery owns it", id, statuses, published)
+				}
+				// The manager announces the summary it made, not its start.
+				announced, published = u.recoveredAtStart(t, summarizer)
+				if statuses := summaryStatusesOf(announced, id); strings.Join(statuses, ",") != storage.SummaryCompleted || strings.Count(strings.Join(published, ","), id) != 1 {
+					t.Fatalf("the start's deletion recovery after the change announced session %s's summary %v and published %v; want it made once: completed, one publish", id, statuses, published)
+				}
+			} else {
+				madeOnce(t, "the start after the change", id, announced, published)
+			}
 			if sess := u.session(t, id); sess.SummaryStatus != storage.SummaryCompleted || sess.Summary != summaryText {
 				t.Fatalf("session %s's summary after the change: %q (%s); want %q, completed", id, sess.Summary, sess.SummaryStatus, summaryText)
 			}
@@ -394,8 +485,10 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 // empty summary, of a transcript too short to summarize or of no words, is
 // taken for the summary of a refinement that gives the session enough words
 // and was published after the summary read the text and before it was
-// stored: the session must still be owed (GetSessionsForBackfill), and the
-// next start must make the refined text's summary, once. Each path that
+// stored: the publication starts the refinement's own summary, so the empty
+// one is refused, and the session must still be owed
+// (GetSessionsForBackfill), and the next start must make the refined text's
+// summary, once. Each path that
 // reads the text and then stores an empty summary is raced so: the session's
 // end, a start's backlog, a merged session's summary, Resummarize, and a
 // summary batch job's empty transcripts. A refinement published once the
@@ -466,7 +559,9 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 			},
 			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
 				summarizer := &refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between}
-				if err := resummarize(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil {
+				// A refinement published while it ran took the summary: its
+				// write is refused (ErrSuperseded).
+				if err := resummarize(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil && !errors.Is(err, storage.ErrSuperseded) {
 					t.Fatal(err)
 				}
 			},
@@ -485,12 +580,12 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 				return "e"
 			},
 			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
-				sessions, _, empty, err := readBatchSummarySessions(store, []string{id})
-				if err != nil || len(sessions) != 0 || len(empty) != 1 {
-					t.Fatalf("batch input: sessions %+v, empty %v, %v; want one empty transcript", sessions, empty, err)
+				batch, err := startBatchSummaries(store, []string{id})
+				if err != nil || len(batch.sessions) != 0 || len(batch.empty) != 1 {
+					t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 				}
 				between()
-				completeEmptySummaries(store, empty)
+				completeEmptySummaries(store, nil, nil, batch.empty)
 			},
 		},
 	} {
@@ -518,8 +613,8 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 					if err != nil {
 						t.Fatal(err)
 					}
-					if sess.SummaryStatus != storage.SummaryCompleted || sess.Summary != "" {
-						t.Fatalf("the summary stored: %q (%s); want no text, completed", sess.Summary, sess.SummaryStatus)
+					if sess.SummaryStatus != storage.SummaryPending || sess.Summary != "" {
+						t.Fatalf("the summary after the refinement: %q (%s); want no text, pending: the refinement's summary is owed", sess.Summary, sess.SummaryStatus)
 					}
 					if owed, err := store.GetSessionsForBackfill(); err != nil || !slices.Equal(owed, []string{id}) {
 						t.Fatalf("the backlog after the refinement = %v, %v; want [%s]: the empty summary is of the text before it", owed, err, id)

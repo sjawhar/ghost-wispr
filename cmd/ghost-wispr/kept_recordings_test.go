@@ -316,8 +316,8 @@ func TestAKeptRecordingIsErasedOnceSavedWhenDriveCannotTakeIt(t *testing.T) {
 // for a session deleted, or given a recording, while it was being saved.
 type refusingKeptStore struct{ *storage.SQLiteStore }
 
-func (refusingKeptStore) RecordKeptRecording(string, string, func() error, ...storage.EndOption) (bool, error) {
-	return false, nil
+func (refusingKeptStore) RecordKeptRecording(string, string, func() error, ...storage.EndOption) (*storage.RefinementClaim, bool, error) {
+	return nil, false, nil
 }
 
 // A recording saved for a session that changed meanwhile (deleted while its
@@ -827,7 +827,7 @@ type orderStore struct {
 	flushed bool
 }
 
-func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error) {
+func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (*storage.RefinementClaim, bool, error) {
 	s.flushed = len(*s.synced) > 0
 	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place, opts...)
 }
@@ -935,7 +935,11 @@ func TestARestoredBackupKeepsTheAudioRecordedSinceIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = first.Close()
-	store, err := storage.NewSQLiteStore(dbPath) // takes the backup
+	// The package's stores take no pre-migration backup
+	// (storage.SkipPreMigrationBackupsForTests): this is the copy of the
+	// database the next start's backup would be.
+	copyFile(t, dbPath, dbPath+".pre-migrate.bak")
+	store, err := storage.NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

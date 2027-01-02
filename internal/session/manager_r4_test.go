@@ -64,7 +64,7 @@ func TestR4NoSummarizerRefusesEmbeddingAfterDelete(t *testing.T) {
 	indexer := &r4NotifyingIndexer{indexer: embedding.NewIndexer(client, store, 500), done: make(chan struct{})}
 	manager := NewManager(store, nil, nil, nil, nil, 0)
 	manager.SetIndexer(indexer)
-	manager.generateSummary(context.Background(), "s", started)
+	_ = manager.generateSummary(context.Background(), "s", started)
 	<-client.entered
 	if err := deleteRefinedAudioForTest(t, store, "s", segments[1].ID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "b", SHA256After: "a"}); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func TestR4RealIndexerRunsAfterSummaryFailure(t *testing.T) {
 	indexer := &r4NotifyingIndexer{indexer: embedding.NewIndexer(client, store, 500), done: make(chan struct{})}
 	manager := NewManager(store, nil, &r3GateSummarizer{err: errors.New("summary backend failed")}, nil, nil, 0)
 	manager.SetIndexer(indexer)
-	manager.generateSummary(context.Background(), "s", started)
+	_ = manager.generateSummary(context.Background(), "s", started)
 	waitR3(t, client.entered, "failed summary did not start real-indexer fallback")
 	close(client.release)
 	<-indexer.done

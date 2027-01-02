@@ -383,6 +383,25 @@ describe('SessionCard', () => {
     expect(screen.queryByTestId('audio-removed-badge')).toBeNull()
   })
 
+  it('says a unit that does not refine recordings does not refine the session, and offers no retry', () => {
+    render({
+      session: { ...baseSession, refinement_status: RefinementStatus.Off },
+      detail: undefined,
+      expanded: false,
+      presets: {},
+      onToggle: vi.fn(),
+      onLoadDetail: vi.fn(),
+      onResummarize: vi.fn(),
+      onDelete: vi.fn(),
+    })
+
+    const badge = screen.getByTestId('refinement-badge')
+    expect(badge.textContent?.trim()).toBe('Refine: off')
+    expect(badge.getAttribute('title')).toBe('This unit does not refine recordings')
+    expect(badge.classList.contains('off')).toBe(true)
+    expect(screen.queryByTestId('retry-refinement-btn')).toBeNull()
+  })
+
   it.each([
     [
       'a listed Drive recording',

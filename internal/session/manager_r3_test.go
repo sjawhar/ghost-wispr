@@ -82,6 +82,26 @@ func r3SessionStore(t *testing.T) (*storage.SQLiteStore, int64) {
 	return store, segs[1].ID
 }
 
+// r3Deletion is the segment deletion a person can make while a refinement
+// attempt of session r3 runs: "Delete text" of an untimed segment at
+// revision 0 (the delete runner's path for a segment with no audio span),
+// which moves the transcript generation and fails the running refinement
+// with its reason. It marks segment id untimed now, before any attempt
+// starts, and returns the deletion. A deletion of refined audio reads a
+// completed refinement, which no attempt leaves while it runs.
+func r3Deletion(t *testing.T, store *storage.SQLiteStore, id int64) func() {
+	t.Helper()
+	if _, err := store.DB().Exec(`UPDATE segments SET untimed = 1, transcript_revision = 0 WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := store.DeleteRefinedSegmentText("r3", id, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func deleteR3Session(t *testing.T, store *storage.SQLiteStore, id int64) {
 	t.Helper()
 	if err := deleteRefinedAudioForTest(t, store, "r3", id, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "b", SHA256After: "a"}); err != nil {
@@ -122,7 +142,7 @@ func TestR3StaleSummaryIsRefusedAndNotIndexed(t *testing.T) {
 		manager := NewManager(store, nil, summary, nil, nil, 0)
 		manager.SetIndexer(indexer)
 		done := make(chan struct{})
-		go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
+		go func() { _ = manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
 		waitR3(t, summary.entered, "summarizer did not start")
 		deleteR3Session(t, store, id)
 		close(summary.release)
@@ -142,7 +162,7 @@ func TestR3EmbeddingAfterSuccessfulSummaryRacesTheDelete(t *testing.T) {
 	indexer := &r3RecordingIndexer{store: store, entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
 	manager := NewManager(store, nil, &r3GateSummarizer{}, nil, nil, 0)
 	manager.SetIndexer(indexer)
-	manager.generateSummary(context.Background(), "r3", time.Now())
+	_ = manager.generateSummary(context.Background(), "r3", time.Now())
 	waitR3(t, indexer.entered, "indexer did not start before delete")
 	deleteR3Session(t, store, id)
 	close(indexer.release)

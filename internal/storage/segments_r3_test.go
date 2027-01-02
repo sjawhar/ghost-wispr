@@ -11,13 +11,16 @@ func TestR3BatchSummaryAtSubmitGenerationIsRefusedAfterRefinedDelete(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = store.StartSummary("s")
+	batch, err := store.StartBatchSummary("s")
+	if err != nil {
+		t.Fatal(err)
+	}
 	span := DeletedSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256Before: "b", SHA256After: "a"}
 	if err := store.DeleteRefinedSegmentAudio("s", segs[1].ID, revision, &span); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = store.StartSummary("s")
-	err = store.UpdateSummaryAtGeneration("s", "Private deletion token", "about private deletion token", SummaryCompleted, "default", "{}", "", submitted)
+	_, _ = store.StartSummary("s", nil)
+	err = store.UpdateSummary(batch, SummaryReadAt(submitted), SummaryFields{Title: "Private deletion token", Summary: "about private deletion token", Preset: "default", SpeakerNames: "{}"})
 	sess, _ := store.GetSession("s")
 	if err == nil || sess.Title != "" {
 		t.Fatal("stale batch summary stored")

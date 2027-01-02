@@ -22,7 +22,7 @@ func TestRevisionZeroDeleteTextRefusesTimedSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/audio/s.mp3", RecordingSHA256: "s", Ordinal: 0, Text: "timed words", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatal(err)
 	}
 	segments, err := store.GetSegments("s")

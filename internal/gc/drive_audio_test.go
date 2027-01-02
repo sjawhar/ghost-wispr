@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // A folder alone is not a durable copy: Drive Manager can remove a recording
@@ -62,7 +63,7 @@ func TestGCRemovesRecordingsOnlyAfterDriveContentVerification(t *testing.T) {
 				if err := store.EndSession(id, policy.started.Add(time.Minute), recording, ""); err != nil {
 					t.Fatalf("end session: %v", err)
 				}
-				if err := store.UpdateSummaryAtGeneration(id, "", "A summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+				if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 					t.Fatalf("summarize: %v", err)
 				}
 				syncTo(t, store, id, storage.SyncStateSynced, "folder-1", 0, "")

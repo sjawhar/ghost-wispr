@@ -116,6 +116,9 @@
     if (session?.refinement_status === RefinementStatus.Completed && !session.refined_revision) {
       return 'This conversation completed without timed words. Use Retry refinement before deleting.'
     }
+    if (session?.refinement_status === RefinementStatus.Off) {
+      return 'This unit does not refine recordings, so these words cannot be deleted.'
+    }
     return 'This conversation is still being refined; delete once it finishes.'
   })
 

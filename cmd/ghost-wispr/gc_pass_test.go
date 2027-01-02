@@ -17,6 +17,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // unansweringSyncer is a Drive syncer whose Drive does not answer.
@@ -73,7 +74,7 @@ func recordingMismatchSession(t *testing.T, id string) (*storage.SQLiteStore, co
 	if err := store.EndSession(id, started.Add(time.Minute), audioPath, ""); err != nil {
 		t.Fatalf("end: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "", "A summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	syncTo(t, store, id, storage.SyncStateSynced, "folder-1", 0, "")
@@ -122,7 +123,7 @@ func TestAGCPassThatCannotCheckDriveIsRecordedWithTheDiskUse(t *testing.T) {
 	if err := store.EndSession(id, started.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("end: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "", "A summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	syncTo(t, store, id, storage.SyncStateSynced, "folder-1", 0, "")

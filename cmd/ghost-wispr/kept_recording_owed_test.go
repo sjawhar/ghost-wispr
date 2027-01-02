@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -249,17 +253,14 @@ func TestTheAppTellsTheDeleteRunnerWhetherThisUnitRefines(t *testing.T) {
 }
 
 // TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes
-// fails if a person's Retry, made through the app's delete runner
-// (newAppDeleteRunner), leaves "Retry refinement failed" on /api/status when
-// its restore fails while another attempt has claimed the refinement and is
-// transcribing. The row then reads running, and only the session manager
-// knows that attempt is under way. The Retry is an attempt at the
-// refinement the manager starts (startRefinementAttempt) only when the
-// runner's background is the manager: one that started while another was
-// under way does not own the refinement, so warns of no failure of it
-// (retryRefinementWithFailureWarning). A background that hides the manager
-// warns at once, and builds as well. The other tests of the fence set the
-// background themselves; this reads the app's.
+// fails if a person's press of Retry refinement, made through the app's
+// delete runner (newAppDeleteRunner) and the API, is accepted while another
+// attempt has claimed the refinement and is transcribing (decision D2). The
+// handler runs the press's start before it answers, and the store refuses a
+// start while a refinement runs: the press is answered 409 with the text the
+// page shows, takes no number, hands no work to run, and warns of nothing;
+// the other attempt's outcome stands. The runner's starts are the session
+// manager's only when its background is the manager: this reads the app's.
 func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t *testing.T) {
 	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
@@ -286,33 +287,44 @@ func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The recording was removed from this unit, so the Retry restores it
-	// from Drive first, and this unit has no Drive folder: the restore fails
-	// before the Retry's own attempt begins.
-	if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
-		t.Fatal(err)
-	}
 	other := make(chan error, 1)
 	go func() { other <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) }()
 	waitSuperseded(t, entered, "the other attempt did not begin its transcription")
-	if status, _ := s.refinement(t); status != storage.RefinementRunning {
-		t.Fatalf("control: while the other attempt transcribes the refinement is %q; want running", status)
+	before := marksOf(t, s.db, s.id)
+	if before.Status != storage.RefinementRunning {
+		t.Fatalf("control: while the other attempt transcribes the refinement is %q; want running", before.Status)
 	}
 
-	err = runner.retryRefinement(context.Background(), s.id)
-	if err == nil || !strings.Contains(err.Error(), "restore recording for refinement") {
-		t.Fatalf("control: the Retry returned %v; want its restore's failure", err)
+	handed := 0
+	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), s.db, &server.ControlHooks{
+		StartRetryRefinement: runner.pressRetryRefinement,
+		GoStoreWork:          func(func(context.Context)) { handed++ },
+	}, "", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	warned := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sessions/"+s.id+"/retry-refinement", nil))
+	t.Logf("the press was answered %d %s", response.Code, response.Body.String())
+	want := "Session " + s.id + "'s refinement is running. Retry refinement is offered again when it ends."
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), want) {
+		t.Errorf("the press while another attempt transcribes was answered %d %s; want 409 with %q", response.Code, response.Body.String(), want)
+	}
+	if handed != 0 {
+		t.Errorf("the refused press handed %d works to run; want none", handed)
+	}
+	if after := marksOf(t, s.db, s.id); after.Attempt != before.Attempt {
+		t.Errorf("the refused press moved refinement_attempt from %d to %d; want it kept", before.Attempt, after.Attempt)
+	}
 	close(release)
 	if err := <-other; err != nil {
 		t.Fatalf("the other attempt: %v", err)
 	}
 	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
-		t.Errorf("control: the other attempt left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
+		t.Errorf("the other attempt left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
 	}
-	if len(warned) != 0 {
-		t.Errorf("while another attempt was transcribing, the Retry's restore failure put %v on /api/status; want no Retry warning", warnings.List())
+	if got := apiStatusWarnings(warnings, newRefusedCuts(s.db), func() string { return s.dir })(); len(got) != 0 {
+		t.Errorf("after the refused press GET /api/status warns %q; want nothing", got)
 	}
 }
 
@@ -343,12 +355,13 @@ func TestASupersededRefinementOfAKeptRecordingLogsNoFailure(t *testing.T) {
 		superseded bool
 	}{
 		{name: "a newer attempt refines the session", id: "20261120080011", err: fmt.Errorf("refine session: %w", session.ErrRefinementSuperseded), superseded: true},
+		{name: "another attempt's refinement runs", id: "20261120080013", err: fmt.Errorf("refine session: start its refinement: %w", storage.ErrRefinementRunning), superseded: true},
 		{name: "control: the refinement failed", id: "20261120080012", err: errors.New("synthetic failure of the batch transcription")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			notRefined := "the recording saved for session " + tc.id + " is not refined"
 			gaveWay := "gave way to a newer attempt"
-			(&keptRecordings{finish: refiningFinisher{err: tc.err}}).refine(&storage.Session{ID: tc.id, StartedAt: started}, filepath.Join(t.TempDir(), tc.id+".mp3"))
+			(&keptRecordings{finish: refiningFinisher{err: tc.err}}).refine(&storage.Session{ID: tc.id, StartedAt: started}, filepath.Join(t.TempDir(), tc.id+".mp3"), nil)
 			// refine logs from its own goroutine: wait for either line.
 			var lines string
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {

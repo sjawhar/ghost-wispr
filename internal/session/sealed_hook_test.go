@@ -138,17 +138,29 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 // meeting with too few lines to keep reaches no sealed hook, or reaches one
 // after it was discarded: each join of it is still owed its last pointer,
 // and the hook is where the unit fixes it. It breaks if the hook moves below
-// the minimum-segments check.
+// the discard, or out of the too-short path; the segment count may be read
+// before the hook, since reading it changes no line. The session-ended hook
+// (publishSessionEnded) runs after the sealed hook returned, as on the path
+// that keeps the meeting: the sealed hook waits 200 ms for one started
+// before it.
 func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 	store := newStoreMock()
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 2)
+	endedHook := make(chan string, 2)
+	manager.SetSessionEndedHook(func(sessionID string) { endedHook <- sessionID })
 	sealed := make(chan string, 1)
 	status := make(chan string, 1)
+	endedDuring := make(chan string, 1)
 	manager.SetSessionSealedHook(func(sessionID string) error {
 		store.mu.Lock()
-		defer store.mu.Unlock()
 		sealed <- sessionID
 		status <- store.status[sessionID]
+		store.mu.Unlock()
+		select {
+		case id := <-endedHook:
+			endedDuring <- id
+		case <-time.After(200 * time.Millisecond):
+		}
 		return nil
 	})
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
@@ -173,10 +185,72 @@ func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 	if got := <-status; got != "ended" {
 		t.Errorf("the session was %q when the hook ran; want it ended, not yet discarded", got)
 	}
+	select {
+	case id := <-endedDuring:
+		t.Errorf("the session-ended hook ran for %s while the sealed hook ran; want it after the sealed hook returned", id)
+	default:
+	}
+	select {
+	case <-endedHook:
+	case <-time.After(2 * time.Second):
+		t.Error("the session-ended hook never ran after the sealed one")
+	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if got := store.status[sessionID]; got != "discarded" {
 		t.Errorf("control: the short meeting is %q once the end returned; want it discarded", got)
+	}
+}
+
+// TestAnEndAnnouncesItsEndOnceBeforeTheSealedHook fails if an end tells the
+// page the session ended other than once, or after the sealed hook: the end
+// reads the segment count and broadcasts the end, neither of which replaces
+// a line, and then runs the hook, on the path that keeps the meeting and on
+// the one that discards it as too short.
+func TestAnEndAnnouncesItsEndOnceBeforeTheSealedHook(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		minSegs int
+		status  string
+	}{
+		{"a meeting kept", 1, "ended"},
+		{"a meeting discarded as too short", 2, "discarded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStoreMock()
+			hub := &hubMock{}
+			manager := NewManager(store, nil, nil, hub, NewDetector(time.Hour), tc.minSegs)
+			atHook := make(chan int, 1)
+			manager.SetSessionSealedHook(func(string) error {
+				hub.mu.Lock()
+				defer hub.mu.Unlock()
+				atHook <- hub.endedCount
+				return nil
+			})
+			sessionID := endedMeeting(t, manager)
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Fatalf("stop the background work: %v", err)
+			}
+			var before int
+			select {
+			case before = <-atHook:
+			default:
+				t.Fatal("control: the sealed hook did not run")
+			}
+			hub.mu.Lock()
+			ended := hub.endedCount
+			hub.mu.Unlock()
+			store.mu.Lock()
+			status := store.status[sessionID]
+			store.mu.Unlock()
+			t.Logf("ended broadcasts before the hook %d, in all %d; the session is %q", before, ended, status)
+			if status != tc.status {
+				t.Errorf("control: the session is %q; want %q", status, tc.status)
+			}
+			if before != 1 || ended != 1 {
+				t.Errorf("FAULT: the end was announced %d times before the sealed hook and %d in all; want once, before the hook", before, ended)
+			}
+		})
 	}
 }
 
@@ -350,12 +424,14 @@ func TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing
 // TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins fails if
 // a refinement, at a meeting's end or in RefineSession, is not marked owed in
 // the store before the first call of the sealed hook: by the end's own write
-// (storage.OwesRefinement, "owed"), or by RefineSession's mark
-// (Store.MarkRefinementSealWait, "mark"). A stop or an exit during the wait,
-// or a claim that fails, then leaves it pending, and no start runs it. It
-// fails if anything but the claim ends the mark (the store records no end
-// of a wait), also when the claim is refused because the recording is gone,
-// or if a stop during the wait ends the mark.
+// (storage.OwesRefinement, "owed"), or by RefineSession's start
+// (Store.StartRefinement, "start", which writes the attempt's mark). The end
+// starts its attempt after that first call, so its wait's calls follow both.
+// A stop or an exit during the wait then leaves it pending, and no start
+// runs it. It fails if anything but the claim ends the mark (the store
+// records no end of a wait), also when the claim is refused because the
+// recording is gone (that attempt's commit records the failure,
+// ErrRefinementFailed), or if a stop during the wait ends the mark.
 func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -405,18 +481,22 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 				}
 				if tc.stop {
 					go func() { refined <- manager.RefineSession(context.Background(), sessionID, refine, time.Time{}) }()
-				} else if err := manager.RefineSession(context.Background(), sessionID, refine, time.Time{}); err != nil {
+				} else if err := manager.RefineSession(context.Background(), sessionID, refine, time.Time{}); err != nil && (!tc.gone || !errors.Is(err, ErrRefinementFailed)) {
 					t.Fatalf("RefineSession: %v", err)
 				}
 			} else {
 				sessionID = endedMeeting(t, manager)
 			}
-			mark := "mark " + sessionID
+			// The marks before the wait: RefineSession's start; or the end's
+			// write, which precedes the end's first call of the hook, and its
+			// start, which precedes the wait's calls.
+			start := "start " + sessionID
+			first, marks := []string{start}, []string{start}
 			if !tc.later {
-				mark = "owed " + sessionID
+				first, marks = []string{"owed " + sessionID}, []string{"owed " + sessionID, start}
 			}
 			claim := "claim " + sessionID
-			want := []string{mark, claim}
+			want := append(slices.Clone(marks), claim)
 			switch {
 			case tc.stop:
 				for range 2 { // the end's call, and one by the wait
@@ -439,7 +519,7 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 						t.Fatal("RefineSession did not return once the stop came during its wait")
 					}
 				}
-				want = []string{mark}
+				want = marks
 			case tc.gone:
 				if len(refining) != 0 {
 					t.Fatal("control: the refinement ran on a recording the session no longer has")
@@ -456,11 +536,11 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(logAtCall) == 0 || !slices.Equal(logAtCall[0], []string{mark}) {
-				t.Fatalf("the store had recorded %q by each call of the hook, want the mark alone by the first", logAtCall)
+			if len(logAtCall) == 0 || !slices.Equal(logAtCall[0], first) {
+				t.Fatalf("the store had recorded %q by each call of the hook, want %q by the first", logAtCall, first)
 			}
-			if tc.failures == 1 && (len(logAtCall) < 2 || !slices.Equal(logAtCall[1], []string{mark})) {
-				t.Fatalf("the store had recorded %q by each call of the hook, want the mark alone by the wait's call", logAtCall)
+			if tc.failures == 1 && (len(logAtCall) < 2 || !slices.Equal(logAtCall[1], marks)) {
+				t.Fatalf("the store had recorded %q by each call of the hook, want the marks %q alone by the wait's call", logAtCall, marks)
 			}
 		})
 	}

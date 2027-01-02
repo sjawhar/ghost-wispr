@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// TestSummaryBatchGenerationsSurviveRestart fails if a batch job's record
+// does not give back, after a restart, each claim as its start returned it
+// (StartBatchSummary, RecordSummaryBatch, SummaryBatchSessions), pending,
+// with the provider that took the job.
 func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "batch.db")
@@ -14,10 +18,12 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateSession("s", time.Now().UTC()); err != nil {
+	claimTestSession(t, store, "s")
+	claim, err := store.StartBatchSummary("s")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": {Generation: 7, Attempt: 3}}); err != nil {
+	if err := store.RecordSummaryBatch("batches/one", "gemini", []SummaryClaim{claim}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -32,8 +38,8 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessions["s"].Generation != 7 || sessions["s"].Attempt != 3 || sessions["s"].State != "pending" {
-		t.Fatalf("persisted sessions = %v, want session s at generation 7, attempt 3 and pending", sessions)
+	if got := sessions["s"]; len(sessions) != 1 || got.Claim != claim || !got.Claim.Held() || got.State != "pending" {
+		t.Fatalf("persisted sessions = %+v, want session s's claim %+v as its start returned it, pending", sessions, claim)
 	}
 	if provider, err := store.SummaryBatchProvider("batches/one"); err != nil || provider != "gemini" {
 		t.Fatalf("the provider that took the job = %q, %v; want gemini", provider, err)
