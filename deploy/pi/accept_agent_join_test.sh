@@ -46,7 +46,7 @@ cleanup() {
   # Each main process the fake systemctl started.
   if [[ -s $work/log/unit-pids ]]; then
     while read -r pid; do
-      kill "$pid" 2>/dev/null || true
+      kill -KILL "$pid" 2>/dev/null || true
     done <"$work/log/unit-pids"
   fi
   rm -rf -- "$work"
@@ -673,6 +673,11 @@ def env_settings(path):
     return settings
 
 
+def default_signals():
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 def unit_control(action):
     """systemctl --user restart, stop or start of the unit: a stop ends its process and the session it
     records; a start runs a new main process with the .env's settings in its environment."""
@@ -693,9 +698,11 @@ def unit_control(action):
     if action in ("restart", "start"):
         settings = env_settings(os.path.join(deploy, ".env"))
         env = dict(settings, PATH=os.environ["PATH"], TEST_STATE=STATE, FAKE=os.environ["FAKE"], GHOST_WISPR_UNIT_MARK="unit")
+        # systemd starts the unit with each signal at its default, whatever its caller ignores (the
+        # Pi-side cleanup ignores HUP, INT and TERM).
         p = subprocess.Popen([sys.executable, "-c", HELPER, os.path.join(deploy, "ghost-wispr.db")], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                             start_new_session=True, preexec_fn=default_signals)
         with open(os.path.join(os.environ["TEST_LOG"], "unit-pids"), "a") as f:
             f.write("%d\n" % p.pid)
         with open(mainpid, "w") as f:
@@ -1345,10 +1352,11 @@ unit_put_back() {
   [[ $(fake '.drive_deleted | index("folder-kept") // "none"') == none ]] || fail "the run deleted the Drive folder of the earlier session"
 }
 
-# A run with no person passes.
+# A run with no person passes. A driver that passes stops waiting once the agent is listed, so the
+# window of 60 s costs only a slow machine's time.
 name='tell_agent, no person'
 setup idle drive tell-slow
-run_tell --window 10
+run_tell --window 60
 want_rc 0
 new_session
 want_line "^REVISIONS: driver $driver_rev unit $release_rev\$"
@@ -1393,7 +1401,7 @@ cmp -s -- "$work/env.before" "$deploy/.env" || fail 'the run changed .env'
 # A run whose trap cannot put .env back fails.
 name='tell_agent, .env not put back'
 setup idle restore-fails
-run_tell --window 5
+run_tell --window 60
 want_rc 1
 new_session
 want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to $new"
@@ -1404,7 +1412,7 @@ want_line '^RESULT: FAIL'
 # A run that leaves a session behind fails.
 name='tell_agent, a session left'
 setup idle delete-refused
-run_tell --window 5
+run_tell --window 60
 want_rc 1
 new_session
 want_line "^FAIL: loopback: cleanup: DELETE /api/sessions/$new answered 500"
@@ -1472,7 +1480,8 @@ grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no re
 kill -KILL "$pid"
 wait "$pid" || :
 for _ in $(seq 1200); do
-  [[ $(fake '.systemctl | length') == 3 && -z $(fake '.meeting') ]] && cmp -s -- "$work/env.before" "$deploy/.env" && break
+  # The second start of the unit is recorded once its process runs.
+  [[ $(fake '.unit_runs | length') == 2 && -z $(fake '.meeting') ]] && cmp -s -- "$work/env.before" "$deploy/.env" && break
   sleep 0.1
 done
 new_session
