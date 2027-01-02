@@ -88,9 +88,13 @@ func TestR4RealIndexerRefusesWriteAfterDelete(t *testing.T) {
 	}
 }
 
-// publishR4Text publishes a refinement of session s whose words are text, at
-// transcript generation 0, and returns the canonical transcript it leaves:
-// the session's text changes, and its generation does not.
+// publishR4Text publishes a refinement of session s whose words are text, as
+// a refinement attempt does (storagetest.Refine), and returns the canonical
+// transcript it leaves: the session's text changes, and its generation does
+// not. The summary the publication started, which a refinement's commit
+// makes next and which indexes the refined text, is not made: this package
+// has no session manager, and the test runs that index itself, of the text
+// returned.
 func publishR4Text(t *testing.T, store *storage.SQLiteStore, text string) string {
 	t.Helper()
 	fields := strings.Fields(text)
@@ -99,9 +103,7 @@ func publishR4Text(t *testing.T, store *storage.SQLiteStore, text string) string
 		words = append(words, storage.RefinedWord{RecordingPath: "recording.mp3", RecordingSHA256: "b", Ordinal: i, Text: word, Start: float64(i), End: float64(i + 1)})
 	}
 	refined := []storage.RefinedSegment{{RecordingPath: "recording.mp3", RecordingSHA256: "b", FirstWordOrdinal: 0, LastWordOrdinal: len(words) - 1, Text: text, Start: 0, End: float64(len(words))}}
-	if _, err := store.PublishRefinementAtGeneration("s", storage.RefinedTranscript(words), "test", words, refined, 0); err != nil {
-		t.Fatal(err)
-	}
+	storagetest.Refine(t, store, "s", storage.RefinedTranscript(words), "test", words, refined)
 	transcript, _, _, err := store.GetCanonicalTranscriptWithGeneration("s")
 	if err != nil {
 		t.Fatal(err)

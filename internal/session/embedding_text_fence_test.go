@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -159,10 +160,12 @@ func newFenceSession(t *testing.T, text string) *storage.SQLiteStore {
 }
 
 // publishFenceRefinement publishes a refinement of session id whose words
-// are text, as a refinement that keeps its words does
-// (PublishRefinementAtGeneration): the session's text changes, and its
-// transcript generation does not.
-func publishFenceRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) {
+// are text, as a refinement attempt does (storagetest.Refine: a start, a
+// claim, and the publication under it): the session's text changes, and its
+// transcript generation does not. It returns the claim of the summary the
+// publication started, which the refinement's commit makes next
+// (refineFence).
+func publishFenceRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) storage.SummaryClaim {
 	t.Helper()
 	fields := strings.Fields(text)
 	words := make([]storage.RefinedWord, 0, len(fields))
@@ -170,27 +173,26 @@ func publishFenceRefinement(t *testing.T, store *storage.SQLiteStore, id, text s
 		words = append(words, storage.RefinedWord{RecordingPath: "recording.mp3", RecordingSHA256: "sha", Ordinal: i, Text: word, Start: float64(i), End: float64(i + 1)})
 	}
 	segments := []storage.RefinedSegment{{RecordingPath: "recording.mp3", RecordingSHA256: "sha", FirstWordOrdinal: 0, LastWordOrdinal: len(words) - 1, Text: text, Start: 0, End: float64(len(words))}}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, segments, generation); err != nil {
-		t.Fatalf("publish the refinement: %v", err)
-	}
+	_, claim := storagetest.Refine(t, store, id, storage.RefinedTranscript(words), "nova-3", words, segments)
+	return claim
 }
 
-// storeWordlessFenceRefinement stores a refinement of session id whose text
-// is text, as a refinement from before refinements kept their words was
-// stored (UpdateRefinementAtGeneration): the session's canonical transcript
-// stays as it is until a summary canonicalizes the session.
-func storeWordlessFenceRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) {
+// refineFence refines session id to words text as a refinement's commit
+// does (commitRefinement): it publishes the refinement
+// (publishFenceRefinement), then makes the summary the publication started,
+// under its claim (summarizeUnder), which indexes the refined text.
+func refineFence(t *testing.T, manager *Manager, store *storage.SQLiteStore, id, text string) {
 	t.Helper()
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
+	manager.summarizeUnder(context.Background(), id, fenceStarted, publishFenceRefinement(t, store, id, text))
+}
+
+// summarizeFence starts session id's summary and makes it, as an end with no
+// refinement does (generateSummary), and fails the test if the start fails.
+// The summary's index runs in the manager's background.
+func summarizeFence(t *testing.T, manager *Manager, id string) {
+	t.Helper()
+	if err := manager.generateSummary(context.Background(), id, fenceStarted); err != nil {
 		t.Fatal(err)
-	}
-	if err := store.UpdateRefinementAtGeneration(id, text, storage.RefinementCompleted, "nova-3", generation); err != nil {
-		t.Fatalf("store the refinement: %v", err)
 	}
 }
 
@@ -208,8 +210,9 @@ func stopFenceManager(t *testing.T, manager *Manager) {
 // run over its newer text, leaves a chunk of the older text stored. The
 // session's summary indexes its live words. That run waits before its first
 // read of the stored chunks while a refinement publishes other words at the
-// same transcript generation, and the summary of the refined text indexes
-// them. Then the older run goes on. Only the newer run's chunks may be left.
+// same transcript generation, and the summary the publication started, made
+// as the refinement's commit makes it, indexes them. Then the older run goes
+// on. Only the newer run's chunks may be left.
 // When the newer text is shorter, the older run's writes would leave chunks
 // past the newer text's end; when it is longer, the older run's removal of
 // the chunks past its own end would take the newer run's.
@@ -225,11 +228,10 @@ func TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks(t *testing.T
 			manager.SetIndexer(embedding.NewIndexer(&wordCountEmbedder{}, held, fenceChunkWords))
 
 			held.armed.Store(true)
-			manager.generateSummary(context.Background(), "s", fenceStarted)
+			summarizeFence(t, manager, "s")
 			waitForFence(t, "the index of the live words to read the stored chunks", held.entered)
 
-			publishFenceRefinement(t, store, "s", tc.newer)
-			manager.generateSummary(context.Background(), "s", fenceStarted)
+			refineFence(t, manager, store, "s", tc.newer)
 			want := fenceChunksOf(tc.newer)
 			waitForFenceChunks(t, store, "s", want)
 
@@ -244,78 +246,40 @@ func TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks(t *testing.T
 
 // TestABackfillThatReadTheTextBeforeTheSummaryRefusedOnceItChanges fails if
 // a backfill of the search index, which read a session's text before the
-// session's summary read the refined text, stores chunks of the text it read
-// once the text has changed. The session's summary starts while the
-// refinement runs, and waits for the refined text. A backfill reads the
-// session's text, the live words, and waits before its first read of the
-// stored chunks. The refinement completes, and the summary reads the refined
-// text and indexes it. Then the backfill goes on. Only the summary's chunks
-// may be left. A refinement that keeps its words changes the session's text
-// when it is published; one from before refinements kept their words changes
-// it when the summary canonicalizes the session.
+// summary of the refined text read it, stores chunks of the text it read
+// once the text has changed. A backfill reads the session's text, the live
+// words, and waits before its first read of the stored chunks. A refinement
+// publishes other words at the same transcript generation, and the summary
+// the publication started, made as the refinement's commit makes it, reads
+// the refined text and indexes it. Then the backfill goes on. Only the
+// refined text's chunks may be left.
 func TestABackfillThatReadTheTextBeforeTheSummaryRefusedOnceItChanges(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		refine func(t *testing.T, store *storage.SQLiteStore, id, text string)
-	}{
-		{"a refinement that keeps its words", publishFenceRefinement},
-		{"a refinement from before refinements kept their words", storeWordlessFenceRefinement},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newFenceSession(t, fenceLongText)
-			if _, _, err := store.Canonicalize("s"); err != nil {
-				t.Fatal(err)
-			}
-			if _, claimed, err := store.ClaimRefinement("s", "recording.mp3"); err != nil || !claimed {
-				t.Fatalf("claim the refinement: %v, %v", claimed, err)
-			}
-			held := newHeldReadStore(store)
-			indexer := embedding.NewIndexer(&wordCountEmbedder{}, held, fenceChunkWords)
-			manager := NewManager(store, nil, summarizerMock{}, nil, nil, 0)
-			manager.SetIndexer(indexer)
-			manager.SetBatchTranscriber(batchTranscriberMock{})
-			manager.SetRefinementWaitTimeout(fenceWait)
+	store := newFenceSession(t, fenceLongText)
+	if _, _, err := store.Canonicalize("s"); err != nil {
+		t.Fatal(err)
+	}
+	held := newHeldReadStore(store)
+	indexer := embedding.NewIndexer(&wordCountEmbedder{}, held, fenceChunkWords)
+	manager := NewManager(store, nil, summarizerMock{}, nil, nil, 0)
+	manager.SetIndexer(indexer)
 
-			summarized := make(chan struct{})
-			go func() {
-				defer close(summarized)
-				manager.generateSummary(context.Background(), "s", fenceStarted)
-			}()
-			deadline := time.Now().Add(fenceWait)
-			for {
-				sess, err := store.GetSession("s")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if sess.SummaryStatus == storage.SummaryRunning {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("the summary did not start: summary status %q", sess.SummaryStatus)
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+	held.armed.Store(true)
+	backfilled := make(chan struct{})
+	go func() {
+		defer close(backfilled)
+		_ = indexer.BackfillMissing(context.Background())
+	}()
+	waitForFence(t, "the backfill to read the stored chunks", held.entered)
 
-			held.armed.Store(true)
-			backfilled := make(chan struct{})
-			go func() {
-				defer close(backfilled)
-				_ = indexer.BackfillMissing(context.Background())
-			}()
-			waitForFence(t, "the backfill to read the stored chunks", held.entered)
+	refineFence(t, manager, store, "s", fenceShortText)
+	want := fenceChunksOf(fenceShortText)
+	waitForFenceChunks(t, store, "s", want)
 
-			tc.refine(t, store, "s", fenceShortText)
-			waitForFence(t, "the summary of the refined text", summarized)
-			want := fenceChunksOf(fenceShortText)
-			waitForFenceChunks(t, store, "s", want)
-
-			close(held.release)
-			waitForFence(t, "the backfill to end", backfilled)
-			stopFenceManager(t, manager)
-			if got := fenceStoredChunks(t, store, "s"); !maps.Equal(got, want) {
-				t.Fatalf("after the backfill ended, the session has chunks %v; want only the summary's, %v (the live words' are %v)", got, want, fenceChunksOf(fenceLongText))
-			}
-		})
+	close(held.release)
+	waitForFence(t, "the backfill to end", backfilled)
+	stopFenceManager(t, manager)
+	if got := fenceStoredChunks(t, store, "s"); !maps.Equal(got, want) {
+		t.Fatalf("after the backfill ended, the session has chunks %v; want only the refined text's, %v (the live words' are %v)", got, want, fenceChunksOf(fenceLongText))
 	}
 }
 
@@ -351,10 +315,10 @@ func TestTwoIndexRunsOfTheSameTextLeaveEachChunkOnce(t *testing.T) {
 			} else {
 				held.armed.Store(true)
 			}
-			manager.generateSummary(context.Background(), "s", fenceStarted)
+			summarizeFence(t, manager, "s")
 			waitForFence(t, "the first index to wait", entered)
 
-			manager.generateSummary(context.Background(), "s", fenceStarted)
+			summarizeFence(t, manager, "s")
 			want := fenceChunksOf(fenceLongText)
 			waitForFenceChunks(t, store, "s", want)
 
