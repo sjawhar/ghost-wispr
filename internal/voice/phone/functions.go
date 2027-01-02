@@ -80,22 +80,21 @@ type Functions struct {
 	// work counts the calls running (Go): Close waits for them.
 	work sync.WaitGroup
 
-	mu       sync.Mutex
-	refs     map[string]string      // ask ref (a1) to ask id
-	ids      map[string]string      // ask id to ref
-	snaps    map[string][]askSnap   // by ask id, oldest first
-	reads    map[*tools.Call][]*Ask // the asks a read found, until the voice has its result
-	titles   map[string]string      // agents' titles, by session
-	talk     map[string]string      // phone session to the conversation it belongs to
-	current  string
-	exchange int // highest write exchange of the current conversation
-	review   *reviewTurns
-	routes   []route // Dispatch's routes, once read (dispatchRoutes)
-	replies  []Note
-	seen     map[string]bool  // reply ids already noted
-	listen   func(*Note) bool // the live call's
-	untold   []*Note          // the notes that came while no call was on
-	calls    int              // the calls that listened so far
+	mu      sync.Mutex
+	refs    map[string]string      // ask ref (a1) to ask id
+	ids     map[string]string      // ask id to ref
+	snaps   map[string][]askSnap   // by ask id, oldest first
+	reads   map[*tools.Call][]*Ask // the asks a read found, until the voice has its result
+	titles  map[string]string      // agents' titles, by session
+	talk    map[string]string      // phone session to the conversation it belongs to
+	current string
+	review  *reviewTurns
+	routes  []route // Dispatch's routes, once read (dispatchRoutes)
+	replies []Note
+	seen    map[string]bool  // reply ids already noted
+	listen  func(*Note) bool // the live call's
+	untold  []*Note          // the notes that came while no call was on
+	calls   int              // the calls that listened so far
 }
 
 // NewFunctions returns the phone's functions.
@@ -209,16 +208,15 @@ func (f *Functions) Writes(call *tools.Call) bool {
 }
 
 // begin links a phone call to its new or resumed conversation.
-func (f *Functions) begin(session string, resumes bool) (int, *reviewTurns) {
+func (f *Functions) begin(session string, resumes bool) *reviewTurns {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !resumes || f.current == "" {
 		f.current = session
-		f.exchange = 0
 		f.review = &reviewTurns{}
 	}
 	f.talk[session] = f.current
-	return f.exchange, f.review
+	return f.review
 }
 
 func (f *Functions) conversation(session string) string {
@@ -238,11 +236,6 @@ func (f *Functions) conversation(session string) string {
 
 func (f *Functions) reserve(call *tools.Call) error {
 	call.SessionID = f.conversation(call.SessionID)
-	f.mu.Lock()
-	if call.SessionID == f.current {
-		f.exchange = max(f.exchange, call.Exchange)
-	}
-	f.mu.Unlock()
 	return f.set.ReserveWrite(call)
 }
 

@@ -78,19 +78,18 @@ type Call struct {
 	logf    func(string, ...any)
 	review  *reviewTurns
 
-	mu           sync.Mutex
-	pcm          []int16 // microphone samples short of a frame
-	heard        string  // the caller's last words
-	heards       int     // the number of caller turns
-	exchangeBase int     // the last write's exchange before this call resumed
-	speaking     bool
-	speech       uint64
-	newest       uint64 // the newest speech the voice has words of
-	cutSpeech    uint64
-	fragments    map[string]string // fragment to text, until delivered
-	recent       []saidAt
-	runs         map[string]*callRun
-	running      int // the runs not done
+	mu        sync.Mutex
+	pcm       []int16 // microphone samples short of a frame
+	heard     string  // the caller's last words
+	heards    int     // the number of caller turns
+	speaking  bool
+	speech    uint64
+	newest    uint64 // the newest speech the voice has words of
+	cutSpeech uint64
+	fragments map[string]string // fragment to text, until delivered
+	recent    []saidAt
+	runs      map[string]*callRun
+	running   int // the runs not done
 	// busyUntil is when the call counts as quiet again (attend). due is
 	// what the voice has not answered yet, since dueAt: Sami's words, or a
 	// note; asked says it was asked for the answer again.
@@ -190,7 +189,7 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 			return c.speaker, SpeakerRate, nil
 		},
 	})
-	c.exchangeBase, c.review = cfg.Functions.begin(cfg.SessionID, len(cfg.Seed.Turns) > 0)
+	c.review = cfg.Functions.begin(cfg.SessionID, len(cfg.Seed.Turns) > 0)
 	conv, err := cfg.Voice.Open(c.ctx, &voice.Start{SessionID: cfg.SessionID, Seed: cfg.Seed, Functions: cfg.Functions.Functions(), Audio: c.mic, Out: c.out})
 	if err != nil {
 		c.cancel()
@@ -564,11 +563,7 @@ func (c *Call) onCall(call *tools.Call) {
 	if call.At.IsZero() {
 		call.At = time.Now()
 	}
-	call.Exchange = c.exchangeBase + c.heards
-	var callerTurn int
-	if r.writes && again == nil {
-		callerTurn, call.ReviewTurns = c.review.snapshot(call.Name == "file_issue")
-	}
+	call.Exchange, call.ReviewTurns = c.review.snapshot(r.writes && again == nil && call.Name == "file_issue")
 	c.mu.Unlock()
 	if r.writes && again == nil {
 		if err := c.cfg.Functions.reserve(call); err != nil {
@@ -578,17 +573,17 @@ func (c *Call) onCall(call *tools.Call) {
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
 	c.cfg.Functions.Go(func() {
 		defer r.cancel()
-		c.run(ctx, call, r, again, callerTurn)
+		c.run(ctx, call, r, again)
 	})
 }
 
-func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun, callerTurn int) {
+func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 	var result tools.Result
 	if again != nil {
 		<-again.done
 		result = again.result
 	} else {
-		result = c.cfg.Functions.run(ctx, call, func() { c.review.wrote(callerTurn) })
+		result = c.cfg.Functions.run(ctx, call, func() { c.review.wrote(call.Exchange) })
 	}
 	r.result = result
 	close(r.done)

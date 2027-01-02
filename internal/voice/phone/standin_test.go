@@ -146,7 +146,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/comments"):
 		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
 	case path == "/issues":
-		out(map[string]any{"key": "WORK-7", "route": nil, "assignee": nil})
+		project, _ := got.Body["project"].(string)
+		out(map[string]any{"key": project + "-7", "route": nil, "assignee": nil})
 	default:
 		out(map[string]any{"ok": true})
 	}

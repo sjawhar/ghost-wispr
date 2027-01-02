@@ -110,12 +110,21 @@ func (s *Set) endFiling(c *Call, result Result) Result {
 		if _, undone := s.undone[issue.session][f.act]; undone || f.created.Key == "" || issue.session != c.filing.issue.session || issue.title != c.filing.issue.title || issue.project == c.filing.issue.project {
 			continue
 		}
+		notice := "An issue with this title is also in another project, as " + f.created.Key + " (act " + f.act + ")."
+		if c.rowID != 0 {
+			var receipt map[string]any
+			if json.Unmarshal([]byte(result.Output), &receipt) != nil || receipt == nil {
+				return result
+			}
+			receipt["also_filed"] = notice + " Tell the caller both keys."
+			return jsonResult(receipt)
+		}
 		return jsonResult(struct {
 			Act  string `json:"act"`
 			Key  string `json:"key"`
 			Link string `json:"link"`
 			Also string `json:"also_filed"`
-		}{c.act, c.created.Key, c.created.Link, "An issue with this title is also in another project, as " + f.created.Key + " (act " + f.act + "). Tell the room both keys."})
+		}{c.act, c.created.Key, c.created.Link, notice + " Tell the room both keys."})
 	}
 	return result
 }

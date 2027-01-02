@@ -115,3 +115,21 @@ func TestInboxRefusesToStartWithoutTheProjectReviewKey(t *testing.T) {
 		t.Fatalf("start with reviewer key: %v", err)
 	}
 }
+
+func TestInboxRefusesToStartWithoutTheProjectReviewModel(t *testing.T) {
+	t.Setenv("GHOST_WISPR_OPENAI_API_KEY", "review-key")
+	data, err := os.ReadFile(inboxTestSetup(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "inbox.yaml")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.LocalSettingsPath(path), []byte("voice:\n  backend_model: ' '\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSetUp(path); err == nil || !strings.Contains(err.Error(), "voice.backend_model") {
+		t.Fatalf("start without reviewer model = %v, want a refusal naming voice.backend_model", err)
+	}
+}

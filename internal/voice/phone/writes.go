@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -227,6 +229,15 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	if err := decode(call, &args); err != nil || !strings.HasPrefix(args.Path, "/api/") {
 		return refused("method and path are required, the path beginning with /api/")
 	}
+	request, err := url.ParseRequestURI(args.Path)
+	if err != nil {
+		return refused("path is not a valid API request path")
+	}
+	method := strings.ToUpper(strings.TrimSpace(args.Method))
+	route := path.Clean(request.Path)
+	if method == http.MethodPost && (route == "/api/v1/issues" || route == "/api/v2/issues") {
+		return refused("Use file_issue to file an issue.")
+	}
 	// The body comes as JSON text in a string, or as the JSON itself.
 	body := args.Body
 	var text string
@@ -236,7 +247,6 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	if len(body) > 0 && !json.Valid(body) {
 		return refused("body is not JSON")
 	}
-	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	if method == http.MethodGet {
 		answer, err := f.cfg.Dispatch.API(ctx, method, args.Path, nil)
 		if err != nil {

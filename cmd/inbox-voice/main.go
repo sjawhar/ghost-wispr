@@ -118,6 +118,9 @@ func loadSetUp(path string) (*config.Config, error) {
 		return nil, fmt.Errorf("%s is not set: %s names it for the Dispatch token", cmp.Or(cfg.Voice.DispatchTokenEnv, config.EnvPrefix+"DISPATCH_TOKEN"), path)
 	}
 	if slices.Contains(cfg.Voice.Tools, "file_issue") {
+		if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
+			return nil, fmt.Errorf("%s: file_issue project review needs voice.backend_model", path)
+		}
 		signIn := providers.New(&cfg, providers.Options{})
 		p, _, err := signIn.Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
 		if err == nil {

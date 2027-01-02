@@ -342,6 +342,49 @@ func TestPhoneFilingReviewKeepsTheProjectAfterReconnecting(t *testing.T) {
 	}
 }
 
+func TestPhoneReconnectDoesNotReviveAnExpiredProjectQuestion(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	const order = "File it under work."
+	const args = `{"project":"WORK","title":"Broken latch"}`
+	f.set = tools.New(&tools.Config{Writer: personWriter{f}, Store: &tools.MemoryStore{}, KeepWrites: true,
+		NamesProject: func(_ context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+			if q.Asked != "" && q.Answer == "Yes." {
+				return tools.ProjectNamed, nil
+			}
+			if q.Room == order {
+				return tools.ProjectUnsure, nil
+			}
+			return tools.ProjectNotNamed, nil
+		}})
+	first, p := testCall(t, f)
+	first.hear(order)
+	first.call("file", "file_issue", args)
+	if r := first.answer(t, "file"); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "Do you mean") {
+		t.Fatalf("first filing should ask a project question: %+v", r)
+	}
+	first.hear("What is in the inbox?")
+	first.hear("Read the first item.")
+	first.call("read", "inbox", `{}`)
+	if r := first.answer(t, "read"); r.Status != tools.StatusOK {
+		t.Fatalf("read before reconnect: %+v", r)
+	}
+	p.Close()
+	second := &fakeConv{events: make(chan voice.TalkEvent, 16), answers: make(map[string]tools.Result)}
+	resumed, err := StartCall(t.Context(), &CallConfig{Voice: &fakeVoice{conv: second}, Functions: f, Audit: f.cfg.Audit,
+		Seed: voice.Seed{Turns: []voice.SeedTurn{{Role: "user", Text: "Read the first item."}}},
+		Send: func(bool, []byte) error { return nil }, SessionID: "reconnected", Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resumed.Close)
+	second.hear("Yes.")
+	second.call("confirmed", "file_issue", args)
+	if r := second.answer(t, "confirmed"); r.Status != tools.StatusRefused || len(s.took()) != 0 {
+		t.Fatalf("expired question after reconnect: %+v, writes: %+v", r, s.took())
+	}
+}
+
 func TestPhoneWriteEndsReviewContextBeforeSendingTheNote(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -519,6 +562,42 @@ func TestPhoneSentShowsTargetsAndAlreadyFiledIssues(t *testing.T) {
 	}
 	if repeat := history.Writes[3]; repeat.On != "WORK-7" || repeat.State != "already filed" || repeat.Link != "dispatch://WORK-7" {
 		t.Errorf("repeated filing row = %+v, want the issue that already exists", repeat)
+	}
+}
+
+func TestPhoneFilingInAnotherProjectKeepsItsReceipt(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	if r := call(t, f, "file_issue", `{"project":"WORK","title":"Broken latch"}`); r.Status != tools.StatusOK {
+		t.Fatalf("first filing: %+v", r)
+	}
+	r := call(t, f, "file_issue", `{"project":"SHOP","title":"Broken latch"}`)
+	var receipt struct {
+		Done               bool
+		Issue, Title, Link string
+		Also               string `json:"also_filed"`
+	}
+	if err := json.Unmarshal([]byte(r.Output), &receipt); err != nil || r.Status != tools.StatusOK ||
+		!receipt.Done || receipt.Issue != "SHOP-7" || receipt.Title != "Broken latch" ||
+		receipt.Link != "dispatch://SHOP-7" || !strings.Contains(receipt.Also, "WORK-7") {
+		t.Fatalf("second filing = %+v, want its receipt and the existing issue: %v", r, err)
+	}
+}
+
+func TestPhoneDispatchAPICannotFileAnIssue(t *testing.T) {
+	for _, route := range []string{"/api/v1/issues", "/api/v1/issues?from=phone", "/api/v1/i%73sues", "/api/v1//issues/", "/api/v2/issues"} {
+		t.Run(route, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			args, err := json.Marshal(map[string]string{"method": "post", "path": route, "body": `{"project":"WORK","title":"Broken latch"}`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := call(t, f, "dispatch_api", string(args))
+			if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "file_issue") || len(s.took()) != 0 {
+				t.Fatalf("generic filing = %+v, writes = %+v, want a refusal directing the voice to file_issue", r, s.took())
+			}
+		})
 	}
 }
 
