@@ -122,7 +122,7 @@ type voiceReplyView struct {
 // whose page it now is, one entry for each exchange, as they happened.
 func registerVoiceRecordRoute(mux routeMux, store SessionStore) {
 	mux.HandleFunc("GET /api/sessions/{id}/voice-record", func(w http.ResponseWriter, r *http.Request) {
-		sessions, ok := pageSessionIDs(w, r, store)
+		_, sessions, ok := pageSessionIDs(w, r, store)
 		if !ok {
 			return
 		}
@@ -139,30 +139,31 @@ func registerVoiceRecordRoute(mux routeMux, store SessionStore) {
 	})
 }
 
-// pageSessionIDs reads the session the request's path names and returns it
-// with the sessions merged into it, whose page it now is. It answers the
-// request itself, and returns false, when the id is not of a session's form
-// (403), names no session (404), or cannot be read (500).
-func pageSessionIDs(w http.ResponseWriter, r *http.Request, store SessionStore) ([]string, bool) {
+// pageSessionIDs reads the session the request's path names and returns it,
+// with its id and the ids of the sessions merged into it, whose page it now
+// is. It answers the request itself, and returns false, when the id is not of
+// a session's form (403), names no session (404), or cannot be read (500).
+func pageSessionIDs(w http.ResponseWriter, r *http.Request, store SessionStore) (storage.Session, []string, bool) {
 	sessionID := r.PathValue("id")
 	if !storage.ValidSessionID(sessionID) {
 		writeJSONError(w, http.StatusForbidden, "invalid session id")
-		return nil, false
+		return storage.Session{}, nil, false
 	}
-	if _, err := store.GetSession(sessionID); err != nil {
+	session, err := store.GetSession(sessionID)
+	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		}
 		writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
-		return nil, false
+		return storage.Session{}, nil, false
 	}
 	sources, err := store.SourceSessionIDs(sessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list merged sessions: %v", err))
-		return nil, false
+		return storage.Session{}, nil, false
 	}
-	return append([]string{sessionID}, sources...), true
+	return session, append([]string{sessionID}, sources...), true
 }
 
 // voiceExchanges groups items, the rows of a page's sessions, by exchange,

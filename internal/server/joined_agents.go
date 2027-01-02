@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // registerJoinedAgentsRoute serves GET /api/sessions/{id}/joined-agents: the
@@ -17,10 +19,18 @@ import (
 // merged meeting reads one meeting, not one list for each session merged
 // into it. Two joins of one instant keep the order the page's sessions give
 // them: the page's own session first, then each session merged into it.
+//
+// A discarded recorder session has no page (R2): it answers 404, and asks
+// the roster nothing, so no read asks Envoy about its agents. The leave of
+// each shows only in its last pointer.
 func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *ControlHooks) {
 	mux.HandleFunc("GET /api/sessions/{id}/joined-agents", func(w http.ResponseWriter, r *http.Request) {
-		sessions, ok := pageSessionIDs(w, r, store)
+		session, sessions, ok := pageSessionIDs(w, r, store)
 		if !ok {
+			return
+		}
+		if session.Status == storage.SessionDiscarded {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("session %s was discarded, so it has no page", session.ID))
 			return
 		}
 		agents := []JoinedAgent{}
