@@ -308,16 +308,26 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 }
 
 func (s *Set) runCall(ctx context.Context, call *Call) Result {
+	// A store that panics under the lock gives it back: Run then ends the
+	// call's filing under it, and every later call needs it.
+	held := false
+	lock := func() { s.mu.Lock(); held = true }
+	unlock := func() { held = false; s.mu.Unlock() }
+	defer func() {
+		if held {
+			s.mu.Unlock()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
-		s.mu.Lock()
+		lock()
 		handler, ok := s.handlers[call.Name]
 		if ok && handler.function.Writes {
 			call.act = s.nextAct(call.SessionID)
 			result := s.recordRejected(call, Result{Status: StatusCancelled})
-			s.mu.Unlock()
+			unlock()
 			return result
 		}
-		s.mu.Unlock()
+		unlock()
 		return Result{Status: StatusCancelled}
 	}
 
@@ -331,25 +341,25 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	}
 	var preparation *Result
 	if prepare != nil {
-		s.mu.Lock()
+		lock()
 		handler, ok := s.handlers[call.Name]
 		if !ok || handler.run == nil {
-			s.mu.Unlock()
+			unlock()
 			return Result{Status: StatusError}
 		}
 		if s.callInFlightLocked(call.ID) {
 			result := s.refuseDuplicateLocked(call, handler.function.Writes)
-			s.mu.Unlock()
+			unlock()
 			return result
 		}
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		running := &runningCall{cancel: cancel}
 		s.calls[call.ID] = running
-		s.mu.Unlock()
+		unlock()
 
 		result := prepare(callCtx, call)
-		s.mu.Lock()
+		lock()
 		owned := s.calls[call.ID] == running
 		if owned {
 			delete(s.calls, call.ID)
@@ -361,22 +371,22 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 			preparation = &result
 		}
 	} else {
-		s.mu.Lock()
+		lock()
 	}
 	handler, ok := s.handlers[call.Name]
 	if !ok || handler.run == nil {
-		s.mu.Unlock()
+		unlock()
 		return Result{Status: StatusError}
 	}
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
 		result := s.recordRejected(call, *preparation)
-		s.mu.Unlock()
+		unlock()
 		return result
 	}
 	if s.callInFlightLocked(call.ID) {
 		result := s.refuseDuplicateLocked(call, handler.function.Writes)
-		s.mu.Unlock()
+		unlock()
 		return result
 	}
 	if handler.function.Writes {
@@ -384,7 +394,7 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	}
 	if preparation != nil {
 		result := s.recordRejected(call, *preparation)
-		s.mu.Unlock()
+		unlock()
 		return result
 	}
 	// A Dispatch write or undo is checked, recorded and counted as running
@@ -394,7 +404,7 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 		a, refused, ok := s.admitAct(ctx, call)
 		if !ok {
 			result := s.recordRejected(call, refused)
-			s.mu.Unlock()
+			unlock()
 			return result
 		}
 		call.admitted = &a
@@ -405,7 +415,7 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act, undoes: undoes}
 	s.calls[call.ID] = running
-	s.mu.Unlock()
+	unlock()
 
 	defer func() {
 		cancel()

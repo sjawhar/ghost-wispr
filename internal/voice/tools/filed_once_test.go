@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // countingWriter gives each issue a key of its own. It makes each after hold,
@@ -407,6 +408,52 @@ func TestAWriteThatPanicsLeavesNoCallWaiting(t *testing.T) {
 			r := g.set.Run(ctx, g.m.call("call-2", "GARDEN", "The gate squeaks"))
 			if r.Status != StatusRefused || strings.Contains(r.Output, "Tell the room to look for it in Dispatch.") != panics || g.writer.sent != 1 {
 				t.Errorf("panics %v: the second call: %+v after %d writes; want it refused after one", panics, r, g.writer.sent)
+			}
+		})
+	}
+}
+
+// panickyStore panics at the first row it is to add.
+type panickyStore struct {
+	runnerStore
+	panicked bool
+}
+
+//nolint:gocritic // Store takes VoiceItem by value.
+func (s *panickyStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	if !s.panicked {
+		s.panicked = true
+		panic("the store failed")
+	}
+	return s.runnerStore.AddVoiceItem(item)
+}
+
+// A store that panics while the set admits a filing, or records one that the
+// review refused, leaves the set free: the call ends, and so does the next one.
+func TestAStoreThatPanicsLeavesTheSetFree(t *testing.T) {
+	for _, verdict := range []ProjectVerdict{ProjectNamed, ProjectNotNamed} {
+		t.Run(string(verdict), func(t *testing.T) {
+			m, writer := newMeeting(), &actWriter{}
+			set := New(&Config{Writer: writer, Store: &panickyStore{}, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return verdict, nil }})
+			m.room("Wispr, the gate squeaks, file it in garden.")
+			for _, id := range []string{"call-1", "call-2"} {
+				c := m.call(id, "GARDEN", "The gate squeaks")
+				ended := make(chan any, 1)
+				go func() {
+					defer func() { ended <- recover() }()
+					set.Run(context.Background(), c)
+				}()
+				select {
+				case p := <-ended:
+					if (p != nil) != (id == "call-1") {
+						t.Fatalf("%s ended with %v; want a panic of the first call alone", id, p)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s never ended", id)
+				}
+			}
+			if len(writer.issues) != 0 {
+				t.Errorf("writes %+v; want none", writer.issues)
 			}
 		})
 	}
