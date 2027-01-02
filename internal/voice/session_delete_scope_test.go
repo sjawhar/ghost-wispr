@@ -223,3 +223,74 @@ func TestACallThatStartedWithWordsALineDeleteThenErasedIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestAKeptConversationAnswersACallThatStartedBeforeALineDelete fails if a
+// kept conversation does not answer with its result, once, a call that the
+// start ran with the words heard before it, when a line delete of that
+// meeting came while the call ran and its result came after the delete,
+// before the exchange's end; or if the delete does not close the
+// conversation at that end. A kept conversation finishes its exchange after a
+// delete (deleteTalksLocked), and a delete does not reach what a function
+// already read: TestACallRepeatedAfterADeletionIsAnsweredOnce has the same
+// for a session delete. The control is a line delete of another meeting,
+// which leaves the conversation open.
+func TestAKeptConversationAnswersACallThatStartedBeforeALineDelete(t *testing.T) {
+	const words = "words heard before the start"
+	for _, event := range []string{"its words deleted", "control: another meeting's words deleted"} {
+		t.Run(event, func(t *testing.T) {
+			control := strings.HasPrefix(event, "control")
+			r := newLoopRig(t, true, nil)
+			r.tools.hold = true
+			r.setSession("")
+			c := r.wake(words)
+			c.toldAtOpen(t)
+			tk := r.talkOf(t, c)
+			c.call(t, "started", r.clock.Now())
+			r.startSession("sess-2")
+			run := r.tools.waitRun(t)
+			if !strings.Contains(run.Heard, words) {
+				t.Fatalf("setup: the call started with heard %q, want the words heard before the start", run.Heard)
+			}
+			deleted := "sess-2"
+			if control {
+				deleted = "sess-3"
+			}
+			r.l.SegmentsDeleted(deleted)
+			out, err := json.Marshal(map[string]string{"heard": run.Heard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := string(tools.StatusOK) + " " + string(out)
+			r.tools.release("started", tools.Result{Output: string(out), Status: tools.StatusOK})
+			answered := func() (answers []string) {
+				for _, a := range c.answersNow() {
+					if a.callID == "started" {
+						answers = append(answers, string(a.result.Status)+" "+a.result.Output)
+					}
+				}
+				return answers
+			}
+			eventually(t, "an answer to the call", func() bool { return len(answered()) > 0 })
+			// The call settles after the voice took its answer; an exchange that
+			// ends before that finds the call still running.
+			eventually(t, "the call settled", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				call := tk.calls["started"]
+				return call == nil || call.settled
+			})
+			r.quietPastWork()
+			eventually(t, "the exchange to end", func() bool { return !r.exchangeOpen() })
+			r.l.mu.Lock()
+			closing := tk.closing
+			r.l.mu.Unlock()
+			drainRecord(t, r)
+			if answers := answered(); len(answers) != 1 || answers[0] != result {
+				t.Errorf("after %s the voice was asked to answer the call with %q, want its result alone, %q", event, answers, result)
+			}
+			if closing == control {
+				t.Errorf("after %s the conversation is closing %v at its exchange's end, want %v", event, closing, !control)
+			}
+		})
+	}
+}
