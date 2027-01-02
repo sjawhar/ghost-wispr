@@ -1940,6 +1940,9 @@ def unheard_send(data):
 # the speech plays again, within the step's 240 s wait for the row. A driver that waits 60 s between
 # plays still plays twice in it, so that the check of the gap's upper bound can fail.
 UNHEARD_LONG_HELD_MS = 100_000
+# unheard-folder-late: the unit records the meeting's Drive folder this long after the meeting ends,
+# inside the cleanup's 120 s wait for it (drive_folder_wait_s).
+UNHEARD_FOLDER_LATE_MS = 60_000
 
 
 def unheard_record(session_id):
@@ -2008,6 +2011,9 @@ def unheard_messages(texts, voice, sent):
         reply(at, texts["no_meeting"] if "unheard-wrong-text" in SCENARIO else texts["notice"], 1, key="unheard-no-key" not in SCENARIO, stamp=stamp)
         if "unheard-two" in SCENARIO:
             reply(at + 1000, texts["notice"], 2)
+        # unheard-duplicate: the hub delivers the notice again (a lost acknowledgement): same event.
+        if "unheard-duplicate" in SCENARIO:
+            reply(at + 1000, texts["notice"], 1)
     return sorted(out, key=lambda m: m[0])
 
 
@@ -2030,11 +2036,26 @@ def unheard_probe(args):
         return 2
     voice = db_row("voice_envoy_session_id")
     print(json.dumps({"step": "registered", "at": iso(now_ms()), "at_mono_ns": mono_ns(), "session": "probe-session"}), flush=True)
+    # While the test session registers, after the step's precondition and before its restart, a
+    # person holds a meeting on the Jabra: unheard-person one that has ended since, person-1, no test
+    # session; unheard-person-live one that still records.
+    if "unheard-person" in SCENARIO:
+        def person(sessions):
+            start = now_ms()
+            segment = {"speaker": 0, "text": "a person", "start_time": 0, "end_time": 0, "timestamp": iso(start)}
+            sessions.append({"id": "person-1", "started_at": iso(start), "ends_at": start,
+                             "segments": [segment, dict(segment)], "test": False})
+        sessions_state(person)
+    if "unheard-person-live" in SCENARIO:
+        write("paused", "0\n")
+        write("active-session", "person-1\n")
     ended = []
     if listen:
         def drain():
             for _ in sys.stdin:
                 pass
+            # The step ended the agent by closing its input, as it must, not by a signal.
+            log_to("probe-input.log", "ended")
             ended.append(True)
         threading.Thread(target=drain, daemon=True).start()
     printed = 0
@@ -2751,6 +2772,8 @@ def curl_proxy(url):
 def curl(args):
     method, url, output, write_out, config, headers, fail, connect_to, body, data = "GET", "", None, None, None, [], False, None, None, None
     max_time = None
+    # Each --data-urlencode field as curl was given it, and the client certificate and key.
+    form, tls = [], {}
     i = 0
     while i < len(args):
         a = args[i]
@@ -2781,9 +2804,12 @@ def curl(args):
             i += 2
         elif a in ("--cert", "--key"):
             # The Pi's own client certificate, which signs the token exchange in.
+            tls[a] = args[i + 1]
             i += 2
         elif a in ("--data", "--data-urlencode"):
             body = args[i + 1]
+            if a == "--data-urlencode":
+                form.append(body)
             try:
                 data = json.loads(body)
             except ValueError:
@@ -3001,7 +3027,7 @@ def curl(args):
             return served(404, {"error": "not found"})
         return served(404, {"error": "not found"})
     if url.startswith(("https://sts.example/", "https://iam.example/", "https://www.googleapis.com/drive/v3/")):
-        return google_api(method, url, authorization, answer)
+        return google_api(method, url, authorization, answer, form, tls, data)
     if not url.startswith(("http://127.0.0.1:8080", "ws://127.0.0.1:8080")):
         return refuse_connection()
     if not running():
@@ -3159,6 +3185,9 @@ def curl(args):
             # driver read the record after it (Sol's sixth review of #274).
             if not read("delivery-paused-at"):
                 write("delivery-paused-at", "%d\n" % t)
+                # unheard-creds-lost: from the step's pause on, its user cannot read the Pi's identity.
+                if "unheard-creds-lost" in SCENARIO:
+                    os.chmod(os.path.join(os.environ["GHOST_WISPR_DEPLOY_DIR"], "google-credentials.json"), 0)
                 if "pause-foreign-settled" in SCENARIO:
                     emit(kind="timing", due=t + 300, event="delivery_settled", session_id="session-1", exchanges="1", complete=True)
                 elif "no-settled" not in SCENARIO:
@@ -3530,11 +3559,22 @@ def echo_api(method, path, body, answer):
                 segments = list(s["segments"])
                 if "slow-session-end" in SCENARIO and status == "ended":
                     segments.append({"text": "final delayed transcript"})
-                # A meeting the unit kept is synced to Drive, which records its folder; a test
-                # session and one the unit discarded as short are never synced.
-                folder = "folder-" + s["id"] if status == "ended" and not s.get("test") and "unheard-no-sync" not in SCENARIO else ""
+                # A meeting the unit kept is synced to Drive, which records its folder, once its
+                # summary is made; a test session and one the unit discarded as short are never
+                # synced. unheard-summary-failed: the summary failed, so the unit never syncs it.
+                # unheard-folder-late: the sync records the folder UNHEARD_FOLDER_LATE_MS after the
+                # meeting's end; unheard-folder-never: never, though the unit syncs.
+                # unheard-session-unreadable: after the step's pause the unit cannot read it.
+                if "unheard-session-unreadable" in SCENARIO and read("delivery-paused-at").strip():
+                    return answer(500, {"error": "get session: the database is locked"})
+                summary = "failed" if "unheard-summary-failed" in SCENARIO else "completed" if status == "ended" else "pending"
+                folder = "folder-" + s["id"] if status == "ended" and not s.get("test") and summary == "completed" \
+                    and not SCENARIO & {"unheard-no-sync", "unheard-folder-never"} else ""
+                if "unheard-folder-late" in SCENARIO and t < (s["ends_at"] or 0) + UNHEARD_FOLDER_LATE_MS:
+                    folder = ""
                 return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
-                                                "test_session": s.get("test", False), "gdrive_folder_id": folder},
+                                                "test_session": s.get("test", False), "gdrive_folder_id": folder,
+                                                "summary_status": summary},
                                     "segments": segments})
         return answer(404, {"error": "get session: not found"})
     if method == "DELETE":
@@ -3559,24 +3599,56 @@ def echo_api(method, path, body, answer):
     return answer(405, {"error": "method not allowed"})
 
 
-def google_api(method, url, authorization, answer):
-    """The Pi's own Google identity and Drive, which the unheard-notice step's cleanup deletes a
-    meeting's folder with: the token exchange of its certificate, the impersonation of the unit's
-    service account, and the delete. A delete that carries no impersonated token is no delete by
-    the Pi. drive-refuses: Drive keeps the folder, which the cleanup must report."""
+# The Pi's own Google identity as deploy/pi/provision.sh writes it (new_case writes the same).
+GOOGLE_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ghost-wispr/providers/ghost-wispr"
+
+
+def google_api(method, url, authorization, answer, form, tls, data):
+    """The Pi's own Google identity and Drive, which the unheard-notice step signs in with before any
+    change and deletes a meeting's folder with at its end: the token exchange of its certificate,
+    the impersonation of the unit's service account, and the delete. The exchange must carry the
+    fields Google's STS takes for an mTLS workload identity, with the device certificate as the
+    subject token and as the client certificate; the impersonation must ask for the Drive scope
+    alone, for 10 minutes. A delete that carries no impersonated token is no delete by the Pi.
+    unheard-token-refused: the exchange refuses the certificate. unheard-token-expired: Drive takes
+    the first token as expired (401), and the next impersonation mints another. drive-refuses: Drive
+    keeps the folder, which the cleanup must report; unheard-folder-gone: Drive has no such folder
+    any more (404). Each exchange and impersonation goes into google-mints.log."""
     federated, drive = "federated-not-a-secret", "drive-not-a-secret"
+    here = os.path.dirname(os.path.abspath(__file__))
+    certificate, key = os.path.join(here, "device.crt"), os.path.join(here, "device.key")
     if url.startswith("https://sts.example/"):
+        log_to("google-mints.log", "sts")
+        if "unheard-token-refused" in SCENARIO:
+            return answer(400, {"error": "invalid_grant", "error_description": "the certificate is not trusted"})
+        with open(certificate) as f:
+            der = "".join(line.strip() for line in f if line.strip() and not line.startswith("-----"))
+        want = ["audience=" + GOOGLE_AUDIENCE, "grant_type=urn:ietf:params:oauth:grant-type:token-exchange",
+                "requested_token_type=urn:ietf:params:oauth:token-type:access_token",
+                "scope=https://www.googleapis.com/auth/cloud-platform",
+                "subject_token_type=urn:ietf:params:oauth:token-type:mtls",
+                "subject_token=" + json.dumps([der], separators=(",", ":"))]
+        if sorted(form) != sorted(want) or tls.get("--cert") != certificate or tls.get("--key") != key:
+            return answer(400, {"error": "invalid_request", "error_description": "the exchange is not the Pi's certificate's"})
         return answer(200, {"access_token": federated, "token_type": "Bearer"})
     if url.startswith("https://iam.example/"):
         if authorization != "Bearer %s" % federated:
             return answer(401, {"error": {"code": 401, "message": "no federated token"}})
-        return answer(200, {"accessToken": drive, "expireTime": "2027-01-01T00:00:00Z"})
-    if authorization != "Bearer %s" % drive:
+        if data != {"scope": ["https://www.googleapis.com/auth/drive.file"], "lifetime": "600s"} or tls.get("--cert") != certificate:
+            return answer(400, {"error": {"code": 400, "message": "the impersonation asks for more than Drive's file scope"}})
+        minted = sum(1 for line in read("google-mints.log").splitlines() if line == "iam")
+        log_to("google-mints.log", "iam")
+        return answer(200, {"accessToken": drive if minted == 0 else "%s-%d" % (drive, minted + 1), "expireTime": "2027-01-01T00:00:00Z"})
+    if not (authorization or "").startswith("Bearer %s" % drive):
         return answer(401, {"error": {"code": 401, "message": "no Drive token of the Pi"}})
+    if "unheard-token-expired" in SCENARIO and authorization == "Bearer %s" % drive:
+        return answer(401, {"error": {"code": 401, "message": "the token expired"}})
     if method != "DELETE":
         return answer(405, {"error": {"code": 405, "message": "method not allowed"}})
     if "drive-refuses" in SCENARIO:
         return answer(403, {"error": {"code": 403, "message": "the folder is not the caller's"}})
+    if "unheard-folder-gone" in SCENARIO:
+        return answer(404, {"error": {"code": 404, "message": "file not found"}})
     log_to("drive-deleted.log", url.split("/files/", 1)[1].split("?", 1)[0])
     return answer(204, "")
 
@@ -8237,7 +8309,8 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 readonly unheard_args='--step unheard-notice --speech @speech.wav --event-timeout 240 --answer-timeout 60'
 readonly unheard_scenarios=(silent old answer two wrong-text early late slow long other stranger no-key not-held
   wake probe-dies no-event-id test-session short no-sync timeout edge edge-other after resumed creds-unreadable
-  delete-refused env-blocked)
+  delete-refused env-blocked person person-live token-refused token-expired folder-gone folder-late folder-never
+  session-unreadable summary-failed duplicate)
 
 run_unheard_notice_cases() {
   local scenario
@@ -8285,6 +8358,10 @@ PY
   done
   # shellcheck disable=SC2086
   launch unheard-drive-refuses unheard,drive-refuses '' -- $unheard_args
+  # The identity becomes unreadable at the pause, and Drive takes the token minted before as
+  # expired, so the cleanup must mint one it cannot.
+  # shellcheck disable=SC2086
+  launch unheard-creds-lost unheard,unheard-token-expired,unheard-creds-lost '' -- $unheard_args
   # A wake and two replies: the wake leaves it UNKNOWN before the two replies can fail it.
   # shellcheck disable=SC2086
   launch unheard-wake-two unheard,unheard-wake,unheard-two '' -- $unheard_args
@@ -8362,7 +8439,11 @@ check_unheard_notice_cases() {
   expect_line unheard 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message within 120 s of the pause, from the voice, '
   expect_line unheard "with the end-of-meeting notice (${#notice} characters), and no other message from the voice"
   expect_line unheard 'PASS: unheard-notice: cleanup: deleted recorder session echo-1 on the unit'
-  expect_line unheard "PASS: unheard-notice: cleanup: deleted the Drive folder of recorder session echo-1 with the Pi's own Google identity"
+  expect_line unheard "PASS: unheard-notice: cleanup: deleted the Drive folder folder-echo-1 of recorder session echo-1 with the Pi's own Google identity"
+  expect_line unheard "PASS: precondition: signed in to Drive as the Pi, the identity that deletes the step's meeting's folder at the end"
+  # The step ends its test agent by closing the agent's input, which no child of the driver holds.
+  [[ $(cat "$root/unheard/state/probe-input.log" 2>/dev/null) == ended ]] \
+    || check_failed "unheard: the test agent's input never ended: a child of the driver kept the step's end of its pipe open"
   expect_line unheard 'PASS: unheard-notice: cleanup: the unit lists none of the 1 recorder sessions the step made'
   expect_line unheard 'PASS: restore: .env is byte for byte as before (cmp): '
   expect_line unheard 'PASS: restore: /api/status reads paused'
@@ -8517,18 +8598,79 @@ PY
   expect_no_line unheard-resumed 'deleted recorder session echo-2'
   [[ $(paste -sd ' ' "$root/unheard-resumed/state/deleted.log" 2>/dev/null) == echo-1 ]] \
     || check_failed "unheard-resumed: the step deleted the sessions \"$(paste -sd ' ' "$root/unheard-resumed/state/deleted.log" 2>/dev/null)\", want echo-1 alone"
-  # The Pi's identity file is there and unreadable: the cleanup deletes the meeting on the unit and
-  # fails, since it can delete no Drive folder. (Root reads any file, so under root it cannot be
-  # unreadable, and the case says so instead.)
+  # The Pi's identity file is there and unreadable: the step cannot sign in to Drive as the Pi, so
+  # it could not delete its meeting's folder, and it refuses before any change. From the pause on
+  # (unheard-creds-lost), with the token minted before taken as expired: the cleanup keeps the
+  # session, which names the folder, and fails. (Root reads any file, so under root neither can be
+  # unreadable, and each case says so instead.)
   if [[ $(id -u) == 0 ]]; then
-    printf 'NOTE: unheard-creds-unreadable: this run is root, which reads any file: the case tested nothing\n'
+    printf 'NOTE: unheard-creds-unreadable, unheard-creds-lost: this run is root, which reads any file: the cases tested nothing\n'
   else
     expect_rc unheard-creds-unreadable 1
-    expect_line unheard-creds-unreadable "FAIL: unheard-notice: cleanup: cannot read the Pi's own Google identity"
-    expect_line unheard-creds-unreadable 'PASS: unheard-notice: cleanup: deleted recorder session echo-1 on the unit'
-    [[ ! -s $root/unheard-creds-unreadable/state/drive-deleted.log ]] \
-      || check_failed 'unheard-creds-unreadable: Drive deleted a folder with an identity the step could not read'
+    expect_line unheard-creds-unreadable "REFUSED: cannot sign in to Drive as the Pi with its own Google identity ("
+    expect_line unheard-creds-unreadable "cannot read the unit's Google credentials at "
+    expect_untouched unheard-creds-unreadable
+    expect_rc unheard-creds-lost 1
+    expect_line unheard-creds-lost 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+    expect_line unheard-creds-lost "FAIL: unheard-notice: cleanup: the Drive folder folder-echo-1 of recorder session echo-1 is still there: cannot read the unit's Google credentials at "
+    expect_line unheard-creds-lost 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+    expect_line unheard-creds-lost 'FAIL: unheard-notice: cleanup: the unit still lists the recorder sessions echo-1 the step made'
+    [[ ! -s $root/unheard-creds-lost/state/drive-deleted.log && ! -s $root/unheard-creds-lost/state/deleted.log ]] \
+      || check_failed "unheard-creds-lost: the step deleted [$(paste -sd ' ' "$root/unheard-creds-lost/state/deleted.log" "$root/unheard-creds-lost/state/drive-deleted.log" 2>/dev/null)], want nothing"
+    expect_restored unheard-creds-lost
   fi
+  # A person's meeting on the Jabra between the precondition and the restart is no meeting of the
+  # step's: ended, the step names it and leaves it; still recording, the step leaves it recording
+  # and changes nothing (UNKNOWN).
+  expect_rc unheard-person 0
+  expect_line unheard-person "NOTE: unheard-notice: cleanup: left session person-1 on the unit: it started during the step, before the step's resume on the loopback, so it is no meeting of the step's"
+  [[ $(paste -sd ' ' "$root/unheard-person/state/deleted.log" 2>/dev/null) == echo-1 ]] \
+    || check_failed "unheard-person: the step deleted the sessions \"$(paste -sd ' ' "$root/unheard-person/state/deleted.log" 2>/dev/null)\", want echo-1 alone"
+  [[ $(python3 -c 'import json, sys; print(" ".join(s["id"] for s in json.load(open(sys.argv[1]))))' "$root/unheard-person/state/sessions.json" 2>&1) == 'earlier-1 person-1' ]] \
+    || check_failed "unheard-person: the unit's sessions are not earlier-1 and person-1"
+  expect_restored unheard-person
+  expect_rc unheard-person-live 2
+  expect_line unheard-person-live "UNKNOWN: unheard-notice: capture runs (/api/status reads paused false, with person-1 active session): a meeting began after the step's precondition, and the step leaves it; the driver changed nothing"
+  expect_units_kept unheard-person-live
+  ! grep -q '^POST http://127.0.0.1:8080' "$root/unheard-person-live/state/curl.log" 2>/dev/null \
+    || check_failed "unheard-person-live: the step sent the unit $(grep '^POST http://127.0.0.1:8080' "$root/unheard-person-live/state/curl.log" | tr '\n' ' ')"
+  [[ ! -s $root/unheard-person-live/state/deleted.log ]] || check_failed 'unheard-person-live: the step deleted a session'
+  # Drive: the exchange refuses the Pi's certificate, before any change; Drive takes the first
+  # token as expired, and the cleanup mints another; the folder is gone already (404); the sync
+  # records the folder late, and the cleanup waits for it; never, and the cleanup keeps the session;
+  # the unit cannot read the session, and the cleanup keeps it; its summary failed, so no folder is
+  # waited for.
+  expect_rc unheard-token-refused 1
+  expect_line unheard-token-refused 'REFUSED: cannot sign in to Drive as the Pi with its own Google identity ('
+  expect_line unheard-token-refused 'the security token exchange answered 400: the certificate is not trusted'
+  expect_untouched unheard-token-refused
+  expect_rc unheard-token-expired 0
+  expect_unheard_deleted unheard-token-expired echo-1 folder-echo-1
+  [[ $(grep -c '^iam$' "$root/unheard-token-expired/state/google-mints.log" 2>/dev/null) == 2 ]] \
+    || check_failed "unheard-token-expired: the step minted $(grep -c '^iam$' "$root/unheard-token-expired/state/google-mints.log" 2>/dev/null) Drive tokens, want 2"
+  expect_rc unheard-folder-gone 0
+  expect_line unheard-folder-gone "PASS: unheard-notice: cleanup: deleted the Drive folder folder-echo-1 of recorder session echo-1"
+  expect_unheard_deleted unheard-folder-gone echo-1 -
+  expect_rc unheard-folder-late 0
+  expect_unheard_deleted unheard-folder-late echo-1 folder-echo-1
+  (($(grep -c '^echo-1 ended$' "$root/unheard-folder-late/state/session-reads.log" 2>/dev/null) >= 2)) \
+    || check_failed 'unheard-folder-late: the cleanup read the ended meeting once, so it waited for no folder'
+  expect_rc unheard-folder-never 1
+  expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: recorder session echo-1 named no Drive folder within 120 s'
+  expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+  [[ ! -s $root/unheard-folder-never/state/deleted.log ]] || check_failed 'unheard-folder-never: the step deleted the session whose folder it never learned'
+  expect_rc unheard-session-unreadable 1
+  expect_line unheard-session-unreadable 'FAIL: unheard-notice: cleanup: cannot read recorder session echo-1 (GET /api/sessions/echo-1)'
+  expect_line unheard-session-unreadable 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit'
+  [[ ! -s $root/unheard-session-unreadable/state/deleted.log ]] || check_failed 'unheard-session-unreadable: the step deleted a session it could not read'
+  expect_rc unheard-summary-failed 0
+  expect_line unheard-summary-failed 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder:'
+  expect_no_line unheard-summary-failed 'named no Drive folder within'
+  expect_unheard_deleted unheard-summary-failed echo-1 -
+  # The hub delivers the notice twice (a lost acknowledgement): one message, which passes.
+  expect_rc unheard-duplicate 0
+  expect_line unheard-duplicate 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-duplicate 'NOTE: unheard-notice: the test Envoy session got 1 messages (1 more lines repeat a message it got)'
   expect_rc unheard-no-event-id 2
   expect_line unheard-no-event-id 'UNKNOWN: unheard-notice: the hub took the message and named no event id'
   # The unit opened a test session: no meeting for the step, which deletes that session too, since
@@ -8555,12 +8697,14 @@ PY
   expect_line unheard-no-sync 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder:'
   expect_no_line unheard-no-sync 'named no Drive folder within'
   expect_unheard_deleted unheard-no-sync echo-1 -
-  # Drive keeps the folder: the notice passed, and the cleanup fails.
+  # Drive keeps the folder: the notice passed, and the cleanup fails, keeping the session that names
+  # the folder.
   expect_rc unheard-drive-refuses 1
   expect_line unheard-drive-refuses 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
-  expect_line unheard-drive-refuses 'FAIL: unheard-notice: cleanup: the Drive folder of recorder session echo-1 is still there'
-  [[ ! -s $root/unheard-drive-refuses/state/drive-deleted.log ]] \
-    || check_failed 'unheard-drive-refuses: Drive deleted a folder it refused'
+  expect_line unheard-drive-refuses 'FAIL: unheard-notice: cleanup: the Drive folder folder-echo-1 of recorder session echo-1 is still there'
+  expect_line unheard-drive-refuses 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+  [[ ! -s $root/unheard-drive-refuses/state/drive-deleted.log && ! -s $root/unheard-drive-refuses/state/deleted.log ]] \
+    || check_failed 'unheard-drive-refuses: a session or a folder was deleted'
   # The unit keeps the session the step made: the notice passed, and the run fails, naming it.
   expect_rc unheard-delete-refused 1
   expect_line unheard-delete-refused 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'

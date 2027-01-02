@@ -347,17 +347,26 @@ if [[ $time_scale == *.* ]]; then
 fi
 readonly time_scale_milli
 
-# sleep SECONDS: every sleep of the driver, on its clock: SECONDS, a decimal with up to six places,
-# times the time scale in real time.
-sleep() {
+# scaled_seconds SECONDS: SECONDS on the driver's clock, a decimal with up to six places, in real
+# seconds: times the time scale.
+scaled_seconds() {
   if ((time_scale_milli == 1000)); then
-    command sleep "$@"
+    printf '%s' "$1"
     return
   fi
   local whole=${1%%.*} frac=000000 us
   [[ $1 == *.* ]] && frac=${1#*.}000000
   us=$(((10#${whole:-0} * 1000000 + 10#${frac:0:6}) * time_scale_milli / 1000))
-  command sleep "$((us / 1000000)).$(printf '%06d' $((us % 1000000)))"
+  printf '%d.%06d' $((us / 1000000)) $((us % 1000000))
+}
+
+# sleep SECONDS: every sleep of the driver, on its clock: SECONDS times the time scale in real time.
+sleep() {
+  if ((time_scale_milli == 1000)); then
+    command sleep "$@"
+    return
+  fi
+  command sleep "$(scaled_seconds "$1")"
 }
 
 # wall_s: set wall_now to the wall clock, in Unix seconds, the driver's one read of it: at a time
@@ -1913,9 +1922,15 @@ step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
-# A step with no person at the Pi has begun its meeting (meeting_start): its exits delete the
-# sessions it made (meeting_cleanup), then restore.
+# A step with no person at the Pi has begun its meeting (meeting_start): the unit runs on the
+# loopback, and its exits delete the sessions it made (meeting_cleanup), then restore.
 meeting_started=false
+# The step has written the .env for a run of its own (start_unit_run): before that, a unit that
+# captures holds a meeting the step did not start.
+run_started=false
+# A function start_unit_run calls once the unit runs restarted and paused, right before it resumes
+# capture (meeting_start's meeting_baseline), or nothing.
+before_resume=
 write_dispatch_url=
 write_token=
 write_actor=
@@ -2000,7 +2015,8 @@ stop_background() {
 # --wait ends, and it can still answer the voice after the step printed its verdict. A listening
 # agent reads its messages from a pipe the step holds open (probe_fd): closing that end ends its
 # input, and so the agent, which then closes its Envoy session itself; it is given 5 s for that
-# before the signal.
+# before the signal. Every child the driver starts after the agent holds a copy of that end, so the
+# step ends those (/ws's curl, the meeting's speech) before it closes its own.
 # shellcheck disable=SC2329 # stop_background calls it, from the EXIT trap.
 stop_probe() {
   local deadline
@@ -2113,10 +2129,18 @@ start_unit_run() {
       IFS='|'
       printf '%s' "${keys[*]}"
     )
-    # A restart from capturing would start capturing: pause first, so the run's start is paused.
+    # A restart from capturing would start capturing: pause first, so the run's start is paused. A
+    # step with no person at the Pi that finds capture running before its first run did not start
+    # it: a person began a meeting after the precondition. The step changed nothing yet, so it
+    # leaves that meeting as it is, and its exit restores nothing (busy).
     if status_json=$(api_status 2>/dev/null) && jq -e '.paused == false' >/dev/null <<<"$status_json"; then
+      if [[ $unattended == true && $run_started == false ]]; then
+        changed=false
+        busy "capture runs (/api/status reads paused false, with $(jq -r '.active_session_id // "" | if . == "" then "no" else . end' <<<"$status_json") active session): a meeting began after the step's precondition, and the step leaves it"
+      fi
       api_post /api/pause >/dev/null || fail 'loopback: POST /api/pause before the restart failed'
     fi
+    run_started=true
     {
       awk -v pattern="^[[:space:]]*(export[[:space:]]+)?($pattern)=" '$0 !~ pattern' "$saved_env"
       printf '%s\n' "$@"
@@ -2136,6 +2160,7 @@ start_unit_run() {
     | ltrimstr("The meeting voice is off: ")' <<<"$status_json")
   [[ -z $voice_off_reason ]] || return 3
   jq -e '.paused == true' >/dev/null <<<"$status_json" || fail "loopback: $unit did not start paused"
+  [[ -z $before_resume ]] || "$before_resume"
   subscribe_ws
   # The run's first change is the resume below, which with --unit reads the unit last, after the
   # clock and right before the POST, and only then arms the exit's restore (resume_capture's ARM).
@@ -6353,10 +6378,15 @@ readonly drive_folder_wait_s=120
 
 # The step's meeting, its recorder session; each recorder session the exit deletes; and whether
 # meeting_end has fixed that list. Until then the list grows, at the exit, by every session the unit
-# did not list before the step: only the step's speech reaches the loopback.
+# did not list right before the step's resume on the loopback (meeting_baseline): only the step's
+# speech reaches the loopback. meeting_before holds the sessions that started during the step before
+# that resume, which are no meeting of the step's, and meeting_listed whether the listing at the
+# pause worked.
 meeting_id=
 meeting_sessions=()
 meeting_fixed=false
+meeting_before=()
+meeting_listed=true
 # The pause, on the driver's clock: after meeting_pause_lo, when the read of /api/status began that
 # found the meeting recording last, and before meeting_pause_hi, when the first read that found
 # capture paused returned.
@@ -6364,15 +6394,42 @@ meeting_pause_lo=
 meeting_pause_hi=
 
 # meeting_precondition: before any change, every session the unit holds already, from the step's
-# first day on (echo_day), which the step leaves (known_session).
+# first day on (echo_day), which the step leaves (known_session). A unit that syncs meetings to Drive
+# (/api/config) must let the step sign in to Drive as the Pi, with which the exit deletes the step's
+# meeting's folder: the step mints that token now, before it starts a meeting it could not clean up.
 meeting_precondition() {
-  local id
+  local id config
   wall_s
   echo_day=$(date -u -d "@$wall_now" +%F)
   sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
   for id in "${listed_ids[@]}"; do
     known_session[$id]=1
   done
+  if ! config=$(api_get /api/config 2>/dev/null) || ! jq -e '.gdrive | type == "object"' >/dev/null 2>&1 <<<"$config"; then
+    refuse "cannot read whether the unit syncs meetings to Drive (GET /api/config, gdrive)"
+  fi
+  if jq -e '.gdrive | .sync_enabled == true and .folder_id != "" and .has_credentials == true' >/dev/null 2>&1 <<<"$config"; then
+    drive_token \
+      || refuse "cannot sign in to Drive as the Pi with its own Google identity ($(drive_credentials)): ${drive_says}; the step could not delete its meeting's Drive folder"
+    pass "precondition: signed in to Drive as the Pi, the identity that deletes the step's meeting's folder at the end"
+  fi
+}
+
+# meeting_baseline: right before meeting_start's resume, once the unit runs on the loopback, paused:
+# every session the unit lists now is no meeting of the step's. One that started since the
+# precondition began on the Jabra, before the restart; the exit names it and leaves it
+# (meeting_before). From here on the step's exits clean up (meeting_started).
+# shellcheck disable=SC2329 # start_unit_run calls it, through before_resume.
+meeting_baseline() {
+  local id
+  sessions_listed || fail "$step: loopback: cannot list the unit's sessions (GET /api/sessions) before the resume"
+  for id in "${listed_ids[@]}"; do
+    if [[ -z ${known_session[$id]+x} ]]; then
+      known_session[$id]=1
+      meeting_before+=("$id")
+    fi
+  done
+  meeting_started=true
 }
 
 # meeting_start SPEECH [SETTING...]: start the step's meeting. Restart the unit on the loopback's
@@ -6380,12 +6437,14 @@ meeting_precondition() {
 # /api/resume resumes capture); play SPEECH, a clip with no wake word, into the loopback; and wait,
 # for at most the answer timeout, for the recorder session it opens, which must be no test session.
 # From then on SPEECH plays again meeting_speech_gap_s after each play ends, in the background, until
-# meeting_end. It sets meeting_id, and adds it to meeting_sessions, which the exit deletes.
+# meeting_end. It sets meeting_id, and adds it to meeting_sessions, which the exit deletes. The
+# session must be new since meeting_baseline, which runs between the restart and the resume.
 meeting_start() {
   local speech=$1 deadline detail id=''
   shift
-  meeting_started=true
+  before_resume=meeting_baseline
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$@"
+  before_resume=
   play_clip "$step: loopback: the meeting's speech" "$speech"
   meeting_speech "$speech" &
   speak_pid=$!
@@ -6397,6 +6456,8 @@ meeting_start() {
       || unknown "$step: loopback: the unit opened no recorder session within $answer_timeout s of the speech it took from the loopback, so the step has no meeting"
     sleep 0.5
   done
+  [[ -z ${known_session[$id]+x} ]] \
+    || unknown "$step: loopback: recorder session $id is active, and the unit listed it before the step's resume, so it is no meeting of the step's"
   detail=$(api_get "/api/sessions/$id") || unknown "$step: loopback: cannot read recorder session $id"
   jq -e '.session.test_session != true' >/dev/null <<<"$detail" \
     || unknown "$step: loopback: the unit opened test session $id after a plain resume; the step needs a meeting that is no test session"
@@ -6410,25 +6471,39 @@ meeting_start() {
 # the driver's clock, whose coprocess the driver's own shell reads; each play goes into
 # meeting-speech.log, played or failed, which meeting_end counts.
 meeting_speech() {
-  local child=
+  local child='' stopping=false gap code
+  # The gap in real time, so that the child is the sleep itself, which a kill ends (the driver's
+  # sleep is a function: backgrounded, it is a shell whose kill leaves its sleep behind).
+  gap=$(scaled_seconds "$meeting_speech_gap_s")
+  # A TERM marks the loop to stop and ends the child; the loop checks the mark after each start and
+  # each wait, so that a TERM between a start and its pid's read leaves no aplay playing.
   # shellcheck disable=SC2329 # Only a signal calls it.
   meeting_speech_stop() {
+    stopping=true
     [[ -z $child ]] || kill "$child" 2>/dev/null
-    exit 0
   }
   trap meeting_speech_stop TERM
-  while :; do
-    sleep "$meeting_speech_gap_s" &
+  while [[ $stopping == false ]]; do
+    command sleep "$gap" &
     child=$!
+    [[ $stopping == false ]] || break
     wait "$child"
+    [[ $stopping == false ]] || break
     aplay -q -D "$injection_device" "$1" 2>>"$work_dir/meeting-speech.err" &
     child=$!
-    if wait "$child"; then
+    [[ $stopping == false ]] || break
+    wait "$child"
+    code=$?
+    [[ $stopping == false ]] || break
+    if ((code == 0)); then
       printf 'played\n' >>"$work_dir/meeting-speech.log"
     else
       printf 'failed\n' >>"$work_dir/meeting-speech.log"
     fi
   done
+  kill "$child" 2>/dev/null
+  wait "$child" 2>/dev/null
+  exit 0
 }
 
 # meeting_end: end the step's meeting as the power button does, with POST /api/pause, once the
@@ -6463,6 +6538,7 @@ meeting_end() {
       [[ " ${meeting_sessions[*]} " == *" $id "* ]] || meeting_sessions+=("$id")
     done
   else
+    meeting_listed=false
     note "$step: loopback: cannot list the unit's sessions after the pause (GET /api/sessions), so the exit deletes recorder session $meeting_id alone"
   fi
   pass "$step: loopback: paused capture (POST /api/pause), which ends recorder session $meeting_id: /api/status placed the pause within $((meeting_pause_hi - meeting_pause_lo)) ms"
@@ -6470,7 +6546,7 @@ meeting_end() {
 
 # drive_credentials: the file that holds the Pi's own Google identity, the one the unit syncs a
 # meeting to Drive with and the step deletes its folder with.
-# shellcheck disable=SC2329 # drive_folder_of and drive_token call it, from the EXIT trap.
+# shellcheck disable=SC2329 # meeting_precondition and drive_token call it.
 drive_credentials() {
   local file
   file=$(setting GHOST_WISPR_GOOGLE_CREDENTIALS_FILE '' google_credentials_file) || file=
@@ -6482,31 +6558,28 @@ drive_credentials() {
 # it syncs the meeting, which begins once the meeting's recording is saved, so a unit that syncs is
 # waited on for drive_folder_wait_s: a meeting whose folder the step never learns is one it leaves on
 # Drive. A session the unit discarded as short, and a test session, it never syncs (internal/session,
-# manager.go, endSession), so neither has a folder to wait for; nor has any session of a unit that
-# syncs nothing, as /api/config says: Drive sync off (gdrive.sync_enabled), no folder to sync into
-# (gdrive.folder_id) or no Google identity (gdrive.has_credentials). It returns 0 with the folder, or
-# with none when the session is one of those; 1 when the session cannot be read; 2 when the unit
-# recorded no folder in that time; and 3 when the step cannot read the Pi's own identity file, with
-# which it would delete the folder.
+# manager.go, endSession), so neither has a folder to wait for; nor has a session whose summary
+# failed, since the unit syncs a meeting once its summary is made (generateSummary); nor has any
+# session of a unit that syncs nothing, as /api/config says: Drive sync off (gdrive.sync_enabled), no
+# folder to sync into (gdrive.folder_id) or no Google identity (gdrive.has_credentials). It returns 0
+# with the folder, or with none when the session is one of those; 1 when the session cannot be read;
+# and 2 when the unit recorded no folder in that time. The identity the step deletes the folder with
+# it checked before any change, by signing in (meeting_precondition).
 drive_folder=
 # shellcheck disable=SC2329 # meeting_cleanup calls it, from the EXIT trap.
 drive_folder_of() {
-  local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail credentials
-  credentials=$(drive_credentials)
+  local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail
   while :; do
     drive_folder=
     detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
     drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
-    if valid_drive_id "$drive_folder"; then
-      [[ -r $credentials ]] || return 3
-      return 0
-    fi
+    valid_drive_id "$drive_folder" && return 0
     drive_folder=
-    ! jq -e '.session.status == "discarded" or .session.test_session == true' >/dev/null 2>&1 <<<"$detail" || return 0
+    ! jq -e '.session.status == "discarded" or .session.test_session == true or .session.summary_status == "failed"' >/dev/null 2>&1 <<<"$detail" \
+      || return 0
     ! api_get /api/config 2>/dev/null \
       | jq -e '.gdrive | .sync_enabled == false or .folder_id == "" or .has_credentials == false' >/dev/null 2>&1 \
       || return 0
-    [[ -r $credentials ]] || return 3
     (($(now_ms) < deadline)) || return 2
     sleep 1
   done
@@ -6549,17 +6622,19 @@ drive_delete() {
   return 1
 }
 
-# meeting_cleanup: on every exit once meeting_start has begun, before the restore. Until meeting_end
-# has paused, it pauses capture (POST /api/pause), which ends the step's meeting, and takes every
-# session the unit lists that it did not before the step for the step's. It deletes each recorder
-# session the step made (meeting_sessions) on the unit, and then its Drive folder with the Pi's own
-# identity, naming each; and reads that the unit lists none of them. It deletes nothing else: each
+# meeting_cleanup: on every exit once the unit runs on the loopback for the step's meeting
+# (meeting_baseline), before the restore. Until meeting_end has paused, it pauses capture (POST
+# /api/pause), which ends the step's meeting, and takes every session the unit lists that it did not
+# right before the step's resume for the step's. For each recorder session the step made
+# (meeting_sessions) it deletes the Drive folder with the Pi's own identity, and then the session on
+# the unit, naming each; a session whose folder it could not delete it keeps, since the session
+# holds the folder's id. Then it reads that the unit lists none of them. It deletes nothing else: each
 # other session that started during the step it names and leaves. Each part prints its line and the
 # next runs whatever happened; it returns 1 if any failed. It uses no fail or unknown, which would end
 # the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 meeting_cleanup() {
-  local result=0 id folder folder_read left=() status_json
+  local result=0 id folder folder_read drive_gone left=() status_json
   stop_speaking
   if [[ $meeting_fixed == false ]]; then
     if ! status_json=$(api_status 2>/dev/null); then
@@ -6588,41 +6663,47 @@ meeting_cleanup() {
     drive_folder_of "$id"
     folder_read=$?
     folder=$drive_folder
-    if delete_session "$id"; then
+    drive_gone=false
+    if ((folder_read == 1)); then
+      printf 'FAIL: %s: cleanup: cannot read recorder session %s (GET /api/sessions/%s), so the step does not know the Drive folder it synced into\n' \
+        "$step" "$id" "$id"
+    elif ((folder_read == 2)); then
+      printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit syncs to Drive (/api/config): the sync may make one yet\n' \
+        "$step" "$id" "$drive_folder_wait_s"
+    elif [[ -z $folder ]]; then
+      drive_gone=true
+      note "$step: cleanup: recorder session $id names no Drive folder: the unit discarded it as short, it is a test session, its summary failed, or the unit syncs nothing to Drive, so the step deleted none"
+    elif drive_delete "$folder"; then
+      drive_gone=true
+      pass "$step: cleanup: deleted the Drive folder $folder of recorder session $id with the Pi's own Google identity"
+    else
+      printf 'FAIL: %s: cleanup: the Drive folder %s of recorder session %s is still there: %s\n' "$step" "$folder" "$id" "$drive_says"
+    fi
+    if [[ $drive_gone == false ]]; then
+      # The session holds the folder's id (gdrive_folder_id): kept, a person can still find the
+      # folder from it and delete both.
+      printf 'FAIL: %s: cleanup: kept recorder session %s on the unit, which names its Drive folder: delete that folder by hand with the Pi'"'"'s own identity, then the session (curl --request DELETE %s/api/sessions/%s)\n' \
+        "$step" "$id" "$api" "$id"
+      result=1
+    elif delete_session "$id"; then
       deleted_sessions=$((deleted_sessions + 1))
       pass "$step: cleanup: deleted recorder session $id on the unit"
     else
       printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
       result=1
     fi
-    if ((folder_read == 1)); then
-      printf 'FAIL: %s: cleanup: cannot read recorder session %s (GET /api/sessions/%s), so the step does not know the Drive folder it synced into; look for it on Drive and delete it by hand with the Pi'"'"'s own identity\n' \
-        "$step" "$id" "$id"
-      result=1
-    elif ((folder_read == 2)); then
-      printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit syncs to Drive (/api/config): the sync may have made one since; look for it on Drive and delete it by hand\n' \
-        "$step" "$id" "$drive_folder_wait_s"
-      result=1
-    elif ((folder_read == 3)); then
-      printf 'FAIL: %s: cleanup: cannot read the Pi'"'"'s own Google identity (%s), so the step can neither wait for the Drive folder of recorder session %s nor delete it; run as the ghost-wispr user, or delete the folder by hand\n' \
-        "$step" "$(drive_credentials)" "$id"
-      result=1
-    elif [[ -z $folder ]]; then
-      note "$step: cleanup: recorder session $id names no Drive folder: the unit discarded it as short, or it is a test session, or the unit syncs nothing to Drive, so the step deleted none"
-    elif drive_delete "$folder"; then
-      pass "$step: cleanup: deleted the Drive folder of recorder session $id with the Pi's own Google identity"
-    else
-      printf 'FAIL: %s: cleanup: the Drive folder of recorder session %s is still there: %s. Delete it by hand with the Pi'"'"'s own identity\n' \
-        "$step" "$id" "$drive_says"
-      result=1
-    fi
+  done
+  for id in "${meeting_before[@]}"; do
+    note "$step: cleanup: left session $id on the unit: it started during the step, before the step's resume on the loopback, so it is no meeting of the step's"
   done
   if new_sessions; then
     for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
       if [[ " ${meeting_sessions[*]} " == *" $id "* ]]; then
         left+=("$id")
-      else
+      elif [[ $meeting_listed == true ]]; then
         note "$step: cleanup: left session $id on the unit: it started during the step, after the step's meeting ended"
+      else
+        note "$step: cleanup: left session $id on the unit: it started during the step, and the step could not list the unit's sessions at its pause to tell whether it is its own; delete it by hand if it holds the step's speech"
       fi
     done
     if ((${#left[@]} == 0)); then
@@ -6852,7 +6933,8 @@ unheard_after() {
 step_unheard_notice() {
   local window_ms=$((unheard_window_s * 1000)) end alive i fields from has_key replies chars notice lo hi
   local early=0 inside=0 unplaced=0 late=0 wrong=0 others=0 unplaced_others=0 strangers=0 no_key=0
-  local voice=0 reply_after='' reply_chars='' first_from='' first_after='' first_chars=''
+  local voice=0 reply_after='' reply_chars='' first_from='' first_after='' first_chars='' event duplicates=0
+  local -A seen_event=()
   unheard_start_probe
   meeting_start "$speech"
   unheard_send
@@ -6869,14 +6951,25 @@ step_unheard_notice() {
   alive=true
   kill -0 "$probe_pid" 2>/dev/null || alive=false
   unheard_read_log
-  stop_probe
   unheard_count_wakes
+  # /ws's curl started after the test agent, and holds a copy of the step's end of the agent's pipe:
+  # it ends first, so that closing that end ends the agent's input (stop_probe).
+  stop_ws
+  stop_probe
 
   for i in "${!unheard_lines[@]}"; do
     fields=$(jq -r --arg voice "$unheard_voice" --arg event "$unheard_event" --arg clause "$unheard_clause" \
-      '[(.from == $voice), has("in_reply_to"), (.in_reply_to == $event), ((.text // "") | length),
+      '[((.event // "") | tostring | gsub("\\s"; "_") | if . == "" then "-" else . end), (.from == $voice),
+        has("in_reply_to"), (.in_reply_to == $event), ((.text // "") | length),
         ((.text // "") | contains($clause))] | map(tostring) | join(" ")' <<<"${unheard_lines[i]}" 2>/dev/null)
-    read -r from has_key replies chars notice <<<"$fields"
+    read -r event from has_key replies chars notice <<<"$fields"
+    # The hub delivers a message again when the agent's acknowledgement was lost (internal/envoy):
+    # a second line with an event id already read is that message, not another one.
+    if [[ $event != - && -n ${seen_event[$event]+x} ]]; then
+      duplicates=$((duplicates + 1))
+      continue
+    fi
+    [[ $event == - ]] || seen_event[$event]=1
     lo=${unheard_lo[i]} hi=${unheard_hi[i]}
     if [[ -z $first_after ]]; then
       first_after=$(unheard_after "$lo" "$hi")
@@ -6910,7 +7003,7 @@ step_unheard_notice() {
       unplaced_others=$((unplaced_others + 1))
     fi
   done
-  note "$step: the test Envoy session got ${#unheard_lines[@]} messages: $voice from the voice, $((early + inside + unplaced + late)) of them replies to its message ($early before the pause, $inside within $unheard_window_s s after it, $unplaced the step cannot place against the window's end, $late later), $((others + unplaced_others)) other messages from the voice, and $strangers from other sessions"
+  note "$step: the test Envoy session got $((${#unheard_lines[@]} - duplicates)) messages ($duplicates more lines repeat a message it got): $voice from the voice, $((early + inside + unplaced + late)) of them replies to its message ($early before the pause, $inside within $unheard_window_s s after it, $unplaced the step cannot place against the window's end, $late later), $((others + unplaced_others)) other messages from the voice, and $strangers from other sessions"
 
   if [[ $unheard_listens == false ]]; then
     # Answer mode: the agent-probe replies to the first message it gets and ends, and says neither
@@ -7015,6 +7108,7 @@ if [[ $restarts_unit == false ]]; then
       echo_precondition
       step_measure_echo
       ;;
+    *) unknown "$step: the driver has no run of this step on the unit as it is; it changed nothing" ;;
   esac
   [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
