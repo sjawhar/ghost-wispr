@@ -322,7 +322,9 @@ func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testi
 						close(store.release)
 						// Next's flush ends once the store is released; what it
 						// returns past the stop's limit is not this case's question.
-						_ = <-flushed
+						if err := <-flushed; err != nil {
+							t.Logf("the flush of Next past the stop's limit = %v", err)
+						}
 						synctest.Wait()
 						return
 					}
