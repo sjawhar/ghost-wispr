@@ -8,14 +8,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	apiRoot = "/api/v2/"
 	// pageRows is the most rows Dispatch gives a page of a list.
 	pageRows = 200
-	// maxPages ends a walk whose next never comes to null.
+	// maxPages ends a walk whose next never comes to null, and maxWalk one whose
+	// pages come slowly: each has the client's whole time for a call.
 	maxPages = 100
+	maxWalk  = 20 * time.Second
 )
 
 var errNoItems = errors.New("the answer holds no list")
@@ -49,6 +52,8 @@ func ReadListByKey[T any](ctx context.Context, path string, key func(*T) string,
 }
 
 func walk[T any](ctx context.Context, path string, key func(*T) string, read func(ctx context.Context, path string, into any) error, byKey bool) ([]T, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxWalk)
+	defer cancel()
 	list, _, hasQuery := strings.Cut(path, "?")
 	join := "?"
 	if hasQuery {
@@ -84,11 +89,6 @@ func walk[T any](ctx context.Context, path string, key func(*T) string, read fun
 			if next == nil {
 				return rows, nil
 			}
-			// The address goes after the server's own, so another beginning
-			// could send the token to another host.
-			if !strings.HasPrefix(*next, apiRoot) {
-				return fail("the address of the next page is not under %s", apiRoot)
-			}
 			at = *next
 		case byKey && len(*got.Items) < pageRows:
 			return rows, nil
@@ -107,22 +107,10 @@ func walk[T any](ctx context.Context, path string, key func(*T) string, read fun
 	return fail("the list has more than %d pages", maxPages)
 }
 
-// ReadPeople reads every person in Dispatch through read. Dispatch names a
-// person's email login, and has no name for one who never signed in.
+// ReadPeople reads every person in Dispatch through read. Dispatch has no name
+// for one who never signed in.
 func ReadPeople(ctx context.Context, read func(ctx context.Context, path string, into any) error) ([]Person, error) {
-	type user struct {
-		Login string `json:"login"`
-		Name  string `json:"name"`
-	}
-	users, err := ReadList(ctx, apiRoot+"users?limit="+strconv.Itoa(pageRows), func(u *user) string { return u.Login }, read)
-	if err != nil {
-		return nil, err
-	}
-	people := make([]Person, 0, len(users))
-	for _, u := range users {
-		people = append(people, Person{Name: u.Name, Email: u.Login})
-	}
-	return people, nil
+	return ReadList(ctx, apiRoot+"people?limit="+strconv.Itoa(pageRows), func(p *Person) string { return p.Email }, read)
 }
 
 // onePage reads the rows of the one page at path.

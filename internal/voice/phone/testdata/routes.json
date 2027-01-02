@@ -108,7 +108,7 @@
   },
   {
    "method": "GET",
-   "path": "/api/v2/users",
+   "path": "/api/v2/people",
    "auth": "any",
    "scopes": [],
    "description": "Everyone who has signed in, by lowercase email, each {login, name}: the assignee picker's options, and the directory of people. name is null until a sign-in supplies a name claim. A stored name keeps at most 256 Unicode code points after control characters and invisible format characters other than ",

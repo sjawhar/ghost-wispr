@@ -83,6 +83,15 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("dispatch: %s answered %d %s", e.Route, e.Status, e.Code)
 }
 
+type routeKey struct{}
+
+// RouteOf names the call that request makes, as APIError does, with "write" for
+// each write. A log can hold it: the address can hold words said in the room.
+func RouteOf(request *http.Request) string {
+	route, _ := request.Context().Value(routeKey{}).(string)
+	return route
+}
+
 // IsNotFound reports whether err is Dispatch's 404.
 func IsNotFound(err error) bool {
 	var apiErr *APIError
@@ -147,24 +156,9 @@ func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
 // limit hits, best first. Its meaning leg sends the query to Dispatch's
 // embedding model, outside Dispatch.
 func (c *Client) Search(ctx context.Context, query string, limit int) ([]SearchHit, error) {
-	return c.search(ctx, query, limit, false)
-}
-
-// SearchKeywords runs Dispatch's words leg alone, which reaches no embedding
-// model and answers in about 0.15 s, against 1 to 6 s for Search.
-func (c *Client) SearchKeywords(ctx context.Context, query string, limit int) ([]SearchHit, error) {
-	return c.search(ctx, query, limit, true)
-}
-
-func (c *Client) search(ctx context.Context, query string, limit int, keywordsOnly bool) ([]SearchHit, error) {
 	params := url.Values{"q": {query}}
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
-	}
-	route := "search"
-	if keywordsOnly {
-		params.Set("keywords_only", "true")
-		route = "search_keywords"
 	}
 	type searchResult struct {
 		Kind  string `json:"kind"`
@@ -180,7 +174,7 @@ func (c *Client) search(ctx context.Context, query string, limit int, keywordsOn
 		Href    string  `json:"href"`
 		Rank    float64 `json:"rank"`
 	}
-	results, err := onePage[searchResult](ctx, c, route, apiRoot+"search-results?"+params.Encode())
+	results, err := onePage[searchResult](ctx, c, "search", apiRoot+"search?"+params.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -224,27 +218,13 @@ type Claim struct {
 	At    time.Time `json:"at"`
 }
 
-// Issue is what the voice reads of an issue. HolderState is Dispatch's
-// judgment of a session claim's holder, named as Envoy names a session's
-// state: live, unresponsive, or gone when the session is in no list the
-// listener gave Dispatch; or unknown when the listener gave it no list. It
-// is empty for no claim and for a person's claim. LastSeen is when the
-// listener last saw that session, nil when it is in no list.
+// Issue is what the voice reads of an issue.
 type Issue struct {
-	Key       string    `json:"key"`
-	Title     string    `json:"title"`
-	Status    string    `json:"status"`
-	Priority  int       `json:"priority"`
-	Assignee  string    `json:"assignee"`
-	Parent    string    `json:"parent"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Claim     *Claim    `json:"claim"`
-	Reach     struct {
-		HolderState string     `json:"holder_state"`
-		LastSeen    *time.Time `json:"last_seen"`
-	} `json:"reach"`
-	// OpenAsks counts the asks still open on the issue.
-	OpenAsks          int
+	Key               string `json:"key"`
+	Title             string `json:"title"`
+	Status            string `json:"status"`
+	Assignee          string `json:"assignee"`
+	Claim             *Claim `json:"claim"`
 	PrimaryArtifactID string `json:"primary_artifact_id"`
 	Artifacts         []struct {
 		ID   string `json:"id"`
@@ -269,22 +249,18 @@ func (c *Client) Issue(ctx context.Context, key string) (*Issue, error) {
 	if err != nil {
 		return nil, err
 	}
-	var answer struct {
-		Issue
-		OpenAsks []json.RawMessage `json:"open_asks"`
-	}
-	if err := c.issue(ctx, key, &answer, "open_asks", "reach"); err != nil {
+	issue := new(Issue)
+	if err := c.get(ctx, "issue", apiRoot+"issues/"+key, issue); err != nil {
 		return nil, err
 	}
-	issue := answer.Issue
-	issue.OpenAsks = len(answer.OpenAsks)
-	return &issue, nil
+	return issue, nil
 }
 
-// issue reads issue key into into, with the members that Dispatch answers only
-// when asked. One that it leaves out all the same is an error, as into would
-// show it as none. Only pull_request is left out where an issue has none.
-func (c *Client) issue(ctx context.Context, key string, into any, include ...string) error {
+// issueWith reads issue key into into, with the members that Dispatch answers
+// only when asked. One that it leaves out all the same, or gives as null, is an
+// error, as into would show it as none. Only pull_request has no value where an
+// issue has none.
+func (c *Client) issueWith(ctx context.Context, key string, into any, include ...string) error {
 	var answer json.RawMessage
 	if err := c.get(ctx, "issue", apiRoot+"issues/"+key+"?include="+strings.Join(include, ","), &answer); err != nil {
 		return err
@@ -294,7 +270,7 @@ func (c *Client) issue(ctx context.Context, key string, into any, include ...str
 		return fmt.Errorf("dispatch: decode the issue answer: %w", err)
 	}
 	for _, member := range include {
-		if _, ok := members[member]; !ok && member != "pull_request" {
+		if value := members[member]; (value == nil || string(value) == "null") && member != "pull_request" {
 			return fmt.Errorf("dispatch: the issue answer holds no %s", member)
 		}
 	}
@@ -302,34 +278,6 @@ func (c *Client) issue(ctx context.Context, key string, into any, include ...str
 		return fmt.Errorf("dispatch: decode the issue answer: %w", err)
 	}
 	return nil
-}
-
-// Event is one event of an issue's log. Seq is its place in the issue's
-// event sequence, from 1.
-type Event struct {
-	Seq       int64           `json:"seq"`
-	Type      string          `json:"type"`
-	CreatedAt time.Time       `json:"created_at"`
-	Actor     Actor           `json:"actor"`
-	Payload   json.RawMessage `json:"payload"`
-}
-
-// Events reads an issue's newest limit events, newest first, before the
-// event whose sequence number is before; 0 is the newest of all. Dispatch
-// gives at most 200 a read.
-func (c *Client) Events(ctx context.Context, key string, before int64, limit int) ([]Event, error) {
-	key, err := NormalizeIssueKey(key)
-	if err != nil {
-		return nil, err
-	}
-	params := url.Values{"sort": {"-seq"}}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	if before > 0 {
-		params.Set("before", strconv.FormatInt(before, 10))
-	}
-	return onePage[Event](ctx, c, "events", apiRoot+"issues/"+key+"/events?"+params.Encode())
 }
 
 // RoleHolder is the session that holds one Legion role of an issue
@@ -384,22 +332,6 @@ func (c *Client) RoleHolders(ctx context.Context, key string) ([]RoleHolder, err
 	return holders, nil
 }
 
-// DocumentText reads an issue document's markdown by its slug.
-func (c *Client) DocumentText(ctx context.Context, key, slug string) (string, error) {
-	key, err := NormalizeIssueKey(key)
-	if err != nil {
-		return "", err
-	}
-	if !slugPattern.MatchString(slug) || strings.Contains(slug, "..") {
-		return "", fmt.Errorf("dispatch: %q is no document slug", slug)
-	}
-	found, err := c.findDocument(ctx, &reference{issue: key, slug: slug}, "text")
-	if err != nil {
-		return "", err
-	}
-	return found.text()
-}
-
 // NormalizeIssueKey checks that key is PROJECT-NUMBER (ErrBadIssueKey) and
 // upper-cases it.
 func NormalizeIssueKey(key string) (string, error) {
@@ -426,7 +358,7 @@ func (c *Client) get(ctx context.Context, route, path string, into any) error {
 	path, query, _ := strings.Cut(path, "?")
 	target := c.base.JoinPath(path)
 	target.RawQuery = query
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), http.NoBody)
+	request, err := http.NewRequestWithContext(context.WithValue(ctx, routeKey{}, route), http.MethodGet, target.String(), http.NoBody)
 	if err != nil {
 		return fmt.Errorf("dispatch: build the %s call: %w", route, withoutURL(err))
 	}

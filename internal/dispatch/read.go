@@ -5,16 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
 	projectKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
 	blockIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+)
+
+var (
+	// ErrNoDocument is a reference to a document whose issue or project has none
+	// of that name.
+	ErrNoDocument = errors.New("dispatch: no document there has that name")
+	// ErrNoText is a read of a file or an image.
+	ErrNoText = errors.New("dispatch: that is a file or an image, which has no text to read")
 )
 
 const acceptedReferenceForms = "accepted forms: dispatch://ISSUE-1, dispatch://ISSUE-1/spec[#b-block][@vN], dispatch://ISSUE-1/artifact/name[#b-block][@vN], dispatch://ISSUE-1/comment/id[#b-block], dispatch://ISSUE-1/ask/id[#b-block], dispatch://ISSUE-1/message/id[#b-block], dispatch://PROJECT/artifact/name[#b-block][@vN], dispatch://PROJECT/artifact/name/comment/id[#b-block], or dispatch://PROJECT/artifact/name/ask/id[#b-block]"
@@ -114,7 +122,7 @@ type document struct {
 
 func (d *document) text() (string, error) {
 	if d.Markdown == nil {
-		return "", &APIError{Status: http.StatusBadRequest, Code: "NOT_DOCUMENT", Route: "document"}
+		return "", ErrNoText
 	}
 	return *d.Markdown, nil
 }
@@ -138,13 +146,14 @@ func (c *Client) findDocument(ctx context.Context, ref *reference, include strin
 	if include != "" {
 		params.Set("include", include)
 	}
-	owner := "issues/" + ref.issue
-	if ref.issue == "" {
+	if ref.issue != "" {
+		params.Set("issue", ref.issue)
+	} else {
 		// The list of a project also holds the documents of its issues.
-		owner = "projects/" + ref.project
+		params.Set("project", ref.project)
 		params.Set("issue", "none")
 	}
-	rows, err := onePage[document](ctx, c, "document", apiRoot+owner+"/artifacts?"+params.Encode())
+	rows, err := ReadList(ctx, apiRoot+"artifacts?"+params.Encode(), func(d *document) string { return d.ID }, c.reader("document"))
 	if err != nil {
 		return document{}, err
 	}
@@ -153,7 +162,7 @@ func (c *Client) findDocument(ctx context.Context, ref *reference, include strin
 			return rows[i], nil
 		}
 	}
-	return document{}, &APIError{Status: http.StatusNotFound, Code: "ARTIFACT_NOT_FOUND", Route: "document"}
+	return document{}, ErrNoDocument
 }
 
 // documentText reads the text that ref names. id is the document's id where
@@ -216,12 +225,13 @@ func documentBlock(markdown string, encoded json.RawMessage, id string) (string,
 
 func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 	var answer struct {
-		ID       string          `json:"id"`
-		Body     string          `json:"body"`
-		Question string          `json:"question"`
-		State    string          `json:"state"`
-		Options  json.RawMessage `json:"options"`
-		Answer   json.RawMessage `json:"answer"`
+		ID        string          `json:"id"`
+		Body      string          `json:"body"`
+		DeletedAt *time.Time      `json:"deleted_at"`
+		Question  string          `json:"question"`
+		State     string          `json:"state"`
+		Options   json.RawMessage `json:"options"`
+		Answer    json.RawMessage `json:"answer"`
 	}
 	path := ""
 	switch ref.kind {
@@ -239,6 +249,9 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 		return Item{}, fmt.Errorf("dispatch: the %s answer holds no %s", ref.kind, ref.kind)
 	}
 	item := Item{Kind: string(ref.kind), Ref: ref.ref, Text: answer.Body}
+	if answer.DeletedAt != nil {
+		item.Status = "deleted"
+	}
 	if ref.kind == referenceAsk {
 		item.Text, item.Status = answer.Question, answer.State
 		if len(answer.Options) != 0 {
@@ -314,8 +327,11 @@ func parseIssueReference(raw, issue string, parts []string, block string, fragme
 		ref.kind, ref.slug, ref.version = referenceDocument, slug, version
 	case len(parts) == 2 && oneOf(parts[0], "comment", "ask", "message"):
 		id, version, err := splitPin(parts[1], "")
-		if err != nil || id == "" || version != 0 || fragmentVersion != 0 {
+		if err != nil || version != 0 || fragmentVersion != 0 {
 			return reference{}, refuseReference("a pin applies only to a document")
+		}
+		if !validSlug(id) {
+			return reference{}, refuseReference("that is no id of a comment, an ask or a message")
 		}
 		ref.kind, ref.id = referenceKind(parts[0]), id
 	default:
@@ -352,8 +368,11 @@ func parseProjectReference(raw, project string, parts []string, block string, fr
 		}
 	case len(parts) == 4 && oneOf(parts[2], "comment", "ask"):
 		id, pin, err := splitPin(parts[3], "")
-		if err != nil || id == "" || version != 0 || pin != 0 || fragmentVersion != 0 {
+		if err != nil || version != 0 || pin != 0 || fragmentVersion != 0 {
 			return reference{}, refuseReference("a pin applies only to a document")
+		}
+		if !validSlug(id) {
+			return reference{}, refuseReference("that is no id of a comment or an ask")
 		}
 		ref.kind, ref.id = referenceKind(parts[2]), id
 	default:

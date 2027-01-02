@@ -26,13 +26,13 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 			var posted []map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
-				case "GET /api/v2/users":
-					people := `{"items":[{"login":"sami@example.test","name":null},{"login":"samuel@example.test","name":null},{"login":"orbit@example.test","name":"Sam Orbit"}],"total":3,"limit":200,"offset":0}`
+				case "GET /api/v2/people":
+					people := `{"items":[{"email":"sami@example.test","name":null},{"email":"samuel@example.test","name":null},{"email":"orbit@example.test","name":"Sam Orbit"}],"total":3,"next":null}`
 					if tc.name == "exact email ignoring case" {
-						people = `{"items":[{"login":"sami@example.test","name":null},{"login":"sami@example.test.invalid","name":"Other"}],"total":2,"limit":200,"offset":0}`
+						people = `{"items":[{"email":"sami@example.test","name":null},{"email":"sami@example.test.invalid","name":"Other"}],"total":2,"next":null}`
 					}
 					_, _ = w.Write([]byte(people))
-				case "POST /api/v2/issues/TEST-1/asks":
+				case "POST /api/v2/asks":
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Errorf("decode ask: %v", err)
@@ -88,7 +88,7 @@ func TestAskPersonLookupCanBeCancelledWithoutBlockingOtherActs(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v2/users" {
+		if r.URL.Path != "/api/v2/people" {
 			t.Errorf("unexpected request %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return

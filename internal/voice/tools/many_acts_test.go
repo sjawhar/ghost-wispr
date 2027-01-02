@@ -29,7 +29,7 @@ func TestTheRoomCanAskForFiftyActsInOneExchange(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/issues/SMOKE-134/comments":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/comments":
 			comments++
 			w.WriteHeader(http.StatusCreated)
 			_, _ = fmt.Fprintf(w, `{"id":"comment-%d"}`, comments)

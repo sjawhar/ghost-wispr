@@ -28,7 +28,7 @@ func newDispatchClient(cfg *config.Config, logger *slog.Logger) (*dispatch.Clien
 // newDispatchHTTP is the voice's HTTP client for Dispatch: the dispatch
 // package's 15 s bound, with each call timed (timedCalls).
 func newDispatchHTTP(logger *slog.Logger) *http.Client {
-	return &http.Client{Timeout: 15 * time.Second, Transport: timedCalls{msg: "dispatch call", route: dispatchRoute, next: http.DefaultTransport, logger: logger}}
+	return &http.Client{Timeout: 15 * time.Second, Transport: timedCalls{msg: "dispatch call", route: dispatch.RouteOf, next: http.DefaultTransport, logger: logger}}
 }
 
 // newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
@@ -106,34 +106,4 @@ func envoyRoute(request *http.Request) string {
 		return "send"
 	}
 	return ""
-}
-
-// dispatchRoute names a read of Dispatch by its route, as dispatch.APIError
-// does: projects, search, search_keywords, issue, events, role_holders,
-// document, else other, as each write is.
-func dispatchRoute(request *http.Request) string {
-	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
-	if request.Method != http.MethodGet || len(parts) < 3 || parts[0] != "api" || parts[1] != "v2" {
-		return "other"
-	}
-	switch {
-	case len(parts) == 3 && parts[2] == "projects":
-		return "projects"
-	case len(parts) == 3 && parts[2] == "search-results":
-		if request.URL.Query().Get("keywords_only") == "true" {
-			return "search_keywords"
-		}
-		return "search"
-	case parts[2] == "artifacts", len(parts) == 5 && parts[4] == "artifacts":
-		return "document"
-	case parts[2] != "issues":
-		return "other"
-	case len(parts) == 4:
-		return "issue"
-	case len(parts) == 5 && parts[4] == "events":
-		return "events"
-	case len(parts) == 5 && parts[4] == "runs":
-		return "role_holders"
-	}
-	return "other"
 }

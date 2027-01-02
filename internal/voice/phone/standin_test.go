@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,14 +27,34 @@ type write struct {
 	Body         map[string]any
 }
 
+type standInComment struct {
+	ID       string `json:"id"`
+	IssueKey string `json:"issue_key"`
+}
+
+// standInAct is a decision on an ask, as GET /answers lists it. The newest one
+// of an ask is its current one.
+type standInAct struct {
+	ID       string   `json:"id"`
+	AskID    string   `json:"ask_id"`
+	Outcome  string   `json:"outcome"`
+	Selected []string `json:"selected"`
+	Text     *string  `json:"text"`
+	Ask      struct {
+		Current bool `json:"current"`
+	} `json:"ask"`
+}
+
 // standIn is a Dispatch the tests drive: an Inbox of two asks, four agent
 // sessions, and every write it was sent. As the real one, it serves no address
 // outside /api/v2 and refuses a query key that a route does not declare.
 type standIn struct {
-	mu      sync.Mutex
-	asks    []Ask
-	writes  []write
-	replies []ConversationReply // of agents, to each message
+	mu       sync.Mutex
+	asks     []Ask
+	comments map[string]standInComment
+	writes   []write
+	replies  []ConversationReply // of agents, to each message
+	acts     []standInAct        // the decisions on the asks, the newest last
 	// fail, when set, answers a write in the place of the stand-in, and
 	// reports whether it did.
 	fail func(w http.ResponseWriter, r *http.Request) bool
@@ -50,7 +72,7 @@ type standIn struct {
 }
 
 // servedWrites are the writes of /api/v2 that the phone makes.
-var servedWrites = regexp.MustCompile(`^(POST /issues(/[\w-]+/comments)?|POST /agents/[\w-]+/messages|PUT /asks/[\w-]+/state|PATCH /(issues|comments)/[\w-]+|DELETE /comments/[\w-]+)$`)
+var servedWrites = regexp.MustCompile(`^(POST /(issues|comments|answers)|PATCH /(issues|comments)/[\w-]+|DELETE /comments/[\w-]+)$`)
 
 func newStandIn() *standIn {
 	text := "2026-12-30T10:00:00Z"
@@ -58,7 +80,8 @@ func newStandIn() *standIn {
 		{ID: "ask-0001", IssueKey: "ISSUE-1", Kind: "question", Question: "How do we serve queries?", EditedAt: &text, WaitingOn: "human", State: "open",
 			Issue: &IssueRef{Key: "ISSUE-1", Title: "Hosted queries"}, Options: []Option{{ID: "o1", Label: "Keep the hosted query service"}, {ID: "o2", Label: "Cut the hosted query service"}}},
 		{ID: "ask-0002", IssueKey: "ISSUE-2", Kind: "approval", Question: "Approve the release plan.", EditedAt: &text, WaitingOn: "human", State: "open",
-			Issue: &IssueRef{Key: "ISSUE-2", Title: "Release plan"}, Options: []Option{{ID: "o1", Label: "Approve"}, {ID: "o2", Label: "Request changes"}}},
+			Issue: &IssueRef{Key: "ISSUE-2", Title: "Release plan"}, Options: []Option{{ID: "o1", Label: "Approve"}, {ID: "o2", Label: "Request changes"}},
+			Approval: &Approval{ArtifactID: "doc-0001", Name: "spec.md", Version: 3, Documents: []ApprovalDoc{{ArtifactID: "doc-0001", Name: "spec.md", Version: 3}, {ArtifactID: "doc-0002", Name: "verification.md", Version: 1}}}},
 	}}
 }
 
@@ -80,8 +103,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]any{"items": rows, "total": len(rows), "limit": 200, "offset": 0})
 	}
 	if r.Method == http.MethodGet {
-		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/users": {"limit", "offset"}, "/agents": {"limit", "after"}}[path]
-		if strings.HasPrefix(path, "/asks/") {
+		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/people": {"limit", "page_token"}, "/agents": {"limit", "after"}, "/answers": {"ask"}}[path]
+		if strings.HasPrefix(path, "/asks/") || strings.HasPrefix(path, "/comments/") {
 			declared = []string{"include"}
 		}
 		for key := range r.URL.Query() {
@@ -99,8 +122,17 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				rows = append(rows, map[string]any{"kind": "ask", "type": s.asks[i].Kind, "ask": withThread(&s.asks[i])})
 			}
 			list(rows...)
-		case path == "/users":
-			list(map[string]any{"login": "kim@example.test", "name": "Kim Example"}, map[string]any{"login": "lee@example.test", "name": nil})
+		case path == "/answers":
+			var rows []any
+			for i, act := range slices.Backward(s.acts) {
+				if act.AskID == r.URL.Query().Get("ask") {
+					act.Ask.Current = s.current(act.AskID) == i
+					rows = append(rows, act)
+				}
+			}
+			list(rows...)
+		case path == "/people":
+			list(map[string]any{"email": "kim@example.test", "name": "Kim Example"}, map[string]any{"email": "lee@example.test", "name": nil})
 		case path == "/agents" && s.noAgents:
 			w.WriteHeader(http.StatusBadGateway)
 		case path == "/agents":
@@ -124,7 +156,16 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.noReplies()
 			refuse(w, http.StatusGone, "API_V1_ENDED")
 		case strings.HasPrefix(path, "/comments/"):
-			out(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "replies": append([]ConversationReply{}, s.replies...)})
+			id := strings.TrimPrefix(path, "/comments/")
+			if comment, ok := s.comments[id]; ok {
+				out(comment)
+				return
+			}
+			thread := map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)}
+			if r.URL.Query().Get("include") == "deliveries" {
+				thread["deliveries"] = []map[string]any{{"id": "d1", "target": "session:s", "attempts": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}}}
+			}
+			out(thread)
 		case path == "":
 			recorded(w, "routes.json")
 		default:
@@ -135,6 +176,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	got := write{Method: r.Method, Path: path}
 	_ = json.Unmarshal(body, &got.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	s.mu.Lock()
 	hold, fail := s.hold, s.fail
 	s.mu.Unlock()
@@ -144,7 +186,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != nil && fail(w, r) {
 		return
 	}
-	if strings.HasPrefix(path, "/issues") && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
+	toAgent := path == "/comments" && (got.Body["agent"] != nil || strings.HasPrefix(fmt.Sprint(got.Body["reply_to"]), "msg-"))
+	if (strings.HasPrefix(path, "/issues") || path == "/comments" && !toAgent) && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
 		actor, _ := got.Body["actor"].(map[string]any)
 		id, _ := actor["id"].(string)
 		if actor["kind"] != "session" || strings.TrimSpace(id) == "" {
@@ -160,7 +203,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/") {
 		for i, original := range s.writes {
-			if original.Method != http.MethodPost || !strings.HasSuffix(original.Path, "/comments") || path != fmt.Sprintf("/comments/comment-%d", i+1) {
+			if original.Method != http.MethodPost || original.Path != "/comments" || path != fmt.Sprintf("/comments/comment-%d", i+1) {
 				continue
 			}
 			author, _ := original.Body["actor"].(map[string]any)
@@ -172,44 +215,132 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	answers := got.Body["state"] == "answered"
-	if answers {
-		for i := range s.asks {
-			a := &s.asks[i]
-			if !strings.Contains(path, a.ID) {
-				continue
+	var act standInAct
+	if path == "/answers" {
+		var status int
+		var code string
+		if act, status, code = s.decide(got.Body); code != "" {
+			refuse(w, status, code)
+			return
+		}
+	}
+	if path == "/comments" {
+		places := 0
+		for _, place := range []string{"issue", "artifact", "agent", "reply_to", "ask"} {
+			if _, named := got.Body[place]; named {
+				places++
 			}
-			code := ""
-			switch at := got.Body["expected_answer_at"]; {
-			case *a.EditedAt != got.Body["expected_edited_at"]:
-				code = "ASK_EDITED"
-			case a.Answer != nil && at == nil:
-				code = "ASK_ANSWERED"
-			case a.Answer != nil && at != *a.Answer.At:
-				code = "ASK_ANSWER_CHANGED"
-			}
-			if code != "" {
-				refuse(w, http.StatusConflict, code)
-				return
-			}
-			at := fmt.Sprintf("2027-01-01T10:00:%02dZ", len(s.writes))
-			a.State, a.Answer = "answered", &AskAnswer{At: &at}
+		}
+		if places != 1 {
+			refuse(w, http.StatusBadRequest, "INVALID_INPUT")
+			return
 		}
 	}
 	s.writes = append(s.writes, got)
 	n := len(s.writes)
 	switch {
-	case answers:
-		out(map[string]any{"id": strings.Split(path, "/")[2], "state": "answered", "answer": map[string]any{"selected": got.Body["selected"], "text": cmp.Or(got.Body["text"], any(nil))}})
-	case strings.HasSuffix(path, "/messages"):
-		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}})
-	case strings.HasSuffix(path, "/comments"):
-		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
+	case path == "/answers":
+		w.WriteHeader(http.StatusCreated)
+		out(act)
+	case toAgent:
+		// Dispatch answers before it has tried to deliver the text.
+		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"id": "d1", "target": "session:s", "attempts": []map[string]any{{"attempt": 1, "state": "pending"}}}}})
+	case path == "/comments":
+		out(map[string]any{"id": fmt.Sprintf("comment-%d", n), "body": got.Body["body"]})
 	case path == "/issues":
 		out(map[string]any{"key": "WORK-7"})
 	default:
 		out(map[string]any{"ok": true})
 	}
+}
+
+// current is the place in acts of the one that counts for ask id, or -1.
+func (s *standIn) current(id string) int {
+	for i, act := range slices.Backward(s.acts) {
+		if act.AskID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// decide takes a decision on an ask as POST /answers does, or refuses it.
+func (s *standIn) decide(body map[string]any) (act standInAct, status int, code string) {
+	invalid := func() (standInAct, int, string) { return act, http.StatusBadRequest, "INVALID_INPUT" }
+	id, _ := body["ask"].(string)
+	i := slices.IndexFunc(s.asks, func(a Ask) bool { return a.ID == id }) //nolint:gocritic // IndexFunc gives each ask as a value.
+	if i < 0 {
+		return act, http.StatusNotFound, "ASK_NOT_FOUND"
+	}
+	a := &s.asks[i]
+	outcome, _ := body["outcome"].(string)
+	takes := map[string][]string{"answered": {"selected", "text"}, "declined": {"reason"}, "approved": {"reason", "artifacts"}, "changes_requested": {"reason", "artifacts"}}[outcome]
+	if takes == nil || (a.Kind == "approval") != slices.Contains(takes, "artifacts") {
+		return invalid()
+	}
+	for _, member := range []string{"selected", "text", "reason", "artifacts"} {
+		value, sent := body[member]
+		if sent && (value == nil || !slices.Contains(takes, member)) {
+			return invalid()
+		}
+	}
+	editedAt, sent := body["expected_edited_at"]
+	if !sent {
+		return act, http.StatusPreconditionRequired, "PRECONDITION_REQUIRED"
+	}
+	selected, _ := body["selected"].([]any)
+	for _, label := range selected {
+		name, _ := label.(string)
+		if !slices.ContainsFunc(a.Options, func(o Option) bool { return o.Label == name }) {
+			return invalid()
+		}
+		act.Selected = append(act.Selected, name)
+	}
+	text, _ := cmp.Or(body["text"], body["reason"]).(string)
+	artifacts, named := body["artifacts"].([]any)
+	replaces, corrects := body["replaces"].(string)
+	if outcome == "answered" && len(selected) == 0 && text == "" || outcome == "changes_requested" && text == "" ||
+		a.Kind == "approval" && named == corrects {
+		return invalid()
+	}
+	current := s.current(id)
+	switch {
+	case corrects && !slices.ContainsFunc(s.acts, func(act standInAct) bool { return act.ID == replaces }):
+		return act, http.StatusNotFound, "ANSWER_NOT_FOUND"
+	case current >= 0 && s.acts[current].Outcome == "declined":
+		return act, http.StatusConflict, "ASK_RESOLVED"
+	case editedAt != *a.EditedAt:
+		return act, http.StatusConflict, "ASK_EDITED"
+	case current >= 0 && !corrects:
+		return act, http.StatusConflict, "ASK_ANSWERED"
+	case corrects && s.acts[current].ID != replaces:
+		return act, http.StatusConflict, "ASK_ANSWER_CHANGED"
+	}
+	if named {
+		var documents []any
+		for _, d := range a.Approval.Docs() {
+			documents = append(documents, map[string]any{"id": d.ArtifactID, "version": float64(d.Version)})
+		}
+		if !reflect.DeepEqual(artifacts, documents) {
+			return act, http.StatusConflict, "APPROVAL_REQUEST_MOVED"
+		}
+	}
+	act.ID, act.AskID, act.Outcome = fmt.Sprintf("48%03d", len(s.acts)), id, outcome
+	switch outcome {
+	case "approved":
+		act.Selected = []string{"Approve"}
+	case "changes_requested":
+		act.Selected = []string{"Request changes"}
+	}
+	if text != "" {
+		act.Text = &text
+	}
+	a.State = "answered"
+	if outcome == "declined" {
+		a.State = "resolved"
+	}
+	s.acts = append(s.acts, act)
+	return act, 0, ""
 }
 
 // withThread is ask a with a thread that nobody replied in.

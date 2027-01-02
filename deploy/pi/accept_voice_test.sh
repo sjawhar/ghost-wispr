@@ -2671,20 +2671,29 @@ def curl(args):
         if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
+            # Dispatch's request log names a program by this header alone.
+            if not any(text.lower().startswith("user-agent:") for text in headers):
+                return served(400, {"code": "NO_PROGRAM", "error": "the request names no program"})
             if not path.startswith("api/v2/"):
                 return served(410, {"code": "API_V1_ENDED", "error": "Dispatch does not serve this address"})
 
             def page(rows):
-                return answer(200, {"items": rows, "total": len(rows), "limit": 200, "offset": 0})
+                return answer(200, {"items": rows, "total": len(rows), "next": None})
+
+            commented = data.get("issue") if (method, path) == ("POST", "api/v2/comments") else None
+            if commented:
+                log_to("curl.log", "-- a comment on %s" % commented)
 
             if "write-acts" in SCENARIO:
                 # Shapes and codes as Dispatch's routes give them: a refusal holds {code, error}, a
                 # create is a 201, a change of an issue's status or of an ask's state a 200.
-                if method == "GET" and path == "api/v2/users?limit=200":
+                people = "api/v2/people?limit=200"
+                if method == "GET" and path == people:
                     if "write-no-people" in SCENARIO:
                         return answer(404, {"code": "NOT_FOUND", "error": "no route"})
-                    return page([{"login": "other@example.invalid", "name": None},
-                                 {"login": "reader@example.invalid", "name": "Reader Person"}])
+                    return answer(200, {"items": [{"email": "other@example.invalid", "name": None}], "total": 2, "next": "/%s&page_token=2" % people})
+                if method == "GET" and path == people + "&page_token=2":
+                    return answer(200, {"items": [{"email": "reader@example.invalid", "name": "Reader Person"}], "total": 2, "next": None})
                 if method == "POST" and path == "api/v2/issues":
                     if "write-refusal" in SCENARIO:
                         return answer(403, {"code": "REFUSED", "error": "refused"})
@@ -2696,26 +2705,25 @@ def curl(args):
                     # Without unassigned: true, Dispatch's default-assignee rule names a person.
                     assigned = data.get("unassigned") is not True or "write-preflight-assigned" in SCENARIO
                     return answer(201, {"key": "ABC" "-1", "assignee": "owner@example.invalid" if assigned else None, "route": None})
-                if (method, path) in (("POST", "api/v2/issues/ABC" "-1/comments"), ("PATCH", "api/v2/issues/ABC" "-1"),
-                                      ("POST", "api/v2/issues/ABC" "-2/comments"), ("PATCH", "api/v2/issues/ABC" "-2"),
-                                      ("PUT", "api/v2/asks/ask-1/state")):
+                if commented in ("ABC" "-1", "ABC" "-2") or (method, path) in (
+                        ("PATCH", "api/v2/issues/ABC" "-1"), ("PATCH", "api/v2/issues/ABC" "-2"), ("PATCH", "api/v2/asks/ask-1")):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if "write-cleanup-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-2":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
                     if "write-close-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-1":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
-                    if method == "PATCH" and not ("write-cleanup-no-close" in SCENARIO and path == "api/v2/issues/ABC" "-2"):
-                        write("closed-" + path.split("/")[3], "1")
-                    if method == "PUT":
+                    if path == "api/v2/asks/ask-1":
                         if data.get("state") != "retracted" or not data.get("reason"):
                             return answer(400, {"code": "INVALID_INPUT", "error": "a retraction gives its state and its reason"})
                         write("ask-retracted", "1")
                         return answer(200, {"id": "ask-1", "state": "resolved", "resolution": {"kind": "retracted"}})
+                    if method == "PATCH" and not ("write-cleanup-no-close" in SCENARIO and path == "api/v2/issues/ABC" "-2"):
+                        write("closed-" + path.split("/")[3], "1")
                     if method == "POST":
                         return answer(201, {"id": "comment-9", "body": data.get("body", "")})
                     return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})
-                if method == "GET" and path == "api/v2/issues/ABC" "-2/events?limit=1&sort=seq":
+                if method == "GET" and path == "api/v2/events?issue=ABC" "-2&limit=1&sort=id":
                     row = next((row for row in write_rows() if row.get("act") == "file"), None)
                     if not row:
                         return page([])
@@ -2735,7 +2743,7 @@ def curl(args):
                     assignee = "owner@example.invalid" if issue == "ABC" "-2" and assigned else None
                     return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
                                         "assignee": assignee, "route": None})
-                if method == "GET" and path == "api/v2/issues/ABC" "-2/artifacts?slug=spec&include=text":
+                if method == "GET" and path == "api/v2/artifacts?issue=ABC" "-2&slug=spec&include=text":
                     markdown = "Straße" if "write-case-unicode" in SCENARIO else "Paper bridge marker" if "write-case-dispatch" in SCENARIO else "paper bridge marker"
                     return page([{"slug": "spec", "markdown": markdown}])
                 if method == "GET" and path.startswith("api/v2/comments/"):
@@ -5084,7 +5092,7 @@ expect_rc write-pause-fails 1
 expect_line write-pause-fails 'FAIL: write-acts: could not pause before scratch cleanup'
 expect_line write-pause-fails 'NOTE: write-acts: scratch cleanup was not attempted'
 expect_rc write-no-people 2
-expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v2/users?limit=200: 404 no route'
+expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v2/people?limit=200: 404 no route'
 [[ ! -e $root/write-no-people/state/preflight-created ]] || check_failed 'write-no-people: an issue was created without the people directory'
 expect_rc write-preflight-assigned 2
 expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_probe_key was created with an assignee or a route"
@@ -5120,10 +5128,10 @@ done
 for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   while IFS= read -r request; do
     case $request in
-      "POST https://dispatch.example/api/v2/issues/$write_probe_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_probe_key"|\
-      "POST https://dispatch.example/api/v2/issues/$write_issue_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_issue_key") ;;
+      "-- a comment on $write_probe_key"|"PATCH https://dispatch.example/api/v2/issues/$write_probe_key"|\
+      "-- a comment on $write_issue_key"|"PATCH https://dispatch.example/api/v2/issues/$write_issue_key"|"PATCH https://dispatch.example/api/v2/asks/ask-1") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
-      'DELETE '*|'PATCH '*|'POST https://dispatch.example/api/v2/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
+      'DELETE '*|'PATCH '*|'PUT '*|'POST https://dispatch.example/api/v2/issues/'*|'-- a comment on '*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done

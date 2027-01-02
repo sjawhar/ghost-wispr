@@ -71,7 +71,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 	runParallel(t)
 	actors := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/v2/issues/ABC-1/comments" {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v2/comments" {
 			http.Error(w, "unexpected request", http.StatusNotFound)
 			return
 		}

@@ -20,7 +20,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 		method, path string
 		body         map[string]any
 	}
-	for _, path := range []string{"/api/v2/issues", "/api/v2/issues/ABC-1/comments", "/api/v2/issues/ABC-1/asks", "/api/v2/comments/comment-id", "/api/v2/asks/ask-id/state", "/api/v2/issues/ABC-1"} {
+	for _, path := range []string{"/api/v2/issues", "/api/v2/comments", "/api/v2/asks", "/api/v2/comments/comment-id", "/api/v2/asks/ask-id", "/api/v2/issues/ABC-1"} {
 		fake.routes[path] = func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -38,15 +38,15 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			case "/api/v2/issues":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null,"advice":{}}`))
-			case "/api/v2/issues/ABC-1/comments":
+			case "/api/v2/comments":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"comment","advice":{}}`))
-			case "/api/v2/issues/ABC-1/asks":
+			case "/api/v2/asks":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"ask-id","asked_of":"ada@example.test","waiting_on_person":"ada@example.test","advice":{}}`))
 			case "/api/v2/comments/comment-id":
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"","deleted_at":"2026-12-09T00:00:00Z"}`))
-			case "/api/v2/asks/ask-id/state":
+			case "/api/v2/asks/ask-id":
 				_, _ = w.Write([]byte(`{"id":"ask-id","state":"resolved","resolution":{"kind":"retracted"}}`))
 			default:
 				_, _ = w.Write([]byte(`{"issue":{"key":"ABC-1","status":"done"},"changed":true}`))
@@ -83,11 +83,11 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 		body         map[string]any
 	}{
 		{"POST", "/api/v2/issues", map[string]any{"project": "ABC", "title": "title", "spec": "body", "parent": "ABC-1", "unassigned": true, "actor": actor}},
-		{"POST", "/api/v2/issues/ABC-1/comments", map[string]any{"body": "comment", "actor": actor}},
-		{"POST", "/api/v2/issues/ABC-1/asks", map[string]any{"question": "question", "asked_of": "ada@example.test", "actor": actor}},
+		{"POST", "/api/v2/comments", map[string]any{"issue": "ABC-1", "body": "comment", "actor": actor}},
+		{"POST", "/api/v2/asks", map[string]any{"issue": "ABC-1", "question": "question", "asked_of": "ada@example.test", "actor": actor}},
 		{"DELETE", "/api/v2/comments/comment-id", map[string]any{"actor": actor}},
-		{"PUT", "/api/v2/asks/ask-id/state", map[string]any{"state": "retracted", "reason": "undone in the room", "actor": actor}},
-		{"POST", "/api/v2/issues/ABC-1/comments", map[string]any{"body": "reason", "actor": actor}},
+		{"PATCH", "/api/v2/asks/ask-id", map[string]any{"state": "retracted", "reason": "undone in the room", "actor": actor}},
+		{"POST", "/api/v2/comments", map[string]any{"issue": "ABC-1", "body": "reason", "actor": actor}},
 		{"PATCH", "/api/v2/issues/ABC-1", map[string]any{"status": "done", "actor": actor}},
 	}
 	if !reflect.DeepEqual(requests, want) {
@@ -132,7 +132,7 @@ func TestEveryWriteRefusesWithoutSessionBeforeRequest(t *testing.T) {
 func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	for _, path := range []string{"/api/v2/issues", "/api/v2/issues/ABC-1/comments", "/api/v2/issues/ABC-1/asks"} {
+	for _, path := range []string{"/api/v2/issues", "/api/v2/comments", "/api/v2/asks"} {
 		fake.routes[path] = func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -211,7 +211,7 @@ func TestWriteRefusalsPreserveOnlyCodeAndMapParentRefusals(t *testing.T) {
 func TestCloseDoesNotChangeStatusWhenReasonPostFails(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	fake.routes["/api/v2/issues/ABC-1/comments"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/comments"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(403)
 		_, _ = w.Write([]byte(`{"code":"DENIED"}`))
 	}
@@ -248,7 +248,7 @@ func TestPartyAddressesStayInCodeWithExistingBackticksAndEscapes(t *testing.T) {
 func TestWriteRefusalsOnEveryRoute(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	for _, path := range []string{"/api/v2/issues/ABC-1/comments", "/api/v2/issues/ABC-1/asks", "/api/v2/comments/c", "/api/v2/asks/a/state"} {
+	for _, path := range []string{"/api/v2/comments", "/api/v2/asks", "/api/v2/comments/c", "/api/v2/asks/a"} {
 		fake.routes[path] = func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"code":"DENIED","error":"private room words"}`))
@@ -277,7 +277,7 @@ func TestWriteRefusalsOnEveryRoute(t *testing.T) {
 func TestCloseSurfacesStatusRefusalAfterPostingReason(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	fake.answer("/api/v2/issues/ABC-1/comments", `{}`)
+	fake.answer("/api/v2/comments", `{}`)
 	fake.routes["/api/v2/issues/ABC-1"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte(`{"code":"PARENT_STATUS_CONFLICT"}`))
@@ -322,7 +322,7 @@ func TestCloseRefusesTheStatusWriteIfTheSessionEndsAfterTheReason(t *testing.T) 
 		}
 		return "pi"
 	})
-	fake.routes["/api/v2/issues/ABC-1/comments"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/comments"] = func(w http.ResponseWriter, _ *http.Request) {
 		ended.Store(true)
 		_, _ = w.Write([]byte(`{}`))
 	}
@@ -359,8 +359,8 @@ func TestCreatedWritesRequireTheirReturnedIdentity(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
 	fake.answer("/api/v2/issues", `{}`)
-	fake.answer("/api/v2/issues/ABC-1/comments", `{"comment":{}}`)
-	fake.answer("/api/v2/issues/ABC-1/asks", `{}`)
+	fake.answer("/api/v2/comments", `{"comment":{}}`)
+	fake.answer("/api/v2/asks", `{}`)
 	ctx := context.Background()
 	if _, err := client.CreateIssue(ctx, NewIssue{Project: "ABC", Title: "title"}); err == nil {
 		t.Error("issue with no key succeeded")

@@ -695,12 +695,12 @@ func (recordArgumentWriter) CloseIssue(context.Context, string, string) error { 
 func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	store := voiceRecordStore(t, "dispatch://INFRA-9")
 	people := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v2/users" {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v2/people" {
 			t.Errorf("unexpected people request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[{"login":"ben@example.com","name":null}],"total":1,"limit":200,"offset":0}`))
+		_, _ = w.Write([]byte(`{"items":[{"email":"ben@example.com","name":null}],"total":1,"next":null}`))
 	}))
 	defer people.Close()
 	records, err := dispatch.NewClient(people.URL, "token", people.Client())

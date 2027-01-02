@@ -32,11 +32,10 @@ const (
 	titleBytes       = 100
 	// nameBytes bounds a name or a status: an assignee, a holder, an author.
 	nameBytes = 100
-	// recentComments are taken from the comment threads read: the threads
-	// with the latest activity, deleted entries counting, so threads whose
-	// newest entries are deleted take places on the page.
+	// recentComments are taken from the newest commentRows. Those deleted and
+	// those under a question take places among them.
 	recentComments  = 3
-	commentThreads  = 10
+	commentRows     = 50
 	maxSubIssues    = 12
 	maxPullRequests = 6
 	maxOpenAsks     = 3
@@ -79,46 +78,48 @@ type issueAnswer struct {
 		URL string `json:"url"`
 	} `json:"external_links"`
 	CommentCount int `json:"comment_count"`
+	Reach        struct {
+		// HolderState is Dispatch's judgment of the session that holds the claim,
+		// named as Envoy names a session's state: live, unresponsive, or gone when
+		// the session is in no list the listener gave Dispatch; or unknown when it
+		// gave no list. It is empty for no claim and for a person's.
+		HolderState string `json:"holder_state"`
+	} `json:"reach"`
 }
 
-type commentEntry struct {
+// comment is what a read takes of a row of GET /api/v2/comments. AskID names
+// the question that it is under.
+type comment struct {
 	ID        string     `json:"id"`
+	AskID     string     `json:"ask_id"`
 	Author    Actor      `json:"author"`
 	CreatedAt time.Time  `json:"created_at"`
 	DeletedAt *time.Time `json:"deleted_at"`
 	Body      string     `json:"body"`
 }
 
-// commentThread is one row of GET /api/v2/issues/{key}/comment-threads, which
-// gives the thread with the newest last activity first. A comment on an ask is
-// in no thread.
-type commentThread struct {
-	commentEntry
-	Replies []commentEntry `json:"replies"`
-}
-
-// readIssue reads the issue, its comment threads with the latest activity and
-// its spec's text at once, so that the read takes one Dispatch round trip, and
-// digests them within MaxIssueReadBytes. Only the issue's own read failing
-// fails it, or a digest that cannot be made to fit.
+// readIssue reads the issue, its newest comments and its spec's text at once,
+// so that the read takes one Dispatch round trip, and digests them within
+// MaxIssueReadBytes. Only the issue's own read failing fails it, or a digest
+// that cannot be made to fit.
 func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	key := ref.issue
 	var (
-		reads                         sync.WaitGroup
-		issue                         issueAnswer
-		threads                       []commentThread
-		spec                          document
-		issueErr, threadsErr, specErr error
+		reads                          sync.WaitGroup
+		issue                          issueAnswer
+		comments                       []comment
+		spec                           document
+		issueErr, commentsErr, specErr error
 	)
 	reads.Go(func() {
-		if issueErr = c.issue(ctx, key, &issue, "open_asks", "children", "comment_count", "pull_request", "reach"); issueErr != nil {
+		if issueErr = c.issueWith(ctx, key, &issue, "open_asks", "children", "comment_count", "pull_request", "reach"); issueErr != nil {
 			cancel()
 		}
 	})
 	reads.Go(func() {
-		threads, threadsErr = onePage[commentThread](ctx, c, "comments", apiRoot+"issues/"+key+"/comment-threads?limit="+strconv.Itoa(commentThreads))
+		comments, commentsErr = onePage[comment](ctx, c, "comments", apiRoot+"comments?issue="+key+"&sort=-created_at&limit="+strconv.Itoa(commentRows))
 	})
 	reads.Go(func() {
 		spec, specErr = c.findDocument(ctx, &reference{issue: key, slug: specSlug}, "text")
@@ -143,7 +144,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 
 	digest := &IssueDigest{
 		Assignee:     bound(issue.Assignee, nameBytes),
-		Holder:       holder(&issue.Issue),
+		Holder:       holder(&issue),
 		SubIssues:    subIssues(&issue),
 		PullRequests: pullRequests(&issue),
 		OpenAsks:     openAsks(key, &issue),
@@ -153,10 +154,10 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	} else if strings.TrimSpace(opening) != "" {
 		digest.Spec = &SpecOpening{Ref: "dispatch://" + key + "/spec", Version: spec.Version, Opening: excerpt(opening, specOpeningBytes)}
 	}
-	if threadsErr != nil {
+	if commentsErr != nil {
 		digest.Unread = append(digest.Unread, "recent_comments")
 	} else {
-		digest.RecentComments = recent(key, threads, issue.CommentCount)
+		digest.RecentComments = recent(key, comments, issue.CommentCount)
 	}
 	item := Item{
 		Kind: string(referenceIssue), Ref: ref.ref, Title: bound(issue.Title, excerptBytes),
@@ -174,7 +175,7 @@ var errIssueTooLarge = errors.New("dispatch: the read of the issue does not fit 
 
 // holder is the issue's claim holder: a session's title with Dispatch's
 // judgment of it, or a person's email.
-func holder(issue *Issue) string {
+func holder(issue *issueAnswer) string {
 	if issue.Claim == nil {
 		return ""
 	}
@@ -251,25 +252,19 @@ func openAsks(key string, issue *issueAnswer) *OpenAsks {
 	return list
 }
 
-// recent is the newest comments of the threads read that are not deleted,
-// newest first. total is the issue's comment count.
-func recent(key string, threads []commentThread, total int) *RecentComments {
-	var entries []commentEntry
-	for i := range threads {
-		entries = append(entries, threads[i].commentEntry)
-		entries = append(entries, threads[i].Replies...)
-	}
-	entries = slices.DeleteFunc(entries, func(entry commentEntry) bool {
-		return entry.DeletedAt != nil || strings.TrimSpace(entry.Body) == ""
+// recent is the first of comments, the newest first, that the issue itself
+// still shows. total is the issue's comment count.
+func recent(key string, comments []comment, total int) *RecentComments {
+	comments = slices.DeleteFunc(comments, func(c comment) bool {
+		return c.DeletedAt != nil || c.AskID != "" || strings.TrimSpace(c.Body) == ""
 	})
-	if len(entries) == 0 && total == 0 {
+	if len(comments) == 0 && total == 0 {
 		return nil
 	}
-	slices.SortStableFunc(entries, func(a, b commentEntry) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	entries = entries[:min(len(entries), recentComments)]
-	list := &RecentComments{Items: make([]Comment, 0, len(entries)), More: max(total-len(entries), 0)}
-	for i := range entries {
-		entry := &entries[i]
+	comments = comments[:min(len(comments), recentComments)]
+	list := &RecentComments{Items: make([]Comment, 0, len(comments)), More: max(total-len(comments), 0)}
+	for i := range comments {
+		entry := &comments[i]
 		list.Items = append(list.Items, Comment{
 			Ref: "dispatch://" + key + "/comment/" + entry.ID, Author: bound(entry.Author.Title(), nameBytes),
 			At: date(entry.CreatedAt), Excerpt: excerpt(entry.Body, excerptBytes),

@@ -141,7 +141,7 @@ func (f *Functions) register() {
 			schema(``, ``), false, f.inbox)
 		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks, its thread, the pull requests it names, and for an approval each document with what changed in it.",
 			schema(ask, `"ask"`), false, f.readAsk)
-		add("answer_ask", "Answer an ask as Sami, at once: a question with the option they chose, their own words, or both; an approval with the option \"approve\" or \"request changes\" and, as text, what they want changed. Calling it again on a question replaces the answer.",
+		add("answer_ask", "Answer an ask as Sami, at once: a question with the option they chose, their own words, or both; an approval with the option \"approve\" or \"request changes\" and, as text, what they want changed. Calling it again replaces the answer.",
 			schema(ask+`,"option":{"type":"string","description":"The option's number or label; separate several with |"},"text":{"type":"string","description":"The answer in words, or the reason"}`, `"ask"`), true, f.answerAsk)
 		add("decline_ask", "Decline a question ask as Sami, at once: it closes with no answer, and the asking agent decides alone.",
 			schema(ask+`,"note":{"type":"string"}`, `"ask"`), true, f.declineAsk)
@@ -159,9 +159,9 @@ func (f *Functions) register() {
 		add("undo", "Take back the last write, or the one act names, if it is a comment or a message. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
 			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the last write"}`, ``), true, f.undo)
 		add("sent", "Read every write of this call, and of the call it resumed, in order, and how each ended. Use it when Sami asks what was sent, answered or changed: you may no longer remember the start of a long call.", schema(``, ``), false, f.sent)
-		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does. Two you need not look up: PATCH /api/v2/issues/{key} changes an issue's status, priority or assignee, with "+phoneActor+" in the body, and GET /api/v2/agents/{session_id}/messages reads an agent's conversations.",
+		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does. Two you need not look up: PATCH /api/v2/issues/{key} changes an issue's status, priority or assignee, with "+phoneActor+" in the body, and GET /api/v2/comments?agent={session_id}&reply_to=none&include=replies&sort=-last_activity_at reads an agent's conversations.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
-		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first. A list answers a page of items and their total: read the rest with offset.",
+		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first. A list answers a page of items and their total: read on at the address in next, or with offset where there is no next.",
 			schema(`"method":{"type":"string","description":"GET, POST, PUT, PATCH or DELETE"},"path":{"type":"string","description":"The path with its query, beginning with /api/v2/"},"body":{"type":"string","description":"The JSON body, if the route takes one"}`, `"method","path"`), true, f.dispatchAPI)
 	}
 	if f.cfg.GitHub != nil {
@@ -450,6 +450,15 @@ func (f *Functions) toldRevision(id string, at time.Time) (editedAt *string, ok 
 		}
 	}
 	return nil, false
+}
+
+// revision is the edited_at that an act on ask a is bound to: that of the ask
+// as the voice had read it when it made call, else as it was read now.
+func (f *Functions) revision(a *Ask, call *tools.Call) *string {
+	if told, ok := f.toldRevision(a.ID, call.At); ok {
+		return told
+	}
+	return a.EditedAt
 }
 
 // saw keeps the asks that read call found, for Given.

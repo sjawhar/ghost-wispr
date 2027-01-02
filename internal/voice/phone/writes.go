@@ -84,6 +84,10 @@ func gone(err error) bool {
 	return errors.As(err, &h) && (h.Code == "POST_DELETED" || h.Status == http.StatusNotFound && strings.HasSuffix(h.Code, "NOT_FOUND"))
 }
 
+// movedOn are the refusals of an act whose words, documents or earlier answer
+// changed after they were read.
+var movedOn = []string{"ASK_EDITED", "ASK_ANSWER_CHANGED", "REVIEW_VERSION_MOVED", "APPROVAL_REQUEST_MOVED"}
+
 // write makes a write with send and gives the voice its result: what
 // Dispatch did, or why it did nothing. The write is Sami's from the moment
 // they ask for it, so neither the engine's withdrawal of the call (Sami
@@ -137,14 +141,14 @@ func (f *Functions) write(call *tools.Call, w *written, out map[string]any, send
 	case unknown:
 		n.Kind, status = "unknown", tools.StatusUnknown
 		why = "Dispatch gave no clear answer, so it may or may not have been made: read it back to find out. " + err.Error()
-	case errors.As(err, &h) && h.Status == http.StatusConflict && strings.Contains(h.Code, "EDIT"):
+	case errors.As(err, &h) && h.Route == actRoute && slices.Contains(movedOn, h.Code):
 		n.Kind = "failed"
 		why = "Not done: the ask changed since you read it. Call read_ask, tell Sami what it says now, and do what they say then."
 	default:
 		n.Kind = "failed"
 		why = "Not done: " + err.Error()
-		if h != nil && len(h.Body) > len(h.Message)+100 {
-			why += " The whole answer: " + h.Body
+		if h != nil && h.More != "" {
+			why += " The answer also holds: " + h.More
 		}
 	}
 	n.Text = why
@@ -165,6 +169,9 @@ var verdicts = map[string][]string{
 	"Approve":         {"approve", "approved", "yes"},
 	"Request changes": {"request changes", "changes requested", "changes", "reject", "rejected", "no"},
 }
+
+// outcomes are the outcomes of an approval, each by its option's label.
+var outcomes = map[string]string{"approve": "approved", "request changes": "changes_requested"}
 
 // verdict is the label of approval ask a's option that said names, as the
 // ask lists it, else Dispatch's own.
@@ -196,20 +203,11 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if err != nil {
 		return refused(err.Error())
 	}
-	// The answer is bound to the ask as the voice had read it when it
-	// called: Dispatch refuses it if the ask was edited since.
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
 	if err != nil {
 		return failed(err)
 	}
-	editedAt := a.EditedAt
-	if told, ok := f.toldRevision(id, call.At); ok {
-		editedAt = told
-	}
-	var replaces *string
-	if a.State == "answered" && a.Answer != nil {
-		replaces = a.Answer.At
-	}
+	act := Act{Ask: id, Outcome: "answered", ExpectedEditedAt: f.revision(&a, call)}
 	text := strings.TrimSpace(args.Text)
 	var labels []string
 	if label, ok := verdict(&a, args.Option); ok && a.Kind == "approval" {
@@ -220,6 +218,19 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if len(labels) == 0 && text == "" {
 		return refused("Give the option Sami chose, or the answer in words.")
 	}
+	if a.Kind == "approval" {
+		if len(labels) == 1 {
+			act.Outcome = outcomes[norm(labels[0])]
+		}
+		if len(labels) != 1 || act.Outcome == "" || a.Approval == nil {
+			return refused("An approval takes one option, approve or request changes.")
+		}
+	}
+	if a.State == "answered" {
+		if act.Replaces, err = f.cfg.Dispatch.standingAct(ctx, id); err != nil {
+			return failed(err)
+		}
+	}
 	said := strings.Join(labels, " and ")
 	if text != "" {
 		said = strings.TrimSpace(said + ": " + text)
@@ -228,11 +239,19 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if text != "" {
 		body = signed(text)
 	}
+	if a.Kind != "approval" {
+		act.Selected, act.Text = labels, body
+	} else {
+		act.Reason = body
+		if act.Replaces == "" {
+			for _, d := range a.Approval.Docs() {
+				act.Artifacts = append(act.Artifacts, ActDocument{ID: d.ArtifactID, Version: d.Version})
+			}
+		}
+	}
 	return f.write(call, &written{Title: title, Text: "answered " + strings.TrimPrefix(said, ": ")},
 		map[string]any{"ask": title, "answered": labels, "text": text},
-		func(ctx context.Context) error {
-			return f.cfg.Dispatch.Answer(ctx, id, labels, body, editedAt, replaces)
-		})
+		func(ctx context.Context) error { return f.cfg.Dispatch.Decide(ctx, &act) })
 }
 
 func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Result {
@@ -256,8 +275,9 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 		note = signed(note)
 	}
 	title := Plain(a.Title())
+	act := Act{Ask: id, Outcome: "declined", Reason: note, ExpectedEditedAt: f.revision(&a, call)}
 	return f.write(call, &written{Title: title, Text: "declined the ask"}, map[string]any{"declined": title},
-		func(ctx context.Context) error { return f.cfg.Dispatch.Decline(ctx, id, note) })
+		func(ctx context.Context) error { return f.cfg.Dispatch.Decide(ctx, &act) })
 }
 
 func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result {
@@ -289,10 +309,20 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	if on == "" {
 		return refused("Give the issue's key, or the ask.")
 	}
+	replyTo := strings.TrimSpace(args.ReplyTo)
+	if askID == "" && replyTo != "" {
+		issue, err := f.cfg.Dispatch.commentIssue(ctx, replyTo)
+		if err != nil {
+			return failed(err)
+		}
+		if issue != on {
+			return refused("That comment is not on " + on + ", so nothing was written. Read the issue again and reply to one of its comments.")
+		}
+	}
 	body := strings.TrimSpace(args.Body)
 	w := &written{Title: title, Text: "commented: " + body}
 	return f.write(call, w, map[string]any{"commented_on": title, "issue": on}, func(ctx context.Context) error {
-		id, err := f.cfg.Dispatch.Comment(ctx, on, signed(body), askID, strings.TrimSpace(args.ReplyTo))
+		id, err := f.cfg.Dispatch.Comment(ctx, on, signed(body), askID, replyTo)
 		w.comment = id
 		return err
 	})
@@ -461,9 +491,10 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	route := path.Clean(request.Path)
-	// The path goes after Dispatch's own address, so one that begins with a
-	// host or a scheme could send the token to another host.
-	if !strings.HasPrefix(args.Path, "/api/") || route != "/api/v2" && !strings.HasPrefix(route, "/api/v2/") {
+	served := func(route string) bool { return route == "/api/v2" || strings.HasPrefix(route, "/api/v2/") }
+	// The path is sent as it is written, and read by Dispatch with each %2f and
+	// %2e in its place.
+	if !strings.HasPrefix(args.Path, "/api/") || !served(route) || !served(path.Clean(request.EscapedPath())) {
 		return refused("The path must begin with /api/v2/. Find the route with dispatch_routes.")
 	}
 	// The body comes as JSON text in a string, or as the JSON itself.

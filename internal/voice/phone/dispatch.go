@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -97,30 +98,22 @@ type Thread struct {
 	Replies []Reply `json:"replies"`
 }
 
-// AskAnswer is the answer an ask holds.
-type AskAnswer struct {
-	Selected []string `json:"selected"`
-	Text     *string  `json:"text"`
-	At       *string  `json:"at"`
-}
-
 // Ask is an ask as the Inbox and the ask read give it.
 type Ask struct {
-	ID        string     `json:"id"`
-	IssueKey  string     `json:"issue_key"`
-	Kind      string     `json:"kind"`
-	Question  string     `json:"question"`
-	Options   []Option   `json:"options"`
-	EditedAt  *string    `json:"edited_at"`
-	WaitingOn string     `json:"waiting_on"`
-	Urgency   string     `json:"urgency,omitempty"`
-	State     string     `json:"state,omitempty"`
-	CreatedAt string     `json:"created_at,omitempty"`
-	Issue     *IssueRef  `json:"issue,omitempty"`
-	Author    *Author    `json:"author,omitempty"`
-	Approval  *Approval  `json:"approval,omitempty"`
-	Thread    *Thread    `json:"thread,omitempty"`
-	Answer    *AskAnswer `json:"answer,omitempty"`
+	ID        string    `json:"id"`
+	IssueKey  string    `json:"issue_key"`
+	Kind      string    `json:"kind"`
+	Question  string    `json:"question"`
+	Options   []Option  `json:"options"`
+	EditedAt  *string   `json:"edited_at"`
+	WaitingOn string    `json:"waiting_on"`
+	Urgency   string    `json:"urgency,omitempty"`
+	State     string    `json:"state,omitempty"`
+	CreatedAt string    `json:"created_at,omitempty"`
+	Issue     *IssueRef `json:"issue,omitempty"`
+	Author    *Author   `json:"author,omitempty"`
+	Approval  *Approval `json:"approval,omitempty"`
+	Thread    *Thread   `json:"thread,omitempty"`
 }
 
 // Title is the title of the ask's issue, else its key.
@@ -258,9 +251,10 @@ type HTTPError struct {
 	Status        int
 	Code          string
 	Message       string
-	// Body is the answer, cut to 1500 characters: a refusal can say what to
-	// do next, such as the issues a new one would repeat.
-	Body string
+	// More is what the answer holds beyond Code and Message, as JSON, cut to
+	// 1500 characters: a refusal can say what to do next, such as the issues a
+	// new one would repeat.
+	More string
 }
 
 func (e *HTTPError) Error() string {
@@ -284,6 +278,11 @@ func StatusOf(err error) int {
 }
 
 func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out any) error {
+	// The path goes right behind the server's own address, so one that begins
+	// with a name could send the token to another host.
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("%w: %s %s: the path does not begin with /", errNotSent, method, route)
+	}
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
@@ -334,10 +333,14 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	return nil
 }
 
+// maxMessage is the most of a refusal's message that an error tells.
+const maxMessage = 300
+
 // answerError reads a refusal's code and message, as Dispatch and GitHub
-// shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}).
+// shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}),
+// and what else it holds.
 func answerError(method, route string, status int, data []byte) error {
-	e := &HTTPError{Method: method, Route: route, Status: status, Body: cut(string(beyondProblem(data)), 1500)}
+	e := &HTTPError{Method: method, Route: route, Status: status}
 	var flat struct {
 		Code    string          `json:"code"`
 		Error   json.RawMessage `json:"error"`
@@ -352,42 +355,46 @@ func answerError(method, route string, status int, data []byte) error {
 		}
 		switch {
 		case json.Unmarshal(flat.Error, &text) == nil:
-			if e.Message == "" {
-				e.Message = text
-			}
+			e.Message = cmp.Or(e.Message, text)
 		case json.Unmarshal(flat.Error, &nested) == nil:
-			if e.Code == "" {
-				e.Code = nested.Code
-			}
-			if e.Message == "" {
-				e.Message = nested.Message
-			}
+			e.Code, e.Message = cmp.Or(e.Code, nested.Code), cmp.Or(e.Message, nested.Message)
 		}
 	}
-	if len(e.Message) > 300 {
-		e.Message = e.Message[:300]
+	e.More = cut(beyond(data, e.Message), 1500)
+	if len(e.Message) > maxMessage {
+		e.Message = e.Message[:maxMessage]
 	}
 	return e
 }
 
-// beyondProblem is a refusal of Dispatch without the members that repeat its
-// status and its error, so that what is left over says more than they do.
-func beyondProblem(data []byte) []byte {
-	var problem map[string]json.RawMessage
-	if json.Unmarshal(data, &problem) != nil || problem["detail"] == nil {
-		return data
+// beyond is the refusal data without its code, the members that hold message
+// again, and those that Dispatch gives every refusal as a problem document;
+// empty where no member is left. A message too long for an error stays in it.
+func beyond(data []byte, message string) string {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil {
+		return string(bytes.TrimSpace(data))
 	}
-	for _, repeated := range []string{"type", "title", "status"} {
-		delete(problem, repeated)
+	repeated := []string{"code"}
+	if members["detail"] != nil {
+		repeated = append(repeated, "type", "title", "status")
 	}
-	if bytes.Equal(problem["detail"], problem["error"]) {
-		delete(problem, "detail")
+	if bytes.Equal(members["detail"], members["error"]) {
+		repeated = append(repeated, "detail")
 	}
-	rest, err := json.Marshal(problem)
+	maps.DeleteFunc(members, func(name string, value json.RawMessage) bool {
+		var text string
+		return slices.Contains(repeated, name) ||
+			len(message) <= maxMessage && json.Unmarshal(value, &text) == nil && text == message
+	})
+	if len(members) == 0 {
+		return ""
+	}
+	rest, err := json.Marshal(members)
 	if err != nil {
-		return data
+		return string(data)
 	}
-	return rest
+	return string(rest)
 }
 
 // reader reads Dispatch's pages for route, its errors naming route alone.
@@ -430,6 +437,9 @@ func (d *Dispatch) Inbox(ctx context.Context) ([]Ask, error) {
 		}
 		if err := e.Ask.whole(); err != nil {
 			return nil, fmt.Errorf("GET inbox: %w", err)
+		}
+		if e.Ask.WaitingOn == "" {
+			return nil, errors.New("GET inbox: an ask does not say whose turn it is")
 		}
 		if e.Ask.WaitingOn == "human" {
 			asks = append(asks, e.Ask)
@@ -481,6 +491,24 @@ func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	return a, nil
 }
 
+// commentIssue is the key of the issue that a comment is on.
+func (d *Dispatch) commentIssue(ctx context.Context, id string) (string, error) {
+	if !safeID(id) {
+		return "", errors.New("a comment id is letters, digits and dashes")
+	}
+	var answer struct {
+		ID       string `json:"id"`
+		IssueKey string `json:"issue_key"`
+	}
+	if err := d.call(ctx, http.MethodGet, "comment_issue", "/api/v2/comments/"+id, nil, &answer); err != nil {
+		return "", err
+	}
+	if answer.ID == "" {
+		return "", errors.New("GET comment: the answer has no comment")
+	}
+	return answer.IssueKey, nil
+}
+
 // VersionText reads one version of a document as markdown.
 func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version int) (string, error) {
 	if !safeID(artifactID) || version <= 0 {
@@ -505,71 +533,88 @@ var errNotSent = errors.New("not sent")
 // made: Dispatch may or may not have made it.
 var errNoReceipt = errors.New("the answer does not show the write made")
 
-// Answer answers an ask with option labels and text: a question's choice,
-// or an approval's verdict ("Approve", or "Request changes" with the reason
-// as text). expectedEditedAt is the ask's edited_at when it was read to
-// Sami: Dispatch refuses the answer at once if the ask changed since (409
-// ASK_EDITED; a new version of any document an approval holds moves it) or
-// closed (409 ASK_ANSWERED or ASK_RESOLVED). replaces is the time of the
-// answer this one replaces, nil for the first. The answer must come back as
-// the ask, answered with the labels and the text sent; any other answer is
-// errNoReceipt.
-func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt, replaces *string) error {
-	if !safeID(askID) {
-		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
-	}
-	if selected == nil {
-		selected = []string{}
-	}
-	body := map[string]any{"state": "answered", "selected": selected, "expected_edited_at": expectedEditedAt}
-	if replaces != nil {
-		body["expected_answer_at"] = replaces
-	}
-	if text != "" {
-		body["text"] = text
-	} else {
-		body["text"] = nil
-	}
-	var got Ask
-	if err := d.call(ctx, http.MethodPut, "answer", "/api/v2/asks/"+askID+"/state", body, &got); err != nil {
-		return err
-	}
-	return answered(&got, askID, selected, text)
+// Act is a decision of Sami's on an ask: an answer to a question, a decline,
+// or the verdict on an approval.
+type Act struct {
+	Ask string `json:"ask"`
+	// Outcome is answered, declined, approved or changes_requested.
+	Outcome string `json:"outcome"`
+	// Selected, labels of options, and Text are an answer's.
+	Selected []string `json:"selected,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	// Reason is the words of every other act.
+	Reason string `json:"reason,omitempty"`
+	// Artifacts are all the documents of an approval, each at the version
+	// read. An act that replaces another names none: Dispatch takes those of
+	// the act replaced.
+	Artifacts []ActDocument `json:"artifacts,omitempty"`
+	// ExpectedEditedAt is the ask's edited_at when it was read to Sami, null
+	// for one never edited. Dispatch refuses the act if the ask changed since.
+	ExpectedEditedAt *string `json:"expected_edited_at"`
+	// Replaces is the id of Sami's act that this one corrects.
+	Replaces string `json:"replaces,omitempty"`
 }
 
-// answered checks an answer's receipt: ask askID, answered, with
-// the labels sent and, when it gives the answer's text, the text sent.
-func answered(a *Ask, askID string, selected []string, text string) error {
+// ActDocument is a document at the version that an act decides on.
+type ActDocument struct {
+	ID      string `json:"id"`
+	Version int    `json:"version"`
+}
+
+// actRoute is the name of Decide's calls in an HTTPError.
+const actRoute = "answer"
+
+// Decide records act. Its receipt must name the ask and the outcome, with the
+// labels of an answer and, when it gives them, the words sent; any other
+// answer is errNoReceipt.
+func (d *Dispatch) Decide(ctx context.Context, act *Act) error {
+	if !safeID(act.Ask) {
+		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
+	}
+	var got struct {
+		Ask      string   `json:"ask_id"`
+		Outcome  string   `json:"outcome"`
+		Selected []string `json:"selected"`
+		Text     *string  `json:"text"`
+	}
+	if err := d.call(ctx, http.MethodPost, actRoute, "/api/v2/answers", act, &got); err != nil {
+		return err
+	}
+	slices.Sort(got.Selected)
+	want := slices.Sorted(slices.Values(act.Selected))
 	switch {
-	case a.ID != askID:
-		return fmt.Errorf("%w: it names ask %q", errNoReceipt, a.ID)
-	case a.State != "answered":
-		return fmt.Errorf("%w: the ask is %q, not answered", errNoReceipt, a.State)
-	case a.Answer == nil:
-		return fmt.Errorf("%w: it holds no answer", errNoReceipt)
-	}
-	got, want := slices.Clone(a.Answer.Selected), slices.Clone(selected)
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, a.Answer.Selected, selected)
-	}
-	if a.Answer.Text != nil && *a.Answer.Text != text {
+	case got.Ask != act.Ask:
+		return fmt.Errorf("%w: it names ask %q", errNoReceipt, got.Ask)
+	case got.Outcome != act.Outcome:
+		return fmt.Errorf("%w: the ask is %q, not %s", errNoReceipt, got.Outcome, act.Outcome)
+	case act.Outcome == "answered" && !slices.Equal(got.Selected, want):
+		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, got.Selected, want)
+	case got.Text != nil && *got.Text != act.Text+act.Reason:
 		return fmt.Errorf("%w: it holds other text than was sent", errNoReceipt)
 	}
 	return nil
 }
 
-// Decline closes an ask with no answer, with an optional note.
-func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
-	if !safeID(askID) {
-		return errors.New("an ask id is letters, digits and dashes")
+// standingAct is the id of the act that the answer of ask askID rests on. The
+// ask itself does not name it.
+func (d *Dispatch) standingAct(ctx context.Context, askID string) (string, error) {
+	var got struct {
+		Items []struct {
+			ID  string `json:"id"`
+			Ask struct {
+				Current bool `json:"current"`
+			} `json:"ask"`
+		} `json:"items"`
 	}
-	body := map[string]any{"state": "declined"}
-	if note != "" {
-		body["reason"] = note
+	if err := d.call(ctx, http.MethodGet, "answers", "/api/v2/answers?ask="+url.QueryEscape(askID), nil, &got); err != nil {
+		return "", err
 	}
-	return d.call(ctx, http.MethodPut, "decline", "/api/v2/asks/"+askID+"/state", body, nil)
+	for _, act := range got.Items {
+		if act.Ask.Current && act.ID != "" {
+			return act.ID, nil
+		}
+	}
+	return "", errors.New("GET answers: no answer of the ask stands")
 }
 
 const phoneSessionID = "ghost-wispr-phone"
@@ -587,24 +632,28 @@ func voiceActor() map[string]any {
 }
 
 // Comment writes on an issue as the phone session and returns the comment
-// ID. It can write under an ask or reply to a comment. A receipt that includes
-// a body must match the text sent.
+// ID. It can write under an ask or reply to a comment: Dispatch takes one place
+// alone, so the issue of those is the caller's to check. A receipt that
+// includes a body must match the text sent.
 func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
 	in := map[string]any{"body": body, "actor": voiceActor()}
-	if askID != "" {
-		in["ask_id"] = askID
-	} else if replyTo != "" {
+	switch {
+	case askID != "":
+		in["ask"] = askID
+	case replyTo != "":
 		in["reply_to"] = replyTo
+	default:
+		in["issue"] = key
 	}
 	var answer struct {
 		ID   string `json:"id"`
 		Body string `json:"body"`
 	}
-	if err := d.call(ctx, http.MethodPost, "comment", "/api/v2/issues/"+key+"/comments", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "comment", "/api/v2/comments", in, &answer); err != nil {
 		return "", err
 	}
 	switch {
@@ -687,9 +736,16 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, map[string]any{"actor": voiceActor()}, nil)
 }
 
+const (
+	// Dispatch answers a text to an agent before it has tried to deliver it. Most
+	// tries end within a second, and the voice waits no longer.
+	settleWithin = time.Second
+	settleEvery  = 200 * time.Millisecond
+)
+
 // SendToAgent sends a session a message as the token's person, with the
 // delivery mode btw (a side question), aside or steer, and returns the
-// message's id and its delivery as the relay settled it. An answer that
+// message's id and what became of its delivery within a second. An answer that
 // gives the message's body must give the body sent; any other is
 // errNoReceipt.
 func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (MessageSent, error) {
@@ -698,58 +754,84 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 	}
 	in := map[string]string{"body": body, "delivery": delivery}
 	if inReplyTo != "" {
-		in["in_reply_to"] = inReplyTo
-	}
-	type attempt struct {
-		Attempt int     `json:"attempt"`
-		State   string  `json:"state"`
-		Error   *string `json:"error"`
+		in["reply_to"] = inReplyTo
+	} else {
+		in["agent"] = session
 	}
 	var answer struct {
-		ID   string `json:"id"`
-		Body string `json:"body"`
-		// Dispatch lists each attempt, or each recipient with its attempts.
-		Deliveries []struct {
-			attempt
-			Attempts []attempt `json:"attempts"`
-		} `json:"deliveries"`
+		ID         string     `json:"id"`
+		Body       string     `json:"body"`
+		Deliveries deliveries `json:"deliveries"`
 	}
-	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v2/agents/"+session+"/messages", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v2/comments", in, &answer); err != nil {
 		return MessageSent{}, err
 	}
-	out := MessageSent{ID: answer.ID}
 	switch {
-	case out.ID == "":
+	case answer.ID == "":
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer has no id", errNoReceipt)
 	case answer.Body != "" && answer.Body != body:
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer holds another body than was sent", errNoReceipt)
 	}
-	var deliveries []attempt
-	for _, to := range answer.Deliveries {
-		if to.Attempts == nil {
-			to.Attempts = []attempt{to.attempt}
+	out := MessageSent{ID: answer.ID}
+	out.State, out.Error = answer.Deliveries.latest()
+	settling, stop := context.WithTimeout(ctx, settleWithin)
+	defer stop()
+	for out.State == "pending" {
+		select {
+		case <-settling.Done():
+			return out, nil
+		case <-time.After(settleEvery):
 		}
-		deliveries = append(deliveries, to.Attempts...)
-	}
-	// The latest attempt is the one the relay settled now.
-	latest := -1
-	for i := range deliveries {
-		if latest < 0 || deliveries[i].Attempt >= deliveries[latest].Attempt {
-			latest = i
+		var settled struct {
+			Deliveries deliveries `json:"deliveries"`
 		}
-	}
-	if latest >= 0 {
-		out.State = deliveries[latest].State
-		if e := deliveries[latest].Error; e != nil {
-			out.Error = *e
+		if d.call(settling, http.MethodGet, "delivery", "/api/v2/comments/"+url.PathEscape(out.ID)+"?include=deliveries", nil, &settled) != nil {
+			// Dispatch has the text, whatever became of this read.
+			return out, nil
+		}
+		if state, problem := settled.Deliveries.latest(); state != "" {
+			out.State, out.Error = state, problem
 		}
 	}
 	return out, nil
 }
 
+// deliveries is what became of a text: an entry for each attempt, or one for
+// each recipient with its attempts.
+type deliveries []struct {
+	attempt
+	Attempts []attempt `json:"attempts"`
+}
+
+type attempt struct {
+	Attempt int     `json:"attempt"`
+	State   string  `json:"state"`
+	Error   *string `json:"error"`
+}
+
+// latest is the state and the error of the last attempt, both empty where there
+// is none.
+func (d deliveries) latest() (state, problem string) {
+	var last attempt
+	for _, to := range d {
+		if to.Attempts == nil {
+			to.Attempts = []attempt{to.attempt}
+		}
+		for _, a := range to.Attempts {
+			if a.Attempt >= last.Attempt {
+				last = a
+			}
+		}
+	}
+	if last.Error != nil {
+		problem = *last.Error
+	}
+	return last.State, problem
+}
+
 // MessageSent is a message Dispatch took: its id, and its latest delivery
 // attempt's state ("sent", "queued" for a session not running now,
-// "pending", "failed") and error, as the relay settled it within a second.
+// "pending", "failed") and error.
 type MessageSent struct {
 	ID, State, Error string
 }

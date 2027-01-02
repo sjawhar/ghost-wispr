@@ -35,10 +35,10 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v2/search-results":
-			_, _ = w.Write([]byte(`{"items":[],"total":0,"limit":5,"offset":0}`))
+		case "/api/v2/search":
+			_, _ = w.Write([]byte(`{"items":[],"total":0,"next":null}`))
 		case "/api/v2/issues/ABC-12":
-			_, _ = w.Write([]byte(`{"key":"ABC-12","title":"t","status":"in_progress","open_asks":[],"reach":{"holder_state":null,"last_seen":null}}`))
+			_, _ = w.Write([]byte(`{"key":"ABC-12","title":"t","status":"in_progress"}`))
 		default:
 			w.WriteHeader(http.StatusGone)
 		}
@@ -56,8 +56,10 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	if _, err := client.Issue(context.Background(), "ABC-12"); err != nil {
 		t.Fatal(err)
 	}
+	client.SetActorSource(func() string { return "session" })
+	_, _ = client.Comment(context.Background(), "ABC-12", "the purple budget")
 	got := logs.String()
-	for _, want := range []string{`msg="dispatch call" route=search status=200`, `msg="dispatch call" route=issue status=200`} {
+	for _, want := range []string{`msg="dispatch call" route=search status=200`, `msg="dispatch call" route=issue status=200`, `msg="dispatch call" route=write status=410`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the log lacks %q:\n%s", want, got)
 		}
@@ -174,30 +176,6 @@ func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 	}
 	if bound == 0 || bound != len(lines) {
 		t.Fatalf("%d of %d calls the client's Timeout ended logged why=bound:\n%s", bound, len(lines), strings.Join(lines[:min(len(lines), 5)], "\n"))
-	}
-}
-
-// TestDispatchRoutes fails if a path is named by anything but its route.
-func TestDispatchRoutes(t *testing.T) {
-	for call, want := range map[string]string{
-		"GET /api/v2/projects?limit=200":                             "projects",
-		"GET /api/v2/search-results?q=x&limit=5":                     "search",
-		"GET /api/v2/search-results?keywords_only=true&q=x":          "search_keywords",
-		"GET /api/v2/issues/ABC-12?include=reach":                    "issue",
-		"GET /api/v2/issues/ABC-12/events":                           "events",
-		"GET /api/v2/issues/ABC-12/runs":                             "role_holders",
-		"GET /api/v2/issues/ABC-12/artifacts?slug=s&include=text":    "document",
-		"GET /api/v2/projects/ABC/artifacts?issue=none&slug=s":       "document",
-		"GET /api/v2/artifacts/00000000-0000-7000-8000-000000000001": "document",
-		"GET /api/v2/artifacts/00000000-0000-7000-8000-1/versions/3": "document",
-		"GET /api/v2/issues/ABC-12/comment-threads":                  "other",
-		"PATCH /api/v2/issues/ABC-12":                                "other",
-		"GET /health":                                                "other",
-	} {
-		method, target, _ := strings.Cut(call, " ")
-		if got := dispatchRoute(httptest.NewRequest(method, target, http.NoBody)); got != want {
-			t.Errorf("dispatchRoute(%q) = %q, want %q", call, got, want)
-		}
 	}
 }
 

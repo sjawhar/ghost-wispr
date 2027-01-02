@@ -421,7 +421,7 @@ func remoteReason(call string, err error) string {
 	case errors.Is(err, dispatch.ErrUnreachable):
 		return "Dispatch did not answer"
 	}
-	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey} {
+	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey, dispatch.ErrNoDocument, dispatch.ErrNoText} {
 		if errors.Is(err, defined) {
 			return defined.Error()
 		}

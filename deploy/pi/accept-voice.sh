@@ -1410,6 +1410,9 @@ subcommand_missing() {
   [[ $1 == 2 ]] && grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2"
 }
 
+# program_header names this program in Dispatch's request log.
+program_header='User-Agent: ghost-wispr-accept-voice'
+
 # http_get URL [TOKEN]: GET URL, with TOKEN as a bearer token kept off the command line. It sets
 # http_code (000 when nothing answered) and leaves the body in $http_body.
 http_get() {
@@ -1418,7 +1421,7 @@ http_get() {
   : >"$http_body"
   if [[ -n $token ]]; then
     http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
-      --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$url" 2>/dev/null)
+      --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --header "$program_header" "$url" 2>/dev/null)
   else
     http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' "$url" 2>/dev/null)
   fi
@@ -2629,15 +2632,15 @@ write_request() {
   http_body="$work_dir/write-http.body"
   http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
     --request "$method" --config <(printf 'header = "Authorization: Bearer %s"\n' "$write_token") \
-    --header 'Content-Type: application/json' --data-binary @<(printf '%s' "$body") "$write_dispatch_url$path" 2>/dev/null)
+    --header "$program_header" --header 'Content-Type: application/json' --data-binary @<(printf '%s' "$body") "$write_dispatch_url$path" 2>/dev/null)
   [[ $http_code =~ ^[0-9]{3}$ ]] || http_code=000
   [[ $http_code == 2?? ]]
 }
 
 write_close() {
   local key=$1 body
-  body=$(jq -cn --arg id "$write_actor" '{body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
-  write_request POST "/api/v2/issues/$key/comments" "$body" || return 1
+  body=$(jq -cn --arg issue "$key" --arg id "$write_actor" '{issue:$issue,body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
+  write_request POST /api/v2/comments "$body" || return 1
   body=$(jq -cn --arg id "$write_actor" '{status:"done",actor:{kind:"session",id:$id}}')
   write_request PATCH "/api/v2/issues/$key" "$body"
 }
@@ -2697,7 +2700,7 @@ write_cleanup() {
   fi
   if [[ -n $write_ask ]]; then
     body=$(jq -cn --arg id "$write_actor" '{state:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
-    if ! write_request PUT "/api/v2/asks/$write_ask/state" "$body"; then
+    if ! write_request PATCH "/api/v2/asks/$write_ask" "$body"; then
       printf 'FAIL: write-acts: could not retract this run'"'"'s ask %s: %s\n' "$write_ask" "$(http_says)"
       result=1
     fi
@@ -2825,6 +2828,19 @@ write_read() {
   [[ $http_code == 200 ]] || unknown "write-acts: cannot read $1: $(http_says)"
 }
 
+# write_lists_person EMAIL: whether Dispatch's people directory lists EMAIL, on any of its pages.
+write_lists_person() {
+  local page='/api/v2/people?limit=200'
+  while [[ $page == /* ]]; do
+    write_read "$page"
+    if jq -e --arg email "$1" 'any(.items[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' "$http_body" >/dev/null; then
+      return 0
+    fi
+    page=$(jq -r '.next // empty' "$http_body")
+  done
+  return 1
+}
+
 # Match a text marker without treating capitalization as a content change.
 write_has_text() {
   python3 -c 'import sys
@@ -2863,9 +2879,7 @@ step_write_acts() {
     || unknown 'write-acts: no Pi Envoy session'
 
   expected=$(jq -r '.ask.asked_of' "$script")
-  write_read '/api/v2/users?limit=200'
-  jq -e --arg email "$expected" 'any(.items[]; (.login // "" | ascii_downcase) == ($email | ascii_downcase))' \
-    "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
+  write_lists_person "$expected" || unknown "write-acts: Dispatch's people directory does not list $expected"
 
   body=$(jq -cn --arg project "$project" --arg actor "$write_actor" \
     --arg title "Voice acceptance preflight $$" '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
@@ -2931,7 +2945,7 @@ step_write_acts() {
       [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project; it was not changed by cleanup"
       row_at=$(time_ms "$(jq -r '.at // empty' <<<"$write_row_json")")
       whole_number "$row_at" || unknown 'write-acts: file_issue row has no readable time'
-      write_read "/api/v2/issues/$key/events?limit=1&sort=seq"
+      write_read "/api/v2/events?issue=$key&limit=1&sort=id"
       created=$(jq -r --arg key "$key" --arg actor "$write_actor" \
         '[.items[] | select(.type == "issue.created" and .issue_key == $key and .actor.kind == "session" and .actor.id == $actor) | .created_at] | if length == 1 then .[0] else empty end' "$http_body")
       created=$(time_ms "$created")
@@ -2950,7 +2964,7 @@ step_write_acts() {
         || fail 'write-acts: filed issue has the wrong key or title'
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
-      write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
+      write_read "/api/v2/artifacts?issue=$key&slug=spec&include=text"
       jq -er '.items[] | select(.slug == "spec") | .markdown | strings' "$http_body" | write_has_text "${texts[file]}" \
         || fail 'write-acts: filed issue has the wrong text'
     elif [[ $name == undo ]]; then

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -28,13 +29,12 @@ type fakeDispatch struct {
 // queryKeys are the query keys that each list and read of /api/v2 that the
 // client calls declares; a route that is not here takes none.
 var queryKeys = map[*regexp.Regexp][]string{
-	regexp.MustCompile(`^/api/v2/(projects|users)$`):                   {"limit", "offset"},
-	regexp.MustCompile(`^/api/v2/search-results$`):                     {"limit", "offset", "q", "keywords_only"},
+	regexp.MustCompile(`^/api/v2/projects$`):                           {"limit", "offset"},
+	regexp.MustCompile(`^/api/v2/people$`):                             {"limit", "page_token"},
+	regexp.MustCompile(`^/api/v2/search$`):                             {"limit", "page_token", "q"},
+	regexp.MustCompile(`^/api/v2/comments$`):                           {"limit", "page_token", "issue", "sort"},
+	regexp.MustCompile(`^/api/v2/artifacts$`):                          {"limit", "page_token", "issue", "project", "slug", "include"},
 	regexp.MustCompile(`^/api/v2/issues/[^/]+$`):                       {"include"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/events$`):                {"limit", "offset", "before", "sort"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/comment-threads$`):       {"limit", "offset"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/artifacts$`):             {"limit", "offset", "slug", "include"},
-	regexp.MustCompile(`^/api/v2/projects/[^/]+/artifacts$`):           {"limit", "offset", "slug", "include", "issue"},
 	regexp.MustCompile(`^/api/v2/artifacts/[^/]+(/versions/[0-9]+)?$`): {"include"},
 }
 
@@ -53,13 +53,24 @@ func refusedQueryKey(r *http.Request) string {
 	return ""
 }
 
+// routeOf is the address that r asks for. A list of what an issue or a project
+// holds names it in the query, so each has a handler of its own.
+func routeOf(r *http.Request) string {
+	owner := r.URL.Query()
+	maps.DeleteFunc(owner, func(key string, _ []string) bool { return key != "issue" && key != "project" })
+	if len(owner) == 0 {
+		return r.URL.EscapedPath()
+	}
+	return r.URL.EscapedPath() + "?" + owner.Encode()
+}
+
 func newFakeDispatch(t *testing.T) (*fakeDispatch, *Client) {
 	t.Helper()
 	fake := &fakeDispatch{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fake.mu.Lock()
 		fake.requests = append(fake.requests, r)
-		handler, ok := fake.routes[r.URL.EscapedPath()]
+		handler, ok := fake.routes[routeOf(r)]
 		fake.mu.Unlock()
 		if !strings.HasPrefix(r.URL.Path, "/api/v2/") {
 			t.Errorf("%s %s is no address of /api/v2", r.Method, r.URL.Path)
@@ -155,7 +166,7 @@ func answerDocuments(t *testing.T, w http.ResponseWriter, r *http.Request, rows 
 		found = append(found, document)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": found, "total": len(found), "limit": 20, "offset": 0})
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": found, "total": len(found), "next": nil})
 }
 
 func (f *fakeDispatch) last() *http.Request {
@@ -174,7 +185,7 @@ func (f *fakeDispatch) requestsTo(path string) []*http.Request {
 	defer f.mu.Unlock()
 	var requests []*http.Request
 	for _, request := range f.requests {
-		if request.URL.EscapedPath() == path {
+		if routeOf(request) == path {
 			requests = append(requests, request)
 		}
 	}
@@ -195,7 +206,7 @@ func TestNewClientRefusesNoURLOrNoToken(t *testing.T) {
 
 func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/search-results", `{"items":[
+	fake.answer("/api/v2/search", `{"items":[
 		{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"snippet":"<mark>realtime</mark> voice","href":"/issues/ABC-12","rank":0.00655},
 		{"kind":"document","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"artifact":{"slug":"spec"},"snippet":"the <mark>spec</mark>"},
 		{"kind":"comment","snippet":"no issue at all"}
@@ -215,11 +226,6 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	if got := request.URL.Query().Get("limit"); got != "5" {
 		t.Errorf("limit = %q", got)
 	}
-	// A search is Dispatch's normal one, words and meaning: the unit sends
-	// it the question said in the room (searchQuestion).
-	if _, set := request.URL.Query()["keywords_only"]; set {
-		t.Errorf("keywords_only = %q, want Dispatch's normal search", request.URL.Query().Get("keywords_only"))
-	}
 	if len(hits) != 3 {
 		t.Fatalf("hits = %+v, want 3", hits)
 	}
@@ -231,24 +237,6 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	}
 	if hits[2].IssueKey != "" {
 		t.Errorf("a hit with no issue names one: %+v", hits[2])
-	}
-}
-
-// TestSearchKeywordsAsksForWordsOnly: the keyword-only search asks Dispatch
-// for its words leg alone, which reaches no embedding model.
-func TestSearchKeywordsAsksForWordsOnly(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/search-results", `{"items":[{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"rank":0.5}]}`)
-	hits, err := client.SearchKeywords(context.Background(), "realtime voice", 5)
-	if err != nil {
-		t.Fatalf("SearchKeywords: %v", err)
-	}
-	query := fake.last().URL.Query()
-	if query.Get("keywords_only") != "true" || query.Get("q") != "realtime voice" || query.Get("limit") != "5" {
-		t.Errorf("query = %v, want keywords_only=true with q and limit", query)
-	}
-	if len(hits) != 1 || hits[0].IssueKey != "ABC-12" || hits[0].Score != 0.5 {
-		t.Errorf("hits = %+v", hits)
 	}
 }
 
@@ -264,41 +252,25 @@ func TestProjectsListsTheKeys(t *testing.T) {
 	}
 }
 
-func TestIssueReadsItsClaimAndHolder(t *testing.T) {
+func TestIssueReadsItsClaimAndSpec(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	fake.issue("ABC-12", `{"key":"ABC-12","title":"Realtime voice","status":"in_progress","priority":2,
-		"assignee":"person@example.com","updated_at":"2026-11-19T05:44:31.379816Z","parent":"ABC-1","open_asks":[{"id":"x"}],
+		"assignee":"person@example.com",
 		"primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec","kind":"doc"},{"id":"doc-2","slug":"notes","kind":"doc"}],
-		"claim":{"actor":{"kind":"session","id":"01a1f178","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"},
-		"reach":{"holder_state":"live","last_seen":"2026-11-19T06:10:28.392Z"}}`)
+		"claim":{"actor":{"kind":"session","id":"01a1f178","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"}}`)
 
 	issue, err := client.Issue(context.Background(), "abc-12")
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if issue.Key != "ABC-12" || issue.Status != "in_progress" || issue.Assignee != "person@example.com" || issue.OpenAsks != 1 || issue.Parent != "ABC-1" {
+	if issue.Key != "ABC-12" || issue.Status != "in_progress" || issue.Assignee != "person@example.com" {
 		t.Errorf("issue = %+v", issue)
 	}
 	if issue.Claim == nil || issue.Claim.Actor.Kind != "session" || issue.Claim.Actor.ID != "01a1f178" || issue.Claim.Actor.Title() != "Legion architect" {
 		t.Errorf("claim = %+v", issue.Claim)
 	}
-	if issue.Reach.HolderState != "live" || issue.Reach.LastSeen == nil || !issue.Reach.LastSeen.Equal(time.Date(2026, 11, 19, 6, 10, 28, 392000000, time.UTC)) {
-		t.Errorf("holder = %q, %v", issue.Reach.HolderState, issue.Reach.LastSeen)
-	}
 	if issue.PrimaryDocument() != "spec" {
 		t.Errorf("primary document = %q, want spec", issue.PrimaryDocument())
-	}
-}
-
-func TestIssueWithNoClaimHasNoHolder(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.issue("ABC-13", `{"key":"ABC-13","status":"backlog","claim":null,"reach":{"holder_state":null,"last_seen":null}}`)
-	issue, err := client.Issue(context.Background(), "ABC-13")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if issue.Claim != nil || issue.Reach.HolderState != "" || issue.Reach.LastSeen != nil {
-		t.Errorf("issue with no claim = %+v", issue)
 	}
 }
 
@@ -311,46 +283,6 @@ func TestAnIssueKeyMustLookLikeOne(t *testing.T) {
 	}
 	if len(fake.requests) != 0 {
 		t.Errorf("a bad key reached Dispatch: %d requests", len(fake.requests))
-	}
-}
-
-func TestEventsAsksForTheNewestFirst(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/issues/ABC-12/events", `{"items":[
-		{"seq":7,"type":"comment.created","created_at":"2026-11-19T05:44:31Z","actor":{"kind":"session","id":"s-2","origin":{"session_title":"Worker"},"owner":"person@example.com"},"payload":{"body":"Merged PR 80."}},
-		{"seq":6,"type":"issue.updated","created_at":"2026-11-19T05:40:00Z","actor":{"kind":"user","id":"person@example.com"},"payload":{}}
-	],"total":7,"limit":20,"offset":0}`)
-
-	events, err := client.Events(context.Background(), "ABC-12", 0, 20)
-	if err != nil {
-		t.Fatalf("Events: %v", err)
-	}
-	query := fake.last().URL.Query()
-	if query.Get("sort") != "-seq" || query.Get("limit") != "20" || query.Has("before") {
-		t.Errorf("events query = %v", query)
-	}
-	if len(events) != 2 || events[0].Type != "comment.created" || events[0].Actor.ID != "s-2" || events[0].Actor.Kind != "session" || events[1].Actor.Kind != "user" {
-		t.Fatalf("events = %+v", events)
-	}
-	if events[0].Seq != 7 || events[1].Seq != 6 {
-		t.Errorf("sequence numbers = %d, %d, want 7, 6", events[0].Seq, events[1].Seq)
-	}
-	if !strings.Contains(string(events[0].Payload), "Merged PR 80.") {
-		t.Errorf("payload = %s", events[0].Payload)
-	}
-}
-
-// TestEventsPagesBeforeASequenceNumber fails if a read of the events older
-// than an event does not ask Dispatch for those before its sequence number,
-// newest first, as GET /api/v2/issues/{key}/events pages them.
-func TestEventsPagesBeforeASequenceNumber(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/issues/ABC-12/events", `{"items":[],"total":0,"limit":50,"offset":0}`)
-	if _, err := client.Events(context.Background(), "ABC-12", 51, 50); err != nil {
-		t.Fatalf("Events: %v", err)
-	}
-	if query := fake.last().URL.Query(); query.Get("sort") != "-seq" || query.Get("limit") != "50" || query.Get("before") != "51" {
-		t.Errorf("events query = %v, want sort -seq, limit 50, before 51", query)
 	}
 }
 
@@ -378,21 +310,6 @@ func TestRoleHoldersReadsTheLegionRoles(t *testing.T) {
 	}
 	if _, err := client.RoleHolders(context.Background(), "ABC-1/events"); !errors.Is(err, ErrBadIssueKey) {
 		t.Errorf("RoleHolders of a bad key = %v, want ErrBadIssueKey", err)
-	}
-}
-
-func TestDocumentTextReadsTheMarkdown(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/issues/ABC-12/artifacts", `{"id":"doc-1","slug":"spec","markdown":"## Summary\n\nBuild it.","token":"t","version":3}`)
-	text, err := client.DocumentText(context.Background(), "ABC-12", "spec")
-	if err != nil {
-		t.Fatalf("DocumentText: %v", err)
-	}
-	if text != "## Summary\n\nBuild it." {
-		t.Errorf("text = %q", text)
-	}
-	if _, err := client.DocumentText(context.Background(), "ABC-12", "../../me"); err == nil {
-		t.Error("a slug with a path in it was sent")
 	}
 }
 
@@ -435,7 +352,7 @@ func TestAFailedSearchCarriesNoQueryWords(t *testing.T) {
 // query; the error keeps the status and code and drops the text.
 func TestARefusalCarriesNoQueryWords(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.routes["/api/v2/search-results"] = func(w http.ResponseWriter, _ *http.Request) {
+	fake.routes["/api/v2/search"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"code":"BAD_QUERY","error":"cannot search for private room words"}`))
 	}
@@ -465,7 +382,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = unreachable.Events(context.Background(), "LAST-24", 0, 5)
+	_, err = unreachable.Issue(context.Background(), "LAST-24")
 	if !errors.Is(err, ErrUnreachable) || strings.Contains(err.Error(), "LAST") {
 		t.Fatalf("an unreachable read of LAST-24 = %v", err)
 	}
@@ -478,7 +395,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 func TestARefusalWhoseBodyStallsKeepsItsStatus(t *testing.T) {
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK} {
 		fake, client := newFakeDispatch(t)
-		fake.routes["/api/v2/search-results"] = func(w http.ResponseWriter, r *http.Request) {
+		fake.routes["/api/v2/search"] = func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			w.(http.Flusher).Flush()

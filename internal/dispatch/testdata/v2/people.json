@@ -1,0 +1,5 @@
+{"items":[
+{"email": "person-1@example.test", "name": "Ada Park"},
+{"email": "person-2@example.test", "name": "Ben Ode"},
+{"email": "person-3@example.test", "name": null}
+],"total": 3, "next": null}

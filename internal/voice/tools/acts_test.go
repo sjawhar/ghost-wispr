@@ -161,6 +161,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, r.Method+" "+r.URL.Path)
 		var body struct {
+			Issue string `json:"issue"`
 			Body  string `json:"body"`
 			Actor struct {
 				ID string `json:"id"`
@@ -169,7 +170,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if r.URL.Path == "/api/v2/issues/TEST-9/comments" {
+		if r.URL.Path == "/api/v2/comments" && body.Issue == "TEST-9" {
 			reason = body.Body
 			actor = body.Actor.ID
 		}
@@ -178,15 +179,15 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		case "POST /api/v2/issues":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v2/issues/TEST-1/comments", "POST /api/v2/issues/TEST-9/comments":
+		case "POST /api/v2/comments":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
-		case "POST /api/v2/issues/TEST-1/asks":
+		case "POST /api/v2/asks":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		case "DELETE /api/v2/comments/comment-1":
 			_, _ = w.Write([]byte(`{"id":"comment-1","deleted_at":"2026-12-09T00:00:00Z"}`))
-		case "PUT /api/v2/asks/ask-1/state":
+		case "PATCH /api/v2/asks/ask-1":
 			_, _ = w.Write([]byte(`{"id":"ask-1","state":"resolved","resolution":{"kind":"retracted"}}`))
 		case "PATCH /api/v2/issues/TEST-9":
 			_, _ = w.Write([]byte(`{"issue":{"key":"TEST-9","status":"done"},"changed":true}`))
@@ -220,7 +221,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		runAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i)
 	}
-	want := "[POST /api/v2/issues POST /api/v2/issues/TEST-1/comments POST /api/v2/issues/TEST-1/comments POST /api/v2/issues/TEST-1/asks POST /api/v2/issues/TEST-9/comments PATCH /api/v2/issues/TEST-9 DELETE /api/v2/comments/comment-1 DELETE /api/v2/comments/comment-1 PUT /api/v2/asks/ask-1/state]"
+	want := "[POST /api/v2/issues POST /api/v2/comments POST /api/v2/comments POST /api/v2/asks POST /api/v2/comments PATCH /api/v2/issues/TEST-9 DELETE /api/v2/comments/comment-1 DELETE /api/v2/comments/comment-1 PATCH /api/v2/asks/ask-1]"
 	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
 		t.Fatalf("requests %v reason %q actor %q", requests, reason, actor)
 	}
@@ -261,9 +262,9 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.Path)
 		switch r.URL.Path {
-		case "/api/v2/users", "/api/v2/asks/ask-1":
+		case "/api/v2/people", "/api/v2/asks/ask-1":
 			w.WriteHeader(http.StatusForbidden)
-		case "/api/v2/issues/TEST-1/asks":
+		case "/api/v2/asks":
 			var body struct {
 				Question string `json:"question"`
 				AskedOf  string `json:"asked_of"`
@@ -283,7 +284,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	for _, control := range []struct{ method, path string }{{"GET", "/api/v2/users"}, {"PATCH", "/api/v2/asks/ask-1"}} {
+	for _, control := range []struct{ method, path string }{{"GET", "/api/v2/people"}, {"PATCH", "/api/v2/asks/ask-1"}} {
 		req, err := http.NewRequest(control.method, server.URL+control.path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -306,7 +307,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	store := &actStore{}
 	set := New(&Config{Records: actRecords{}, Writer: client, Store: store})
 	runAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
-	if fmt.Sprint(paths) != "[POST /api/v2/issues/TEST-1/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
+	if fmt.Sprint(paths) != "[POST /api/v2/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
 		t.Fatalf("paths %v question %q", paths, question)
 	}
 }
@@ -319,10 +320,10 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		case "POST /api/v2/issues":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v2/issues/TEST-1/comments":
+		case "POST /api/v2/comments":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
-		case "POST /api/v2/issues/TEST-1/asks":
+		case "POST /api/v2/asks":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		default:

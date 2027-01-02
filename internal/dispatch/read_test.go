@@ -44,10 +44,12 @@ func TestDispatchReadReadsEachReferenceKind(t *testing.T) {
 	fake.answer("/api/v2/artifacts/spec-id/versions/7", `{"markdown":"pinned spec"}`)
 	fake.answer("/api/v2/artifacts/design-id/versions/3", `{"markdown":"pinned design"}`)
 	// A retired document is in no issue's own list, and a list by slug gives it.
-	fake.documents("/api/v2/issues/ABC-1/artifacts", `{"id":"old-id","slug":"old-plan","name":"old-plan.md","retired":true,"markdown":"retired plan"}`)
+	fake.documents("/api/v2/artifacts?issue=ABC-1", `{"id":"old-id","slug":"old-plan","name":"old-plan.md","retired":true,"markdown":"retired plan"}`)
 	fake.answer("/api/v2/artifacts/old-id/versions/4", `{"markdown":"pinned retired plan"}`)
+	// The list of a project also holds the documents of its issues.
+	fake.documents("/api/v2/artifacts?project=OPS", `{"id":"issues-id","slug":"guide","name":"guide.md","markdown":"a guide of OPS-1"}`)
 	// The name of one document is the slug of another: the slug is meant.
-	fake.documents("/api/v2/projects/OPS/artifacts",
+	fake.documents("/api/v2/artifacts?issue=none&project=OPS",
 		`{"id":"other-id","slug":"guide-2","name":"guide","markdown":"another guide"}`,
 		`{"id":"guide-id","slug":"guide","name":"guide.md","markdown":"current guide"}`)
 	fake.answer("/api/v2/artifacts/guide-id/versions/2", `{"markdown":"pinned guide"}`)
@@ -107,6 +109,54 @@ func TestAPinOnACommentIsRefusedNotAnsweredWithTheCurrentText(t *testing.T) {
 	}
 	if len(fake.requests) != 0 {
 		t.Errorf("pinned comment made %d HTTP requests, want none", len(fake.requests))
+	}
+}
+
+// TestAnIDIsOnePartOfAnAddress: an id that holds a mark of an address would
+// read another thing than the reference names.
+func TestAnIDIsOnePartOfAnAddress(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.answer("/api/v2/comments/abc", `{"id":"abc","body":"another comment"}`)
+	fake.answer("/api/v2/asks/abc", `{"id":"abc","question":"another question"}`)
+	for _, ref := range []string{
+		"dispatch://ABC-1/comment/abc%3Finclude=x", "dispatch://ABC-1/message/abc%3Finclude=x", "dispatch://ABC-1/ask/abc%3Finclude=x",
+		"dispatch://OPS/artifact/guide/comment/abc%3Finclude=x", "dispatch://OPS/artifact/guide/ask/abc%3Finclude=x", "dispatch://ABC-1/comment/..",
+	} {
+		if item, err := readDispatch(t, client, ref); !IsRefused(err) {
+			t.Errorf("Read(%q) = %+v, %v; want it refused", ref, item, err)
+		}
+	}
+	if len(fake.requests) != 0 {
+		t.Errorf("%d requests, want none", len(fake.requests))
+	}
+}
+
+// TestADeletedCommentSaysSo: Dispatch answers a deleted comment with no words,
+// which reads like one that says nothing.
+func TestADeletedCommentSaysSo(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.answer("/api/v2/comments/gone", `{"id":"gone","body":"","deleted_at":"2027-01-01T10:00:00Z"}`)
+	fake.answer("/api/v2/comments/there", `{"id":"there","body":"words","deleted_at":null}`)
+	for ref, want := range map[string]string{"dispatch://ABC-1/comment/gone": "deleted", "dispatch://ABC-1/message/gone": "deleted", "dispatch://ABC-1/comment/there": ""} {
+		if item, err := readDispatch(t, client, ref); err != nil || item.Status != want {
+			t.Errorf("Read(%q) = %+v, %v; want the status %q", ref, item, err, want)
+		}
+	}
+}
+
+// TestADocumentIsFoundBehindManyOfItsFileName: Dispatch also gives a slug the
+// documents that have it as their file name, page after page.
+func TestADocumentIsFoundBehindManyOfItsFileName(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.routes["/api/v2/artifacts?issue=ABC-1"] = func(w http.ResponseWriter, r *http.Request) {
+		answer := `{"items":[{"id":"1","slug":"plan-md-2","markdown":"other"}],"total":2,"next":"/api/v2/artifacts?issue=ABC-1&slug=plan-md&page_token=2"}`
+		if r.URL.Query().Get("page_token") == "2" {
+			answer = `{"items":[{"id":"2","slug":"plan-md","markdown":"the plan"}],"total":2,"next":null}`
+		}
+		_, _ = w.Write([]byte(answer))
+	}
+	if text, err := client.documentText(context.Background(), &reference{issue: "ABC-1", slug: "plan-md"}, ""); err != nil || text != "the plan" {
+		t.Errorf("text = %q, %v; want the one document with that slug", text, err)
 	}
 }
 
@@ -204,29 +254,14 @@ func TestAPinOnAProjectArtifactRecordIsRefused(t *testing.T) {
 // document with no words. Members of other names are no text either.
 func TestDispatchReadRefusesWhatHasNoText(t *testing.T) {
 	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/projects/OPS/artifacts", `{"id":"file-id","slug":"photo","kind":"file","text":"other text","content":"other content"}`)
-	for ref, want := range map[string]APIError{
-		"dispatch://OPS/artifact/photo": {Status: http.StatusBadRequest, Code: "NOT_DOCUMENT"},
-		"dispatch://OPS/artifact/none":  {Status: http.StatusNotFound, Code: "ARTIFACT_NOT_FOUND"},
+	fake.documents("/api/v2/artifacts?issue=none&project=OPS", `{"id":"file-id","slug":"photo","kind":"file","text":"other text","content":"other content"}`)
+	for ref, want := range map[string]error{
+		"dispatch://OPS/artifact/photo": ErrNoText,
+		"dispatch://OPS/artifact/none":  ErrNoDocument,
 	} {
-		item, err := readDispatch(t, client, ref)
-		var refused *APIError
-		if !errors.As(err, &refused) || refused.Status != want.Status || refused.Code != want.Code {
-			t.Errorf("Read(%q) = %+v, %v; want %d %s", ref, item, err, want.Status, want.Code)
+		if item, err := readDispatch(t, client, ref); !errors.Is(err, want) {
+			t.Errorf("Read(%q) = %+v, %v; want %v", ref, item, err, want)
 		}
-	}
-}
-
-// TestAProjectsDocumentIsNotAnIssues: the list of a project also holds the
-// documents of its issues, so the read asks for the project's own.
-func TestAProjectsDocumentIsNotAnIssues(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/projects/OPS/artifacts", `{"id":"guide-id","slug":"guide","markdown":"the guide"}`)
-	if _, err := readDispatch(t, client, "dispatch://OPS/artifact/guide"); err != nil {
-		t.Fatal(err)
-	}
-	if got := fake.last().URL.Query().Get("issue"); got != "none" {
-		t.Errorf("issue = %q, want none", got)
 	}
 }
 

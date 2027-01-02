@@ -149,17 +149,21 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	var answer struct {
 		ID string `json:"id"`
 	}
-	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
-		Body  string     `json:"body"`
-		Actor writeActor `json:"actor"`
-	}{quotePartyAddresses(body), actor}, &answer, false)
-	if err != nil {
+	if err := c.postComment(ctx, key, body, actor, &answer); err != nil {
 		return Created{}, err
 	}
 	if answer.ID == "" {
 		return Created{}, errors.New("dispatch: comment answer has no id")
 	}
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.ID}, nil
+}
+
+func (c *Client) postComment(ctx context.Context, key, body string, actor writeActor, into any) error {
+	return c.write(ctx, http.MethodPost, apiRoot+"comments", struct {
+		Issue string     `json:"issue"`
+		Body  string     `json:"body"`
+		Actor writeActor `json:"actor"`
+	}{key, quotePartyAddresses(body), actor}, into, false)
 }
 
 // OpenAsk opens a question on an issue.
@@ -181,11 +185,12 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 		ID              string `json:"id"`
 		WaitingOnPerson string `json:"waiting_on_person"`
 	}
-	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/asks", struct {
+	err = c.write(ctx, http.MethodPost, apiRoot+"asks", struct {
+		Issue    string     `json:"issue"`
 		Question string     `json:"question"`
 		AskedOf  string     `json:"asked_of"`
 		Actor    writeActor `json:"actor"`
-	}{quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
+	}{key, quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
 	if err != nil {
 		return Created{}, err
 	}
@@ -222,7 +227,7 @@ func (c *Client) RetractAsk(ctx context.Context, id string) error {
 	if !validSlug(id) {
 		return errors.New("dispatch: invalid ask id")
 	}
-	return c.write(ctx, http.MethodPut, apiRoot+"asks/"+id+"/state", struct {
+	return c.write(ctx, http.MethodPatch, apiRoot+"asks/"+id, struct {
 		State  string     `json:"state"`
 		Reason string     `json:"reason"`
 		Actor  writeActor `json:"actor"`
@@ -240,10 +245,7 @@ func (c *Client) CloseIssue(ctx context.Context, key, reason string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
-		Body  string     `json:"body"`
-		Actor writeActor `json:"actor"`
-	}{quotePartyAddresses(reason), actor}, nil, false); err != nil {
+	if err := c.postComment(ctx, key, reason, actor, nil); err != nil {
 		return err
 	}
 	actor, err = c.writeActor()
@@ -261,7 +263,7 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	if err != nil {
 		return errors.New("dispatch: cannot encode write")
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.base.JoinPath(path).String(), bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(context.WithValue(ctx, routeKey{}, "write"), method, c.base.JoinPath(path).String(), bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("dispatch: build write: %w", withoutURL(err))
 	}

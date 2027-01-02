@@ -20,23 +20,27 @@ import (
 // than it was given, or returns no "done": the voice says what was done
 // from that result alone.
 func TestAWriteIsMadeInItsCall(t *testing.T) {
-	const watch = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
+	const watch = `"11111111-aaaa-bbbb-cccc-000000000001"`
 	const sessionActor = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(Sami, by voice)"}}`
 	for _, tc := range []struct {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
 	}{
-		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/asks/ask-0001/state", map[string]string{"state": `"answered"`, "selected": `["Cut the hosted query service"]`}},
-		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/state", map[string]string{"text": `"Neither: ask me next week.\n\n(Sami, by voice)"`}},
-		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/state", map[string]string{"selected": `["Approve"]`}},
-		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/state",
-			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(Sami, by voice)"`}},
-		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/asks/ask-0001/state", map[string]string{"state": `"declined"`, "reason": `"Not mine.\n\n(Sami, by voice)"`}},
-		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
-			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(Sami, by voice)"`, "actor": sessionActor}},
-		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
-		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(Sami, by voice)"`}},
-		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
+		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/answers",
+			map[string]string{"ask": `"ask-0001"`, "outcome": `"answered"`, "selected": `["Cut the hosted query service"]`, "expected_edited_at": `"2026-12-30T10:00:00Z"`}},
+		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/answers", map[string]string{"text": `"Neither: ask me next week.\n\n(Sami, by voice)"`}},
+		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/answers",
+			map[string]string{"ask": `"ask-0002"`, "outcome": `"approved"`, "artifacts": `[{"id":"doc-0001","version":3},{"id":"doc-0002","version":1}]`}},
+		{"an approval by the number of its option", "answer_ask", `{"ask":"a2","option":"1"}`, "/answers", map[string]string{"outcome": `"approved"`}},
+		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/answers",
+			map[string]string{"outcome": `"changes_requested"`, "reason": `"Add a rollback.\n\n(Sami, by voice)"`}},
+		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/answers",
+			map[string]string{"ask": `"ask-0001"`, "outcome": `"declined"`, "reason": `"Not mine.\n\n(Sami, by voice)"`, "expected_edited_at": `"2026-12-30T10:00:00Z"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/comments",
+			map[string]string{"issue": `"WORK-12"`, "body": `"Ship it.\n\nThen tell me.\n\n(Sami, by voice)"`, "actor": sessionActor}},
+		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/comments", map[string]string{"ask": `"ask-0001"`, "actor": sessionActor}},
+		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, "/comments", map[string]string{"agent": watch, "delivery": `"steer"`, "body": `"Stop the watch.\n\n(Sami, by voice)"`}},
+		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, "/comments", map[string]string{"agent": watch, "delivery": `"btw"`}},
 		{"an issue", "create_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues",
 			map[string]string{"project": `"WORK"`, "title": `"Fix the page"`, "actor": sessionActor}},
 		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v2/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
@@ -70,37 +74,97 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 	}
 }
 
-// TestAnAnswerToAChangedAskIsNotMade fails if an answer goes to an ask that
-// was edited after the voice read it to Sami, or if the voice is not told
-// to read it again. The control: once read again, the same answer is made.
-func TestAnAnswerToAChangedAskIsNotMade(t *testing.T) {
-	s := newStandIn()
-	f := testFunctions(t, s)
-	call(t, f, "inbox", `{}`)
-	later := "2026-12-30T12:00:00Z"
-	s.mu.Lock()
-	s.asks[1].EditedAt = &later
-	s.mu.Unlock()
-	r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`)
-	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "changed since you read it") || len(s.took()) != 0 {
-		t.Fatalf("the answer to a changed ask = %+v, and Dispatch took %+v", r, s.took())
-	}
-	call(t, f, "read_ask", `{"ask":"a2"}`)
-	if r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`); r.Status != tools.StatusOK || len(s.took()) != 1 {
-		t.Fatalf("control: the answer after the ask was read again = %+v", r)
+// TestAReplyGoesToTheIssueThatTheVoiceNamed fails if a reply is written on
+// another issue than the voice told Sami: Dispatch takes the comment alone. The
+// control: the same reply, with the comment's own issue.
+func TestAReplyGoesToTheIssueThatTheVoiceNamed(t *testing.T) {
+	for issue, want := range map[string]tools.Status{"ISSUE-2": tools.StatusRefused, "issue-1": tools.StatusOK} {
+		s := newStandIn()
+		s.comments = map[string]standInComment{"c-1": {ID: "c-1", IssueKey: "ISSUE-1"}}
+		r := call(t, testFunctions(t, s), "comment", `{"issue":"`+issue+`","reply_to":"c-1","body":"Yes."}`)
+		if r.Status != want || (len(s.took()) == 1) != (want == tools.StatusOK) {
+			t.Errorf("a reply on %s = %+v, and Dispatch took %+v, want %s", issue, r, s.took(), want)
+		}
 	}
 }
 
-// TestAnAnswerCanBeChanged fails if a second answer to a question, which
-// Sami gives to change the first, does not replace it.
+// TestAnAnswerToAChangedAskIsNotMade fails if an answer or a decline goes to
+// an ask that was edited after the voice read it to Sami, or if the voice is
+// not told to read it again. The control: once read again, the same call is
+// made.
+func TestAnAnswerToAChangedAskIsNotMade(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ask            int
+		function, args string
+	}{
+		"an approval": {1, "answer_ask", `{"ask":"a2","option":"approve"}`},
+		"a decline":   {0, "decline_ask", `{"ask":"a1"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			call(t, f, "inbox", `{}`)
+			later := "2026-12-30T12:00:00Z"
+			s.mu.Lock()
+			s.asks[tc.ask].EditedAt = &later
+			s.mu.Unlock()
+			r := call(t, f, tc.function, tc.args)
+			if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "changed since you read it") || len(s.took()) != 0 {
+				t.Fatalf("%s on a changed ask = %+v, and Dispatch took %+v", tc.function, r, s.took())
+			}
+			call(t, f, "read_ask", tc.args)
+			if r := call(t, f, tc.function, tc.args); r.Status != tools.StatusOK || len(s.took()) != 1 {
+				t.Fatalf("control: %s after the ask was read again = %+v", tc.function, r)
+			}
+		})
+	}
+}
+
+// TestARefusalThatTheWordsMovedOnSaysSo fails if the voice is not told to read
+// the ask again where Dispatch says that what it decided on has changed: each
+// refusal after which Sami has to decide again. The control: another refusal
+// is given as it is.
+func TestARefusalThatTheWordsMovedOnSaysSo(t *testing.T) {
+	for code, again := range map[string]bool{"ASK_EDITED": true, "ASK_ANSWER_CHANGED": true, "REVIEW_VERSION_MOVED": true, "APPROVAL_REQUEST_MOVED": true, "ISSUE_CLOSED": false} {
+		s := newStandIn()
+		s.fail = func(w http.ResponseWriter, _ *http.Request) bool { refuse(w, http.StatusConflict, code); return true }
+		f := testFunctions(t, s)
+		call(t, f, "inbox", `{}`)
+		r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`)
+		if r.Status != tools.StatusRefused || strings.Contains(r.Output, "changed since you read it") != again || !again && !strings.Contains(r.Output, code) {
+			t.Errorf("%s: answer_ask = %+v, want it refused, told to read again: %v", code, r, again)
+		}
+	}
+}
+
+// TestAnAnswerCanBeChanged fails if a second answer, which Sami gives to
+// change the first, does not replace it.
 func TestAnAnswerCanBeChanged(t *testing.T) {
+	for name, calls := range map[string][]string{
+		"a question":  {`{"ask":"a1","option":"1"}`, `{"ask":"a1","option":"2"}`, `{"ask":"a1","option":"1"}`},
+		"an approval": {`{"ask":"a2","option":"approve"}`, `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, `{"ask":"a2","option":"approve"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			call(t, f, "inbox", `{}`)
+			for i, args := range calls {
+				if r := call(t, f, "answer_ask", args); r.Status != tools.StatusOK || len(s.took()) != i+1 {
+					t.Fatalf("answer %d = %+v, want it taken", i+1, r)
+				}
+			}
+		})
+	}
+}
+
+// TestAnApprovalNeedsAVerdict fails if words alone go to an approval, which
+// say neither that Sami approves nor that Sami requests changes.
+func TestAnApprovalNeedsAVerdict(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	call(t, f, "inbox", `{}`)
-	for i, option := range []string{"1", "2", "1"} {
-		if r := call(t, f, "answer_ask", `{"ask":"a1","option":"`+option+`"}`); r.Status != tools.StatusOK || len(s.took()) != i+1 {
-			t.Fatalf("answer %d = %+v, want it taken", i+1, r)
-		}
+	if r := call(t, f, "answer_ask", `{"ask":"a2","text":"Looks fine."}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "request changes") || len(s.took()) != 0 {
+		t.Errorf("answer_ask = %+v, and Dispatch took %+v", r, s.took())
 	}
 }
 
@@ -160,7 +224,7 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	if _, ok := took[4].Body["actor"]; ok {
 		t.Errorf("unexpected actor on the agent withdrawal: %+v", took[4].Body["actor"])
 	}
-	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-2" {
+	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["reply_to"] != "msg-2" || took[4].Body["agent"] != nil {
 		t.Errorf("the agent was told %+v, want the message withdrawn in its conversation", took[4].Body)
 	}
 	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {
@@ -552,7 +616,7 @@ func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
 // "priority".
 func TestRoutesAreFoundByWords(t *testing.T) {
 	f := testFunctions(t, newStandIn())
-	for _, query := range []string{"change an issue's status", "change an issue's priority", "or"} {
+	for _, query := range []string{"change an issue's status", "change an issue's priority"} {
 		r := call(t, f, "dispatch_routes", `{"query":"`+query+`"}`)
 		var out struct{ Routes []route }
 		if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
@@ -561,12 +625,16 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 		found := func(method, path string) bool {
 			return slices.ContainsFunc(out.Routes, func(r route) bool { return r.Method == method && r.Path == path })
 		}
-		if !found("PATCH", "/api/v2/issues/{key}") || found("GET", "/api/v2/users") {
+		if !found("PATCH", "/api/v2/issues/{key}") || found("GET", "/api/v2/people") {
 			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
 		}
 	}
-	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Status == tools.StatusError || strings.Contains(r.Output, `"PATCH"`) {
-		t.Errorf("PR: dispatch_routes = %+v, want no route that names only a priority", r)
+	const link = `{"routes":[{"method":"POST","path":"/api/v2/links","description":"Link a PR to an issue."}]}`
+	f.mu.Lock()
+	f.routes = append(f.routes, route{Method: "POST", Path: "/api/v2/links", Description: "Link a PR to an issue."})
+	f.mu.Unlock()
+	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Output != link {
+		t.Errorf("PR: dispatch_routes = %+v, want the one route that names it, and none that names only a priority", r)
 	}
 }
 

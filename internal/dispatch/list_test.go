@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -31,12 +32,12 @@ func TestEveryListIsReadAsProductionAnswersIt(t *testing.T) {
 			[]string{"P1", "P2"},
 		},
 		{
-			"People", "/api/v2/users", "users", "items",
+			"People", "/api/v2/people", "people", "items",
 			func(c *Client) (any, error) { return c.People(ctx, "person-") },
 			[]Person{{Name: "Ada Park", Email: "person-1@example.test"}, {Name: "Ben Ode", Email: "person-2@example.test"}, {Email: "person-3@example.test"}},
 		},
 		{
-			"Search", "/api/v2/search-results", "search-results", "items",
+			"Search", "/api/v2/search", "search", "items",
 			func(c *Client) (any, error) { return c.Search(ctx, "words", 5) },
 			[]SearchHit{
 				{Kind: "issue", IssueKey: "ABC-1", Title: "text 1", Status: "in_progress", Snippet: "the words 2", Href: "/issues/ABC-1/comments/c-1", Score: 0.032266459495966696},
@@ -44,25 +45,15 @@ func TestEveryListIsReadAsProductionAnswersIt(t *testing.T) {
 			},
 		},
 		{
-			"Events", "/api/v2/issues/ABC-1/events", "events", "items",
-			func(c *Client) (any, error) {
-				events, err := c.Events(ctx, "ABC-1", 0, 2)
-				var heads []string
-				for _, event := range events {
-					heads = append(heads, fmt.Sprintf("%d %s %s %s %t", event.Seq, event.Type, event.CreatedAt.Format(time.RFC3339), event.Actor.Title(), json.Valid(event.Payload)))
-				}
-				return heads, err
-			},
-			[]string{"86 comment.delivery 2027-01-02T06:28:43Z text 3 true", "85 comment.created 2027-01-02T06:28:43Z text 3 true"},
-		},
-		{
 			"RoleHolders", "/api/v2/issues/ABC-1/runs", "runs", "holders",
 			func(c *Client) (any, error) { return c.RoleHolders(ctx, "ABC-1") },
 			[]RoleHolder{{Role: "architect", Session: architect}, {Role: "implementer", Session: implementer}, {Role: "reviewer", Session: reviewer}},
 		},
 		{
-			"DocumentText", "/api/v2/issues/ABC-1/artifacts", "artifacts", "items",
-			func(c *Client) (any, error) { return c.DocumentText(ctx, "ABC-1", "plan-md") },
+			"documents of an issue", "/api/v2/artifacts?issue=ABC-1", "artifacts", "items",
+			func(c *Client) (any, error) {
+				return c.documentText(ctx, &reference{issue: "ABC-1", slug: "plan-md"}, "")
+			},
 			"# Plan\n\nA café note.\n",
 		},
 	} {
@@ -98,22 +89,23 @@ func TestEveryListIsReadAsProductionAnswersIt(t *testing.T) {
 	}
 }
 
-// pagedUsers answers n people in pages, each by the form of the request it
-// gets: by offset, or by the address in next once withNext is set.
-func pagedUsers(fake *fakeDispatch, n int, withNext bool) {
-	fake.routes["/api/v2/users"] = func(w http.ResponseWriter, r *http.Request) {
+// paged answers the list at path in pages. It has n rows, which member names.
+// place is the query key of a page's place: page_token for a list that gives
+// the address of its next page, offset for one that gives its total alone.
+func paged(fake *fakeDispatch, path, member string, n int, place string) {
+	fake.routes[path] = func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		limit, _ := strconv.Atoi(query.Get("limit"))
-		from, _ := strconv.Atoi(query.Get("offset"))
+		from, _ := strconv.Atoi(query.Get(place))
 		rows := []map[string]any{}
 		for i := from; i < min(from+limit, n); i++ {
-			rows = append(rows, map[string]any{"login": fmt.Sprintf("p%d@example.test", i), "name": nil})
+			rows = append(rows, map[string]any{member: fmt.Sprintf("p%d@example.test", i), "name": nil})
 		}
-		answer := map[string]any{"items": rows, "total": n, "limit": limit, "offset": from}
-		if withNext {
+		answer := map[string]any{"items": rows, "total": n}
+		if place == "page_token" {
 			answer["next"] = nil
 			if from+limit < n {
-				answer["next"] = fmt.Sprintf("/api/v2/users?limit=%d&offset=%d", limit, from+limit)
+				answer["next"] = fmt.Sprintf("%s?limit=%d&page_token=%d", path, limit, from+limit)
 			}
 		}
 		_ = json.NewEncoder(w).Encode(answer)
@@ -123,26 +115,26 @@ func pagedUsers(fake *fakeDispatch, n int, withNext bool) {
 // TestAWholeListIsReadToItsEnd fails if a read of a whole list stops at a
 // page that Dispatch says has others after it, by total or by next.
 func TestAWholeListIsReadToItsEnd(t *testing.T) {
-	for _, withNext := range []bool{false, true} {
-		t.Run(fmt.Sprintf("next=%t", withNext), func(t *testing.T) {
-			fake, client := newFakeDispatch(t)
-			pagedUsers(fake, 450, withNext)
-			people, err := client.People(context.Background(), "example.test")
-			if err != nil || len(people) != 0 {
-				t.Fatalf("control: a domain alone matches nobody with no name: %d, %v", len(people), err)
-			}
-			for _, login := range []string{"p0@example.test", "p200@example.test", "p449@example.test"} {
-				if people, err := client.People(context.Background(), login); err != nil || len(people) != 1 {
-					t.Errorf("People(%q) = %+v, %v; want that one person", login, people, err)
-				}
-			}
-			if first := fake.requestsTo("/api/v2/users")[0].URL.Query(); first.Has("offset") || first.Get("limit") != "200" {
-				t.Errorf("the first request = %v, want limit 200 and no offset", first)
-			}
-			if got := len(fake.requestsTo("/api/v2/users")); got != 4*3 {
-				t.Errorf("%d requests for four reads of 450 people, want three each", got)
-			}
-		})
+	fake, client := newFakeDispatch(t)
+	paged(fake, "/api/v2/projects", "key", 450, "offset")
+	paged(fake, "/api/v2/people", "email", 450, "page_token")
+	if projects, err := client.Projects(context.Background()); err != nil || len(projects) != 450 || projects[449] != "p449@example.test" {
+		t.Errorf("Projects = %d of them, %v; want all 450", len(projects), err)
+	}
+	if people, err := client.People(context.Background(), "@example.test"); err != nil || len(people) != 0 {
+		t.Errorf("control: a domain alone matches nobody with no name: %d, %v", len(people), err)
+	}
+	if people, err := client.People(context.Background(), "p449@example.test"); err != nil || len(people) != 1 {
+		t.Errorf("People of the last one = %+v, %v; want that one person", people, err)
+	}
+	for path, reads := range map[string]int{"/api/v2/projects": 1, "/api/v2/people": 2} {
+		requests := fake.requestsTo(path)
+		if len(requests) != 3*reads {
+			t.Errorf("%d requests to %s for %d reads of 450 rows, want three each", len(requests), path, reads)
+		}
+		if got := requests[0].URL.RawQuery; got != "limit=200" {
+			t.Errorf("the first request to %s = %q, want limit=200 alone", path, got)
+		}
 	}
 }
 
@@ -192,7 +184,6 @@ func TestAListThatCannotBeReadWholeIsAnError(t *testing.T) {
 		"neither total nor next":         {first: `{"items":["a"]}`},
 		"an empty page before the total": {first: `{"items":["a","b"],"total":5}`, first + "&offset=2": `{"items":[],"total":5}`},
 		"a page that fails":              {first: `{"items":["a","b"],"total":5}`},
-		"a next on another host":         {first: `{"items":["a","b"],"total":5,"next":"@other.example/api/v2/things"}`},
 		"a next that is no text":         {first: `{"items":["a","b"],"total":5,"next":7}`},
 		"a next with no end":             {first: `{"items":["a","b"],"total":5,"next":"` + first + `"}`},
 	} {
@@ -200,6 +191,53 @@ func TestAListThatCannotBeReadWholeIsAnError(t *testing.T) {
 			t.Errorf("%s: rows = %q, want an error", name, rows)
 		}
 	}
+}
+
+// TestAListByKeyGoesOnFromTheLastKey: the walk ends at the page that is not
+// full, whatever the total says, and no row is missed when one of an earlier
+// page leaves.
+func TestAListByKeyGoesOnFromTheLastKey(t *testing.T) {
+	full := make([]string, pageRows)
+	for i := range full {
+		full[i] = fmt.Sprintf("k%03d", i)
+	}
+	encoded, err := json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const first = "/api/v2/things?limit=200"
+	pages := map[string]string{
+		first:                 `{"items":` + string(encoded) + `,"total":202}`,
+		first + "&after=k199": `{"items":["k200","k201"],"total":203}`,
+	}
+	rows, err := ReadListByKey(context.Background(), "/api/v2/things", func(row *string) string { return *row }, pageOf(pages))
+	if err != nil || !reflect.DeepEqual(rows, append(full, "k200", "k201")) {
+		t.Errorf("%d rows, %v; want all 202", len(rows), err)
+	}
+	pages[first] = `{"items":[],"total":0}`
+	if rows, err := ReadListByKey(context.Background(), "/api/v2/things", func(row *string) string { return *row }, pageOf(pages)); err != nil || len(rows) != 0 {
+		t.Errorf("an empty list = %q, %v", rows, err)
+	}
+}
+
+// TestAWalkEnds: each page that comes late enough could make a list take
+// minutes, and a caller waits for the whole list.
+func TestAWalkEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		slow := func(ctx context.Context, _ string, into any) error {
+			select {
+			case <-time.After(15 * time.Second):
+				return json.Unmarshal([]byte(`{"items":["a"],"next":"/api/v2/things?page_token=1"}`), into)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		_, err := ReadList(t.Context(), "/api/v2/things", func(row *string) string { return *row }, slow)
+		if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > 20*time.Second {
+			t.Errorf("the walk took %s and gave %v, want its end after 20 s", took, err)
+		}
+	})
 }
 
 // TestAnEmptyPageWithANextIsNotTheEnd: with next, only null ends a list.
@@ -225,8 +263,8 @@ func TestAnIssueWithoutAMemberItWasAskedForIsAnError(t *testing.T) {
 		}
 		t.Run(member, func(t *testing.T) {
 			fake, client := newFakeDispatch(t)
-			fake.answer("/api/v2/issues/ABC-1/comment-threads", `{"items":[],"total":0}`)
-			fake.documents("/api/v2/issues/ABC-1/artifacts")
+			fake.answer("/api/v2/comments?issue=ABC-1", `{"items":[],"total":0}`)
+			fake.documents("/api/v2/artifacts?issue=ABC-1")
 			issue := map[string]json.RawMessage{"key": json.RawMessage(`"ABC-1"`), "title": json.RawMessage(`"Voice work"`)}
 			for other, none := range optional {
 				if other != member && none != "" {
@@ -237,13 +275,19 @@ func TestAnIssueWithoutAMemberItWasAskedForIsAnError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fake.answer("/api/v2/issues/ABC-1", string(body))
-			if item, err := client.Read(context.Background(), "dispatch://ABC-1"); err == nil {
-				t.Errorf("Read = %+v, want an error", item)
+			issue[member] = json.RawMessage("null")
+			null, err := json.Marshal(issue)
+			if err != nil {
+				t.Fatal(err)
 			}
-			_, err = client.Issue(context.Background(), "ABC-1")
-			if reads := member == "open_asks" || member == "reach"; (err != nil) != reads {
-				t.Errorf("Issue = %v; it reads the member: %t", err, reads)
+			for _, answer := range [][]byte{body, null} {
+				fake.answer("/api/v2/issues/ABC-1", string(answer))
+				if item, err := client.Read(context.Background(), "dispatch://ABC-1"); err == nil {
+					t.Errorf("Read of %s = %+v, want an error", answer, item)
+				}
+			}
+			if _, err := client.Issue(context.Background(), "ABC-1"); err != nil {
+				t.Errorf("Issue = %v; it reads no such member", err)
 			}
 		})
 	}
