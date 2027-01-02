@@ -101,11 +101,18 @@ func TestAPauseDuringAResumesPatternCheckCancelsTheResume(t *testing.T) {
 // the pause. The gate opening ran the check in beforeGateOpen, with
 // capture.control held (review 5958478401 of #79). Control: with no pause,
 // the gate opens and the light is red.
+//
+// The opening runs in the background, and its check is 33 commands whose
+// sleeps a busy machine stretches, so each case waits for the opening to end
+// (awaitOpenings), not for a time: the control gave it 1 s from the release
+// and timed out on CI, and a case that looks before the opening has ended
+// cannot see the red write it would make.
 func TestAPauseDuringALightReleasesPatternCheckKeepsTheLightOff(t *testing.T) {
 	runParallel(t)
 	for _, tc := range gateChecks {
 		t.Run(tc.name, func(t *testing.T) {
 			capture, second := gateOnReopenedLight(t, tc.known, tc.check)
+			openings := joinOpenings(t, capture)
 			capture.HoldForLight()
 			capture.ReleaseLightHold()
 			time.Sleep(50 * time.Millisecond) // the gate opening is under way
@@ -115,7 +122,8 @@ func TestAPauseDuringALightReleasesPatternCheckKeepsTheLightOff(t *testing.T) {
 			if took := time.Since(tapped); took > 500*time.Millisecond {
 				t.Fatalf("a pause tapped while the gate opens waited %v, want within 500ms", took.Round(time.Millisecond))
 			}
-			time.Sleep(tc.check + 300*time.Millisecond) // the gate opening ends
+			awaitOpenings(t, capture, openings)
+			time.Sleep(time.Until(tapped.Add(tc.check + 300*time.Millisecond))) // and no less than the opening takes on an idle machine
 			if !capture.IsPaused() || !capture.isClosed() {
 				t.Fatalf("after the pause: paused %t, gate closed %t; want both", capture.IsPaused(), capture.isClosed())
 			}
@@ -126,12 +134,45 @@ func TestAPauseDuringALightReleasesPatternCheckKeepsTheLightOff(t *testing.T) {
 	}
 	t.Run("control: no pause, the gate opens with the light red", func(t *testing.T) {
 		capture, second := gateOnReopenedLight(t, false, 33*11*time.Millisecond)
+		openings := joinOpenings(t, capture)
 		capture.HoldForLight()
 		capture.ReleaseLightHold()
-		waitForHardware(t, "the gate open and the light red after the release", func() bool {
-			return !capture.isClosed() && second.isRed()
-		})
+		awaitOpenings(t, capture, openings)
+		if capture.isClosed() || !second.isRed() {
+			t.Fatalf("once the gate opening after the release ended: gate closed %t, light red %t; want it open and red", capture.isClosed(), second.isRed())
+		}
 	})
+}
+
+// joinOpenings runs capture's gate openings, and the settling of its
+// closings, as work the test joins (joinedWork), as the program runs them on
+// the session manager. Call it before the gate first closes.
+func joinOpenings(t *testing.T, capture *captureGate) *joinedWork {
+	t.Helper()
+	work := &joinedWork{ctx: t.Context(), t: t}
+	capture.background = work
+	t.Cleanup(work.stop)
+	return work
+}
+
+// awaitOpenings waits for capture's latest closing to settle, so that no
+// settling joins work while it waits, then for work's gate openings to end.
+// It fails the test if either takes longer than testWait.
+func awaitOpenings(t *testing.T, capture *captureGate, work *joinedWork) {
+	t.Helper()
+	capture.mu.Lock()
+	settled := capture.settled
+	capture.mu.Unlock()
+	select {
+	case <-settled:
+	case <-time.After(testWait):
+		t.Fatalf("the gate's latest closing did not settle within %v", testWait)
+	}
+	select {
+	case <-goDone(work.running.Wait):
+	case <-time.After(testWait):
+		t.Fatalf("the gate opening did not end within %v", testWait)
+	}
 }
 
 // TestACheckStepOfAReplacedLightSendsNothing fails if a step of a pattern
