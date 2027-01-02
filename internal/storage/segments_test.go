@@ -92,6 +92,20 @@ func deleteRefinedAudioTestSegment(t *testing.T, store *SQLiteStore, id string, 
 	if index < 0 {
 		return ErrSegmentNotFound
 	}
+	pending, err := store.HasPendingSplice(id)
+	if err != nil {
+		return err
+	}
+	if pending {
+		// An earlier deletion's cut is pending, and no refinement runs
+		// until it is done (ErrSplicePending): this deletion is of the
+		// refined text that deletion left, as the app's next one is.
+		session, err := store.GetSession(id)
+		if err != nil {
+			return err
+		}
+		return store.DeleteRefinedSegmentAudio(id, liveSegmentID, session.RefinedRevision, &span)
+	}
 	revision, refined := publishRefinedSegmentTestSession(t, store, id, span.AudioPath, span.SHA256Before)
 	return store.DeleteRefinedSegmentAudio(id, refined[index].ID, revision, &span)
 }

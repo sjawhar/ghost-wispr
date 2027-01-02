@@ -65,6 +65,11 @@ type Store interface {
 	// refinement claim, only while that attempt holds the refinement and it
 	// is pending or running.
 	StartSummary(sessionID string, under *storage.RefinementClaim) (storage.SummaryClaim, error)
+	// StartUnownedSummary starts the session's summary as StartSummary
+	// does, in the same write only while no attempt at the session's
+	// refinement owns that summary (storage.SQLiteStore.StartUnownedSummary);
+	// otherwise it starts none and returns sql.ErrNoRows.
+	StartUnownedSummary(sessionID string, refinementMayBePending bool) (storage.SummaryClaim, error)
 	// UpdateSummary stores the summary under claim, as the summary of read's
 	// transcript revision, only while read's generation is still the
 	// session's transcript generation.

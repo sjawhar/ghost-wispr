@@ -222,6 +222,10 @@ func (s *storeMock) FailRefinement(claim storage.RefinementClaim, reason string)
 // StartSummary starts the summary, as the store does; under a refinement
 // claim, only while that claim holds the refinement and it is pending or
 // running.
+func (s *storeMock) StartUnownedSummary(id string, _ bool) (storage.SummaryClaim, error) {
+	return s.StartSummary(id, nil)
+}
+
 func (s *storeMock) StartSummary(id string, under *storage.RefinementClaim) (storage.SummaryClaim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

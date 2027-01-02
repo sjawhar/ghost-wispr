@@ -40,6 +40,20 @@ var ErrRefinementRunning = errors.New("the session's refinement is running")
 // unit and none removed that a Retry could restore.
 var ErrRefinementNotOwed = errors.New("this unit owes the session no refinement")
 
+// ErrSplicePending refuses an attempt at a session's refinement while a
+// deletion's cut of its recording is not finished: the recording still
+// holds the words the deletion took out of the text, and a refinement of it
+// would bring them back. The deletion refines the session after its cut
+// (the deletion runner, or the start's recovery of the cut).
+var ErrSplicePending = errors.New("a deletion's cut of the session's recording is not finished")
+
+// splicePending is the SQL condition of a session one of whose deletions
+// has not finished its cut of the recording (HasPendingSplice). "Delete
+// text and audio" records the cut in the write that deletes the words
+// (deleteRefinedSegment, recordSplice), and MarkSpliceComplete ends it once
+// the recording is replaced.
+const splicePending = `EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id AND deleted_segments.splice_complete = 0)`
+
 // refinementResumeRestoring marks a session whose refinement attempt holds
 // it and is restoring its recording first (StartRefinement on a session
 // whose recording is not all on the unit); the restore replaces it with
@@ -133,6 +147,32 @@ func (s *SQLiteStore) StartSummary(id string, under *RefinementClaim) (SummaryCl
 		return SummaryClaim{}, fmt.Errorf("start summary of session %s under a refinement claim of session %s", id, under.sessionID)
 	}
 	return startSummaryIn(s.db, id, ` AND refinement_attempt = ? AND refinement_attempt > 0 AND refinement_status IN ('pending', 'running')`, under.attempt)
+}
+
+// StartUnownedSummary starts session id's summary as StartSummary does, and
+// in the same write only while no attempt at the session's refinement owns
+// that summary: no start holds the refinement and has not yet claimed it
+// (refinement_resume seal_wait or restoring: StartRefinement,
+// RestoreAudioForRefinement, or the write that made the refinement pending
+// and owes it, as OwesRefinement, MergeSessions and RecordKeptRecording
+// do), no deletion's cut of its recording is pending (the deletion refines
+// the session after its cut), and, unless refinementMayBePending, the
+// refinement is neither pending nor running. That attempt's commit makes
+// the summary. Otherwise it starts nothing and returns sql.ErrNoRows. The
+// automatic retry's own mark (attempted) is not such a start's.
+//
+// The start's automatic retry makes the summary it owes through it
+// (cmd/ghost-wispr, summarizeOwedAfterRetry), so a person's Retry that
+// starts its attempt after the retry read the session is seen by the
+// summary's start itself.
+func (s *SQLiteStore) StartUnownedSummary(id string, refinementMayBePending bool) (SummaryClaim, error) {
+	extra := ` AND refinement_resume NOT IN (?, ?) AND NOT ` + splicePending
+	args := []any{refinementResumeSealWait, refinementResumeRestoring}
+	if !refinementMayBePending {
+		extra += ` AND refinement_status NOT IN (?, ?)`
+		args = append(args, RefinementPending, RefinementRunning)
+	}
+	return startSummaryIn(s.db, id, extra, args...)
 }
 
 // StartBackfillSummary starts session id's summary as StartSummary does,
@@ -408,7 +448,9 @@ func scanRefinementStart(row *sql.Row, id string) (RefinementClaim, error) {
 // starts nothing on a test session, a session that is not ended (an active
 // one, or one merged or discarded), or one with no recording on the unit and
 // none removed (ErrRefinementNotOwed), nor while the refinement is running
-// (ErrRefinementRunning): the running attempt's outcome stands.
+// (ErrRefinementRunning): the running attempt's outcome stands. Nor does it
+// start one while a deletion's cut of the recording is pending
+// (ErrSplicePending): the deletion refines the session after its cut.
 func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementClaim, error) {
 	if !owesRefinement(opts) {
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, ErrRefinementNotOwed)
@@ -417,7 +459,7 @@ func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementC
 		SET refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1,
 		    refinement_resume = CASE WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
 		WHERE id = ? AND status = 'ended' AND test_session = 0 AND (audio_path != '' OR audio_removed_at != '')
-		  AND refinement_status != 'running'`+refinementStartReturning, id), id)
+		  AND refinement_status != 'running' AND NOT `+splicePending+refinementStartReturning, id), id)
 	if err == nil {
 		return claim, nil
 	}
@@ -425,13 +467,16 @@ func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementC
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, err)
 	}
 	var status string
-	switch err := s.db.QueryRow(`SELECT refinement_status FROM sessions WHERE id = ?`, id).Scan(&status); {
+	var cutPending bool
+	switch err := s.db.QueryRow(`SELECT refinement_status, `+splicePending+` FROM sessions WHERE id = ?`, id).Scan(&status, &cutPending); {
 	case errors.Is(err, sql.ErrNoRows):
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, sql.ErrNoRows)
 	case err != nil:
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, err)
 	case status == RefinementRunning:
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, ErrRefinementRunning)
+	case cutPending:
+		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, ErrSplicePending)
 	}
 	return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, ErrRefinementNotOwed)
 }
@@ -450,45 +495,35 @@ func (s *SQLiteStore) RefinementHeld(claim RefinementClaim) (bool, error) {
 	return true, nil
 }
 
-// RefinementStartHolds reports whether a start other than the start's
-// automatic retry holds session id's refinement and has not yet claimed its
-// transcription: its mark is seal_wait or restoring. A person's Retry, a
-// merge or a deletion recovery writes such a mark when it starts its
-// attempt (StartRefinement, RestoreAudioForRefinement), and so does a write
-// that makes the refinement pending and owes it (OwesRefinement,
-// MergeSessions, RecordKeptRecording). The refinement keeps its status
-// (failed, say) until the attempt claims it. That attempt's commit makes
-// the session's summary. The automatic retry's own mark (attempted) is not
-// such a start's.
-func (s *SQLiteStore) RefinementStartHolds(id string) (bool, error) {
-	var holds bool
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND refinement_resume IN (?, ?))`,
-		id, refinementResumeSealWait, refinementResumeRestoring).Scan(&holds)
-	if err != nil {
-		return false, fmt.Errorf("read whether an attempt's start holds the refinement of session %s: %w", id, err)
-	}
-	return holds, nil
-}
-
 // ClaimRefinement marks claim's refinement running, dropping any earlier
 // refined transcript and its model, while claim still holds the
 // refinement, the refinement is not running already (a claim claims once),
-// and the session still names audioPath, the recording the attempt will
-// read: GC changes the audio path before it removes a file
-// (MarkAudioRemoved), and takes nothing from a held or running session. It
-// returns claim at the transcript generation it claimed at, which the
-// attempt's commit stores at (PublishRefinement, FailRefinement), and clears
-// the attempt's mark, but for the automatic retry's own (attempted), which
-// its end clears (FinishRefinementResume). When claim no longer holds the
-// refinement it returns ErrSuperseded; when it holds it and the session no
-// longer names audioPath, it claims nothing and reports false.
+// the session still names audioPath, the recording the attempt will read,
+// and no deletion's cut of that recording is pending: GC changes the audio
+// path before it removes a file (MarkAudioRemoved), and takes nothing from
+// a held or running session. It returns claim at the transcript generation
+// it claimed at, which the attempt's commit stores at (PublishRefinement,
+// FailRefinement), and clears the attempt's mark, but for the automatic
+// retry's own (attempted), which its end clears (FinishRefinementResume).
+// When claim no longer holds the refinement it returns ErrSuperseded; when
+// it holds it and a cut is pending, ErrSplicePending: the recording still
+// holds the deleted words, and the deletion refines the session after its
+// cut. When it holds it and the session no longer names audioPath, it
+// claims nothing and reports false.
+//
+// An attempt reads the recording only after its claim. A cut's deletion
+// commits only while the refinement is completed, so while no claim is
+// running (deleteRefinedSegment), and its write moves the transcript
+// generation, which an older claim's commit no longer matches
+// (PublishRefinement). So a refinement that stores its words read the
+// recording after its cut.
 func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (RefinementClaim, bool, error) {
 	var generation int
 	err := s.db.QueryRow(`UPDATE sessions
 		SET refined_transcript = '', refinement_status = 'running', refinement_model = '', refinement_generation = deletion_generation,
 		    refinement_resume = CASE WHEN refinement_resume = 'attempted' THEN refinement_resume ELSE '' END
 		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND refinement_status != 'running'
-		  AND audio_path = ? AND audio_path != '' AND status != 'merged' AND test_session = 0
+		  AND audio_path = ? AND audio_path != '' AND status != 'merged' AND test_session = 0 AND NOT `+splicePending+`
 		RETURNING refinement_generation`,
 		claim.sessionID, claim.attempt, audioPath).Scan(&generation)
 	if err == nil {
@@ -504,6 +539,13 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 	}
 	if !held {
 		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, ErrSuperseded)
+	}
+	var cutPending bool
+	if err := s.db.QueryRow(`SELECT `+splicePending+` FROM sessions WHERE id = ?`, claim.sessionID).Scan(&cutPending); err != nil {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
+	}
+	if cutPending {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, ErrSplicePending)
 	}
 	return claim, false, nil
 }
@@ -692,14 +734,16 @@ func (s *SQLiteStore) RestoreAudioUnrefined(id, beforeAudioPath, restoredAudioPa
 // The start takes new refinement and summary attempts, as StartRefinement
 // does, and marks the retry attempted until its end
 // (FinishRefinementResume). A session that cannot take its owed retry (a
-// deletion since, a person's Retry ran it, or it was merged) owes it no
-// more: the mark goes. A refusal because the refinement is pending or
+// deletion since, a person's Retry ran it, it was merged, or a deletion's
+// cut of its recording is pending, which the deletion refines after) owes
+// it no more: the mark goes. A refusal because the refinement is pending or
 // running keeps the mark: the refinement is under way, or owed.
 func (s *SQLiteStore) ClaimRefinementResume(id string) (RefinementClaim, bool, error) {
 	claim, err := scanRefinementStart(s.db.QueryRow(`UPDATE sessions
 		SET refinement_resume = 'attempted', refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
 		WHERE id = ? AND refinement_resume = 'pending' AND refinement_status IN ('failed', 'no_audio')
-		  AND deletion_generation = refinement_resume_generation AND status != 'merged' AND test_session = 0`+refinementStartReturning, id), id)
+		  AND deletion_generation = refinement_resume_generation AND status != 'merged' AND test_session = 0
+		  AND NOT `+splicePending+refinementStartReturning, id), id)
 	if err == nil {
 		return claim, true, nil
 	}

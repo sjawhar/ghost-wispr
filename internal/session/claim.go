@@ -27,6 +27,22 @@ func WithRefinementClaim(ctx context.Context, sessionID string, claim storage.Re
 	return context.WithValue(ctx, refinementClaimKey{}, ctxClaim{sessionID: sessionID, claim: claim})
 }
 
+// unownedSummaryKey is the context key of a summary that starts only while
+// no attempt at the session's refinement owns it (WithUnownedSummary).
+type unownedSummaryKey struct{}
+
+// WithUnownedSummary returns ctx for a summary (SummarizeSession) that
+// starts only while no attempt at the session's refinement owns it, checked
+// in the write that starts it (storage's StartUnownedSummary): a summary
+// another attempt's commit makes is not started, and SummarizeSession then
+// makes none and returns nil. refinementMayBePending leaves the
+// refinement's own status out of the check: the start's automatic retry
+// whose wait for the sealed lines ended leaves its refinement pending, and
+// still makes the summary.
+func WithUnownedSummary(ctx context.Context, refinementMayBePending bool) context.Context {
+	return context.WithValue(ctx, unownedSummaryKey{}, refinementMayBePending)
+}
+
 // ErrClaimForAnotherSession is in the error RefinementClaimOf returns when
 // ctx carries the claim of an attempt at another session's refinement: no
 // attempt writes the outcome of a session it did not start.

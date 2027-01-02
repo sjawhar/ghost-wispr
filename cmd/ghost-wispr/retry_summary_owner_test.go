@@ -680,20 +680,145 @@ func TestTheStartsRetryMakesNoSummaryAnotherMakerOwns(t *testing.T) {
 
 // TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary fails if
 // the start's automatic retry makes the summary of a session whose
-// refinement another attempt's start holds (storage's RefinementStartHolds).
+// refinement another attempt's start holds (storage's StartUnownedSummary).
 // A stop cut off the session's refinement, and the start owes it one
 // automatic retry. A person presses Retry refinement before that retry
-// reaches the session: the press's start marks the session (seal_wait), and
-// the refinement stays failed until the press claims it, so the retry's own
+// reaches the session: the press's start marks the session, and the
+// refinement stays failed until the press claims it, so the retry's own
 // start is refused. The press's commit makes the summary; the retry makes
 // none, and the start calls the summarizer once. The order is fixed: the
-// press starts, the retry ends, then the press refines.
+// press starts, the retry ends, then the press refines. Rows: the recording
+// on the unit, where the press's mark is seal_wait; and the recording the
+// disk cleanup removed, which Drive holds, where the mark is restoring: the
+// retry's entry check passes, and the press restores the recording first.
 func TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary(t *testing.T) {
 	runParallel(t)
-	const id = "20261120080132"
+	for _, tc := range []struct {
+		name    string
+		removed bool
+		mark    string
+	}{
+		{"the recording on the unit", false, "seal_wait"},
+		{"the recording on Drive only", true, "restoring"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "20261120080132"
+			dir := t.TempDir()
+			store := openResumeStore(t, filepath.Join(t.TempDir(), "retry-person-first.db"))
+			path := endedWithALine(t, store, dir, id, time.Date(2026, 11, 20, 8, 1, 32, 0, time.UTC))
+			cutOffRefinement(t, store, id, path)
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.removed {
+				// The disk cleanup took the recording, which Drive holds.
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '', audio_removed_at = ?, sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder-1' WHERE id = ?`,
+					"2026-11-20T09:00:00Z", storage.SyncSynced, storage.SyncStateSynced, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recovery := recoverAtStart(store) // the stop cut the refinement off
+			if _, err := store.RecoverInterruptedSummaries(); err != nil {
+				t.Fatal(err)
+			}
+			if !store.StartRetryOwns(id) {
+				t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", store.StartRetries())
+			}
+			summaries := &sessionSummaries{}
+			manager := session.NewManager(store, nil, summaries, nil, session.NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			manager.SetBatchTranscriber(&transcriptions{})
+			runner := deletionRunnerOf(t, store, manager, dir)
+			var restored atomic.Int32
+			runner.ensureRecordings = func(context.Context, storage.Session) (deletionRecordingSet, error) {
+				restored.Add(1) // Drive's copy comes back
+				if err := os.WriteFile(path, saved, 0o600); err != nil {
+					return deletionRecordingSet{}, err
+				}
+				return deletionRecordingSet{Paths: []string{path}}, nil
+			}
+			if err := runner.automaticRetryRefused(context.Background(), id); err != nil {
+				t.Fatalf("UNKNOWN: the retry's entry check refuses it (%v); the case needs it to pass", err)
+			}
+
+			// The press starts its attempt, as a person's Retry does first
+			// (retryRefinement, startRefinement), and refines after the retry.
+			press, err := runner.startRefinement(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pressed, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pressed.RefinementStatus != storage.RefinementFailed || resumeOf(t, store, id) != tc.mark {
+				t.Fatalf("UNKNOWN: after the press's start the refinement is %q and the mark %q; the case needs failed and %s", pressed.RefinementStatus, resumeOf(t, store, id), tc.mark)
+			}
+			recovery.retryRefused = runner.automaticRetryRefused
+			recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+			summaries.setPhase("retry")
+			recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+			recovery.retries.Wait()
+			afterRetry := resumeOf(t, store, id)
+			summaries.setPhase("press")
+			if err := runner.retryRefinement(press, id); err != nil {
+				t.Fatal(err)
+			}
+			joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := manager.StopBackground(joinCtx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retryCalls, pressCalls := summaries.count("retry", id), summaries.count("press", id)
+			t.Logf("mark after the retry %q; refinement %q, mark %q; restores from Drive %d; summary %q; summarizer calls: retry %d, press %d",
+				afterRetry, got.RefinementStatus, resumeOf(t, store, id), restored.Load(), got.SummaryStatus, retryCalls, pressCalls)
+			if got.RefinementStatus != storage.RefinementCompleted {
+				t.Fatalf("UNKNOWN: the press left the refinement %q (%s); the case needs it completed", got.RefinementStatus, got.RefinementError)
+			}
+			if tc.removed != (restored.Load() == 1) {
+				t.Fatalf("UNKNOWN: the press restored the recording from Drive %d times; the case needs %t", restored.Load(), tc.removed)
+			}
+			if retryCalls != 0 || pressCalls != 1 || summaries.total(id) != 1 {
+				t.Errorf("FAULT: the start called the summarizer %d times in the retry and %d in the press; want the press's one", retryCalls, pressCalls)
+			}
+		})
+	}
+}
+
+// TestAPressAsTheStartsRetryStartsItsSummaryMakesTheOneSummary fails if the
+// start's automatic retry makes the summary it owes while a person's Retry
+// refinement started after the retry read the session and before the
+// retry's summary started: the retry's summary would read the live words
+// and be stored, and the press's commit would call the summarizer again.
+// The summary's start checks who owns the summary in its own write
+// (storage's StartUnownedSummary), so it starts none, and the press's
+// commit makes the one summary, of the refined words. A stop cut off the
+// session's refinement, and its recording is gone, so the retry's entry
+// check refuses it and the retry makes the owed summary; inside that
+// summary, before its start, the person brings the recording back and
+// presses Retry refinement, which refines after the retry's pass.
+func TestAPressAsTheStartsRetryStartsItsSummaryMakesTheOneSummary(t *testing.T) {
+	runParallel(t)
+	const id = "20261120080143"
 	dir := t.TempDir()
-	store := openResumeStore(t, filepath.Join(t.TempDir(), "retry-person-first.db"))
-	cutOffRefinement(t, store, id, endedWithALine(t, store, dir, id, time.Date(2026, 11, 20, 8, 1, 32, 0, time.UTC)))
+	store := openResumeStore(t, filepath.Join(t.TempDir(), "retry-press-in-window.db"))
+	path := endedWithALine(t, store, dir, id, time.Date(2026, 11, 20, 8, 1, 43, 0, time.UTC))
+	cutOffRefinement(t, store, id, path)
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	recovery := recoverAtStart(store) // the stop cut the refinement off
 	if _, err := store.RecoverInterruptedSummaries(); err != nil {
 		t.Fatal(err)
@@ -706,29 +831,38 @@ func TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary(t *testing
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	manager.SetBatchTranscriber(&transcriptions{})
 	runner := deletionRunnerOf(t, store, manager, dir)
-
-	// The press starts its attempt, as a person's Retry does first
-	// (retryRefinement, startRefinement), and refines after the retry.
-	press, err := runner.startRefinement(context.Background(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pressed, err := store.GetSession(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pressed.RefinementStatus != storage.RefinementFailed || resumeOf(t, store, id) != "seal_wait" {
-		t.Fatalf("UNKNOWN: after the press's start the refinement is %q and the mark %q; the case needs failed and seal_wait", pressed.RefinementStatus, resumeOf(t, store, id))
-	}
 	recovery.retryRefused = runner.automaticRetryRefused
 	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+
+	var rest func(context.Context)
+	var pressErr error
+	pressed := false
+	inner := runner.summarize
+	runner.summarize = func(ctx context.Context, sessionID string, at time.Time) error {
+		if !pressed {
+			pressed = true
+			if err := os.WriteFile(path, saved, 0o600); err != nil {
+				t.Error(err)
+			}
+			rest, pressErr = runner.pressRetryRefinement(context.Background(), id)
+		}
+		return inner(ctx, sessionID, at)
+	}
 	summaries.setPhase("retry")
 	recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
 	recovery.retries.Wait()
-	summaries.setPhase("press")
-	if err := runner.retryRefinement(press, id); err != nil {
+	afterRetry, err := store.GetSession(id)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if !pressed {
+		t.Fatal("UNKNOWN: the retry made no owed summary, so the press never came")
+	}
+	if rest == nil {
+		t.Fatalf("UNKNOWN: the press started nothing: %v", pressErr)
+	}
+	summaries.setPhase("person")
+	rest(context.Background())
 	joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := manager.StopBackground(joinCtx); err != nil {
@@ -738,13 +872,24 @@ func TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	retryCalls, pressCalls := summaries.count("retry", id), summaries.count("press", id)
-	t.Logf("refinement %q, mark %q; summary %q; summarizer calls: retry %d, press %d", got.RefinementStatus, resumeOf(t, store, id), got.SummaryStatus, retryCalls, pressCalls)
-	if got.RefinementStatus != storage.RefinementCompleted {
-		t.Fatalf("UNKNOWN: the press left the refinement %q; the case needs it completed", got.RefinementStatus)
+	var summarized, refined int
+	if err := store.DB().QueryRow(`SELECT summarized_revision, refined_revision FROM sessions WHERE id = ?`, id).Scan(&summarized, &refined); err != nil {
+		t.Fatal(err)
 	}
-	if retryCalls != 0 || pressCalls != 1 || summaries.total(id) != 1 {
-		t.Errorf("FAULT: the start called the summarizer %d times in the retry and %d in the press; want the press's one", retryCalls, pressCalls)
+	retryCalls, personCalls := summaries.count("retry", id), summaries.count("person", id)
+	t.Logf("after the retry: summary %q; at the end: refinement %q, mark %q, summary %q of revision %d (refined %d); summarizer calls: retry %d, person %d",
+		afterRetry.SummaryStatus, got.RefinementStatus, resumeOf(t, store, id), got.SummaryStatus, summarized, refined, retryCalls, personCalls)
+	if got.RefinementStatus != storage.RefinementCompleted {
+		t.Fatalf("UNKNOWN: the press left the refinement %q (%s); the case needs it completed", got.RefinementStatus, got.RefinementError)
+	}
+	if afterRetry.SummaryStatus == storage.SummaryCompleted {
+		t.Errorf("FAULT: the retry stored a summary of the live words before the press refined")
+	}
+	if retryCalls != 0 || personCalls != 1 || summaries.total(id) != 1 {
+		t.Errorf("FAULT: the summarizer was called %d times in the retry and %d in the press; want the press's one", retryCalls, personCalls)
+	}
+	if got.SummaryStatus != storage.SummaryCompleted || summarized != refined {
+		t.Errorf("FAULT: summary %q of revision %d; want the summary of the refined revision %d", got.SummaryStatus, summarized, refined)
 	}
 }
 

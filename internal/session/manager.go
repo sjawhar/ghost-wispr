@@ -1077,7 +1077,9 @@ const (
 	// it; the commit records the failure and its reason (FailRefinement).
 	refinementFailed
 	// refinementSuperseded: a newer attempt holds the refinement, or a
-	// segment deletion changed the text: the commit writes nothing.
+	// segment deletion changed the text, or a deletion's cut of the
+	// recording is not finished (err, storage.ErrSplicePending): the commit
+	// writes nothing.
 	refinementSuperseded
 	// refinementWaitEnded: the stop, or the caller's context, ended the wait
 	// for the session's sealed lines: the commit writes nothing, and the
@@ -1134,6 +1136,12 @@ func (m *Manager) attemptRefinement(ctx context.Context, sessionID, audioPath, o
 	case errors.Is(err, storage.ErrSuperseded):
 		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement holds it, or a segment deletion changed its text", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
 		return attemptResult{outcome: refinementSuperseded}
+	case errors.Is(err, storage.ErrSplicePending):
+		// The recording still holds words a deletion took out: the
+		// deletion refines the session after its cut, and that attempt's
+		// commit makes the summary. This one gives way to it.
+		m.batchLogger.Info("batch refinement not started: a deletion's cut of the recording is not finished, and the deletion refines the session after it", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		return attemptResult{outcome: refinementSuperseded, err: err}
 	case err != nil:
 		return attemptResult{outcome: refinementFailed, reason: "its refinement could not be started: " + err.Error(), err: fmt.Errorf("mark refinement running: %w", err)}
 	case !claimed:
@@ -1182,6 +1190,9 @@ func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation str
 		return fmt.Errorf("refine session %s: %w: %w", sessionID, ErrRefinementWaitEnded, r.err)
 	case refinementSuperseded:
 		m.releaseRefinementSummary(sessionID, claim)
+		if r.err != nil {
+			return fmt.Errorf("refine session %s: %w: %w", sessionID, ErrRefinementSuperseded, r.err)
+		}
 		return fmt.Errorf("refine session %s: %w", sessionID, ErrRefinementSuperseded)
 	case refinementPublished:
 		_, summaryClaim, err := m.store.PublishRefinement(claim, r.result.Transcript, r.result.Model, r.result.Words, r.result.Segments)
@@ -1358,11 +1369,25 @@ func (m *Manager) SummarizeSession(ctx context.Context, sessionID string, starte
 // generateSummary starts session sessionID's summary (storage's StartSummary)
 // and makes it (summarizeUnder). A test session is never summarized. It
 // returns the error of a start the store refused, and makes no summary then.
+// When ctx asks for a summary no refinement attempt owns
+// (WithUnownedSummary), the start checks that in its write (storage's
+// StartUnownedSummary), and a start it refuses makes no summary and is no
+// error: the attempt that owns the summary makes it.
 func (m *Manager) generateSummary(ctx context.Context, sessionID string, startedAt time.Time) error {
 	if m.testSessionNotSummarized(sessionID) {
 		return nil
 	}
-	claim, err := m.store.StartSummary(sessionID, nil)
+	var claim storage.SummaryClaim
+	var err error
+	if refinementMayBePending, unowned := ctx.Value(unownedSummaryKey{}).(bool); unowned {
+		claim, err = m.store.StartUnownedSummary(sessionID, refinementMayBePending)
+		if errors.Is(err, sql.ErrNoRows) {
+			m.logger.Info("no summary started: an attempt at the session's refinement makes it, or the session was merged", "operation", "generate_summary", "session_id", sessionID)
+			return nil
+		}
+	} else {
+		claim, err = m.store.StartSummary(sessionID, nil)
+	}
 	if err != nil {
 		m.logger.Error("failed to start the summary; no summary is made", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return fmt.Errorf("summarize session %s: start its summary: %w", sessionID, err)

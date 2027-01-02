@@ -2590,14 +2590,22 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 		// whose recording is gone (no_audio): its Retry restores it. An
 		// attempt cut off while it restored its recording (restoring) is
 		// owed one also on a no_audio session: it was restoring that
-		// recording.
+		// recording. A session one of whose deletions has not finished its
+		// cut of the recording (splicePending) is owed none: the start's
+		// deletion recovery finishes the cut and then refines the session,
+		// which makes its summary (recoverPendingSplices), and a retry
+		// before the cut would read the deleted words.
 		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status = 'no_audio' THEN refinement_status ELSE 'failed' END,
 				refinement_error = CASE WHEN refinement_status = 'no_audio' THEN refinement_error ELSE 'a stop cut it off' END,
-				refinement_resume = 'pending', refinement_resume_generation = deletion_generation,
+				refinement_resume = CASE WHEN ` + splicePending + ` THEN '' ELSE 'pending' END, refinement_resume_generation = deletion_generation,
 				refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
 			WHERE refinement_status = 'running'
 			   OR (refinement_resume = 'seal_wait' AND refinement_status != 'no_audio' AND status NOT IN ('merged', 'discarded'))
 			   OR (refinement_resume = 'restoring' AND status NOT IN ('merged', 'discarded'))`, nil},
+		// A retry an earlier start owed and did not reach is owed no more
+		// once a cut of the session's recording is pending: the deletion
+		// recovery refines the session after the cut.
+		{`UPDATE sessions SET refinement_resume = '' WHERE refinement_resume = 'pending' AND ` + splicePending, nil},
 	} {
 		if _, err := tx.Exec(stmt.query, stmt.args...); err != nil {
 			return fmt.Errorf("recover stale refinements: %w", err)
