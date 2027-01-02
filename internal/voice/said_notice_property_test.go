@@ -15,12 +15,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// scriptTrials is how many scripts TestTheNoticesTheEndOwesMatchTheScript
-// runs, each generated from its own fixed seed (scriptSeed, trial).
-const (
-	scriptTrials = 2
-	scriptSeed   = 9984
-)
+// scriptTrials are the scripts TestTheNoticesTheEndOwesMatchTheScript runs,
+// each generated from its own fixed seed (scriptSeed, trial). Together they
+// reach every case that the coverage check counts (scriptTally.check).
+var scriptTrials = []int{1, 6}
+
+const scriptSeed = 9984
 
 // The words a script is made of. No word a message holds, digit names
 // included, is part of a longer word the voice can say: a fragment cut
@@ -667,6 +667,7 @@ func (s *noticeScript) says(x *scriptTexts, h *scriptHeard, msg int, undecided b
 type scriptCounts struct {
 	texts, notices, said, unsaid, saidSecond, saidUndecided, limit4                  int
 	refusedSaid, deleteBeforeSaid, next, held, heldLateRefused, ties, cutInsideWords int
+	refusedOnly                                                                      int
 }
 
 // scriptTally sums the counts of every trial.
@@ -704,7 +705,7 @@ func TestTheNoticesTheEndOwesMatchTheScript(t *testing.T) {
 	assertScriptWords(t)
 	tally := &scriptTally{ends: make(map[string]int)}
 	t.Cleanup(func() { tally.check(t) })
-	for trial := range scriptTrials {
+	for _, trial := range scriptTrials {
 		t.Run(fmt.Sprintf("seed_%02d", trial), func(t *testing.T) {
 			t.Parallel() // its runs take the slots (runParallel): a seed that held one while they wait would deadlock
 			script := newNoticeScript(trial)
@@ -792,6 +793,9 @@ func (s *noticeScript) compare(t *testing.T, tally *scriptTally, owed []string) 
 		if said && s.saidOnlyInSecond(x, h, i) {
 			counts.saidSecond++
 		}
+		if said && (decided || !s.crash()) && !s.saysInStore(x, h, i) {
+			counts.refusedOnly++
+		}
 		if owes == !said {
 			continue
 		}
@@ -805,6 +809,37 @@ func (s *noticeScript) compare(t *testing.T, tally *scriptTally, owed []string) 
 	s.coverage(h, &counts)
 	counts.notices, counts.texts = len(owed), x.read
 	tally.add(s, &counts)
+}
+
+// saysInStore is the oracle for msg with only the fragments that the store
+// took: it drops those said since the refusal still in force once the steps
+// ran. An end that read the voice's words from the said rows would miss the
+// rest.
+func (s *noticeScript) saysInStore(x *scriptTexts, h *scriptHeard, msg int) bool {
+	from := -1
+	for i := range s.steps {
+		switch s.steps[i].kind {
+		case scriptRefuse:
+			if from < 0 {
+				from = i
+			}
+		case scriptAllow:
+			from = -1
+		}
+	}
+	if from < 0 {
+		return true
+	}
+	refused := make(map[int]bool)
+	for _, st := range s.steps[from:] {
+		if st.kind == scriptSaid {
+			refused[st.index] = true
+		}
+	}
+	stored := *h
+	stored.order = slices.DeleteFunc(slices.Clone(h.order), func(f int) bool { return refused[f] })
+	said, _ := s.says(x, &stored, msg, true)
+	return said
 }
 
 func wordSet(words []string) map[string]bool {
@@ -899,6 +934,7 @@ func (tally *scriptTally) add(s *noticeScript, c *scriptCounts) {
 	tally.ties += c.ties
 	tally.notices += c.notices
 	tally.cutInsideWords += c.cutInsideWords
+	tally.refusedOnly += c.refusedOnly
 }
 
 // check reports what the trials covered, and fails a full run that missed a
@@ -907,13 +943,13 @@ func (tally *scriptTally) add(s *noticeScript, c *scriptCounts) {
 func (tally *scriptTally) check(t *testing.T) {
 	tally.mu.Lock()
 	defer tally.mu.Unlock()
-	t.Logf("%d trials (seeds (%d, 0) to (%d, %d)); ends %v; messages said %d (only by the second exchange %d, only with undecided words %d), unsaid %d; notices owed %d; "+
-		"crash exclusions %d; fragments said while the store refused said rows %d; other-session deletes before words %d; next meeting during the end %d; "+
-		"held outcomes %d (after their exchange ended, the store refusing said rows, %d); words cut across fragments %d; words said at the instant a message came %d; "+
-		"texts checked against contentWords %d",
-		tally.trials, scriptSeed, scriptSeed, scriptTrials-1, tally.ends, tally.said, tally.saidSecond, tally.saidUndecided, tally.unsaid, tally.notices,
-		tally.limit4, tally.refusedSaid, tally.deleteBeforeSaid, tally.next, tally.held, tally.heldLateRefused, tally.cutInsideWords, tally.ties, tally.texts)
-	if tally.trials < scriptTrials {
+	t.Logf("%d trials (seeds (%d, t) for t in %v); ends %v; messages said %d (only by the second exchange %d, only with undecided words %d), unsaid %d; notices owed %d; "+
+		"crash exclusions %d; fragments said while the store refused said rows %d; messages said only by words the store refused %d; other-session deletes before words %d; "+
+		"next meeting during the end %d; held outcomes %d (after their exchange ended, the store refusing said rows, %d); words cut across fragments %d; "+
+		"words said at the instant a message came %d; texts checked against contentWords %d",
+		tally.trials, scriptSeed, scriptTrials, tally.ends, tally.said, tally.saidSecond, tally.saidUndecided, tally.unsaid, tally.notices,
+		tally.limit4, tally.refusedSaid, tally.refusedOnly, tally.deleteBeforeSaid, tally.next, tally.held, tally.heldLateRefused, tally.cutInsideWords, tally.ties, tally.texts)
+	if tally.trials < len(scriptTrials) {
 		return
 	}
 	for _, end := range append(slices.Clone(midSpeechEnds), scriptCrashImage) {
@@ -924,8 +960,8 @@ func (tally *scriptTally) check(t *testing.T) {
 	for name, n := range map[string]int{
 		"a message said": tally.said, "a message unsaid": tally.unsaid, "a message said only by the second exchange": tally.saidSecond,
 		"a message said only with undecided words": tally.saidUndecided, "a fragment said while the store refused said rows": tally.refusedSaid,
-		"an other-session delete before words": tally.deleteBeforeSaid, "a next meeting during the end": tally.next,
-		"a held outcome": tally.held, "a word cut across fragments": tally.cutInsideWords,
+		"a message said only by words the store refused": tally.refusedOnly, "an other-session delete before words": tally.deleteBeforeSaid,
+		"a next meeting during the end": tally.next, "a held outcome": tally.held, "a word cut across fragments": tally.cutInsideWords,
 	} {
 		if n == 0 {
 			t.Errorf("control: no trial reached %s", name)
