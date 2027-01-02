@@ -230,7 +230,7 @@ func TestTheRecordingPlaysInStepIntoTheLoopback(t *testing.T) {
 	}
 }
 
-// TestSolR5ReplaySlowFillPreservesWakeSamples is Sol's round 5 finding 4 on
+// TestReviewR5ReplaySlowFillPreservesWakeSamples is review round 5 finding 4 on
 // #225 (a slow fill of the history ring could drop the request's own audio
 // while the command exits 0), ported to the loopback path. The loopback path
 // has no fill: the room's audio plays into the loopback's device 1 as the
@@ -240,7 +240,7 @@ func TestTheRecordingPlaysInStepIntoTheLoopback(t *testing.T) {
 // order, the late ones at once and none skipped, so all of the request's
 // audio (blocks 14 to 24, 1.4 s to 2.5 s) plays; and once caught up, the
 // buffers go on time again.
-func TestSolR5ReplaySlowFillPreservesWakeSamples(t *testing.T) {
+func TestReviewR5ReplaySlowFillPreservesWakeSamples(t *testing.T) {
 	const rate = 16000
 	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	clock := &testClock{now: start}

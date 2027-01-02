@@ -216,7 +216,7 @@ func head(texts []string, i int) string {
 // anything but ErrContextFull, does not keep it for the next session's seed,
 // logs an update's words, or logs nothing of the one it kept back. Its
 // control, the unbounded Context of 4b07a138, must take the context past the
-// bound: Sol's wire probe found 25,060 characters with the seed at 25,000
+// bound: a reviewer's wire probe found 25,060 characters with the seed at 25,000
 // and one held reply.
 func TestTheContextStaysWithin25000CharactersAfterAFullSeed(t *testing.T) {
 	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
@@ -393,7 +393,7 @@ func TestTheContextStaysWithin25000CharactersOverRepeatedUpdates(t *testing.T) {
 // voice is not sent while it fits, whatever its length, or, once it does
 // not fit, is answered with nil, or anything but ErrContextFull, or is not
 // kept for the next session's seed: Context must not acknowledge an update
-// it did not deliver. These follow Sol's re-review cases at 48bd222a:
+// it did not deliver. These follow the re-review cases at 48bd222a:
 // eleven held replies of 500 characters then a sentence (it fits), twelve
 // then the same sentence (it does not), and a long update, which fits below
 // 25,000.

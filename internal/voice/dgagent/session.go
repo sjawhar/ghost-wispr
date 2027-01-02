@@ -255,7 +255,7 @@ func (s *session) noteLocked(text string, at time.Time) {
 // it sends, so that no answer audio can come before it, but no message is
 // taken while the send is under way (waitAnswerLocked), and an answer that
 // was not sent puts the boundary back: a context that ended changes
-// nothing, and a failed write restores it (Sol's review of PR #270 at
+// nothing, and a failed write restores it (the review of PR #270 at
 // 814f939c).
 //
 //nolint:gocritic // voice.Conversation fixes Result as a value argument.

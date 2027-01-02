@@ -781,7 +781,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, http.StatusForbidden, "invalid session id")
 			return
 		}
-		// The two deletion actions (Sami, 2026-11-12,
+		// The two deletion actions (the owner, 2026-11-12,
 		// dispatch://INFRA-2961/ask/8dcb4d3f-a256-45dd-b0ac-ed4b06fe2a05): no
 		// client gets one by default.
 		var deleteSegment func(context.Context, string, int64, int) error

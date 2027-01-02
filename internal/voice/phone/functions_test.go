@@ -59,7 +59,7 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 }
 
 // TestAnAnswerToAChangedAskIsNotMade fails if an answer goes to an ask that
-// was edited after the voice read it to Sami, or if the voice is not told
+// was edited after the voice read it to the owner, or if the voice is not told
 // to read it again. The control: once read again, the same answer is made.
 func TestAnAnswerToAChangedAskIsNotMade(t *testing.T) {
 	s := newStandIn()
@@ -80,7 +80,7 @@ func TestAnAnswerToAChangedAskIsNotMade(t *testing.T) {
 }
 
 // TestAnAnswerCanBeChanged fails if a second answer to a question, which
-// Sami gives to change the first, does not replace it.
+// the owner gives to change the first, does not replace it.
 func TestAnAnswerCanBeChanged(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -377,7 +377,7 @@ func TestARetriedWriteIsToldRight(t *testing.T) {
 
 // TestAnAnswerKeepsToTheAskAsItWasTold fails if an answer takes the
 // revision of an ask that another read, beside the answer's own, brought
-// after Sami was told of it.
+// after the owner was told of it.
 func TestAnAnswerKeepsToTheAskAsItWasTold(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -513,9 +513,9 @@ func TestTwoUndosTakeBackTwoWrites(t *testing.T) {
 	}
 }
 
-// TestTheVerdictIsWhatSamiSaid fails if the words for one answer to an
+// TestTheVerdictIsWhatTheOwnerSaid fails if the words for one answer to an
 // approval give the other.
-func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
+func TestTheVerdictIsWhatTheOwnerSaid(t *testing.T) {
 	a := newStandIn().asks[1]
 	for said, want := range map[string]string{"Approve": "Approve", "yes": "Approve", "request changes": "Request changes", "reject": "Request changes", "approve the changes": ""} {
 		if got, _ := verdict(&a, said); got != want {
@@ -597,10 +597,10 @@ func TestTheFunctionsFitEveryThinkModel(t *testing.T) {
 	}
 }
 
-// TestMatchOptionsTakesWhatSamiSays fails if an option said as a number, a
+// TestMatchOptionsTakesWhatTheOwnerSays fails if an option said as a number, a
 // number word, its label or the one start of it does not resolve to its
 // label, or if words that negate a label do.
-func TestMatchOptionsTakesWhatSamiSays(t *testing.T) {
+func TestMatchOptionsTakesWhatTheOwnerSays(t *testing.T) {
 	options := []Option{{Label: "Ship it now (recommended)"}, {Label: "Ship it later"}, {Label: "Cancel"}}
 	for said, want := range map[string]string{"1": options[0].Label, "option two": options[1].Label, "Cancel": "Cancel", "ship it later": options[1].Label, "ship it": "", "do not cancel": "", "4": ""} {
 		got, err := matchOptions(options, said)

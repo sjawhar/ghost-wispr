@@ -47,7 +47,7 @@ func (*teardownStream) Close() error       { return nil }
 // speaker holds its fourth write; twenty zero deltas then close the speech
 // while its audio waits; Close must end its Playback, and the speaker must
 // play none of its loud samples after Close. The control: the speech still
-// open at Close (no zero deltas), which main already cut. Sol's review of
+// open at Close (no zero deltas), which main already cut. The review of
 // #271 (finding 1).
 func TestCloseCancelsTheAudioOfASpeechD1Closed(t *testing.T) {
 	runParallel(t)

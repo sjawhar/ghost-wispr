@@ -88,7 +88,7 @@ func (m *callMic) saw(event string) bool {
 // TerminatePortAudio, after ForceEndSession (up to 30 s): the light would be
 // off with the microphone open. The loop returned at its top without closing
 // the device it held: on the first pass of a loop that a start shutdown
-// overtook started, and after its own open for a resume (ReviewPR77 on #77,
+// overtook started, and after its own open for a resume (the review of #77,
 // round 2, finding 3). The control: shutdown while the loop streams.
 func TestTheMicLoopClosesItsMicrophoneWhenShutdownEndsIt(t *testing.T) {
 	t.Run("control: shutdown while the loop streams", func(t *testing.T) {

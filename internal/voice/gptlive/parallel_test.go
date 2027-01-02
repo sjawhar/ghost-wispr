@@ -5,7 +5,7 @@ import "testing"
 // parallelSlots bounds how many tests run beside each other (runParallel).
 // The tests mostly wait in real time, on fakes, paced audio and Outputs that
 // settle a delta at a time: one after another they took 429 s at main
-// 616ccdaf (4 CPUs) with 108 s of CPU, close to go test's 10 minutes for one
+// 616ccdaf with 108 s of CPU, close to go test's 10 minutes for one
 // package. The bound holds whatever -parallel is, so a machine with many CPUs
 // does not start them all at once, each then waiting on the others' CPU work.
 var parallelSlots = make(chan struct{}, 4)

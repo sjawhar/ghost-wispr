@@ -58,7 +58,7 @@ provision_unit_command() {
 # The caller's settings that a run's unit gets: provision.sh's own and those of the nightly update it
 # starts, never a credential. A unit's Environment property is readable by any local user, so a
 # GHOST_WISPR_DISPATCH_TOKEN or GHOST_WISPR_DEEPGRAM_API_KEY that the caller exports stays out
-# (GPT-6.1 Sol's review of #203, round 6).
+# (the review of #203, round 6).
 # shellcheck disable=SC2034 # provision.sh, which sources this file, reads it.
 PI_LIB_PROVISION_SETTINGS=(GHOST_WISPR_DEPLOY_DIR GHOST_WISPR_UNIT_DIR GHOST_WISPR_SYSTEM_ROOT GHOST_WISPR_IDENTITY_KEY
   GHOST_WISPR_JOIN_DIR GHOST_WISPR_STATUS_URL GHOST_WISPR_TAILSCALE_CALL_TIMEOUT GHOST_WISPR_RELEASE_API
@@ -333,7 +333,7 @@ device_tailnet_name() {
 # capabilities, and the " on <name>" of another name when that name is a DNS name, else " on a
 # name that is no DNS name". A Text handler's body, a redirect, a proxy target, a file path and
 # the capabilities are what someone set in Serve, which provision.sh never copies into its output
-# (GPT-6.1 Sol's review of #208, round 3).
+# (the review of #208, round 3).
 serve_lines_from_status() {
   local pl_lines
   [[ -n $1 && -n ${2:-} ]] || return 1

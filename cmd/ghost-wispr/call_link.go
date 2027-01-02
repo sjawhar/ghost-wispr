@@ -217,7 +217,7 @@ type linkConn struct {
 	// first is held by the reader from the moment it hears a text message
 	// until it has queued or dropped it, as long as no control is queued
 	// yet; the bridge's hello deadline takes it, so it sees a hello the
-	// reader heard in time but had not yet queued (Sol's second review of
+	// reader heard in time but had not yet queued (the second review of
 	// #223).
 	first sync.Mutex
 	// dropped counts the messages the reader did not take: an unreadable
@@ -304,7 +304,7 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 // run takes the bridge's hello, due before helloBy, then keeps the link
 // until it ends, and gives the close to send and why the link ended. A hello
 // is on time when the reader heard it before helloBy, whether run takes it
-// before or after the deadline comes (Sol's reviews of #223): run can reach
+// before or after the deadline comes (the reviews of #223): run can reach
 // its select late, with the hello and the deadline both ready, and a select
 // picks either; and the reader can have heard the hello and not yet queued
 // it, so at the deadline run takes lc.first, which the reader holds from a

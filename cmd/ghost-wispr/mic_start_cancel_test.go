@@ -10,7 +10,7 @@ import (
 // start whose scan a pause or shutdown overtook goes on to open a device.
 // Shutdown waits 5 s for the mic loops, then turns the light off; a scan that
 // outlasts that wait would open a microphone nothing closes, with the light
-// off (ReviewPR77 on #77, round 3). The control: neither came, and the start
+// off (the review of #77, round 3). The control: neither came, and the start
 // opens.
 func TestAMicStartOpensNothingOnceAPauseOrShutdownCame(t *testing.T) {
 	capture := newCaptureGate(nil, nil, nil)

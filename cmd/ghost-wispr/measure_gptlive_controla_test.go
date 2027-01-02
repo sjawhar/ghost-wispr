@@ -10,7 +10,7 @@ import (
 // analysis and in -score, with both its moves FAILing the coverage check, as its report lines
 // show; or if a broken control (a), whose moves stay on the windows' bounds (controlAPastMS 0, a
 // test seam), lets the run read anything but UNKNOWN, "the coverage check cannot fail", live or
-// in -score. It is the control that makes the check able to fail: Sami's condition 3 on the
+// in -score. It is the control that makes the check able to fail: the owner's condition 3 on the
 // residual ask (dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396) is to keep it, as
 // a later change could break it and leave every run PASS.
 func TestControlARunsAndABrokenOneNeverPasses(t *testing.T) {

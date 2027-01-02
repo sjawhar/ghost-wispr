@@ -15,9 +15,9 @@ import (
 
 // TestACheckOfTheOldKeyDoesNotReplaceTheSavedKeysStatus fails if a check
 // that began with the key before a save, and ends after a check of the saved
-// key, caches its refusal over the saved key's result, as GPT-6.1 Sol's review
+// key, caches its refusal over the saved key's result, as the review
 // of 743fe02 found: the settings page then reads Fails for five minutes for a
-// key that works. The sequence is Sol's: a check held on the old key, the
+// key that works. The sequence is the review's: a check held on the old key, the
 // save (SetKeys), a fresh check with the saved key, then the old check's 401.
 func TestACheckOfTheOldKeyDoesNotReplaceTheSavedKeysStatus(t *testing.T) {
 	held, release := make(chan struct{}), make(chan struct{})

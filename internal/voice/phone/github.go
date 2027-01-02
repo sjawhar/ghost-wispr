@@ -16,9 +16,9 @@ import (
 )
 
 // GitHub reads pull requests, files and CI logs with a read token. Its
-// owners, when set, are the only accounts it reads (Sami's rule for the
+// owners, when set, are the only accounts it reads (the owner's rule for the
 // voice's GitHub: read only, for the accounts he named, with nothing
-// hard-coded: INFRA-4592, "What Sami decided").
+// hard-coded: INFRA-4592's record of the owner's decisions).
 type GitHub struct {
 	base   string
 	token  func(owner string) (string, error)

@@ -98,7 +98,7 @@ func registerSessionDeleteRoute(mux routeMux, store SessionStore, controls *Cont
 //     runs; otherwise that pass erases what is left, then clears them.
 //
 // Removing a whole audio file overwrites it with zeros before the file
-// system frees its blocks (Sami, 2026-11-12, "Zero every audio removal",
+// system frees its blocks (the owner, 2026-11-12, "Zero every audio removal",
 // dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
 // DeleteSession records every erase directory before the row goes, so an
 // erase cut off by a stop is finished as the app starts. The files leave

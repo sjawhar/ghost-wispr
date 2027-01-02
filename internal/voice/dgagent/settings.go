@@ -198,7 +198,7 @@ func GeminiKeywords() []string { return slices.Clone(geminiKeywords) }
 // properties; a property named additionalProperties is a parameter like any
 // other, and the data keywords' values stay as they are. Numbers are decoded
 // as json.Number, so each re-encodes byte for byte: through float64 a minimum
-// of 9007199254740993 came back 9007199254740992 (Sol's review of PR #300 at
+// of 9007199254740993 came back 9007199254740992 (the review of PR #300 at
 // 3d088c26). It fails on a schema that is not one JSON object, a property
 // that is not, or a keyword outside geminiKeywords: the walk knows no other,
 // so nothing it cannot read is sent.
@@ -211,7 +211,7 @@ func geminiSchema(schema json.RawMessage) (json.RawMessage, error) {
 	}
 	// Only whitespace may follow the object. More is no end-of-input check:
 	// it reads a trailing ] or } as the end of an enclosing value and says
-	// nothing follows (Sol's review of PR #300 at 63741386).
+	// nothing follows (the review of PR #300 at 63741386).
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("not one JSON object: more follows it")
 	}

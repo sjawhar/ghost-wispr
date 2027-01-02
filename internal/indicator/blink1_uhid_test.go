@@ -607,7 +607,7 @@ func runUhidLockOrder(t *testing.T, seed uint64, asRecorder bool) uhidLockOrderR
 // an unknown read drops a buffer of audio (review of #79).
 //
 // Run on the real clock, the recorder's order was only as good as the
-// machine's timers: at load 690 to 2,240 on sami-devbox the recorder's read
+// machine's timers: on a heavily loaded machine the recorder's read
 // got no light 4 of 383 times, as on main. So the recorder and the
 // light-state processes run on a lock simulation (lockSim, pipeClock), which
 // wakes them in the order their waits give; the flock and the transfers are

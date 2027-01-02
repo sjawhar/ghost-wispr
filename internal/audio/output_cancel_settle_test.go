@@ -35,7 +35,7 @@ func (s *idleHeldStream) queuedFrames() int {
 // TestACancelledDrainReturnsWhenTheStreamClosesIdle fails if Drain of a
 // playback a Cancel ended waits on after the stream closed for being idle:
 // the close ends the speech, which settles the Cancel, but woke no Drain,
-// which then waited for audio that never came (Sol's review of #153 at
+// which then waited for audio that never came (the review of #153 at
 // 4b9830e). The Cancel comes while the mixer is in its idle close, after
 // the input ran out of audio and before its speech ended. The Output's clock
 // moves 1 ms each time the mixer reads it, not with real time: the idle close
@@ -46,7 +46,7 @@ func (s *idleHeldStream) queuedFrames() int {
 // which compares the clock with real time, then takes the stream as keeping
 // time itself and never holds a write back (pacer.wrote), so no real delay,
 // before the stream opens or while it plays, can pace the mixer behind a
-// clock that does not move while it sleeps (Sol's third review of #274).
+// clock that does not move while it sleeps (the third review of #274).
 func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
 	logged := logtest.Capture(t)
 	barrier := newProbeBarrier()
@@ -109,7 +109,7 @@ func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
 // TestADrainOfAnEarlierCancelDoesNotWaitForALaterOne fails if Drain of a
 // playback whose Cancel the mixer has taken in waits for a later Cancel of
 // the same input, of a playback begun before the mixer took the first one
-// in: it waited on the input's mark, not its own Cancel's (Sol's review of
+// in: it waited on the input's mark, not its own Cancel's (the review of
 // #153 at 4b9830e: context deadline exceeded). The control drains the first
 // playback once its Cancel is taken in.
 func TestADrainOfAnEarlierCancelDoesNotWaitForALaterOne(t *testing.T) {
@@ -161,7 +161,7 @@ func TestADrainOfAnEarlierCancelDoesNotWaitForALaterOne(t *testing.T) {
 // TestALaterCancelsDrainDoesNotWaitForAnEarlierSpeech fails if Drain of a
 // playback begun after a Cancel the mixer has not yet taken in, and then
 // cancelled, waits for that earlier speech's take-back: its playback played
-// none of it, and its Drain waited until the held write returned (Sol's
+// none of it, and its Drain waited until the held write returned (the
 // review of #153 at 80418b0: context deadline exceeded). The new playback
 // is empty, or holds 20 ms the held mixer cannot play. The control has no
 // earlier speech.
@@ -213,7 +213,7 @@ func TestALaterCancelsDrainDoesNotWaitForAnEarlierSpeech(t *testing.T) {
 // TestAPlaybackThatDidNotPlayDoesNotWaitForTheTakeBack fails if Drain of a
 // playback begun before a Cancel, but whose audio the mixer never took, waits
 // for the take-back of the playback that played before it in the same
-// generation (Sol's review of #153 at 5606321: context deadline exceeded),
+// generation (the review of #153 at 5606321: context deadline exceeded),
 // or if that playback's own Drain does not wait. The later playback is
 // empty, or holds 20 ms queued behind the first that the held mixer cannot
 // reach.

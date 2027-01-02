@@ -346,7 +346,7 @@ func startMicStatesRig(t *testing.T, opts statesOptions) *micStatesRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	// work runs the gate's openings and the paused listener as work the
 	// cleanup waits for: both open the light. On goroutines of their own they
-	// outlived the cleanup and read a hook it restored (Sol's reviews of #205:
+	// outlived the cleanup and read a hook it restored (the reviews of #205:
 	// the listener with shuffle seed 2879465102281603987, an opening through
 	// ReleaseLightHold with a delayed light check).
 	work := &joinedWork{ctx: ctx, t: t}

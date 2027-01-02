@@ -29,8 +29,8 @@ func alignmentOf(said, heard []string) *timelineAlignment {
 // TestTheAlignmentNamesOnlyAWordDeepgramLeftOut fails if omittedBeside names a transcript word
 // beside a matched word as left out when a retained pair holds it, or when Deepgram heard it
 // anywhere (dropped from the matching as crossing another pair, or as repeated), or does not name
-// one Deepgram heard nowhere, as "hum" before "together" in the D23d run. Sol's two probes on PR
-// #294, round 3: raw two-away equality declared "hum" left out in both of his alignments.
+// one Deepgram heard nowhere, as "hum" before "together" in the D23d run. A reviewer's two probes on PR
+// #294, round 3: raw two-away equality declared "hum" left out in both of its alignments.
 func TestTheAlignmentNamesOnlyAWordDeepgramLeftOut(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -41,8 +41,8 @@ func TestTheAlignmentNamesOnlyAWordDeepgramLeftOut(t *testing.T) {
 		{"D23d: hum left out before", "like engine hum together with padding", "like engine together with padding", 3, []string{"hum"}},
 		{"a word left out after", "lead engine together with padding", "lead engine together padding", 2, []string{"with"}},
 		{"nothing left out", "lead engine hum together with padding", "lead engine hum together with padding", 3, nil},
-		{"Sol: hum retained, an engine inserted", "lead engine hum together with padding", "lead engine hum engine together with padding", 3, nil},
-		{"Sol: hum dropped as crossing", "lead engine hum together with padding", "lead hum engine together with padding", 3, nil},
+		{"a reviewer's case: hum retained, an engine inserted", "lead engine hum together with padding", "lead engine hum engine together with padding", 3, nil},
+		{"a reviewer's case: hum dropped as crossing", "lead engine hum together with padding", "lead hum engine together with padding", 3, nil},
 		{"a repeated word heard elsewhere", "hum the hum together with padding", "hum the together with padding", 3, nil},
 	} {
 		a := alignmentOf(strings.Fields(tc.said), strings.Fields(tc.heard))
@@ -75,7 +75,7 @@ func TestTheWideClipReachesToTheRetainedMatchesBeside(t *testing.T) {
 // TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow fails if relistenOutside
 // makes a word outside its window unknown other than when a word beside it was left out and the
 // wide clip holds the word itself, by normalised text alone, exactly once, re-timed inside its
-// window. Sol's rows on PR #294, round 3 (homophones, a clipped word in another spelling, an
+// window. A reviewer's rows on PR #294, round 3 (homophones, a clipped word in another spelling, an
 // ordinal, a year) each hear the word in another form: they stay outside.
 func TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow(t *testing.T) {
 	// The window is 0.2 to 0.4 s; the word's audio 0.1 to 0.3 s, outside; the wide clip 0 to 1 s,
@@ -98,17 +98,17 @@ func TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow(t *test
 		{"heard twice", "together", append(slices.Clone(inside), deepgramWord{Word: "together", Start: 0.5, End: 0.6}), []string{"hum"}, false},
 		{"not heard", "together", []deepgramWord{{Word: "cum", Start: 0.1, End: 0.3}}, []string{"hum"}, false},
 		{"heard nothing", "together", []deepgramWord{}, []string{"hum"}, false},
-		{"Sol: eye / I", "eye", []deepgramWord{{Word: "I", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: weigh / way", "weigh", []deepgramWord{{Word: "way", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: genes / jeans", "genes", []deepgramWord{{Word: "jeans", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: wood / would", "wood", []deepgramWord{{Word: "would", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: muscle / mussel", "muscle", []deepgramWord{{Word: "mussel", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: chord / cord", "chord", []deepgramWord{{Word: "cord", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: x-ray / ex", "xray", []deepgramWord{{Word: "ex", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: inside / inn", "inside", []deepgramWord{{Word: "inn", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: first / 1st", "first", []deepgramWord{{Word: "1st", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: twenty-first / 21st", "twentyfirst", []deepgramWord{{Word: "21st", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
-		{"Sol: 2024 / twenty twenty four", "2024", []deepgramWord{{Word: "twenty", Start: 0.22, End: 0.28}, {Word: "twenty", Start: 0.28, End: 0.33}, {Word: "four", Start: 0.33, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: eye / I", "eye", []deepgramWord{{Word: "I", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: weigh / way", "weigh", []deepgramWord{{Word: "way", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: genes / jeans", "genes", []deepgramWord{{Word: "jeans", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: wood / would", "wood", []deepgramWord{{Word: "would", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: muscle / mussel", "muscle", []deepgramWord{{Word: "mussel", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: chord / cord", "chord", []deepgramWord{{Word: "cord", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: x-ray / ex", "xray", []deepgramWord{{Word: "ex", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: inside / inn", "inside", []deepgramWord{{Word: "inn", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: first / 1st", "first", []deepgramWord{{Word: "1st", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: twenty-first / 21st", "twentyfirst", []deepgramWord{{Word: "21st", Start: 0.22, End: 0.38}}, []string{"hum"}, false},
+		{"a reviewer's case: 2024 / twenty twenty four", "2024", []deepgramWord{{Word: "twenty", Start: 0.22, End: 0.28}, {Word: "twenty", Start: 0.28, End: 0.33}, {Word: "four", Start: 0.33, End: 0.38}}, []string{"hum"}, false},
 	} {
 		tr := &timelineTrace{dir: t.TempDir(), n: 2 * timelineRate}
 		scored := []timelineScored{{

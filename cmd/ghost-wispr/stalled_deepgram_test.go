@@ -332,8 +332,8 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 		return
 	}
 	// The test sleeps 10 ms at a time until the client begins to replace the
-	// stalled socket. A right client began after 86 sleeps at most, with 16
-	// busy processes on 2 CPUs, and one that begins 5 s late after 185 or more
+	// stalled socket. A right client began after 86 sleeps at most, on a busy
+	// machine, and one that begins 5 s late after 185 or more
 	// (2026-12-29).
 	const maxSleeps = 150
 	for _, peerReads := range []bool{true, false} {
@@ -412,7 +412,7 @@ func TestStalledDeepgramSocketsDoNotPileUp(t *testing.T) {
 				// Exercise the reading control with at least as much audio as
 				// 4 s of 64 KiB buffers delivered every 2 ms.
 				before := rig.peerRead.Load()
-				// A bound, not a measure: with -race on two busy CPUs the 125 MiB took over 30 s
+				// A bound, not a measure: with -race on a busy machine the 125 MiB took over 30 s
 				// (2026-12-15).
 				waitForHardwareWithin(t, 90*time.Second, "the reading peer to receive 125 MiB of audio", func() bool {
 					return rig.peerRead.Load()-before >= 2000*(64<<10)

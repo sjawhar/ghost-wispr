@@ -163,7 +163,7 @@ func (s *session) newReplyLocked() *speech {
 // of a reply that begins at a message with half a sample before it, such as
 // a call's answer, are whole, not shifted by a byte. A message begins its
 // reply, with the hold it begins under, though it holds no whole sample yet:
-// its byte is that reply's first (Sol's review of PR #270 at 814f939c).
+// its byte is that reply's first (the review of PR #270 at 814f939c).
 func (s *session) agentAudio(pcm []byte) {
 	s.mu.Lock()
 	if s.ended || len(pcm) == 0 || !s.waitAnswerLocked() {
@@ -483,7 +483,7 @@ func (s *session) writeSpeech(sp *speech, pb *audio.Playback, pcm []byte) error 
 		// The write and its count are one step to a decision: from before
 		// the write until its samples are counted, the reply is writing,
 		// and no decision reads a count that leaves out samples the
-		// Output holds (Sol's review of PR #270 at 814f939c).
+		// Output holds (the review of PR #270 at 814f939c).
 		s.mu.Lock()
 		sp.writing = true
 		s.mu.Unlock()

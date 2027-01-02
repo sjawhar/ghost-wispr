@@ -19,7 +19,7 @@ severity: medium
 root_cause: missing_workflow_step
 resolution_type: workflow_improvement
 symptoms:
-  - "Sol's consent finding (C) on #192 returned after each of three boundary fixes, in a new form each time"
+  - "the reviewer's consent finding (C) on #192 returned after each of three boundary fixes, in a new form each time"
   - "a word said before the wake entered the turn: \"today\" inside the 0.3 s slack, or a repeated word that matched the anchor"
   - "a fix dropped the question's first word: \"Alice is waiting\" became \"is waiting\""
   - "a strip of misheard names removed a real person: \"Wispr, Miss Burr fixed the realtime voice\" lost \"Miss Burr\""
@@ -42,7 +42,7 @@ related_components:
 
 Deepgram sends interim results, then a final for the same utterance. The final can change the words, their times, and the wake phrase itself: "Wispr," can become "Mister," or vanish. The Supervisor ends the call only when the final still holds the name near the interim's wake start, as a non-call (internal/voice/supervisor.go:1165-1175); voices B and C, which drive their own turn, skip that check. `nameAt` looks within `finalMoves`, 0.3 s, of that start (internal/voice/supervisor.go:2840-2847). Otherwise the Supervisor takes the final's text whole: `driverHeardLocked(ex, t, t.Text)` at internal/voice/supervisor.go:1177 and `turnLocked(ex, t, t.Text)` at :1181. So words said before the wake ("She is not here today.") join the question and go to the search.
 
-Sol (GPT-6.1 Sol, the cross-family reviewer) marked this C, a consent finding: room words said before the wake reach a vendor ([round 1 review](https://github.com/sjawhar/ghost-wispr/pull/192#pullrequestreview-6051654423)). Sol applied the review criteria the coordinating agent gave it, and by the coordinator's own account that consent bar was the agent's, not that of Sami, the owner. Four rounds and three boundary shapes followed. Each shape failed the next round's fixtures.
+The cross-family reviewer marked this C, a consent finding: room words said before the wake reach a vendor ([round 1 review](https://github.com/sjawhar/ghost-wispr/pull/192#pullrequestreview-6051654423)). The reviewer applied the review criteria the coordinating agent gave it, and by the coordinator's own account that consent bar was the agent's, not the owner's. Four rounds and three boundary shapes followed. Each shape failed the next round's fixtures.
 
 ## Guidance
 
@@ -69,11 +69,11 @@ Four rounds bought nothing. Each shape closed the last fixture and opened a new 
 
 The decision: a stray pre-wake word in a search is a search-quality defect, not a consent breach. Three reasons:
 
-1. On the research line "No new vendor hears room audio.", Sami commented "Non-goal" ([dispatch://INFRA-4592/comment/5ac51af0-c427-498e-812a-90412d3caa84](dispatch://INFRA-4592/comment/5ac51af0-c427-498e-812a-90412d3caa84)). The issue's spec lists limiting which vendors hear room audio during an exchange among its non-goals.
+1. On the research line "No new vendor hears room audio.", the owner commented "Non-goal" ([dispatch://INFRA-4592/comment/5ac51af0-c427-498e-812a-90412d3caa84](dispatch://INFRA-4592/comment/5ac51af0-c427-498e-812a-90412d3caa84)). The issue's spec lists limiting which vendors hear room audio during an exchange among its non-goals.
 2. When an agent assumed it could not read meeting transcripts, he told it to stop inventing that prohibition ([dispatch://INFRA-5782/ask/b9db0776-be1a-4b54-b380-f87c5c2a2319](dispatch://INFRA-5782/ask/b9db0776-be1a-4b54-b380-f87c5c2a2319)). The coordinator read this as a wider warning against prohibitions on room text that agents invent.
 3. The words said before the wake are already recorded, transcribed and summarised while the light is red. While the light is red, audio passes the capture gate to the recording and Deepgram (README.md:563). Deepgram does the live transcription (README.md:200). The summarization model writes the summaries (README.md:202); the office unit's configuration sets it to Gemini on Vertex AI (deploy/pi/files/ghost-wispr.yaml:78-79).
 
-The Supervisor and its review tests went back to main's byte for byte. Sol approved that head and classed the pre-wake payload I, not C ([round 5 review](https://github.com/sjawhar/ghost-wispr/pull/192#pullrequestreview-6053941448)). #192 then merged. The README sentence and the two tests above stay on main.
+The Supervisor and its review tests went back to main's byte for byte. The reviewer approved that head and classed the pre-wake payload I, not C ([round 5 review](https://github.com/sjawhar/ghost-wispr/pull/192#pullrequestreview-6053941448)). #192 then merged. The README sentence and the two tests above stay on main.
 
 ## When to Apply
 
@@ -95,6 +95,6 @@ Each break hits the method, not the constant. A time window admits a near word. 
 
 ## Related
 
-- [PR #192](https://github.com/sjawhar/ghost-wispr/pull/192) and its five Sol reviews, linked above.
+- [PR #192](https://github.com/sjawhar/ghost-wispr/pull/192) and its five cross-family reviews, linked above.
 - [dual-pass-transcription-and-canonicalization.md](dual-pass-transcription-and-canonicalization.md): the live and batch Deepgram passes give two versions of the same words, and the store takes one version whole rather than splicing them, the same choice as taking a revised final whole.
 - internal/voice/supervisor.go:1165-1185: where a final without its wake becomes the turn.

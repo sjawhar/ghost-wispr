@@ -168,7 +168,7 @@ func TestIssueReadsItsClaimAndHolder(t *testing.T) {
 	fake.answer("/api/v1/issues/ABC-12", `{"key":"ABC-12","title":"Realtime voice","status":"in_progress","priority":2,
 		"assignee":"person@example.com","updated_at":"2026-11-19T05:44:31.379816Z","parent":"ABC-1","open_asks":[{"id":"x"}],
 		"primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec","kind":"doc"},{"id":"doc-2","slug":"notes","kind":"doc"}],
-		"claim":{"actor":{"kind":"session","id":"01a1f178","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"},
+		"claim":{"actor":{"kind":"session","id":"aaaa1111","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"},
 		"holder_state":"live","last_seen":"2026-11-19T06:10:28.392Z"}`)
 
 	issue, err := client.Issue(context.Background(), "abc-12")
@@ -178,7 +178,7 @@ func TestIssueReadsItsClaimAndHolder(t *testing.T) {
 	if issue.Key != "ABC-12" || issue.Status != "in_progress" || issue.Assignee != "person@example.com" || issue.OpenAsks != 1 || issue.Parent != "ABC-1" {
 		t.Errorf("issue = %+v", issue)
 	}
-	if issue.Claim == nil || issue.Claim.Actor.Kind != "session" || issue.Claim.Actor.ID != "01a1f178" || issue.Claim.Actor.Title() != "Legion architect" {
+	if issue.Claim == nil || issue.Claim.Actor.Kind != "session" || issue.Claim.Actor.ID != "aaaa1111" || issue.Claim.Actor.Title() != "Legion architect" {
 		t.Errorf("claim = %+v", issue.Claim)
 	}
 	if issue.HolderState != "live" || issue.LastSeen == nil || !issue.LastSeen.Equal(time.Date(2026, 11, 19, 6, 10, 28, 392000000, time.UTC)) {
@@ -367,7 +367,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 	}
 }
 
-// TestARefusalWhoseBodyStallsKeepsItsStatus (Sol's review of #194, R1): a
+// TestARefusalWhoseBodyStallsKeepsItsStatus (the review of #194, R1): a
 // Dispatch that answers 503 and then holds the body refused the call; its
 // status says so before any body comes. At 0081b237 the client read the body
 // first, and a body that stalled to the call's end lost the status. It

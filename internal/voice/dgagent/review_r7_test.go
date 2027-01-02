@@ -13,7 +13,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// Sol's review of PR #270 at 814f939c (round 7), ported as permanent tests.
+// The review of PR #270 at 814f939c (round 7), ported as permanent tests.
 // Each failed there: a one-byte first audio message began no reply, so the
 // reply escaped the hold it began under; an Answer whose context had ended
 // sent nothing but still moved the reply boundary, releasing a held reply's

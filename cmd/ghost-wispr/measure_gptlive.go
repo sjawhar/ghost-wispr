@@ -612,7 +612,7 @@ func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram
 // being the first's, and may hold no question: a run stopped while it opened keeps one. Each
 // session's questions.jsonl must hold as many questions as run-end.json says it asked (asked), a
 // final record naming every session: a question whose line is lost would take its kind out of
-// the verdict and give its words to another (Sol's reproduction on PR #277). A run of more than
+// the verdict and give its words to another (a reviewer's reproduction on PR #277). A run of more than
 // one session whose run-end.json keeps no asked, the format of d11c3210, is a timelineKeptError
 // too: no such kept run exists, and nothing could check its questions. So is a question whose way
 // is not its session's (checkTimelineWays).
@@ -1093,7 +1093,7 @@ func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16, 
 // over: D23's web answer is "one sec", then, once the search is done, the answer. When the search
 // is still unanswered searchWait after the question's audio, it notes the timeout and ends the
 // session short: the late answer could still come in the session, where it would be taken for
-// the next question's (Sol's reproduction on PR #277). A primary stream that brings nothing for
+// the next question's (a reviewer's reproduction on PR #277). A primary stream that brings nothing for
 // streamStall while the answer waits on it ends the session short too: every wait but
 // answerTimeout counts the stream's samples. heard is whether the answer had a loud frame; ok is
 // false at a stop.
@@ -2619,7 +2619,7 @@ func timelineTrimmed(startMS, endMS float64, sound []timelineSpan, from, to int6
 // timelineOnlyNeighbours says whether a word's trimmed audio, [startMS, endMS) in ms, lies within
 // one frame of the span of the Deepgram word before it or after it (words, with i the word's
 // index, their times from baseMS): then it may hold only the edge of a neighbour's audio, where
-// Deepgram's span missed the word's own (Sol's probes on PR #288, round 1: a span that missed
+// Deepgram's span missed the word's own (a reviewer's probes on PR #288, round 1: a span that missed
 // the word's late audio held the previous word's last frame, and the word was scored inside its
 // window on it). The bounds are compared in samples, each rounded to the nearest once: a
 // timestamp a microsecond off a frame's edge is that edge (round 2: 20.001 ms for 20). The rule
@@ -3374,12 +3374,12 @@ func (s *timelineScored) outside() bool {
 // unknown under D15 or D19 keeps its window, which the coverage check still reads. A word whose
 // audio begins at or after the session's first search timeout is unknown too, and belongs to the
 // question whose search timed out, never to a later one: the timed-out search's answer can still
-// come, and nothing tells it from a later question's own (Sol's reproduction on PR #277: a late
+// come, and nothing tells it from a later question's own (a reviewer's reproduction on PR #277: a late
 // web answer made an unanswered list question PASS). Last, a word that would be covered, whose
 // audio may be only the edge of a neighbouring word's (timelineWord.neighbour), is unknown
 // (unknownNeighbour) and unattributed: it keeps its window and its question, timeout included,
 // but has no coverage. The neighbour rule never takes a word whose own audio lies outside its
-// window: that word FAILs, ambiguous or not, as a hidden FAIL is the unsafe direction (Sol's
+// window: that word FAILs, ambiguous or not, as a hidden FAIL is the unsafe direction (a reviewer's
 // reproducer on PR #288, round 2: a neighbour padded over a late word's own audio made the run
 // PASS).
 func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []timelineWord, window timelineWindowFunc) []timelineScored {

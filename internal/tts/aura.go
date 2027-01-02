@@ -50,7 +50,7 @@ var auraSlowRate = 10.0
 
 // auraDeadline is how long, in all, a Speak of text may wait on Deepgram's
 // messages after its Flush: no message extends it, so a socket that keeps
-// sending a Warning, or audio with no Flushed, still ends (Sol's tenth
+// sending a Warning, or audio with no Flushed, still ends (the tenth
 // review of sjawhar/ghost-wispr #361, finding 8: a Warning every 4 s kept
 // a proposal's clip waiting for ever). The time emit takes, the Output's
 // pace, is not waiting on Deepgram and does not count.

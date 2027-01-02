@@ -49,7 +49,7 @@ import { unitConfig } from './configFixture'
 // reads again when a save's answer comes from another run, and only the live
 // run answers a read). The page's own revision is then checked against it.
 //
-// Runtime: 64 seeds of 60 steps take about 90 seconds on two CPUs and two
+// Runtime: 64 seeds of 60 steps take about 90 seconds on a dev machine and two
 // minutes in CI's Web job, nearly all of its test step. That is on purpose.
 // Most planted faults fail on only some of the seeds (setConfig taking an
 // older answer of the same run fails 25 of 64; a read's older answer taken,

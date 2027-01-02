@@ -12,7 +12,7 @@ import (
 
 // TestNothingSettlesThatTheDeviceCanStillGiveBack fails if a playback's
 // Settled prefix holds a sample the device has not played, which a Drop then
-// gives back unheard (Sol's review of #274 at ab91167f, ported). The real
+// gives back unheard (the review of #274 at ab91167f, ported). The real
 // ALSA stream plays on a fakePCM with an 80 ms buffer, whose model of the
 // room counts what it heard; the Output's history is then 8,160 samples, 170
 // ms. 8,640 samples are queued and 18 frames of 480 written through the
@@ -96,7 +96,7 @@ func TestNothingSettlesThatTheDeviceCanStillGiveBack(t *testing.T) {
 
 // TestALossNoReplayGivesBackSettlesNothing fails if audio the device lost,
 // which the replay could not give back, settles on a later account, or if
-// the playback that lost it runs on (Sol's review of #274 at 5334ea3c,
+// the playback that lost it runs on (the review of #274 at 5334ea3c,
 // ported). As in TestNothingSettlesThatTheDeviceCanStillGiveBack, 8,640
 // samples are queued and 18 frames written on a fakePCM with an 80 ms buffer;
 // then the PCM is suspended and cannot resume, so the 19th write's recovery

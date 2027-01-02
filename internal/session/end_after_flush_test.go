@@ -115,7 +115,7 @@ func TestASessionEndsOnlyAfterTheWordsAnotherEndIsFlushing(t *testing.T) {
 // session's end, and starts its summary, while a flush that took words after
 // its claim (a pause's, of a final that came during the save) is still
 // storing them: the words would land in an ended session, missing from its
-// summary. GPT-6.1 Sol's reverse-order probe at dbbe4476, which fails on main
+// summary. A reviewer's reverse-order probe at dbbe4476, which fails on main
 // too.
 func TestAnEndUnderWayWaitsForTheWordsAFlushTookDuringIt(t *testing.T) {
 	store := newOrderedStore()

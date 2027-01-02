@@ -26,9 +26,9 @@ type Note struct {
 	At      time.Time `json:"at"`
 	// Waits says, of a message sent, why its agent does not have it yet.
 	Waits string `json:"waits,omitempty"`
-	// Say, when set, is what the voice is asked to tell Sami, and tries how
+	// Say, when set, is what the voice is asked to tell the owner, and tries how
 	// often it was asked, the last time after speech after. about is what it
-	// is on, and heard what Sami heard of the voice since it was first
+	// is on, and heard what the owner heard of the voice since it was first
 	// asked: once that speaks of it, the note is told.
 	Say          string `json:"-"`
 	tries        int
@@ -68,7 +68,7 @@ type askSnap struct {
 
 // Functions is what the phone voice can call: the function set's Dispatch
 // reads and the phone's own functions, declared to the engine as one list.
-// It acts as Sami, with Sami's own Dispatch token, and makes each write in
+// It acts as the owner, with the owner's own Dispatch token, and makes each write in
 // the call that asks for it: the call's result is what Dispatch did.
 type Functions struct {
 	cfg      FunctionsConfig
@@ -525,7 +525,7 @@ type docOut struct {
 	Name    string `json:"name"`
 	Version int    `json:"version"`
 	// ComparedWith is the version Changes tells the document against: the
-	// one Sami approved, for the primary document when Dispatch gives it,
+	// one the owner approved, for the primary document when Dispatch gives it,
 	// else the one before.
 	ComparedWith int    `json:"compared_with,omitempty"`
 	Changes      string `json:"changes,omitempty"`
@@ -536,7 +536,7 @@ type docOut struct {
 }
 
 // docChanges is document doc of an approval as read_ask tells it: its
-// version, and what changed in it since approved (the version Sami
+// version, and what changed in it since approved (the version the owner
 // approved; 0 when Dispatch does not give it) or else since the version
 // before, or why that cannot be told.
 func (f *Functions) docChanges(ctx context.Context, doc *ApprovalDoc, approved int) docOut {
@@ -628,7 +628,7 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 	return jsonOut(tools.StatusOK, full)
 }
 
-// matchOptions maps Sami's choice to the ask's option labels: a number, an
+// matchOptions maps the owner's choice to the ask's option labels: a number, an
 // exact label, or the one label it begins (three letters or more). Words
 // around a label do not match it: "do not ship it" is not "Ship it".
 func matchOptions(options []Option, said string) ([]string, error) {

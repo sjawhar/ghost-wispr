@@ -65,7 +65,7 @@ func (s *heldReconnectStatus) StoreEvent(_ context.Context, _, payload string) e
 // "reconnecting" status, after its restart wait passed with no pause, let the
 // reconnect open the microphone: the resume's own open never runs, and its
 // "resuming" state stays set until its limit, though audio flows under red
-// (Sol's review of #136 at 56e1543, reproduced 50 of 50 on both error paths).
+// (the review of #136 at 56e1543, reproduced 50 of 50 on both error paths).
 // The resume must own the open, under its own red confirmation, and end its
 // state. The control, no pause, reconnects as before.
 func TestAPauseWhileTheReconnectReportsItsStatusLeavesTheOpenToTheResume(t *testing.T) {

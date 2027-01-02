@@ -700,7 +700,7 @@ listed() {
 }
 # Check 7's reads of Serve's setting and of the Pi's tailnet name, which tells its own Serve entries
 # from those of another name. Each runs on the Pi with its error output sent nowhere there, as
-# tailscale prints a logged-out device's login URL on it (GPT-6.1 Sol's review of #208, round 4);
+# tailscale prints a logged-out device's login URL on it (the review of #208, round 4);
 # a failure names the command, its exit status, and the command a person runs on the Pi to see why.
 # Only ssh's own error output comes back.
 readonly SERVE_READ='timeout 10s sudo -n tailscale serve status --json'
@@ -767,7 +767,7 @@ check_bootstrap() {
   # Serve's setting against the release's serve.conf, both read with pi-lib.sh's functions, as
   # update.sh's drift rule reads them. Of the Pi's Serve the line names each handler's port, path
   # and kind, never its value (serve_lines_from_status's shape): a Text body, a redirect or a proxy
-  # target is what someone set in Serve (GPT-6.1 Sol's review of #208, round 3).
+  # target is what someone set in Serve (the review of #208, round 3).
   status=0
   want=$(serve_conf_lines "$set_dir/serve.conf") || status=$?
   if ((status != 0)); then
@@ -863,7 +863,7 @@ check_journal() {
 }
 
 # check_journald_daemon adds to check_journal's differences and unread what the running journald
-# itself reports, which the setting's files only say it should (GPT-6.1 Sol's review of #209):
+# itself reports, which the setting's files only say it should (the review of #209):
 # - the journal files it has open, from its file descriptors, which only root reads (sudo -n): a
 #   persistent journal stays on the card after journald goes back to /run, so no file there shows
 #   what journald writes now;

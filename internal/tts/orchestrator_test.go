@@ -572,7 +572,7 @@ func (s *heldDropStream) Drop() (int, error) { return s.back, nil }
 // speech longer than the voice input queues, cancelled while its write
 // waits for room, reports what played before the Cancel's take-back was
 // counted: 20 ms reported, though the device gave both frames back unheard
-// (Sol's review of #153 at 4b9830e). The control's Drop gives nothing back,
+// (the review of #153 at 4b9830e). The control's Drop gives nothing back,
 // and the 20 ms played stay.
 func TestOrchestratorReportsWhatPlayedOfASpeechCancelledInItsWrite(t *testing.T) {
 	for _, tc := range []struct{ back, wantMs int }{{0, 20}, {960, 0}} {
@@ -627,7 +627,7 @@ func TestOrchestratorReportsWhatPlayedOfASpeechCancelledInItsWrite(t *testing.T)
 // TestAStoppedOrchestratorReportsNoPlayedBeforeTheTakeBack fails if a speech
 // cancelled in its write, whose orchestrator stops while the take-back is
 // still to come, completes with what it read as played before that
-// take-back: 20 ms and 1920 bytes, where the room heard none (Sol's review
+// take-back: 20 ms and 1920 bytes, where the room heard none (the review
 // of #153 at 80418b0). It must fail, or complete with what played. The
 // control does not stop, and completes with 0 ms once the take-back comes.
 func TestAStoppedOrchestratorReportsNoPlayedBeforeTheTakeBack(t *testing.T) {

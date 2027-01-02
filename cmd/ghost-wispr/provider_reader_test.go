@@ -41,7 +41,7 @@ func (p *pausedSnapshot) Get() config.Config {
 // providers (the settings page's check, providerStatuses) that took its
 // config before a key save, and reaches the unit's providers after the save
 // was applied, gives the clients the unit built before the save the key the
-// save replaced, as GPT-6.1 Sol's review of 4e85fcf found: search would then
+// save replaced, as the review of 4e85fcf found: search would then
 // be refused with the rejected key until the next save or a restart. The
 // save goes through PATCH /api/config with main's config-change callback.
 func TestAStaleReaderDoesNotRestoreAReplacedKey(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Sol's review of #195 at 48ca91a1 left these probes; each failed there. They
+// The review of #195 at 48ca91a1 left these probes; each failed there. They
 // were written on the question log (voice_questions) and now run on the voice
 // record's heard rows, which the same erasure covers.
 

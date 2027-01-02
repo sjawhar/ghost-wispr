@@ -55,7 +55,7 @@ func TestNowReadsTheWallClockBesideIt(t *testing.T) {
 // closest. A stamp read again is still the instant of its first wall reading,
 // its monotonic reading moved back by the wall time since: a later instant
 // would put the stamp after whatever happened while its read was held up
-// (Sol's review of #243 at 2f945464: a Cancel then hid a speech's start).
+// (the review of #243 at 2f945464: a Cancel then hid a speech's start).
 func TestNowReadsAgainWhenItsReadingsLieApart(t *testing.T) {
 	held := 2 * time.Millisecond
 	everyRead := make([]time.Duration, stampTries)

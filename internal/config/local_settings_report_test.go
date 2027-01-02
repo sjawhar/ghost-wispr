@@ -55,7 +55,7 @@ func reportJSON(t *testing.T, report AppliedLocalSettings) string {
 // file in YAML's flow style, or holds a provider's sign-in. The acceptance
 // driver, deploy/pi/check-deploy.sh, takes the values that the Pi's local
 // settings file sets from this report; a shell reader of the file skipped the
-// flow style, so a stale model passed check 2 (GPT-6.1 Sol's review of PR
+// flow style, so a stale model passed check 2 (the review of PR
 // #201, finding 1). The control: the running config holds the applied values.
 func TestTheStoreReportsTheLocalSettingsItApplied(t *testing.T) {
 	store, _ := reportStore(t, "summarization: {model: vertex/gemini-saved}\n"+

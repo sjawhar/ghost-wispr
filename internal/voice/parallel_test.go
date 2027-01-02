@@ -4,7 +4,7 @@ import "testing"
 
 // parallelSlots bounds how many tests run beside each other (runParallel).
 // The tests mostly wait in real time, on timers, fakes and paced audio: one
-// after another they took 413 s at main c3a9809e (4 CPUs), close to go
+// after another they took 413 s at main c3a9809e, close to go
 // test's 10 minutes for one package; beside each other they take 143 s, with
 // 24 s of CPU. The bound holds whatever -parallel is, so a machine with
 // many CPUs does not start them all at once, each then waiting on the

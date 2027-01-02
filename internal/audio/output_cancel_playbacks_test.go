@@ -262,7 +262,7 @@ func replayFixture(t *testing.T, s *cutStream, out *Output) *Playback {
 // positions its sample reaches, plays again when the device's audio is
 // taken back, or if the cut changes the others: the replay must equal, to
 // within cutRounding, the replay of a run that took the same audio back
-// with p's sample silent and no cut (Sol's review of #285, round 7: 32
+// with p's sample silent and no cut (the review of #285, round 7: 32
 // samples of the others went silent). q1 queues 10 ms at 96 kHz of 1000, p
 // one sample of 30000, and q2 10 ms of 2000, for a 48 kHz stream; the stream
 // holds its 4th write, when it has taken all three, and gives back 4 frames
@@ -321,7 +321,7 @@ func shortPlaybackReplay(t *testing.T, cut bool) []int16 {
 
 // TestCancelPlaybacksKeepsAPlaybackBetweenTwoWritesOfTheCutOne fails if a
 // cut takes back another playback's audio that lies between two writes of
-// the cut one (Sol's review of #285, round 7: all 480 of q's samples went
+// the cut one (the review of #285, round 7: all 480 of q's samples went
 // silent), or replays any of the cut one's. p queues 10 ms of 1000, q 10 ms
 // of 2000, p 10 ms more, and r 10 ms of 3000; the stream holds its 4th
 // write, when it has taken all four, and gives back 4 frames at its Drop.

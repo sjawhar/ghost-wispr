@@ -2571,7 +2571,7 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 // toward fewer, and the stream has moved past it by the history. A frame
 // within the delay may still be on the device, where a Drop takes it back
 // unheard; the history alone proves nothing, since what is in flight past
-// the device's buffer has no bound (Sol's review of #274 at ab91167f: with
+// the device's buffer has no bound (the review of #274 at ab91167f: with
 // 100 ms in flight past an 80 ms buffer, 480 samples settled while the device
 // had played none, and a Drop gave back all 8,640). An account the stream
 // does not give, or one that does not hold, settles nothing: unknown never
@@ -3103,7 +3103,7 @@ func (o *Output) disrupted() {
 // the time (two status snapshots, playPosition) must find it running, from
 // the trigger of the account that timed the event, and its pointer past the
 // event's sample: more frames played than the sample's zero-based position,
-// since at equality that sample is the next to play, not one played (Sol's
+// since at equality that sample is the next to play, not one played (the
 // reviews of #154 at ce454880, where a suspend between two writes was seen by
 // no write, at 7444ec94, where an old kernel's status showed RUNNING for a PCM
 // it had just stopped, and at 1f0c891a). An account that shows

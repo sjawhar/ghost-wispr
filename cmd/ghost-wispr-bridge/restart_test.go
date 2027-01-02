@@ -826,7 +826,7 @@ func TestAnOwedBusyIsSentAgainWhenTheLinkDropsRightAfterTakingIt(t *testing.T) {
 // the bridge sends nothing on a link-up whose hello it has not answered, so
 // the busy stays on B's record, goes again after the bridge's hello, and
 // leaves the record only once the new link kept it. The control takes the
-// hello before the tick. (Sol's second review of #202 at 2e217ba6,
+// hello before the tick. (the second review of #202 at 2e217ba6,
 // TestReviewReconnectBeforeHelloCannotConfirmOldSend.)
 func TestAnOwedBusyIsNotConfirmedOnALinkUpWhoseHelloWaits(t *testing.T) {
 	for _, tickFirst := range []bool{true, false} {

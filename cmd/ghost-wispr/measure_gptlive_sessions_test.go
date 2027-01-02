@@ -93,7 +93,7 @@ func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 // answer that comes after its search timed out (searchWait, 90 s) counts as the answer of the
 // question after it, live or under -score: here 2-web.wav's search ends 97 s on and 3-list.wav
 // gets no answer of its own, so list has no measured word; or if the run goes on asking in the
-// session that can still bring that answer. Sol's reproduction on PR #277, round 1: the late web
+// session that can still bring that answer. A reviewer's reproduction on PR #277, round 1: the late web
 // answer gave list 109 measured words and the run read PASS, exit 0, live and under -score; with
 // searchWait 120 s, the control, it read UNKNOWN: list 0.
 func TestASearchsLateAnswerIsNotTheNextQuestions(t *testing.T) {
@@ -215,7 +215,7 @@ func editJSON(t *testing.T, path string, line int, edit func(fields map[string]j
 // search_timeout is true, which says the run stopped waiting but not where, so its late answer's
 // words could count for the next question; or a run of more than one session whose run-end.json
 // keeps no `asked`, so a session's lost questions.jsonl could take its kinds out of the verdict
-// (Sol's reproductions on PR #277, round 2: the first could not be read; the second, with the
+// (a reviewer's reproductions on PR #277, round 2: the first could not be read; the second, with the
 // first session's questions.jsonl removed, read PASS, list 462). The controls: a single session
 // with no `asked` still reads PASS, as runs kept before it do; the timeout as a stream position
 // reads UNKNOWN for list's 0 words.
@@ -271,7 +271,7 @@ func TestWordsAfterASearchTimedOutAreUnknown(t *testing.T) {
 
 // TestARunsLongAnalysisIsNotAMissingSession fails if liveRun, which serves every session a run
 // opens, takes a run's analysis after its last session, here held up 4 s in Deepgram, for a
-// session that never connected. Sol's reproduction on PR #277, round 2: "no connection reached
+// session that never connected. A reviewer's reproduction on PR #277, round 2: "no connection reached
 // the GPT-Live test server", where the control, with no hold-up, read PASS.
 func TestARunsLongAnalysisIsNotAMissingSession(t *testing.T) {
 	runParallel(t)
@@ -328,7 +328,7 @@ func twoSessions(t *testing.T, web int) string {
 // TestASessionsQuestionsMustAllBeKept fails if -score of a kept run passes when a session's
 // questions.jsonl is missing or lacks a question the session asked: the kinds of the questions
 // lost leave the verdict, and their words count as another's. The control: the whole run reads
-// UNKNOWN for web. Sol's reproduction on PR #277, round 1: session-2's questions.jsonl removed,
+// UNKNOWN for web. A reviewer's reproduction on PR #277, round 1: session-2's questions.jsonl removed,
 // the run read PASS, exit 0, list 462 measured.
 func TestASessionsQuestionsMustAllBeKept(t *testing.T) {
 	runParallel(t)
@@ -664,7 +664,7 @@ func TestTheRunKeepsGPTLivesOtherEvents(t *testing.T) {
 
 // TestEveryKeptSessionMustBeNamed fails if -score of a kept run passes, or reads at all, a
 // session directory that run-end.json does not name: session-2 with no reopen recorded (the
-// control), or session-3 after a gap, here with a clock fault. Sol's reproduction on this change:
+// control), or session-3 after a gap, here with a clock fault. A reviewer's reproduction on this change:
 // the loader stopped at the missing session-2, never read session-3, and the run read PASS, exit
 // 0.
 func TestEveryKeptSessionMustBeNamed(t *testing.T) {
@@ -695,7 +695,7 @@ func TestEveryKeptSessionMustBeNamed(t *testing.T) {
 // TestAStoppedStreamEndsTheSession fails if an answer the run waits on, with a search running or
 // with its loud audio not yet quiet, waits on once GPT-Live's primary stream stops: those waits
 // count the stream's samples, which a stopped stream never brings. A stream that brings nothing
-// for answerTimeout ends the session short, which the run goes on from. Sol's reproduction on
+// for answerTimeout ends the session short, which the run goes on from. A reviewer's reproduction on
 // this change: a delegation created and no audio after it blocked the run with both timeouts at
 // 1 ms.
 func TestAStoppedStreamEndsTheSession(t *testing.T) {
@@ -739,7 +739,7 @@ func TestAStoppedStreamEndsTheSession(t *testing.T) {
 
 // TestAStopAsksAgainFromTheFirstUnansweredQuestion fails if a session that ends while a question
 // plays, after one left unanswered, has the next session start at the question it cut short,
-// so the unanswered one is never asked again. Sol's reproduction on this change: next 2, q3.wav.
+// so the unanswered one is never asked again. A reviewer's reproduction on this change: next 2, q3.wav.
 func TestAStopAsksAgainFromTheFirstUnansweredQuestion(t *testing.T) {
 	r, err := newTimelineRecorder(t.TempDir())
 	if err != nil {
@@ -801,7 +801,7 @@ func TestAnAnswerCutShortCountsAsHeard(t *testing.T) {
 // TestASessionThatEndsAfterItsLastQuestionIsNoShortEnd fails if GPT-Live closing a session after
 // -once asked its last question, before the run closed it, opens a new session with nothing to
 // ask, or ends the run short; or if -score does not read a later session that asked nothing, as
-// a run stopped while it opened keeps one. Sol's reproduction on this change: the live analysis
+// a run stopped while it opened keeps one. A reviewer's reproduction on this change: the live analysis
 // read PASS and -score UNKNOWN (questions.jsonl line 1: unexpected end of JSON input).
 func TestASessionThatEndsAfterItsLastQuestionIsNoShortEnd(t *testing.T) {
 	runParallel(t)
@@ -881,7 +881,7 @@ func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 		}
 		// The fake names each word by its tone's amplitude (3000 + 10*id), the reply to the wake
 		// word's id one below the answer's first word's: the frames are found by what they say, not
-		// by where a starved test clock would put them (Sol's review of PR #277).
+		// by where a starved test clock would put them (the review of PR #277).
 		reply := firstLoudFrom(t, loud, kept[2].N)
 		answerStart := firstLoudFrom(t, loud, reply+timelineFrame)
 		if keptAmp(t, out, answerStart) != keptAmp(t, out, reply)+10 {

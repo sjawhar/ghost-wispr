@@ -49,7 +49,7 @@ func officePiCards(t *testing.T, jabra bool) {
 // TestCaptureDevicePresentLooksOnlyAtTheNamedCard fails if, with mic_device
 // set, a capture PCM of another card counts as the microphone: on the office
 // Pi with the ALSA loopback loaded and the Jabra unplugged, the Loopback card
-// kept the start-up retry lighting red every 15 s (ReviewPR77 on #77, round
+// kept the start-up retry lighting red every 15 s (the review of #77, round
 // 2, finding 5). The control: with mic_device unset, any capture PCM counts,
 // as before the setting existed.
 func TestCaptureDevicePresentLooksOnlyAtTheNamedCard(t *testing.T) {
@@ -72,7 +72,7 @@ func TestCaptureDevicePresentLooksOnlyAtTheNamedCard(t *testing.T) {
 // TestANamedMicrophoneOpensOnlyThatCardsInput fails if, with mic_device set,
 // the microphone opens any input but the named card's: PortAudio's default
 // input, or the first input that opens, can be the ALSA loopback, which would
-// then be recorded with the light red (ReviewPR77 on #77, round 2, finding
+// then be recorded with the light red (the review of #77, round 2, finding
 // 5). It also fails if the named card's input is not the one opened, through
 // PortAudio's device for its ALSA card and device numbers.
 func TestANamedMicrophoneOpensOnlyThatCardsInput(t *testing.T) {

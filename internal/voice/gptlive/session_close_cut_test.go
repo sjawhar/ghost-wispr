@@ -32,7 +32,7 @@ func TestCloseCutsQueuedSpeechBeforeItReturns(t *testing.T) {
 // TestCloseTakesNoLockOfTheSessionOrItsSpeeches fails if Close waits on a
 // lock of the session's to cut its playback: whatever holds that lock (a
 // teardown or a hold reporting on a slow event queue, a play loop, a
-// listener) would keep Close past K1's 500 ms, as each of Sol's reviews of
+// listener) would keep Close past K1's 500 ms, as each of the reviews of
 // #285 found one way or another. The test holds each lock in turn while
 // Close runs: the session's (mu), the queued speech's, and the event queue's.
 // Close must return within 500 ms, nothing of the speech may play after it,
@@ -75,7 +75,7 @@ func TestCloseKeepsItsBoundWhileTheTeardownHoldsTheSession(t *testing.T) {
 
 // TestCloseKeepsItsBoundDuringAHoldNotification fails if Close waits on a
 // lock that a hold cutting the speech keeps while it reports on the event
-// queue (Sol's review of #285, round 3, where the report said the speech's
+// queue (the review of #285, round 3, where the report said the speech's
 // words were uncertain; with delivery confirmation it is the Delivered of the
 // fragment whose word the hold decides). A 100 ms speech has started on an
 // open stream whose second write the test holds, and 3 s of silence follow
@@ -123,7 +123,7 @@ func holdPlayingSpeech(s *session, done chan<- struct{}) {
 
 // TestCloseCutsTheResampledTail fails if Close leaves to play the part of a
 // speech the speaker's resampler still holds once the mixer has pulled its
-// last queued sample (Sol's review of #285, round 4: 57 samples past the frame
+// last queued sample (the review of #285, round 4: 57 samples past the frame
 // the stream was writing). 20 ms of 24 kHz speech goes to a 48 kHz stream,
 // whose second 10 ms write the test holds: by then the mixer has pulled every
 // sample, and the resampler's filter holds the speech's tail for the third
@@ -177,7 +177,7 @@ func TestCloseCutsTheResampledTail(t *testing.T) {
 
 // TestCloseCutsAudioWaitingForReplay fails if Close leaves to play the part
 // of a speech the stream gave back and the speaker has yet to write again
-// (Sol's review of #285, round 5: 2,937 samples after Close). 100 ms of 24 kHz
+// (the review of #285, round 5: 2,937 samples after Close). 100 ms of 24 kHz
 // speech and 10 ms of chime are queued before a 48 kHz stream opens. The
 // stream holds its 12th write, when it has taken all the speech's frames;
 // the chime's Cancel then takes back 8 frames, and the stream holds the
@@ -341,7 +341,7 @@ func (s *replayGateStream) voicedSamples() int {
 // TestCloseCutsWhatTheTeardownHasNotYetCancelled fails if the teardown stops
 // listing a speech whose audio the Output still holds before it cancels that
 // audio: a Close in between finds nothing to cut, and the audio plays after it
-// returns (Sol's review of #285, round 2). A speech of 100 ms has started on
+// returns (the review of #285, round 2). A speech of 100 ms has started on
 // an open stream, whose second write the test holds. The server confirms the
 // close, and the teardown waits, holding the session's lock, to report the
 // speech's still-undecided fragment as unknown on the event queue the test

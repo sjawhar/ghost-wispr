@@ -13,7 +13,7 @@ import (
 // "Delete text" deleted are: Start to End seconds of recording AudioPath,
 // whose bytes then had SHA-256 SHA256. It holds no text. The recording keeps
 // the words, so every later batch refinement drops the words it finds in a
-// span (Sami, 2026-11-12, dispatch://INFRA-2961/ask/8dcb4d3f-a256-45dd-b0ac-ed4b06fe2a05).
+// span (the owner, 2026-11-12, dispatch://INFRA-2961/ask/8dcb4d3f-a256-45dd-b0ac-ed4b06fe2a05).
 type TextDeletionSpan struct {
 	AudioPath  string
 	Start, End float64

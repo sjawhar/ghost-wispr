@@ -10,16 +10,16 @@ import (
 	"time"
 )
 
-// Sol's review of #195 at 17bd4e47 left these probes. The untimed one and the
+// The review of #195 at 17bd4e47 left these probes. The untimed one and the
 // cleanup of erasures outside the app failed there; the other two passed,
 // and stay as regression tests of the edge cases the review asked for. They
 // were written on the question log and now run on the voice record's heard
 // rows, which the same erasure covers.
 
-// TestSol195MultipleCuts fails if a segment delete after any order of earlier
+// TestReview195MultipleCuts fails if a segment delete after any order of earlier
 // "Delete text and audio" cuts, before the segment, after it or both, keeps
 // the room's words heard in the segment, or erases those heard elsewhere.
-func TestSol195MultipleCuts(t *testing.T) {
+func TestReview195MultipleCuts(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name string
@@ -99,11 +99,11 @@ func TestSol195MultipleCuts(t *testing.T) {
 	}
 }
 
-// TestSol195ErasureFollowsNestedMerge fails if a segment's erasure stops
+// TestReview195ErasureFollowsNestedMerge fails if a segment's erasure stops
 // refusing a late heard row of its source session once the session is
 // merged twice and renamed, or if deleting the merged session leaves the
 // erasure.
-func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
+func TestReview195ErasureFollowsNestedMerge(t *testing.T) {
 	runParallel(t)
 	s := newTestSQLiteStore(t)
 	segmentTestSessionWith(t, s, "s", func(time.Time) {})
@@ -144,10 +144,10 @@ func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
 	}
 }
 
-// TestSol195ErasureOutsideDelete fails if a session deleted with foreign keys
+// TestReview195ErasureOutsideDelete fails if a session deleted with foreign keys
 // off, as the sqlite3 shell does by default, leaves its erasures once the unit
 // starts again.
-func TestSol195ErasureOutsideDelete(t *testing.T) {
+func TestReview195ErasureOutsideDelete(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "review.db")
 	s, err := openTestStore(path)
@@ -185,11 +185,11 @@ func TestSol195ErasureOutsideDelete(t *testing.T) {
 	}
 }
 
-// TestSol195BackupScrubDropsErasures fails if the backup's scrub for a
+// TestReview195BackupScrubDropsErasures fails if the backup's scrub for a
 // session delete leaves the session's erasures in the backup, and keeps
 // another session's: the scrub deletes the rows of every table with a
 // session column, and the erasures have one.
-func TestSol195BackupScrubDropsErasures(t *testing.T) {
+func TestReview195BackupScrubDropsErasures(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "backup.db")
 	s, err := NewSQLiteStore(path)
@@ -234,12 +234,12 @@ func TestSol195BackupScrubDropsErasures(t *testing.T) {
 	}
 }
 
-// TestSol195UntimedEarlierReceiptNotCapture fails if a delete of an untimed
+// TestReview195UntimedEarlierReceiptNotCapture fails if a delete of an untimed
 // segment keeps the room's words heard in it when the result before it was
 // stored long after its own words, as results replayed after an outage are:
 // a stored time is no capture time, and bounds nothing before it. The
 // control's earlier result is stored promptly.
-func TestSol195UntimedEarlierReceiptNotCapture(t *testing.T) {
+func TestReview195UntimedEarlierReceiptNotCapture(t *testing.T) {
 	runParallel(t)
 	for _, late := range []bool{false, true} {
 		name := "prompt earlier result control"

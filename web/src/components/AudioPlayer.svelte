@@ -40,7 +40,7 @@
   // The segment whose delete actions are shown.
   let deleteMenuFor = $state<number | null>(null)
 
-  // The two deletion actions (Sami, 2026-11-12): their names, the one
+  // The two deletion actions (the owner, 2026-11-12): their names, the one
   // sentence that says what each does, and the question asked before it.
   const deleteActions: { mode: SegmentDeleteMode; name: string; note: string; ask: string }[] = [
     {

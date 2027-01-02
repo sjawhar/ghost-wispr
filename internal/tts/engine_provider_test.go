@@ -458,7 +458,7 @@ func TestTheSpeakStatusReportsTheVoiceThatIsTheModel(t *testing.T) {
 // TestEngineProviderRefusesSpeechWithNoWholeSample fails if the adapter
 // returns as spoken a synthesis that gave no audio, as Deepgram Aura does
 // when it answers a Flush with Flushed alone, or less than one whole sample,
-// as GPT-6.1 Sol's review of 743fe02 found: POST /api/tts/speak would report
+// as the review of 743fe02 found: POST /api/tts/speak would report
 // speech that plays nothing. Each must fail the synthesis, and the speak
 // request's status; one whole sample is speech (the control).
 func TestEngineProviderRefusesSpeechWithNoWholeSample(t *testing.T) {

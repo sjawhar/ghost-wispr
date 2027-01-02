@@ -72,12 +72,12 @@ type midAnswerGap struct {
 
 // watchGapLocked watches the quiet that ends at start, where loud audio
 // resumes, when it may have recorded words as heard before they played
-// (Sami's answer to the D18 residuals, dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396):
+// (the owner's answer to the D18 residuals, dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396):
 // it lasted H2's 2 s or more with no loud frame and no text, so H2
 // released the words whose windows had ended, and the audio after it can
 // be text already decided; and a word was confirmed during it. The quiet
 // starts at the later of the last loud frame and the latest text, which
-// can come in a delta's silent tail (Sol's review of #274 at 998b944b).
+// can come in a delta's silent tail (the review of #274 at 998b944b).
 // Whether the resumed audio is that answer's own is known only once it has
 // played or other text comes (gapTextLocked): a quiet of 2 s after it with
 // no text reports it (decideDeliveryLocked), as does the session's end.
@@ -106,10 +106,10 @@ func (s *session) watchGapLocked(start int64) {
 }
 
 // gapTextLocked weighs lettered fragment j, just added to the transcript,
-// against a watched gap, never by when it arrived (Sol's reviews of #274 at
+// against a watched gap, never by when it arrived (the reviews of #274 at
 // 998b944b and 22aeebca). A fragment with no start_ms or no end_ms leaves
 // the watch as it is: Runs keeps it in the run before it, whichever answer
-// it is of, so it cannot be placed (Sol's review of #274 at 45645ae6). A
+// it is of, so it cannot be placed (the review of #274 at 45645ae6). A
 // fragment of the gap's transcript run is that answer's own late text: its
 // text had not all come before the quiet, so the watch ends. The first
 // fragment of a new run, R, makes the watch wait on R's own anchor
@@ -182,7 +182,7 @@ func (s *session) anchorLocked(first int, n int64) (anchor Anchored, decided, lo
 // kept. A watched gap places a run by it and leaves the words' anchors as
 // their own decisions left them: a word reads its run's kept anchor after
 // the loud frames are gone, and with none kept it is unknown, so a gap that
-// kept one would change the word (Sol's review of #274 at 45645ae6). The
+// kept one would change the word (the review of #274 at 45645ae6). The
 // caller holds mu.
 func (s *session) readAnchorLocked(first int, n int64) (anchor Anchored, decided, lost bool) {
 	if anchor, known := s.anchors[first]; known {

@@ -63,8 +63,8 @@ func TestProjectKeysAreReadDaily(t *testing.T) {
 }
 
 // TestProjectKeysDoNotHoldTheStart fails if a Dispatch that does not answer
-// holds the unit's start while the project keys are read (ReviewPR89's round
-// 2: up to 5 s).
+// holds the unit's start while the project keys are read (the review of #89,
+// round 2: up to 5 s).
 func TestProjectKeysDoNotHoldTheStart(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })

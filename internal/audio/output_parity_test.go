@@ -20,7 +20,7 @@ import (
 // the clip (contrib), as float32 bits, both little-endian. all is the whole
 // recording, first2s its first 2 s. The resampler's sum rounds once per
 // multiply and once per add, or once for both where the compiler fuses them
-// (resamplerFuses), as on arm64, and the two give other bits. Sol's review
+// (resamplerFuses), as on arm64, and the two give other bits. The review
 // of #285, round 7, captured main's output on x86-64, where it is the same
 // at def1b3b2, and on a Raspberry Pi 5.
 var mainSpeechMix = map[bool]struct{ all, first2s speechMixSums }{
@@ -48,7 +48,7 @@ func resamplerFuses() bool {
 // TestSpeechMixesAsMainWhoeverOwnsIt fails if the output of Wispr's speech,
 // with no cut, differs by a bit from main's, whichever playbacks its samples
 // are queued for: one, a new one every 100 ms or 10 ms, a new one every 8
-// samples, or two that take turns every 8 samples (Sol's review of #285,
+// samples, or two that take turns every 8 samples (the review of #285,
 // round 7: 4, 33 and 18 samples moved by 1 where playbacks met in the
 // filter).
 func TestSpeechMixesAsMainWhoeverOwnsIt(t *testing.T) {
@@ -201,7 +201,7 @@ func mixerAllocations() map[string]int64 {
 // BenchmarkMixSpeech is the mixer's cost for one 10 ms frame of Wispr's
 // speech on the voice input of a 48 kHz stream, queued at 24 kHz, which the
 // resampler converts, or as 48 kHz, which it passes through: for one
-// playback, or three taking turns every 2400 samples or every 8. Sol's
+// playback, or three taking turns every 2400 samples or every 8. The
 // review of #285, round 7, measured the same cases on a Raspberry Pi 5.
 func BenchmarkMixSpeech(b *testing.B) {
 	speech, err := os.ReadFile(filepath.Join("testdata", "speech.pcm"))

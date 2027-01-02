@@ -1001,7 +1001,7 @@ func (a blockingAgents) Send(ctx context.Context, r *envoy.SendRequest) (envoy.S
 	return a.recordArgumentAgents.Send(ctx, r)
 }
 
-// TestARejectedMessageShowsItsReasonInTheRecordPage is Sol's probe of PR
+// TestARejectedMessageShowsItsReasonInTheRecordPage is a reviewer's probe of PR
 // #269: a tell_agent whose call ID is still sending is refused, and the page
 // shows that row's reason; so does a message refused for its missing text.
 // The message that was sent shows none.
@@ -1049,7 +1049,7 @@ func TestARejectedMessageShowsItsReasonInTheRecordPage(t *testing.T) {
 	}
 }
 
-// TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage is Sol's
+// TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage is a reviewer's
 // probe of PR #269: Dispatch's people lookup answers 400 with a code that
 // echoes the request's Authorization header, so the ask is rejected. The page
 // shows its reason as a fixed description and the HTTP status, without the
@@ -1076,7 +1076,7 @@ func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing
 			}
 			store := voiceRecordStore(t, "")
 			set := tools.New(&tools.Config{Records: client, Writer: client, Store: store})
-			if got := set.Run(context.Background(), tools.Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Sami","question":"Is it ready?"}`), SessionID: recordSession, Exchange: 90, At: recordStart}); got.Status != tools.StatusError {
+			if got := set.Run(context.Background(), tools.Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Samantha","question":"Is it ready?"}`), SessionID: recordSession, Exchange: 90, At: recordStart}); got.Status != tools.StatusError {
 				t.Fatalf("ask_person: %+v", got)
 			}
 			page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
@@ -1101,7 +1101,7 @@ func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing
 	}
 }
 
-// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage is Sol's second-round
+// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage is the second-round
 // probe of PR #269: Envoy answers a tell_agent with a 307 whose Location
 // header does not parse, so the HTTP client's error quotes that header. The
 // stored and exported reason says only that the Envoy send failed. The

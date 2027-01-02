@@ -296,7 +296,7 @@ func (r *jabraRig) warning() string {
 // not ringMuted, true in closed only, or the ring is written while the
 // listener's capture is open. Each light write is checked as it is made: a
 // write made before the capture closes, then the close, can both come before
-// any look at the ring and the capture afterwards (Sol's review of #279). The
+// any look at the ring and the capture afterwards (the review of #279). The
 // light check runs too seldom here to repair the ring: the light must come
 // from the press and the listener's close themselves. Each wait is on the
 // state it names, bounded only by testWait.

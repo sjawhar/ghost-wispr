@@ -98,7 +98,7 @@ func waitClosed(t *testing.T, what string, done <-chan struct{}) {
 // said in exchange 1 and confirmed under a final owner that started in
 // exchange 2 moves to exchange 2 and its heard span, when the loop reader took
 // the owner's SpeechStarted before a stop closed the talk but handled it only
-// after (Sol's fifth review of #274). Control: the same start handled before
+// after (the fifth review of #274). Control: the same start handled before
 // the stop.
 func TestAClosingDeliveryMovesToItsFinalOwnersExchange(t *testing.T) {
 	for _, tc := range []struct {
@@ -198,7 +198,7 @@ func TestAClosingDeliveryMovesToItsFinalOwnersExchange(t *testing.T) {
 
 // TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds fails if a
 // decision write that fails leaves its row pending once the conversation is
-// gone (Sol's fifth review of #274): one failure is retried and the row is
+// gone (the fifth review of #274): one failure is retried and the row is
 // held; two failures mark it unknown at its own exchange, and it stays a held
 // result. Control: with no failure the row is held after one write.
 func TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 
 // TestAHoldDuringASpeechLeavesItUnlisted fails if a speech a hold cut, with
 // some of its audio still queued, stays on the session's playing list once
-// its stream has closed (Sol's review of #285, round 7: three hold cycles
+// its stream has closed (the review of #285, round 7: three hold cycles
 // listed 1, 2, then 3 speeches, and kept all three). HoldAudio(true) cuts a
 // speech with the Output's Cancel of the voice input, which drops the
 // input's queue; the session prunes a speech only once its playback is no

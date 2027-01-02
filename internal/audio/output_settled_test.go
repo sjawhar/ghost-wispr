@@ -321,8 +321,8 @@ func TestACutKeepsWhatHadSettledAndSettlesNoMore(t *testing.T) {
 // TestNothingSettlesWithoutADeviceAccount fails unless a write settles only
 // what the device's own account says it played: a stream with no account,
 // and one whose account fails, settle nothing while they play, however far
-// the stream moves past the history a Drop can return (Main's decision on
-// Sol's review of #274 at ab91167f: unknown never counts as played). The
+// the stream moves past the history a Drop can return (the coordinator's decision on
+// the review of #274 at ab91167f: unknown never counts as played). The
 // control is the same stream with an account of 100 ms unplayed, which
 // settles the playback's first six frames of 120 ms after 16 writes.
 func TestNothingSettlesWithoutADeviceAccount(t *testing.T) {
@@ -463,7 +463,7 @@ func TestMarkHistoryOverflowDoesNotAllocate(t *testing.T) {
 }
 
 // TestSampleTakenTimesNoSampleOlderThanItsMarks fails if SampleTaken gives a
-// time for a sample whose frame has left the playback's ring of marks (Sol's
+// time for a sample whose frame has left the playback's ring of marks (the
 // review of #274 at 5334ea3c, ported). One playback is written and mixed for
 // 2,048 frames of 480 samples, each write followed by its account: one that
 // says all played, the control, or none, as from PortAudio's stream. Its ring

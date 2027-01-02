@@ -342,7 +342,7 @@ func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 					t.Errorf("%s: a session of -burst ended short:\n%s", run.name, run.report)
 				}
 			}
-			// Sol's review of PR #299, round 1: with the back question's way removed, the kept run read
+			// The review of PR #299, round 1: with the back question's way removed, the kept run read
 			// as before, its burst pacing one answer short; so would session 2's question with the
 			// other way's. Each must read UNKNOWN, naming the line.
 			for _, tc := range []struct {
@@ -484,7 +484,7 @@ func withWays(data []byte, way func(k int) string) []byte {
 // file, a questions.jsonl way that is not its session's: any way in a run kept without -burst, and
 // in a -burst run a missing way or the other way's; or a guard.jsonl firing that is not on the
 // stream, or not after the line above it, the same firing twice included, or has words below 0.
-// Sol's review of PR #299, round 1: a question whose way was removed left the per-way pacing, and
+// The review of PR #299, round 1: a question whose way was removed left the per-way pacing, and
 // a repeated firing added its words, with the run read as before. The controls score: the run as
 // kept, the same run kept as -burst with every question's way burst, and one firing alone.
 func TestKeptWaysAndGuardsAreChecked(t *testing.T) {

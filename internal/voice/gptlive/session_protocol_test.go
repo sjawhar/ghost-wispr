@@ -22,7 +22,7 @@ import (
 // its last loud frame (D1), and Pending falls at that end. The speech that
 // starts during the chained call's phase is that phase's; the continuation's
 // answer is its own loud audio after it is created, in the same speech. Only
-// voiced audio of the continuation's phase can be its answer (Sol's review of
+// voiced audio of the continuation's phase can be its answer (the review of
 // #271, finding 2: TestAPlayingToolTailCarriesNoContinuation), so a
 // continuation with none keeps the delegation pending.
 func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t *testing.T) {

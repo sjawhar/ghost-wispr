@@ -78,7 +78,7 @@ func sameWord(w, t string) bool {
 // for: Deepgram takes 100 key terms, and reads each call's.
 const maxNames = 75
 
-// Names are the words the voice's speech-to-text is to know when Sami says
+// Names are the words the voice's speech-to-text is to know when the owner says
 // one: the first names of the people in Dispatch, then the names the live
 // sessions' titles begin with, such as Watch of "WATCH: oversee the fleet",
 // the most recently active first.
@@ -170,7 +170,7 @@ func (f *Functions) title(session string) string {
 	return cmp.Or(f.titles[session], "the agent")
 }
 
-// message sends an agent a message as Sami. The agent is named by its
+// message sends an agent a message as the owner. The agent is named by its
 // session's id, or by words that one live session's title alone matches
 // best.
 func (f *Functions) message(ctx context.Context, call *tools.Call, delivery string) tools.Result {

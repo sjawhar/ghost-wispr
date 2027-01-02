@@ -304,7 +304,7 @@ func TestAControlWithoutExactlyItsRowIsNotWritten(t *testing.T) {
 	}
 }
 
-// From Sol's review of PR 202 (TestReviewControlRejectsMalformedKnownRows):
+// From the review of PR 202 (TestReviewControlRejectsMalformedKnownRows):
 // a known row that decodes but breaks C2's table is refused, and a valid one,
 // the control, is taken.
 func TestParseControlRefusesAKnownRowOutsideC2(t *testing.T) {

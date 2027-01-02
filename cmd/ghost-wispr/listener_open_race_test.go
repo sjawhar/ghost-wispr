@@ -197,7 +197,7 @@ func countEvents(events []string, prefix string) int {
 // finds no stream counted open, and returns at once. The Jabra's ring must
 // then show the state the unit is in, also after an open the close came
 // during that then failed, which leaves no stream whose close writes it
-// (Sol's review of #279). Control: with no change, the held open goes on, and
+// (the review of #279). Control: with no change, the held open goes on, and
 // the listener listens.
 func TestALeaveFromListeningWinsOverTheListenersOpen(t *testing.T) {
 	runParallel(t)
@@ -281,7 +281,7 @@ func TestALeaveFromListeningWinsOverTheListenersOpen(t *testing.T) {
 // paused listener's open stream begins once a move out of listening, by POST
 // /api/close or the Jabra's button, or by a Jabra detach, has returned: the
 // move came after the listener checked that the unit listens and before its
-// read (Sol's review of #279), or during a read. It fails too if the move
+// read (the review of #279), or during a read. It fails too if the move
 // returns while a read runs, or with the stream still open (INFRA-1027).
 // Control: with no change, the listener reads on, in listening.
 func TestNoListenerReadRunsOnceTheUnitHasLeftListening(t *testing.T) {
@@ -379,7 +379,7 @@ func (unwantedCapture) Close() error { return nil }
 // unwanted, or if a read once the move has returned does not refuse with
 // local.ErrNotNow: the move must keep reads out from its start to the
 // stream's close, not only wait for the read under way when it was asked
-// for (Sol's review of #279). The move here holds in its leave callback while
+// for (the review of #279). The move here holds in its leave callback while
 // the read is tried. Control: before the move, the stream reads.
 func TestNoListenerReadBeginsWhileTheUnitLeavesListening(t *testing.T) {
 	var wanted atomic.Bool

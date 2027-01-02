@@ -146,7 +146,7 @@ var reopenedEnd = regexp.MustCompile(`\nsession 1 ended short at ([\d.]+) s of i
 // must say the ways' answers are of 2 sessions, give each way's pacing in session 1 alone, and
 // count an answer after an exchange's way only when that exchange was in its session (3-list.wav
 // follows exchange 1 of session 1, so no "20 ms after a 250 ms exchange"); live and under -score.
-// Sol's review of PR #301, round 1: settle reopened the -input-buffer session, the run's ways
+// The review of PR #301, round 1: settle reopened the -input-buffer session, the run's ways
 // pooled both sessions, and the report still said "one session".
 func TestAnInputBufferRunSaysWhenASessionReopened(t *testing.T) {
 	runParallel(t)
@@ -244,7 +244,7 @@ func withFields(t *testing.T, data []byte, fields func(k int) map[string]any) []
 // exchange or a negative one, whose exchange skips one, goes back or does not start at 0, a back
 // question in an exchange other than the question's before it, or another question in that
 // exchange; a negative exchange or any exchange in a run kept without -input-buffer; or a
-// product.json buffer -input-buffer cannot send (20 ms, or beside -burst). Sol's review of PR
+// product.json buffer -input-buffer cannot send (20 ms, or beside -burst). The review of PR
 // #301, round 1: list(0), back(1), list(1) scored, and so did "exchange":-1 and -2 in an ordinary
 // run, PASS with 231 measured words. The controls, an -input-buffer run kept as the live run
 // writes it, with and without a back question in its exchange, score.

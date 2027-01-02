@@ -20,7 +20,7 @@ import (
 // provider's sign-in, if a file the store did not apply is reported otherwise
 // than {"applied": false, "error": ...}, or no file otherwise than null. The
 // acceptance driver, deploy/pi/check-deploy.sh, reads this field instead of the
-// file (GPT-6.1 Sol's review of PR #201, finding 1).
+// file (the review of PR #201, finding 1).
 func TestGetConfigReportsTheLocalSettingsTheStoreApplied(t *testing.T) {
 	const release = "silence_timeout: 30s\n" +
 		"providers:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n" +
@@ -126,7 +126,7 @@ func TestGetConfigReportsTheLocalSettingsTheStoreApplied(t *testing.T) {
 // the shipped files leave it, serves a value of the local settings file that
 // a client must not read: a provider's auth, a key the config does not read,
 // or a credential from the environment. The three files that the start does
-// not apply are GPT-6.1 Sol's probes of PR #201 at cb876d31, each of which
+// not apply are a reviewer's probes of PR #201 at cb876d31, each of which
 // gave PRIVATE back in local_settings.error then; the other two are its
 // controls of a file the start applies. A PATCH over each file that the start
 // did not apply is refused, and its answer holds no PRIVATE either.

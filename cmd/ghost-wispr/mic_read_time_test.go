@@ -89,7 +89,7 @@ func (c *countingTap) Write(p []byte) (int, error) {
 // loop startMicMonitoring starts does not pass the capture gate's closing
 // count of each write on to the voice's tap: a write the gate let in before a
 // pause and a resume, still under way when they came, reached the tap after
-// its reset (Sol's review of #133 at 0dfeaad found that the read-time wrapper
+// its reset (the review of #133 at 0dfeaad found that the read-time wrapper
 // could drop the count and still pass the other tests). The control's write
 // sees no closing, and reaches the tap.
 func TestTheMicLoopsWriterDropsTheTapCopyOfAWriteAPauseMadeOld(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
-// Reproductions of four speaker defects that GPT-6.1 Sol found in review of
+// Reproductions of four speaker defects that a reviewer found in review of
 // #133, at b6eef5c, and reproduced on main's speaker: a Cancel during a
 // replay, Drain before the resampler's tail, take-back accounting across a
 // silence, and a second Cancel erasing the first one's cut. They drive the
@@ -296,11 +296,11 @@ func TestDrainWaitsForTheResamplersTail(t *testing.T) {
 // TestDrainWaitsForItsTailWhenAnotherPlaybackFollows fails if Drain returns
 // while the frame that holds its resampler's tail is not yet taken by the
 // stream, when a later playback on the same input queued audio that shares
-// that frame: the frame was counted for the later playback only (Sol's review
+// that frame: the frame was counted for the later playback only (the review
 // of #142 at ef951b3), or, with the first playback ending so that its last
 // sample's delayed output falls on a frame's last position, for the frame
 // that sample reaches, though the filter's response to it runs into the next
-// one (Sol's review at 7da737b: 224 samples at 24 kHz). The later playback is
+// one (the review at 7da737b: 224 samples at 24 kHz). The later playback is
 // silence, so every audio sample of the held frame is the first's tail. The
 // control has no later playback. The device runs at 48 kHz, and at 44.1 kHz.
 func TestDrainWaitsForItsTailWhenAnotherPlaybackFollows(t *testing.T) {
@@ -373,7 +373,7 @@ func TestDrainWaitsForItsTailWhenAnotherPlaybackFollows(t *testing.T) {
 // rates on six device rates and ending at several positions in a frame, if
 // a playback's Drain could return once a frame is written while a later
 // frame still holds its audio, or if an input that runs out drops part of the
-// filter's response to its last audio. Sol's reviews of #142 found 350 such
+// filter's response to its last audio. The reviews of #142 found 350 such
 // playbacks at 7da737b, then, at dd08536, a Drain that returned between the
 // write of one frame and the mix of the next, and an input that ended 29
 // samples of response early. The answer comes from the same audio followed by
@@ -495,7 +495,7 @@ func (*pacedHeldStream) Close() error       { return nil }
 // TestDrainWaitsThroughThePacersWait fails if a playback's Drain returns
 // while the mixer's pacer waits between two frames, with the next frame,
 // which the stream holds, still holding the filter's response to its audio:
-// the playback was marked for that frame only once its mix began (Sol's
+// the playback was marked for that frame only once its mix began (the
 // review of #142 at dd08536). A later playback of silence keeps the filter
 // running. The control's audio needs no resampler, and its Drain returns.
 func TestDrainWaitsThroughThePacersWait(t *testing.T) {
@@ -564,7 +564,7 @@ func TestDrainWaitsThroughThePacersWait(t *testing.T) {
 // take-back of a resampled burst subtracts more than the burst's own time
 // from what its playback played: it counted the stream positions its output
 // spans, the resampler's delay included, at the device's rate, and took part
-// of an earlier burst that was heard off (Sol's review of #142 at 7da737b:
+// of an earlier burst that was heard off (the review of #142 at 7da737b:
 // 9.333334 ms left of 10 ms). A 10 ms burst plays in the first two writes;
 // after a gap in the same speech, another plays in writes 6 and 7, and a
 // Cancel during write 7 takes back writes 5 to 7. The control's audio is at
@@ -772,7 +772,7 @@ func TestASecondCancelKeepsTheFirstCut(t *testing.T) {
 // TestATakeBackComesOffEachPlaybackItTook fails if a Cancel whose Drop takes
 // back audio of two playbacks of one input takes it off only the one the
 // stream took last: the first still reported 10 ms played, though the room
-// heard none of it (Sol's review of #133 at aaa8e0f). Played sizes what the
+// heard none of it (the review of #133 at aaa8e0f). Played sizes what the
 // text-to-speech voice reports it spoke. The control is one playback of the
 // same 20 ms.
 func TestATakeBackComesOffEachPlaybackItTook(t *testing.T) {
@@ -826,7 +826,7 @@ func TestATakeBackComesOffEachPlaybackItTook(t *testing.T) {
 // that holds samples of two playbacks, as one 48 kHz position of a 96 kHz
 // input can hold the end of one and the start of the next, charges the whole
 // take-back of it to the later one: the first, all of it taken back, still
-// reported 10.416 µs played (Sol's review of #148 at fd1d2b6). The control
+// reported 10.416 µs played (the review of #148 at fd1d2b6). The control
 // puts the boundary on a resampling step, where no position is shared.
 func TestATakeBackSplitsAPositionTwoPlaybacksShare(t *testing.T) {
 	for _, firstFrames := range []int{2, 1} {
@@ -870,7 +870,7 @@ func TestATakeBackSplitsAPositionTwoPlaybacksShare(t *testing.T) {
 // a resampling step, and the start of a third charges the second's samples
 // to the first when a Cancel takes the position back: the first then lost
 // part of its audio that played, 9.984 ms reported of its 10 ms heard, where
-// main kept its 10 ms (Sol's review of #148 at 2e03d9d). The first keeps
+// main kept its 10 ms (the review of #148 at 2e03d9d). The first keeps
 // exactly the audio outside the take-back, and the third, all of it taken
 // back, none; the second keeps its samples as played, as on main. The
 // control has no second playback. Two rates: 384 kHz on a 48 kHz device,
@@ -922,7 +922,7 @@ func TestAThirdPlaybackInAPositionTakesNothingOffTheFirst(t *testing.T) {
 // resampling step, and one more sample of the first, written after the
 // second, takes the second's samples off the first when a Cancel takes the
 // position back: the first then lost part of its audio that played, 9.984
-// ms reported of its 10 ms heard, where main kept its 10 ms (Sol's review of
+// ms reported of its 10 ms heard, where main kept its 10 ms (the review of
 // #148 at db8c2a0). The first keeps exactly the audio outside the take-back,
 // and the last, all of it taken back, none. The control writes the second
 // nothing.
@@ -967,7 +967,7 @@ func TestAPlaybackBackInAPositionLosesOnlyItsOwnSamples(t *testing.T) {
 // TestACancelledDrainReturnsOnceItsTakeBackIsCounted fails if Drain of a
 // playback a Cancel ended returns before the mixer took the Cancel in: the
 // text-to-speech voice reads Played as soon as Drain returns, and the
-// take-back that comes after lowers it (Sol's review of #148 at 9b80022: 20
+// take-back that comes after lowers it (the review of #148 at 9b80022: 20
 // ms read, none of it kept). The mixer is held in its second write when the
 // Cancel comes, and Played is read the moment Drain returns. The control's
 // Drop takes nothing back, so Played does not change.
@@ -1021,7 +1021,7 @@ func TestACancelledDrainReturnsOnceItsTakeBackIsCounted(t *testing.T) {
 // back, keeps an end stamped before that replay is taken: the speech's audio
 // was taken to end where its last queued sample lands, before its filter
 // response ends, so a replay starting after that point was not its speech
-// (Sol's review of #133 at aaa8e0f: 18 voice samples replayed, the end
+// (the review of #133 at aaa8e0f: 18 voice samples replayed, the end
 // 160 ms before them). The 480-sample control's replay includes the point
 // where the last sample lands.
 func TestAReplayOfAResampledTailStampsTheSpeechsEnd(t *testing.T) {
@@ -1104,7 +1104,7 @@ func (*underrunAfterFirstWrite) Close() error       { return nil }
 // first audio the stream took reports no start, and so no end either, when a
 // Cancel came after the stream took it but before the mixer recorded that:
 // the speech was taken for one Cancel cut while the stream held its audio
-// (Sol's review of #133 at 4238ad3). The Underrun callback, called between
+// (the review of #133 at 4238ad3). The Underrun callback, called between
 // the write's return and its record, holds the mixer there, and the cut end
 // must follow. The control has no Cancel, and its speech starts and ends.
 func TestAStartTheStreamTookBeforeACancelIsReported(t *testing.T) {
@@ -1158,7 +1158,7 @@ func (*tellFirstWrite) Close() error          { return nil }
 // first audio the stream took reports no start when a Cancel came while the
 // stamp of that write was read, held up after its first monotonic reading
 // long enough to be read again: a stamp of the read made again lies after the
-// Cancel (Sol's review of #243 at 2f945464). The stamp is the instant its read
+// Cancel (the review of #243 at 2f945464). The stamp is the instant its read
 // began, and the cut end follows the start.
 func TestACancelDuringTheStampOfATakenWriteKeepsItsStart(t *testing.T) {
 	stream := &tellFirstWrite{}
@@ -1213,7 +1213,7 @@ func TestACancelDuringTheStampOfATakenWriteKeepsItsStart(t *testing.T) {
 // 24 kHz audio on a 48 kHz stream, whose filter flush reaches a frame that
 // rounds entirely to silence, is stamped ended when the stream took that
 // silent frame: the speech's end moved past its last audio by however long
-// the device held that write (Sol's review of #133 at 4238ad3: 161 ms with
+// the device held that write (the review of #133 at 4238ad3: 161 ms with
 // 209 samples). The 240-sample control's flush frame holds audible samples,
 // so the end is that frame's. Either way the end comes after the stream took
 // the last audible write and before the first silent one began.
@@ -1266,7 +1266,7 @@ func TestAFilterFlushOfSilenceDoesNotMoveTheSpeechsEnd(t *testing.T) {
 // held at no delay, not the queued samples whose output it holds after the
 // resampler's delay: at 24 kHz the first frame holds the centres of 224 of
 // the 240 samples and the second the last 16, so the playback keeps 224
-// samples played (Sol's review of #133 at 4238ad3 found the take-back test
+// samples played (the review of #133 at 4238ad3 found the take-back test
 // giving back all of a speech, so it could not tell). The control's audio
 // is at the stream's rate, where the first frame holds all its 10 ms and the
 // second none.

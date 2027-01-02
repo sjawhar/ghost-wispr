@@ -53,7 +53,7 @@ var (
 
 // TestPacingReadsG-bAcrossAnAnswersStart fails if an answer's pacing does not read G-b as the
 // product does, over the session's continuous stream: the latest text before a loud frame is the
-// latest of the session, the answer before's included. Sol's reproduction on PR #297, round 1:
+// latest of the session, the answer before's included. A reviewer's reproduction on PR #297, round 1:
 // text at 1.00 s, the next question at 3.00 s, its loud frames ending at 4.02 and 5.02 s and its
 // first text at 5.00 s; G-b saw 3,020 ms and fired, and 10fc728a's pacing, which read only the
 // answer's own text, said 20 ms and 0 answers past the guard. Here the second answer's loud audio
@@ -140,7 +140,7 @@ func (r *productRig) run(t *testing.T, questions []string, interrupt bool, activ
 }
 
 // TestAnAbsentInterruptIsNotTranscribed fails if -product sends Deepgram a clip that will not
-// play: interrupt.wav, which a run with no barge question need not have. Sol's reproduction on PR
+// play: interrupt.wav, which a run with no barge question need not have. A reviewer's reproduction on PR
 // #297, round 1: one 1-list.wav, no interrupt.wav, and a transcriber that refuses a WAV of no
 // samples; 10fc728a sent interrupt.wav's 44-byte header and stopped with "interrupt.wav: deepgram:
 // HTTP 400" before any session. The control: a barge question, which plays interrupt.wav, has it
@@ -174,7 +174,7 @@ func TestAnAbsentInterruptIsNotTranscribed(t *testing.T) {
 
 // TestTheQuestionsWordsWaitOnTheRecordersStatus fails if -product's requests for the questions'
 // words run outside the guard that reads the recorder's status, or a session opens without the
-// status read again after them. Sol's reproduction on PR #297, round 1: with the production 5 s
+// status read again after them. A reviewer's reproduction on PR #297, round 1: with the production 5 s
 // between reads, the recorder became active once the first request was answered, and 10fc728a
 // went on to open GPT-Live with the recorder active. Here it must stop UNKNOWN, refusing, and ask
 // for no session. The control: a recorder that stays paused gets its session.

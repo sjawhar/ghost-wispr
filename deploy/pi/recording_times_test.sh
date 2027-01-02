@@ -107,7 +107,7 @@ EOF
 # still be written, as it is with no SIGTERM at all. The writer starts once the sampler says
 # "ready", as the driver starts arecord, so that a read comes before the header however loaded the
 # machine: started at once, a writer that got ahead of a held-off sampler made it say "no read came
-# before the capture" and write no last anchor (Sol's run of #162 at 15c3a91f).
+# before the capture" and write no last anchor (a reviewer's run of #162 at 15c3a91f).
 python3 - "$work_dir/mono.py" "$work_dir" <<'EOF' || fail "mono_py record lost its last anchor (above)"
 import contextlib, os, signal, subprocess, sys, time
 src, base = sys.argv[1], sys.argv[2]
@@ -484,7 +484,7 @@ EOF
 
 # A read that finds only the header after a read that found a sample bounds nothing: arecord seeks
 # back to rewrite the header as it ends (alsa-utils aplay.c, end_wave), and a reader of its offset
-# would see 44 bytes of the whole file there (Sol's review of #149 at 6d98ad98). Such an anchor, the
+# would see 44 bytes of the whole file there (the review of #149 at 6d98ad98). Such an anchor, the
 # early bounds from it would come after the late ones. The start's header-only read is the control:
 # it still bounds.
 late_header() {
@@ -580,7 +580,7 @@ out=$(times "$work_dir/short.anchors" "$work_dir/quiet-end.txt" 0) || fail "the 
 
 # arecord seeks back to byte 40 to write the data chunk's size as it ends (alsa-utils aplay.c,
 # end_wave), and holds the file open after: the reader must give the file's whole length there,
-# never arecord's offset in it (Sol's review of #149 at 6d98ad98). The writer here does just that,
+# never arecord's offset in it (the review of #149 at 6d98ad98). The writer here does just that,
 # and the reader reads through its fd, as the driver does while /proc shows it.
 python3 - "$work_dir/mono.py" "$work_dir" <<'EOF' || fail "mono_py's size reader gave arecord's offset (above)"
 import os, subprocess, sys, time
@@ -617,7 +617,7 @@ EOF
 
 # record writes an anchor's BEFORE_US, the floor that bounds later samples from below, only when a
 # state read after the size finds the capture substream RUNNING from the trigger of its first such
-# read (Sol's review of #149 at b7edd969: a substream that closed, read after a stale size, kept the
+# read (the review of #149 at b7edd969: a substream that closed, read after a stale size, kept the
 # floor). Here a writer plays arecord: it writes a header, then samples, while the test sets the
 # substream's status; each case must leave three-field anchors exactly where the state allowed. A
 # substream that closes after the writer's last sample, while the writer lives on (closed-at-end, as
@@ -635,13 +635,13 @@ except SystemExit:
 sys.argv = argv
 failures = []
 # A state's trigger_time is written as the kernel prints it, "%lld.%09lld" (sound/core/pcm.c,
-# snd_pcm_substream_proc_status_read), or "-" for none. no-trigger and bad-trigger (Sol's review of
+# snd_pcm_substream_proc_status_read), or "-" for none. no-trigger and bad-trigger (the review of
 # #149 at 9b3d27cb): a status with no trigger_time, or one that is not a number, shows nothing about
 # a restart, so no anchor keeps its floor and the sampler names the trigger it could not read. So
-# do inf, nan and a time not in the kernel's form (Sol's review of #149 at 44738566). Two triggers
+# do inf, nan and a time not in the kernel's form (the review of #149 at 44738566). Two triggers
 # 1 ns apart are a restart (restarted-1ns): a float holds neither apart. Seconds with a redundant
 # leading zero (padded-trigger) or past signed 64 bits (huge-trigger) are not what "%lld" prints, so
-# NO-TRIGGER too (Sol's review of #159 at 75a99ec1); seconds of 0 and of the largest signed 64-bit
+# NO-TRIGGER too (the review of #159 at 75a99ec1); seconds of 0 and of the largest signed 64-bit
 # value are (zero-trigger, max-trigger), so the substream runs on.
 # late-pid (c28 of #156): on a loaded machine the driver can write arecord's pid after arecord's
 # first sample. The sampler must go on taking anchors, and the last one, of the whole file, once
@@ -745,7 +745,7 @@ for case, states in (("running", ["RUNNING " + t1] * 4), ("closed", ["RUNNING " 
 # first samples, so it is taken for the first trigger only when every read before the first samples
 # shows no substream, a substream never triggered (trigger 0, as the kernel shows one before its
 # first start), or RUNNING from that same trigger. Each case gives the states read one after another
-# before the samples (the last repeats), then the state after. xrun-while-header-only is Sol's
+# before the samples (the last repeats), then the state after. xrun-while-header-only is a reviewer's
 # sequence (review of #162 at 15c3a91f): a run, its overrun, and a new run, all before the samples.
 writer_code = (
     "import sys, time\n"

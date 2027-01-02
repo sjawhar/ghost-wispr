@@ -36,7 +36,7 @@ func backlogTakes(t *testing.T, store *storage.SQLiteStore, status string) {
 }
 
 // TestAnUnsubmittedBatchClaimWhoseFailureWasNotStoredIsTakenAgainInThisRun
-// fails if a batch submit the provider refused (GPT-6.1 Sol's probe at
+// fails if a batch submit the provider refused (a reviewer's probe at
 // 1db0cbc), whose failure write the store also refused, leaves the session's
 // summary running with no worker and no batch job on it: a backlog of this
 // run then finds nothing until a restart. Its control: the same refusal with

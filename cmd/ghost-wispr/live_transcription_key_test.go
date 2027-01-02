@@ -79,7 +79,7 @@ func (p *keyedListen) dropAll() {
 // TestAReconnectAfterAKeySaveUsesTheSavedKey fails if live transcription,
 // once a Deepgram key is saved on the settings page (PATCH /api/config
 // provider_keys, with main's config-change callback), reconnects with the
-// key the unit started with, as GPT-6.1 Sol's review of 4e85fcf found: its
+// key the unit started with, as the review of 4e85fcf found: its
 // reconnects took the start's key, so a corrected key read Works on the page
 // while live transcription kept being refused until a restart.
 func TestAReconnectAfterAKeySaveUsesTheSavedKey(t *testing.T) {

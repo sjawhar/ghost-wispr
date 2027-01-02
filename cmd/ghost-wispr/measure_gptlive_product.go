@@ -467,7 +467,7 @@ func timelinePacingSummary(answers []*timelinePacing, guardsKept bool) string {
 // reports it by way and the way of the exchange before in the same session (timelineExchanges),
 // which shows whether an exchange of one way changes the next one's pacing; and, when a short end
 // reopened the session, says the ways' answers mix sessions of different ages and seeds, and gives
-// each way's pacing in the first session alone (Sol's review of PR #301, round 1). A run with no
+// each way's pacing in the first session alone (the review of PR #301, round 1). A run with no
 // way reports nothing.
 func reportTimelineWays(rep *timelineReport, ways []string, sessions []*timelineSessionResult) {
 	type paced struct {

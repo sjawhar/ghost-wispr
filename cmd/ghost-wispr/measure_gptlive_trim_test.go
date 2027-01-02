@@ -289,7 +289,7 @@ func windowLine(t *testing.T, dir, text string) *timelineWindowLine {
 // holds the last frame of the word before it is scored on that frame, and certified inside its
 // window: it is unknown, never covered. w119's audio comes 1,880 ms late, past its window, and
 // the control, with Deepgram's spans as the fake gives them, FAILs; then w118's span ends 20 ms
-// short of its audio and w119's runs from there to 10 ms before its own audio. Sol's probe on
+// short of its audio and w119's runs from there to 10 ms before its own audio. A reviewer's probe on
 // PR #288, round 1: the run read PASS with w119 covered.
 func TestANeighboursAudioIsNotTheWords(t *testing.T) {
 	runParallel(t)
@@ -325,7 +325,7 @@ func TestANeighboursAudioIsNotTheWords(t *testing.T) {
 
 // TestOnlyANeighboursEdgeIsUnattributed fails if the audio a word keeps is not unknown when it
 // lies within one frame of the span of the word before it or after it, on either side, or is
-// unknown when it holds more than that. Sol's next-word case on PR #288, round 1: own audio 900
+// unknown when it holds more than that. The next-word case on PR #288, round 1: own audio 900
 // to 1,000 ms, Deepgram's span 1,000 to 2,020 ms, the next word's audio from 2,000 ms.
 func TestOnlyANeighboursEdgeIsUnattributed(t *testing.T) {
 	words := []deepgramWord{{Word: "a", Start: 0.6, End: 1.0}, {Word: "b", Start: 1.0, End: 2.02}, {Word: "c", Start: 2.02, End: 2.4}}
@@ -347,7 +347,7 @@ func TestOnlyANeighboursEdgeIsUnattributed(t *testing.T) {
 
 // TestAQuietTailStaysInTheWord fails if a word's audio below D1's loudness is trimmed away: w119's
 // last 160 ms at peak 900, past its window's end, must FAIL the run as at peak 1000 (the
-// control); only exact zeros are silence. Sol's probe on PR #288, round 1: at 900 the run read
+// control); only exact zeros are silence. A reviewer's probe on PR #288, round 1: at 900 the run read
 // PASS, 140 ms of the word's audio past its window gone.
 func TestAQuietTailStaysInTheWord(t *testing.T) {
 	runParallel(t)
@@ -384,7 +384,7 @@ func TestAQuietTailStaysInTheWord(t *testing.T) {
 
 // TestControlBSkipsAWordTheZerosSplitInEitherTranscription fails if control (b) compares a word
 // whose span in the second transcription runs across the inserted zeros into the next word's
-// first frame. Sol's probe on PR #288, round 1: c's end at 4.02 s read "3 words before moved at
+// first frame. A reviewer's probe on PR #288, round 1: c's end at 4.02 s read "3 words before moved at
 // most 174 ms", false, though no word's audio moved wrongly.
 func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
 	runParallel(t)
@@ -412,7 +412,7 @@ func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
 // TestALateWordUnderAPaddedNeighbourStillFails fails if a word whose own Deepgram span holds its
 // own audio, past its window, is spared its FAIL because the span of the word before it was
 // padded over it: the neighbour rule only takes a word that would be covered. Sixty answers of 30
-// words; w119's audio 1,800 ms late; w118 renamed "the", so that it is no measured word. Sol's
+// words; w119's audio 1,800 ms late; w118 renamed "the", so that it is no measured word. A reviewer's
 // reproducer on PR #288, round 2: with w118's end padded to w119's, the run read PASS.
 func TestALateWordUnderAPaddedNeighbourStillFails(t *testing.T) {
 	runParallel(t)
@@ -452,7 +452,7 @@ func TestALateWordUnderAPaddedNeighbourStillFails(t *testing.T) {
 
 // TestANeighbourEdgeAtSamplePrecision fails if the neighbour rule's bounds are compared as float
 // milliseconds: w118's end moved 20.001 ms early, not 20, leaves the same 20 ms of w118's audio
-// in w119's span, and must leave w119 just as unattributed. Sol's reproducer on PR #288, round 2:
+// in w119's span, and must leave w119 just as unattributed. A reviewer's reproducer on PR #288, round 2:
 // w119 read covered.
 func TestANeighbourEdgeAtSamplePrecision(t *testing.T) {
 	runParallel(t)
@@ -475,7 +475,7 @@ func TestANeighbourEdgeAtSamplePrecision(t *testing.T) {
 
 // TestANeighbourWordAfterASearchTimeoutKeepsItsQuestion fails if a word unattributed by the
 // neighbour rule, whose audio comes after a search timed out, is given to a later question and
-// not to the one whose search timed out. Sol's reproducer on PR #288, round 2: question 1.
+// not to the one whose search timed out. A reviewer's reproducer on PR #288, round 2: question 1.
 func TestANeighbourWordAfterASearchTimeoutKeepsItsQuestion(t *testing.T) {
 	start, end := int64(100), int64(200)
 	tr := &timelineTrace{

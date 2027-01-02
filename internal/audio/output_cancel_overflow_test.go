@@ -14,7 +14,7 @@ import (
 // The tests here cut playbacks where three or more share resampled stream
 // positions (posOwners.more), with the duck changing inside the history,
 // several cuts, and a cut racing a held Drop; and check that a history slot
-// lets go of the playbacks it named (Sol's review of #285, round 7). Each cut
+// lets go of the playbacks it named (the review of #285, round 7). Each cut
 // case runs the real mixer twice on a cutStream: once with the cut, once
 // with the cut playbacks' samples written as zeros and the same take-back
 // asked for with no cut. What the stream takes after the held write, and the
@@ -475,7 +475,7 @@ func ovfStale(o *posOwners) (n int, owners []any) {
 // TestPosOwnersCopyKeepsNoOldOwner fails if a history slot that held 5
 // owners, overwritten by a position with one owner (copyFrom, as mixFrame
 // does once the ring comes round) and then reset (resetOwners, as a stream's
-// end does), still names any of the overflow owners in its room (Sol's
+// end does), still names any of the overflow owners in its room (the
 // review: three stayed).
 func TestPosOwnersCopyKeepsNoOldOwner(t *testing.T) {
 	pbs := []*Playback{{owner: "o0"}, {owner: "o1"}, {owner: "o2"}, {owner: "o3"}, {owner: "o4"}}
@@ -505,7 +505,7 @@ func TestPosOwnersCopyKeepsNoOldOwner(t *testing.T) {
 // TestTheHistoryLetsGoOfPlaybacks fails if, once the stream has played past
 // an overflow cluster by more than the history and closed idle, the voice
 // input's history room still names a playback, or the Output keeps one
-// reachable (Sol's review: 112 stale references to four playbacks). A
+// reachable (the review: 112 stale references to four playbacks). A
 // playback that never sat in posOwners.more is the control: it must be
 // collected, so the check can see a release.
 func TestTheHistoryLetsGoOfPlaybacks(t *testing.T) {

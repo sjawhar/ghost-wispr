@@ -77,7 +77,7 @@ func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, s
 	p.asked = &timelineAsked{i: i, start: qstart}
 	// The feeder plays q from its first step, counted from now, and the wake counts from now too:
 	// a feeder handed q as startClip hands a clip could begin it a step late, and the wake with it
-	// (Sol's review of PR #302, round 2).
+	// (the review of PR #302, round 2).
 	wg.Go(p.feeder(q.pcm))
 	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
 	heard := time.Second*time.Duration(q.wakeStart)/rate + timelineWakeHeard*timelineQuestionRate/rate
@@ -148,7 +148,7 @@ func writeTimelineGuards(dir string, guards []gptlive.GuardFiring) error {
 // firings, and whether the run kept them (a run kept before guard.jsonl did not). Each firing's
 // frame must end on the stream and after the one above it: G-b looks for its next firing past its
 // last (gptlive's decideDeliveryLocked, WindowRule.Guard), so a repeated line is no firing of a
-// session, and counting it would add its words to the report's (Sol's review of PR #299, round 1).
+// session, and counting it would add its words to the report's (the review of PR #299, round 1).
 func loadTimelineGuards(dir string, n int64) (guards []gptlive.GuardFiring, kept bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, timelineGuardFile))
 	switch {
@@ -178,7 +178,7 @@ func loadTimelineGuards(dir string, n int64) (guards []gptlive.GuardFiring, kept
 // ways in turn from the first session (timelineWays); in an -input-buffer run, each question its
 // exchange's (checkBufferWays); in any other run, none, and no exchange number. A question whose
 // way is lost or changed would leave the per-way pacing, or move to the other way's, with nothing
-// else to show it (Sol's review of PR #299, round 1).
+// else to show it (the review of PR #299, round 1).
 func checkTimelineWays(trs []*timelineTrace) error {
 	if trs[0].inputBufferMS > 0 {
 		return checkBufferWays(trs)

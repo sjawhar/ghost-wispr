@@ -41,7 +41,7 @@ func (s *closeRefusingStore) EndSession(id string, endedAt time.Time, audioPath,
 // whose close-time write the store refused, which returns before it closes
 // the recording (so the recording goes on), hands that attempt's time to the
 // retry: the retry would store a close and an end before the audio the
-// recording took since (GPT-6.1 Sol's probe at 6f49011e: 202 ms before the
+// recording took since (a reviewer's probe at 6f49011e: 202 ms before the
 // raw recording's last write, growing while it records). The retry takes the
 // time it closes the recording.
 func TestAnEndWhoseCloseTimeWasRefusedLeavesTheRetryItsOwnTime(t *testing.T) {

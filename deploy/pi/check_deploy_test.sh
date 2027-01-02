@@ -743,7 +743,7 @@ run_driver
 expect_verdicts PASS FAIL PASS PASS PASS PASS PASS PASS
 expect 2 FAIL summarization vertex/gemini-saved-on-the-page
 
-# Sol's cases (GPT-6.1 Sol's review of PR #201 at 6c53026b, finding 1): a local settings file in
+# A reviewer's cases (the review of PR #201 at 6c53026b, finding 1): a local settings file in
 # YAML's flow style, which the recorder applies as it applies the block style. With the release's
 # model still running, check 2 fails; with the saved model running, all seven pass, and the driver
 # read no local settings file over SSH; with the block style and the release's model running,
@@ -1004,7 +1004,7 @@ rm -f -- "$deploy/ghost-wispr-update-launcher.sh"
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS FAIL PASS
 expect 7 FAIL ghost-wispr-update-launcher.sh
-# Sol's case (GPT-6.1 Sol's review of PR #201 at 6c53026b, finding 4): the launcher is missing, and
+# A reviewer's case (the review of PR #201 at 6c53026b, finding 4): the launcher is missing, and
 # SSH is lost while the driver reads the next bootstrap file. The absence that the first read found
 # is a FAIL whatever the later reads give, and the line names the missing launcher and the lost
 # SSH. Break it catches: a driver that keeps a file it found absent only when every later read
@@ -1017,7 +1017,7 @@ run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS FAIL PASS
 expect 7 FAIL ghost-wispr-update-launcher.sh SSH
 # A Serve that differs: check 7 names each handler of the Pi's Serve by its port, path and kind,
-# never by its value, and the command that shows the whole setting (GPT-6.1 Sol's review of #208,
+# never by its value, and the command that shows the whole setting (the review of #208,
 # round 3). Break it catches: a line that prints the Pi's proxy target.
 new_case 'a Serve target that differs'
 jq -c '.Web[].Handlers["/"].Proxy = "http://127.0.0.1:9090"' <<<"$good_serve" >"$state/serve.json"
@@ -1038,7 +1038,7 @@ run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS FAIL PASS
 expect 7 FAIL 'have 443 "/" proxy,443 "/note" text,8443 "/" redirect'
 ! grep -q 'dummy-serve-[a-z]*-canary' <<<"$out" || fail "the driver printed what a Serve handler holds: $out"
-# An empty Serve, as a Serve apply cut short after its reset leaves it (GPT-6.1 Sol's review of #203):
+# An empty Serve, as a Serve apply cut short after its reset leaves it (the review of #203):
 # the page is not served, and the nightly update never changes Serve (spec R16), so check 7 fails
 # and names the one command that applies serve.conf again. Break it catches: a check 7 whose line
 # does not say how to put Serve back.
@@ -1082,7 +1082,7 @@ run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS UNKNOWN PASS
 expect 7 UNKNOWN 'tailscale status --self --json'
 # A failed read of Serve or of the device's name whose error output holds a login URL, as tailscale
-# prints one for a logged-out device (GPT-6.1 Sol's review of #208, round 4). Check 7 names the
+# prints one for a logged-out device (the review of #208, round 4). Check 7 names the
 # command, its exit status and the command a person runs on the Pi to see why, and copies nothing
 # of that output. The control: the fake's error output holds the canary. Break it catches: a check
 # 7 line that quotes a tailscale command's error output.
@@ -1173,11 +1173,12 @@ expect_verdicts PASS UNKNOWN UNKNOWN PASS PASS PASS UNKNOWN UNKNOWN
 expect 2 UNKNOWN ghost-wispr-pi-deploy.tar.gz
 
 # The driver runs from a tailnet member device and names no devbox: the box that once ran the Pi's
-# procedures is no part of them. The pattern is built from parts, so this file names none of them.
-# Break it catches: a driver that reaches the Pi or a secret through that box or its identity.
+# procedures is no part of them. The pattern matches any box or account of that form, so this file
+# names none of them. Break it catches: a driver that reaches the Pi or a secret through that box or
+# its identity.
 name='no devbox'
 [[ -f $driver ]] || fail "no $driver"
-! grep -niE 'sami''-devbox|dev''-sjawhar@|devbox identity' -- "$driver" || fail "$driver names the devbox"
+! grep -niE '[a-z0-9]+-devbox|dev-[a-z0-9]+@|devbox identity' -- "$driver" || fail "$driver names the devbox"
 
 # Serve's setting is every handler it serves, not its proxies alone. A Serve that also serves files
 # on 8443, which serve.conf does not name, differs from the release; a handler that is not a
@@ -1206,9 +1207,9 @@ expect 7 UNKNOWN 'tailscale serve status'
 # runs. Breaks they catch: a driver that takes the first value of a setting, not the last, or reads
 # the release's file alone, so the vendor's volatile storage or an older cap passes; one that takes
 # a persistent journal on the card for the one journald writes, which a journald that writes /run
-# leaves (GPT-6.1 Sol's review of #209); one that takes the files for what journald runs, or that
+# leaves (the review of #209); one that takes the files for what journald runs, or that
 # reads a clock or a file's change time for it, which a clock step without a real-time clock makes
-# wrong both ways (Sol's round 2); one that takes an unreadable state for a pass.
+# wrong both ways (review round 2); one that takes an unreadable state for a pass.
 new_case 'the journald setting as the release gives it'
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS PASS PASS
@@ -1238,7 +1239,7 @@ touch -d @1795600000 -- "$root/etc/systemd/journald.conf.d/90-ghost-wispr.conf"
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS PASS FAIL
 expect 8 FAIL 'SystemMaxUse is 4G, from /etc/systemd/journald.conf.d/90-ghost-wispr.conf' 'gives 1G'
-# Sol's reproduction: a persistent system.journal of 2000-01-01 on the card, which journald wrote
+# A reviewer's reproduction: a persistent system.journal of 2000-01-01 on the card, which journald wrote
 # before it went back to volatile storage, and the journal it writes now in /run. The setting's
 # files are the release's, as they are after a restore that no restart followed.
 new_case 'a stale journal on the card, and journald writing /run'
@@ -1259,7 +1260,7 @@ journald_opens /var/log/journal/0123456789abcdef0123456789abcdef/system.journal
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS PASS FAIL
 expect 8 FAIL "does not write $card_journal"
-# Sol's two clock cases. A Pi with no real-time clock starts journald before network time steps the
+# A reviewer's two clock cases. A Pi with no real-time clock starts journald before network time steps the
 # clock forward, so journald's start looks older than its setting's files: journald runs them, and
 # check 8 passes. A journald that loaded an older cap while the clock ran ahead, then the clock
 # stepped back and the setting was put back with no restart: the files look older than its start,

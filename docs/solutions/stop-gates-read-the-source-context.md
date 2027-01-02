@@ -31,7 +31,7 @@ Voice A (the streaming text-to-speech voice) gives each Say two contexts derived
 
 - Sleeping in the test before the Interrupt: the race is not about the Say reaching its queue, it is inside the Interrupt.
 - Widening the window by hanging many child contexts off the Say in flight: the synthesis stage reads that context's `Err`, which waits for its children to be cancelled, so the window closed.
-- Widening it by queueing 100 Says behind the one in flight: the old gate still passed 3 of 200 runs at 2 CPUs. A test that only makes a race likely can pass on broken code.
+- Widening it by queueing 100 Says behind the one in flight: the old gate still passed 3 of 200 runs. A test that only makes a race likely can pass on broken code.
 
 ## Solution
 

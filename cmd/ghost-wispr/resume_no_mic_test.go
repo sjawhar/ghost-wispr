@@ -9,7 +9,7 @@ import (
 // blink(1) red while no capture device is present: the light is off while the
 // microphone is missing. A resume confirmed red at the request and again
 // before the gate opened, through checks that did not look for a capture
-// device (ReviewPR77 on #77, round 2, finding 4). The control: with a capture
+// device (the review of #77, round 2, finding 4). The control: with a capture
 // device present, the resume confirms red.
 func TestAResumeWithNoCaptureDeviceLightsNothing(t *testing.T) {
 	for _, tc := range []struct {

@@ -28,11 +28,11 @@ import (
 //	provisional_owner      words take the outcome of the reply they were reported under alone
 //	saved_undecided        Saved gives every word not decided unknown, held and undecided included
 //	close_keeps_undecided  Close decides nothing: words undecided at Close stay undecided past Closed
-//	held_any_loss          a reply a plain hold dropped is held whatever lost its audio, a failure or another Cancel first (Sol's round 4 at 68d4705d)
-//	saved_unknown          Saved gives unknown words once every possible owner's last sample reached a returned device write (Sol's round 4)
-//	any_cancel_held        a plain hold holds written samples whatever Cancel ended their Playback, an outside one too (Sol's round 5 at 62633786)
+//	held_any_loss          a reply a plain hold dropped is held whatever lost its audio, a failure or another Cancel first (review round 4 at 68d4705d)
+//	saved_unknown          Saved gives unknown words once every possible owner's last sample reached a returned device write (review round 4)
+//	any_cancel_held        a plain hold holds written samples whatever Cancel ended their Playback, an outside one too (review round 5 at 62633786)
 //	defer_delivered        each Delivered is sent at the next decision, one step late
-//	stale_write_count      a decision reads the written count while a write is under way (Sol's review at 814f939c)
+//	stale_write_count      a decision reads the written count while a write is under way (the review at 814f939c)
 //	no_continuation        words take their owners' outcomes alone, not those of the replies that continued them after a call's answer (INFRA-10431)
 var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 
@@ -360,7 +360,7 @@ type savedTurn struct {
 	frag *fragment
 }
 
-// unknownAtDevice is Sol's saved_unknown fault (round 4, saved_unknown_fault.go):
+// unknownAtDevice is a reviewer's saved_unknown fault (round 4, saved_unknown_fault.go):
 // unknown words whose every possible owner's last received sample reached a
 // returned device write.
 func unknownAtDevice(f *fragment) bool {

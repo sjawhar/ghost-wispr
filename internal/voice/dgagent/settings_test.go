@@ -200,7 +200,7 @@ func TestEachThinkEntryFitsItsProvider(t *testing.T) {
 
 // TestGeminiKeepsAParameterNamedAdditionalProperties fails if the google
 // entry loses a parameter named additionalProperties, or keeps it in required
-// while dropping it from properties (Sol's review of PR #300 at 5a0c00d0),
+// while dropping it from properties (the review of PR #300 at 5a0c00d0),
 // at the top or in a property's own properties; if it keeps the keyword
 // additionalProperties in the schema or any property's; or if it changes the
 // data that holds the name, in required and in a description. Every other
@@ -231,7 +231,7 @@ func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 // TestGeminiKeepsNumbersByteForByte fails if a number in a schema changes on
 // its way into the google entry: a minimum float64 cannot hold, such as
 // 9007199254740993, which came back 9007199254740992 when the schema was
-// decoded into float64 (Sol's review of PR #300 at 3d088c26), or one written
+// decoded into float64 (the review of PR #300 at 3d088c26), or one written
 // as 1e2 or 1.50, which float64 rewrites as 100 and 1.5. The comparison is
 // byte for byte, so it sees a number that changed.
 func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
@@ -255,7 +255,7 @@ func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
 // TestGeminiRefusesTrailingData fails if Settings with a google entry are
 // built from parameters with anything but whitespace after the one object: a
 // trailing ] or }, which Decoder.More took for the end of an enclosing value
-// (Sol's review of PR #300 at 63741386), a second object, or a stray byte; or
+// (the review of PR #300 at 63741386), a second object, or a stray byte; or
 // if trailing whitespace is refused, or changes what the entry declares.
 func TestGeminiRefusesTrailingData(t *testing.T) {
 	a, err := New(&Config{APIKey: "k", ThinkModel: fallbackThinkModel})

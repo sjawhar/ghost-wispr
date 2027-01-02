@@ -8,10 +8,10 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// Sol's third review of PR #270 (infra1027-reports voice-debug/s4-live,
-// pr270-sol-r3.md at f3b9d8d1), ported from the probes beside it as
+// The third review of PR #270 (infra1027-reports voice-debug/s4-live,
+// its round-3 report at f3b9d8d1), ported from the probes beside it as
 // permanent tests. They read the session through the rv helpers
-// (sol_review_helpers_test.go), so each runs at that commit with that
+// (review_helpers_test.go), so each runs at that commit with that
 // revision's answer in their place. Where the delivery contract changed what
 // a probe's control expects, the test says so.
 
@@ -23,7 +23,7 @@ const (
 
 // TestReviewR3AnsweredReplyThenRoomInterrupt is from round 3's finding 2: a
 // reply played, with no AgentAudioDone; a call's answer went to Deepgram;
-// the room spoke over the reply. Its late words must be unknown. Sol's
+// the room spoke over the reply. Its late words must be unknown. A reviewer's
 // control, the room's cut alone, expected them heard: on the delivery
 // contract a reply the room cuts before its AgentAudioDone is unknown as a
 // whole (decision 8), so that case wants them unknown, and the control that
@@ -209,7 +209,7 @@ func TestReviewR3CloseWithTheDeviceBlocked(t *testing.T) {
 
 // TestReviewR3RoomInterruptBeforeAudioDone is round 3's omitted state of the
 // room's cut before the reply's AgentAudioDone. The reply is unknown as a
-// whole, its words in flight and its late words too (decision 8; Sol's
+// whole, its words in flight and its late words too (decision 8; a reviewer's
 // control expected the cut alone to keep them heard). No audio in flight
 // plays, and a real room turn recovers: the next reply plays whole,
 // confirmed and saved.

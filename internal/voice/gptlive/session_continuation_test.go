@@ -18,7 +18,7 @@ import (
 // by that alone, or D1's close of the acknowledgement releases the
 // delegation before its answer played or was dropped. The control: a loud
 // answer delta in the same speech after the completion, whose close then
-// rightly releases it. Sol's review of #271 (finding 2).
+// rightly releases it. The review of #271 (finding 2).
 func TestAPlayingToolTailCarriesNoContinuation(t *testing.T) {
 	runParallel(t)
 	for _, answerAudio := range []bool{true, false} {

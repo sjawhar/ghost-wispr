@@ -31,12 +31,12 @@ func reviewQueueEndedOwner(t *testing.T, out *audio.Output) weak.Pointer[loopExc
 	return w
 }
 
-// TestReviewRound8OwnerLifetimeAfterIdle is Sol's round-8 probe of #143: an
+// TestReviewRound8OwnerLifetimeAfterIdle is the round-8 probe of #143: an
 // exchange whose speech ended, and whose Output then closed its stream for
 // being idle, must be collectable, though no Cancel came. The Output kept
 // the input's last playback, and through its owner the exchange, for as long
 // as it lived; closeIdle now lets go of an idle input's playbacks. The
-// control cancels the input after the idle close, as Sol's probe did; since
+// control cancels the input after the idle close, as a reviewer's probe did; since
 // #148 the Output also records whose samples each recent stream position
 // held (heldBy), which a Cancel does not clear, so the idle close must clear
 // them in both cases.

@@ -88,7 +88,7 @@ scale_of() {
 
 # Every file of the run, the fakes' and the driver's, lives in memory, in /dev/shm. The fakes keep
 # the hardware's pace with file writes and renames, and a busy disk stalls those: on the near-full
-# XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
+# XFS of a development machine a rename took 41 ms at the median and 168 ms at the most
 # over a minute, and held a fake service in the kernel for over 150 s once, while in /dev/shm the
 # most was 0.6 ms (2026-11-29). A run holds about 75 MB at its end; the test asks for 256 MB free.
 shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
@@ -116,8 +116,8 @@ cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
 readonly fakepi="$root/bin/fakepi.py" fakepi_lib="$root/bin/fakepi_lib.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
-# build ran about 1 s a read, against about 20 ms, on two loaded cores of sami-devbox, and stretched
-# every step (Sol's run of #149 at 44738566 took 3398 s).
+# build ran about 1 s a read, against about 20 ms, on a loaded development machine, and stretched
+# every step (a reviewer's run of #149 at 44738566 took 3398 s).
 if [[ -z $list_cases ]]; then
   (cd -- "$repo_root" && go build -race=false -o "$root/bin/journal-records" ./deploy/pi/journalrecords) \
     || { printf 'voice acceptance test: cannot build deploy/pi/journalrecords, which needs Go\n'; exit 1; }
@@ -586,7 +586,7 @@ def env_variables(text):
     """The variables of an environment file's TEXT, one KEY=VALUE a line, as systemd gives them to
     the unit's process: a value in double or single quotes without them. Lines end at a line feed
     alone, as systemd reads them: str.splitlines would also end one at U+0085 and other characters
-    that a value may hold (Sol's review of #245 at cb9c9ef7)."""
+    that a value may hold (the review of #245 at cb9c9ef7)."""
     variables = {}
     for line in text.split("\n"):
         name, sep, value = line.partition("=")
@@ -986,7 +986,7 @@ def drop(status, items, request):
     # capture-gap-after-stop-MS: after the first stop, the rig's capture loses MS ms from 500 ms on,
     # before the next question, as an overrun on a loaded machine does, which the fake arecord
     # reports: every later sound sits MS ms earlier in the file, and the recording's early bounds
-    # come from its start alone (Sol's run of #149 at 44738566 read leak-apart-chime UNKNOWN so).
+    # come from its start alone (a reviewer's run of #149 at 44738566 read leak-apart-chime UNKNOWN so).
     for ms in (100, 300):
         if "capture-gap-after-stop-%d" % ms in SCENARIO and not read("stop-count"):
             emit(kind="capture-gap", start=at + 500, end=at + 500 + ms)
@@ -1211,7 +1211,7 @@ def react(kind, start, end):
                 # answer timeout. late-row-early: its held row comes 19 s after the question, before
                 # that timeout, and its ready 3 s later. late-stale-record: the row 19 s after the
                 # question and its ready 0.5 s later, both before the timeout, while a record read
-                # begun before the row returns empty after the timeout (Sol's fourth review of
+                # begun before the row returns empty after the timeout (the fourth review of
                 # #274). late-ready-inside: the answer is announced while its exchange is open.
                 # late-reply: an agent's held reply is announced inside the exchange, before the
                 # late answer.
@@ -1260,12 +1260,12 @@ def react(kind, start, end):
                 emit(kind="sound", start=end + 700 + 15, end=end + 700 + 27, tag="leaked-word")
                 # leaked-word-audible: the leaked word's own speech logs an audible line too, its own
                 # speech number, earlier than the answer's: the line nearest first_audio is then the
-                # word's (Sol's review of #156 at 053df77c).
+                # word's (the review of #156 at 053df77c).
                 if "leaked-word-audible" in SCENARIO:
                     audible("voice", end + 700 + 15, "session-1", "leaked-word")
             # capture-gap: the rig's capture loses 250 ms between this question's chime and its
             # answer, as an overrun does, which the fake arecord reports: every later sound sits
-            # 250 ms earlier in the file (Sol's review of #156 at 053df77c).
+            # 250 ms earlier in the file (the review of #156 at 053df77c).
             if "capture-gap" in SCENARIO:
                 emit(kind="capture-gap", start=start + 600, end=start + 850)
         wake = start + 150
@@ -2027,7 +2027,7 @@ def arecord(args):
         if restarted:
             trigger[0] = "%d.%09d" % divmod(time.time_ns(), 1_000_000_000)
         if substream:
-            # capture-no-trigger: a status without trigger_time (Sol's review of #149 at 9b3d27cb).
+            # capture-no-trigger: a status without trigger_time (the review of #149 at 9b3d27cb).
             trigger_line = "" if "capture-no-trigger" in SCENARIO else "trigger_time: %s\n" % trigger[0]
             with open(os.path.join(substream, "status"), "w") as g:
                 g.write("state: %s\nowner_pid   : %d\n%s" % (state, os.getpid(), trigger_line))
@@ -2076,7 +2076,7 @@ def arecord(args):
         if held > FAKE_RESIDENCY_MS and not (lag_until is not None and now < lag_until):
             overrun(held)
 
-    # arecord-terminal-stall (Sol's review of #149 at b7edd969, which found a false PASS so): arecord
+    # arecord-terminal-stall (the review of #149 at b7edd969, which found a false PASS so): arecord
     # stalls in a write of audio it already read, its capture overruns, and the sampler is held up for
     # as long. Stopped, arecord ends the held write and closes the substream with no read that would
     # report the overrun. The held write carries the end of the speech a stop drained, so that a floor
@@ -2153,7 +2153,7 @@ def arecord(args):
     # driver's own write in the folder is done before the lock, and its capture starts at once after
     # its header, as arecord's does: a wait between the header and the first read would make the
     # recording's start early by as long, and with the 250 ms buffer the anchors could not make up
-    # for it (Sol's review of #162 at 41b33cd7: under load the case read "did not hear the speech up
+    # for it (the review of #162 at 41b33cd7: under load the case read "did not hear the speech up
     # to the stop"). pid_seen is its own record that the pid file was there before its first sample,
     # which a stat under the lock cannot show.
     pid_seen = False
@@ -2200,7 +2200,7 @@ def arecord(args):
     # failed read taken for no file yet moves the start into the hold. arecord-lock-start takes it
     # off for 200 ms from the capture's start with no hold, while the fake writes on through the fd
     # it holds open, as arecord does: every read of the size fails there, yet no sample waits, so no
-    # overrun, and the recording stays continuous (Sol's review of #156 at d49d0fe7: cancel-locked's
+    # overrun, and the recording stays continuous (the review of #156 at d49d0fe7: cancel-locked's
     # hold always overruns, so no case held the locked reads to the chime path). unlock is the locked
     # folder, its mode and when it opens again, set before the lock and until it is undone, so that
     # the finally below opens the folder wherever a stop comes.
@@ -2362,7 +2362,7 @@ def arecord(args):
                 # the first sample landed: present, absent (no such file), or unreadable (the stat
                 # failed otherwise, as under arecord-lock-start's lock, where the fake's own record
                 # before the lock says present). The self-test takes the driver's UNWATCHED NOTE only
-                # on a clean absent (Sol's review of #162 at 494ba440); sampler-says-unwatched plays a
+                # on a clean absent (the review of #162 at 494ba440); sampler-says-unwatched plays a
                 # late pid, so it logs it absent.
                 if written == 0:
                     try:
@@ -2606,7 +2606,7 @@ def curl(args):
             i += 1
     log_to("curl.log", "%s %s" % (method, url))
     # A proxy curl takes from its environment, as curl reads it: the fake has none to reach, so a
-    # request through one gets no connection, as through a proxy that refuses (Sol's review of #245
+    # request through one gets no connection, as through a proxy that refuses (the review of #245
     # at cb9c9ef7).
     proxy = curl_proxy(url)
     if proxy:
@@ -2813,7 +2813,7 @@ def curl(args):
     path = url.split("8080", 1)[1]
     # cleanup-status-release: once the person armed it (state replace-at-status), the next GET
     # /api/status replaces the build by the release before it answers: a replacement inside the
-    # exit's cleanup, after its first read of the unit (Sol's review of #245 at 071a736e).
+    # exit's cleanup, after its first read of the unit (the review of #245 at 071a736e).
     if method == "GET" and path == "/api/status" and read("replace-at-status", "").strip() == "armed":
         write("replace-at-status", "done\n")
         replace_unit(RELEASE_UNIT)
@@ -2950,7 +2950,7 @@ def curl(args):
             # said row comes at 1,000 ms; never with no-settled; incomplete with settled-incomplete.
             # pause-foreign-settled logs
             # an earlier conversation's line for exchange 1 300 ms on, and exchange 2's own once the
-            # driver read the record after it (Sol's sixth review of #274).
+            # driver read the record after it (the sixth review of #274).
             if not read("delivery-paused-at"):
                 write("delivery-paused-at", "%d\n" % t)
                 if "pause-foreign-settled" in SCENARIO:
@@ -3012,7 +3012,7 @@ def curl(args):
                 write("pause-said-row-at", str(cut_at))
             cut = {"id": 2, "at": iso(cut_at), "text": "One two three.", "held": False}
             # pause-split-later: the cut answer's second run, recorded as heard, is written 1,000 ms
-            # after the pause, after a read that saw only the first run (Sol's fifth review of #274).
+            # after the pause, after a read that saw only the first run (the fifth review of #274).
             # pause-pending: a run still pending once the unit logged delivery_settled.
             paused = read("delivery-paused-at").strip()
             late = {"id": 3, "at": iso(cut_at + 300), "text": "Four five six.", "held": False}
@@ -3066,7 +3066,7 @@ def curl(args):
         # ws-release-at-subscribe and ws-restart-at-subscribe: once, as the driver subscribes to /ws,
         # the build's unit ends and the release starts again at the same address, or the build
         # restarts; the stream then comes from the new process, whose connection event satisfies
-        # the subscription (Sol's review of #245 at e8ab95e8).
+        # the subscription (the review of #245 at e8ab95e8).
         if ("ws-release-at-subscribe" in SCENARIO or "ws-restart-at-subscribe" in SCENARIO) and not read("ws-replaced", "").strip():
             write("ws-replaced", "1\n")
             replace_unit(RELEASE_UNIT if "ws-release-at-subscribe" in SCENARIO else BRANCH_UNIT)
@@ -3118,7 +3118,7 @@ def binary(args):
     # Which binary ran, the release's or the pull request's build (GW_FAKE_BUILD, which each one's
     # wrapper sets), and with whose environment (unit_settings_mark).
     log_to("builds.log", "%s %s %s" % (os.environ.get("GW_FAKE_BUILD", "unset"), unit_settings_mark(), " ".join(args)))
-    # caller-token: the driver holds the Pi's token and the unit does not (Sol's review of #245 at
+    # caller-token: the driver holds the Pi's token and the unit does not (the review of #245 at
     # cc5b4777). A binary that sees it was given the driver's environment, not the unit's alone.
     if "caller-token" in SCENARIO and "GHOST_WISPR_DISPATCH_TOKEN" in os.environ:
         log_to("leaked-token", " ".join(args))
@@ -3476,7 +3476,7 @@ def clock_replace(args):
     CLOCK_MONOTONIC, for each line in, with Ctrl-C ignored. With clock-replace-release or
     clock-replace-restart, once armed (systemctl's first MainPID answer after /ws opened), a read with
     no POST since replaces the unit before it answers: a wait on the clock between the driver's last
-    read of the unit and its first change (Sol's review of #245 at a7196d9e)."""
+    read of the unit and its first change (the review of #245 at a7196d9e)."""
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     write("clock-fake", "1\n")
@@ -3595,7 +3595,7 @@ done
 # (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
 # real one: the interpreter itself, which python_executable finds through the python3 on PATH, so
 # that a shim there (a version manager's script that runs the next python3 on PATH, such as mise's)
-# never runs this fake again (Sol's review of #245 at 5acc6625).
+# never runs this fake again (the review of #245 at 5acc6625).
 python_executable() {
   PATH=$1 python3 -c 'import os, sys; print(os.path.realpath(sys.executable))'
 }
@@ -3839,12 +3839,12 @@ driver_env() {
   # uuid-empty-line: it is a file of one empty line.
   [[ $2 != *uuid-empty-line* ]] || printf '%s\n' "GHOST_WISPR_UUID_SOURCE=$root/empty-line-uuid"
   # caller-token: the driver itself holds the Pi's token, which the unit's environment may not: a
-  # binary the driver runs as the unit must not see it (Sol's review of #245 at cc5b4777).
+  # binary the driver runs as the unit must not see it (the review of #245 at cc5b4777).
   [[ $2 != *caller-token* ]] || printf '%s\n' 'GHOST_WISPR_DISPATCH_TOKEN=good-token'
   # caller-proxy: the driver's own shell sends HTTP, HTTPS and telnet through a proxy that refuses,
-  # which the unit's environment does not (Sol's reviews of #245 at cb9c9ef7 and 05ea9cb3).
+  # which the unit's environment does not (the reviews of #245 at cb9c9ef7 and 05ea9cb3).
   # It clears NO_PROXY and no_proxy itself, so that the runner's own (such as NO_PROXY=*) cannot exempt
-  # the requests from these proxies and make the case pass whatever the driver does (Sol's review of
+  # the requests from these proxies and make the case pass whatever the driver does (the review of
   # #245 at e9ae38f9).
   [[ $2 != *caller-proxy* ]] || printf '%s\n' 'HTTPS_PROXY=http://127.0.0.1:1' 'https_proxy=http://127.0.0.1:1' \
     'http_proxy=http://127.0.0.1:1' 'ALL_PROXY=http://127.0.0.1:1' 'telnet_proxy=http://127.0.0.1:1' 'TELNET_PROXY=http://127.0.0.1:1' \
@@ -3865,10 +3865,10 @@ driver_env() {
 #   (45 real) of a fake arecord held back before the sampler reads it.
 # - ask-agent: the words 1.3 s after the go-ahead, which must read after its end, 1300 ms (325 real);
 #   and its rig recording must not start before the sampler knows arecord's process, a race of the
-#   fake's first write against the driver's pid file: Sol's 4-CPU run of #296 at d13350a5 read
+#   fake's first write against the driver's pid file: a reviewer's run of #296 at d13350a5 read
 #   agent-speech-tail's "recording continuity was not established".
 # - follow-up: each answer 800 ms after the clip it answers ends (FOLLOW_ONSET_MS), placed after
-#   aplay's return, 800 ms (200 real): Sol's 4-CPU run of #296 at f4357229 read UNKNOWN in
+#   aplay's return, 800 ms (200 real): a reviewer's run of #296 at f4357229 read UNKNOWN in
 #   follow-up-pass, -ack and -early-ack.
 # - playback-cancel: the capture's 61 ms bound on how long a sample waits unwritten (15 real). At
 #   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
@@ -3879,7 +3879,7 @@ driver_env() {
 # fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
 # measure-echo and reach time nothing against the fake's clock. In measure-echo, a session that ends
 # 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
-# ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too, as
+# ms at 0.25, which a slow read outlasts: a reviewer's run at f4357229 failed it, so it runs at 1 too, as
 # does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
 # --event-timeout is under 4 s, since each of the driver's waits for the fake has that long:
 # listener-cpu-slow's 3 s is 750 real ms at 0.25.
@@ -4274,7 +4274,7 @@ unwatched_evidence() {
 # unwatched_agreed NAME: whether the driver named UNWATCHED in NAME and the fake agrees, on a clean
 # absent: its own log says the driver's pid file for every recording of the case was not there as
 # its first sample landed. Only then may the case fall back as after an overrun. The driver naming
-# it otherwise fails, a pid file found there or one the fake could not stat (Sol's review of #162 at
+# it otherwise fails, a pid file found there or one the fake could not stat (the review of #162 at
 # 494ba440: under arecord-lock-start's lock a check for the file read as absent): the sampler may
 # have had the pid before any sample, so a wrong UNWATCHED would turn a strict case into a fallback.
 unwatched_agreed() {
@@ -4306,7 +4306,7 @@ expect_timed_against_chime() {
 # failed and NAME's output holds the driver's NOTE, whole; a case whose checks passed with no NOTE
 # fails. Nothing else counts, and no output is scanned for it: a case that prints the NOTE but whose
 # assertions check no chime verdict (cancel-underrun, which FAILs on its underrun) must not stand
-# for the chime path (Sol's reviews of #156 at 21b41d02 and 428ab1a8). A run that counts none fails
+# for the chime path (the reviews of #156 at 21b41d02 and 428ab1a8). A run that counts none fails
 # (at the end), saying whether every chime case overran (the load) or one that did not still did not
 # count (a defect). chime_overran and chime_uncounted name those cases.
 chime_cases=0
@@ -4334,13 +4334,13 @@ chime_counted() {
 
 # capture_unbroken NAME: true when the fake arecord did not overrun in the case, so that the case may
 # be held to the chime path. An overrun is a real break in the recording, so after one the time
-# between a chime and its answer does not count in the file's samples (Sol's review of #156 at
+# between a chime and its answer does not count in the file's samples (the review of #156 at
 # 053df77c). So where the fake arecord truly overran (its own log, overruns), which the driver must
 # name, the case falls back to first_audio: capture_unbroken prints a NOTE and is false, and the
 # caller holds the case to what the fallback can say. The driver prints the fallback's per-answer
 # NOTE ("the recording is not shown continuous") only once it classifies a stop's next answer, and
 # an early UNKNOWN of the start-only bounds can come before that, so the NOTE is checked only where
-# the driver got that far (fallback_classified; Sol's review of #213 at 9ed005e0). It counts nothing:
+# the driver got that far (fallback_classified; the review of #213 at 9ed005e0). It counts nothing:
 # a case with no overrun can still fall back by design (no audible lines, a disruption), so only a
 # chime case whose own chime-relative checks passed counts (chime_counted).
 capture_unbroken() {
@@ -4372,7 +4372,7 @@ fake_overran() {
 # (analyse_recording), so where the fake truly overran (fake_overran: its log and the driver's NOTE
 # agree) none of the NOTEs is wanted; otherwise a line must hold one. Either way the caller checks
 # the verdict: UNKNOWN, never PASS. Every case that wants a discontinuity NOTE goes through here, so
-# that a load that brings an overrun cannot fail one of them (k5 of #162 at 41b33cd7, and Sol's
+# that a load that brings an overrun cannot fail one of them (a self-test run of #162 at 41b33cd7, and the
 # review of #162 at 15c3a91f, each found one case).
 expect_discontinuity() {
   local name=$1 note
@@ -4403,7 +4403,7 @@ fallback_classified() {
 # expect_start_only_verdict NAME: a good cancel whose recording fell back to its start-only bounds (a
 # true overrun, or an UNWATCHED the fake agrees with: capture_unbroken): never FAIL, and PASS or an
 # UNKNOWN those bounds permit (start_only_early_re, classified_re). Any other UNKNOWN, such as a
-# poller that never saw the stream, is no answer of imprecise bounds and fails (Sol's review of #213
+# poller that never saw the stream, is no answer of imprecise bounds and fails (the review of #213
 # at 9ed005e0, where cancel-slow-wc and cancel-long-wake read the first early reason).
 expect_start_only_verdict() {
   expect_rc "$1" 0 2
@@ -5497,7 +5497,7 @@ expect_rc delivery-no-settled 2
 expect_line delivery-no-settled 'UNKNOWN: exchange: no delivery_settled line for exchange 2 within 30 s'
 # An earlier conversation's line, for exchange 1, comes 300 ms after the pause; the cut answer's said
 # run comes 300 ms after the first read begun after that line. The line covers none of exchange 2's
-# rows, so the step reads on and fails on the run (Sol's sixth review of #274).
+# rows, so the step reads on and fails on the run (the sixth review of #274).
 expect_rc delivery-pause-foreign-settled 1
 expect_line delivery-pause-foreign-settled 'FAIL: exchange: words the pause cut are recorded as heard'
 # exchange 2's own line says a delivery write was lost: its record is incomplete.
@@ -6036,7 +6036,7 @@ launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch states-unit-inactive pass '' -- $states_args $unit_flag
 # The unit found listening (saved state 2), with no replacement: the exit puts capture back to
-# listening through the API, a resume and a pause, with the saved state 2 (Sol's review of #245 at
+# listening through the API, a resume and a pause, with the saved state 2 (the review of #245 at
 # e9ae38f9).
 branch_env[states-unit-listening]=$states_settings
 initial_saved[states-unit-listening]=2
@@ -6044,7 +6044,7 @@ initial_saved[states-unit-listening]=2
 launch_person states-unit-listening pass -- $states_args $unit_flag
 # The runbook's own control of the states control, as docs/pi-setup.md gives it (the --env settings of
 # the block after its accept_voice_test.sh marker), with a .env that routes the microphone to the
-# loopback, as a run left unrestored would; the unit inherits the .env (Sol's review of #245 at
+# loopback, as a run left unrestored would; the unit inherits the .env (the review of #245 at
 # f1d11177). The documented settings must still leave the build without the loopback microphone.
 documented_control_settings() {
   local text word next=false
@@ -6095,12 +6095,12 @@ launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
 launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
 # The URL with Unicode white space at its ends, which the recorder trims (Go's strings.TrimSpace:
-# U+00A0 and U+0085 among it) whatever the driver's locale (Sol's review of #245 at 5acc6625); the
+# U+00A0 and U+0085 among it) whatever the driver's locale (the review of #245 at 5acc6625); the
 # plain URL of reach-unit is its control.
 branch_env[reach-unit-unicode-space]=$'GHOST_WISPR_VOICE_DISPATCH_URL=\xc2\xa0https://build.dispatch.example\xc2\x85'
 # shellcheck disable=SC2086
 launch reach-unit-unicode-space pass '' "$override_env" -- --step reach $unit_flag
-# The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
+# The unit's own config file (the review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
 # relative to the unit's directory, whose Dispatch URL is not ghost-wispr.yaml's, and the unit's
 # environment names no URL: the step reads alt.yaml's. Then an empty
 # GHOST_WISPR_VOICE_DISPATCH_URL in the unit's environment, which the recorder ignores
@@ -6128,7 +6128,7 @@ launch reach-local-moved pass '' -- --step reach
 # by rules curl does not follow (NO_PROXY's forms, a proxy's default port): with --unit, reach is
 # UNKNOWN, naming the variable and never its value, and reads nothing. NO_PROXY alone names no proxy,
 # so reach runs. And the other way round, proxies the driver's own shell holds (HTTP, HTTPS, telnet
-# and ALL_PROXY), which the unit does not: reach must use none (Sol's reviews of #245 at cb9c9ef7 and
+# and ALL_PROXY), which the unit does not: reach must use none (the reviews of #245 at cb9c9ef7 and
 # 05ea9cb3). reach-unit, with no proxy on either side, is their control.
 branch_env[reach-unit-proxy]=$override_settings$'\nHTTPS_PROXY=http://proxy-sentinel.example:3128\nNO_PROXY=*'
 branch_env[reach-unit-no-proxy-only]=$override_settings$'\nNO_PROXY=*'
@@ -6145,14 +6145,14 @@ for scenario in no-main-pid exec-start-two exec-start-other-pid exec-start-gone;
   launch "unit-$scenario" "$scenario" '' -- $states_args $unit_flag
 done
 
-# Sol's review of #245 at cc5b4777. states with the Pi's token held by the driver alone and not by the
+# The review of #245 at cc5b4777. states with the Pi's token held by the driver alone and not by the
 # unit (its .env without it): the build's binary runs with the unit's environment alone, so it never
 # sees the token (the fake binary logs one it sees in leaked-token).
 readonly no_token_env=${original_env/$'\nGHOST_WISPR_DISPATCH_TOKEN="good-token"'/}
 branch_env[states-unit-caller-token]=$states_settings
 # shellcheck disable=SC2086
 launch_person states-unit-caller-token caller-token "$no_token_env" -- $states_args $unit_flag
-# Sol's review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
+# The review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
 # subscribes to /ws, before its first change: UNKNOWN before any change.
 for name in states-unit-ws-release states-unit-ws-restart; do
   branch_env[$name]=$states_settings
@@ -6161,7 +6161,7 @@ done
 launch_person states-unit-ws-release pass,ws-release-at-subscribe -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch_person states-unit-ws-restart pass,ws-restart-at-subscribe -- $states_args $unit_flag
-# Sol's review of #245 at a7196d9e. The build replaced by the release in mid-step, after the run's
+# The review of #245 at a7196d9e. The build replaced by the release in mid-step, after the run's
 # first change: states, found listening (saved state 2), whose put-back resumes, at its first ring
 # question. The exit never resumes or closes the replacement.
 branch_env[states-unit-ring-release]=$states_settings
@@ -6178,14 +6178,14 @@ launch_person states-unit-clock pass,clock-replace-release -- $states_args $unit
 branch_env[states-unit-collide]=$states_settings$'\nunit_binary='"$root/states-unit-collide/deploy/ghost-wispr"
 # shellcheck disable=SC2086
 launch_person states-unit-collide pass -- $states_args $unit_flag
-# A replacement inside the exit's restore, after its first read of the unit (Sol's review of #245 at
+# A replacement inside the exit's restore, after its first read of the unit (the review of #245 at
 # 071a736e): states, found listening, stopped at its first ring question, replaced at the restore's
 # first read of /api/status.
 branch_env[states-unit-cleanup-status]=$states_settings
 initial_saved[states-unit-cleanup-status]=2
 # shellcheck disable=SC2086
 launch_person states-unit-cleanup-status pass,cleanup-status-release -- $states_args $unit_flag
-# Sol's review of #245 at a24165a3. A release .env that routes sound to the loopback, as a run left
+# The review of #245 at a24165a3. A release .env that routes sound to the loopback, as a run left
 # unrestored would: with --unit the step reads the build's own environment, never the .env, so it
 # runs.
 branch_env[states-unit-env-loopback]=$states_settings
@@ -6199,7 +6199,7 @@ launch_person states-unit-env-loopback pass "$original_env"$'\nGHOST_WISPR_MIC_D
 # (capture-silent-xrun), as one stopped in a stalled write; with a suspend arecord prints only without
 # -q (arecord-suspend); with the substream in XRUN for 30 ms, which the sampler's reads miss on an idle
 # machine, and RUNNING again from a new trigger_time (capture-silent-restart); and with a status that
-# gives no trigger_time (capture-no-trigger, Sol's review of #149 at 9b3d27cb): continuity is not
+# gives no trigger_time (capture-no-trigger, the review of #149 at 9b3d27cb): continuity is not
 # shown, so the early bounds come from the start alone, with a NOTE naming why, and the call reads
 # wake-median-unsure's UNKNOWN, never FAIL or PASS.
 local -a wake_fault_args=(--step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10)
@@ -6220,7 +6220,7 @@ launch wake-frozen late-chime,arecord-freeze-8s,no-capture-params yes -- "${wake
 launch wake-frozen-floor late-chime,arecord-freeze-8s,capture-buffer-250 yes -- "${wake_fault_args[@]}"
 # A pass recorded by an arecord that rewrites its header as it ends and holds 800 ms before it closes
 # (arecord-final-rewrite), with the 250 ms buffer: a reader of its offset took 44 bytes then for a read
-# with no sample, and its early bounds came after the late ones (Sol's review of #149 at 6d98ad98): a
+# with no sample, and its early bounds came after the late ones (the review of #149 at 6d98ad98): a
 # FAIL of a call that passed. PASS, never FAIL.
 launch wake-final-rewrite pass,capture-buffer-250,arecord-final-rewrite yes -- "${wake_fault_args[@]}"
 }
@@ -6280,7 +6280,7 @@ launch cancel-held-start long,asound,stop-rounds-2,arecord-hold-200 yes -- $canc
 launch cancel-held-start-late-sampler long,asound,stop-rounds-2,arecord-hold-200,sampler-late-60 yes -- $cancel_args
 # The same with the driver in a German locale (locale-de), whose arecord would print its overrun as
 # "Überlauf": the driver runs arecord with LC_ALL=C, so it still reads the overrun and turns the
-# floor off, and the fake's log and the driver's NOTE agree (Sol's review of #162 at 15c3a91f).
+# floor off, and the fake's log and the driver's NOTE agree (the review of #162 at 15c3a91f).
 # shellcheck disable=SC2086
 launch cancel-held-start-de long,asound,stop-rounds-2,arecord-hold-200,locale-de yes -- $cancel_args
 # The same, with an arecord whose fd /proc seldom shows (arecord-reopen), so the driver reads the
@@ -6293,20 +6293,20 @@ launch cancel-locked long,asound,stop-rounds-2,arecord-hold-200,arecord-reopen,a
 # The file's folder refuses every read of its size for 200 ms from the capture's start, while the
 # fake writes on through its fd with no hold (arecord-lock-start): no overrun, so the recording stays
 # continuous and the case is held to the chime path: PASS by the chime, counted. cancel-locked's hold
-# overruns in every run, so it can never test the locked reads there (Sol's review of #156 at
+# overruns in every run, so it can never test the locked reads there (the review of #156 at
 # d49d0fe7). A failed read taken for no file yet puts the start inside the lock: FAIL. It has the
 # 250 ms capture buffer (capture-buffer-250), as the floor cases do, so that a loaded machine
-# seldom makes the fake overrun and the strict path runs there too (Sol's review of #159 at
+# seldom makes the fake overrun and the strict path runs there too (the review of #159 at
 # 75a99ec1: at the 40 ms buffer two loaded runs overran and fell back).
 # shellcheck disable=SC2086
 launch cancel-lock-start long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-250 yes -- $cancel_args
 # The same with the sampler's UNWATCHED line though the pid was not late
 # (sampler-says-unwatched-wrongly): the fake's account, under its lock, must still say the pid file
-# was there, and the self-test must reject the NOTE (Sol's review of #162 at 494ba440: a check for
+# was there, and the self-test must reject the NOTE (the review of #162 at 494ba440: a check for
 # the file under the lock read as absent, and the wrong NOTE passed as a fallback). Its 5 s buffer
 # (capture-buffer-5000) keeps the fake from overrunning however loaded the machine, as an overrun
 # would come first and hide the NOTE; the case uses no floor, as the NOTE turns it off. A run that
-# overran anyway fails (Sol's review of #162 at dabcc799).
+# overran anyway fails (the review of #162 at dabcc799).
 # shellcheck disable=SC2086
 launch cancel-lock-start-wrongly long,asound,stop-rounds-2,arecord-lock-start,capture-buffer-5000,sampler-says-unwatched-wrongly yes -- $cancel_args
 # A good cancel whose sampler says its first samples landed before it knew arecord's process
@@ -6352,7 +6352,7 @@ launch cancel-leak-unsure long,asound,stop-rounds-2,leak-150,arecord-slow-start,
 launch cancel-drain-slow-read long,asound,stop-rounds-2,drain,arecord-slow-start,capture-buffer-250 yes -- $cancel_args
 # A drain, the negative control, with arecord stalled in a write during the drained speech, its
 # capture overrunning and its sampler held for as long; stopped, arecord lands the held period and
-# closes with no read that would report the overrun (arecord-terminal-stall, Sol's review of #149 at
+# closes with no read that would report the overrun (arecord-terminal-stall, the review of #149 at
 # b7edd969, where a floor taken from the sampler's last size read dated the held end of the speech
 # seconds late: a false PASS). FAIL or UNKNOWN, with the substream's close named, never PASS.
 # shellcheck disable=SC2086
@@ -6369,7 +6369,7 @@ launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${ca
 # its capture, and keeping the file open after (arecord-final-rewrite): its offset in the file is
 # then 44 though the file holds the whole recording. The sampler finds the close with a read of the
 # file's length, which holds the held write, and names the close; a read of arecord's offset there
-# finds only the header and misses it (Sol's review of #149 at 6d98ad98). FAIL or UNKNOWN, with the
+# finds only the header and misses it (the review of #149 at 6d98ad98). FAIL or UNKNOWN, with the
 # close named, never PASS.
 # shellcheck disable=SC2086
 launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite yes -- $cancel_args
@@ -6391,7 +6391,7 @@ launch cancel-leak-chime long,asound,stop-rounds-2,leak-before-chime yes -- $can
 # The same with the step's own pace slowed as a loaded machine slows it: the stop's aplay returns
 # 1.8 s after its clip (slow-exit-stop) and each question's starts its clip 5 s late
 # (held-aplay-question), so the next question, and the word before its chime, come over 8 s after
-# the stop, where an idle machine brings them in about 2.5 s (Sol's run of #149 at 44738566
+# the stop, where an idle machine brings them in about 2.5 s (a reviewer's run of #149 at 44738566
 # measured 9394 ms). The driver must still measure that word: FAIL, with an interval that holds
 # the fake's true end of the sound that holds it.
 # shellcheck disable=SC2086
@@ -6432,7 +6432,7 @@ launch cancel-no-audible long,asound,stop-rounds-2,no-audible yes -- $cancel_arg
 # sampler, arecord or the driver ran, as long as the stop rounds fall in the recording's first two
 # minutes (200 ppm of 2 minutes is 24 ms); an overrun the load brings changes nothing, as the
 # start-only bounds are the exact ones. A PASS against first_audio in every run: the positive
-# fixture of first_audio_cases (Sol's review of #213 at 9ed005e0).
+# fixture of first_audio_cases (the review of #213 at 9ed005e0).
 # shellcheck disable=SC2086
 launch cancel-no-audible-exact-start long,asound,stop-rounds-2,no-audible,arecord-start-at-sampler yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -6446,19 +6446,19 @@ launch cancel-leak-before-first-no-audible long,asound,stop-rounds-2,leak-before
 launch cancel-leak-in-queue-disrupted long,asound,stop-rounds-2,leak-in-queue,audible-disrupted yes -- $cancel_args
 # The word inside the queue, with its own audible line, earlier than the answer's
 # (leaked-word-audible): only the answer's own speech's line times it, so FAIL, never the PASS of
-# the voice's line nearest first_audio (Sol's review of #156 at 053df77c).
+# the voice's line nearest first_audio (the review of #156 at 053df77c).
 # shellcheck disable=SC2086
 launch cancel-leak-in-queue-own-audible long,asound,stop-rounds-2,leak-in-queue,leaked-word-audible yes -- $cancel_args
 # A good cancel, with the rig's capture losing 250 ms between the second question's chime and its
 # answer (capture-gap), which arecord reports: the time between them does not count in the file's
-# samples, so the step falls back to first_audio with a NOTE and must not FAIL (Sol's review of
+# samples, so the step falls back to first_audio with a NOTE and must not FAIL (the review of
 # #156 at 053df77c: a false FAIL).
 # shellcheck disable=SC2086
 launch cancel-capture-gap long,asound,stop-rounds-2,capture-gap yes -- $cancel_args
 # A word just before the next chime (leak-apart-chime) with the rig's capture losing 100 ms after the
 # stop (capture-gap-after-stop-100), as an overrun on a loaded machine does: the recording's early
 # bounds come from its start alone, 100 ms early, so the word may start where the chime belongs and
-# the recording cannot tell which sound is the chime (Sol's run of #149 at 44738566 read UNKNOWN
+# the recording cannot tell which sound is the chime (a reviewer's run of #149 at 44738566 read UNKNOWN
 # so). Two sounds lie between the stop and the next answer's first audio, where only the chime
 # belongs, so one is audio of the cancelled answer: FAIL, never UNKNOWN or PASS. With 300 ms lost
 # (capture-gap-after-stop-300) neither sound certainly starts where the chime belongs: FAIL too. A
@@ -7251,7 +7251,7 @@ done
 [[ $(cat "$root/states-unit-ws-restart/state/starts" 2>/dev/null) == 2 ]] \
   || check_failed "states-unit-ws-restart: the build did not restart as /ws opened (starts: $(cat "$root/states-unit-ws-restart/state/starts" 2>/dev/null)), so the case shows nothing"
 
-# Sol's review of #245 at a7196d9e.
+# The review of #245 at a7196d9e.
 # The build replaced by the release in mid-step: the exit never resumes or closes the replacement,
 # and pauses it, since the run's saved resume makes it capture.
 [[ $(cat "$root/states-unit-ring-release/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
@@ -7506,7 +7506,7 @@ done
 expect_discontinuity wake-capture-silent-xrun 'NOTE: recording: the capture substream arecord held read XRUN during the recording, so the recording'"'"'s early bounds come from its start alone'
 expect_discontinuity wake-arecord-suspend 'NOTE: recording: arecord reported a suspend, so the recording'"'"'s early bounds come from its start alone'
 # The sampler's reads miss the 30 ms of XRUN on an idle machine and see the restart; on a loaded
-# one a read can land in it, and the driver names the XRUN (Sol's review of #149 at 44738566). Both
+# one a read can land in it, and the driver names the XRUN (the review of #149 at 44738566). Both
 # are true: either NOTE, and still UNKNOWN, never PASS.
 expect_discontinuity wake-capture-silent-restart \
   'NOTE: recording: the capture substream arecord held read RESTARTED during the recording, so the recording'"'"'s early bounds come from its start alone' \
@@ -7849,7 +7849,7 @@ expect_restored cancel-leak-quiet
 expect_rc cancel-leak-chime 1
 expect_line cancel-leak-chime "FAIL: playback-cancel: a stop's speech was heard at the rig microphone "
 # How long after the stop the word is heard depends on the step's own pace to the next question,
-# which a loaded machine stretches (Sol's run of #149 at 44738566: 9394 ms, past a fixed 6000 ms):
+# which a loaded machine stretches (a reviewer's run of #149 at 44738566: 9394 ms, past a fixed 6000 ms):
 # the FAIL's interval must hold the fake's own end of the sound that holds the word, wherever it
 # came. The word ends 70 ms before the chime starts, inside the analyser's 150 ms of silence, so the
 # rig hears the two as one sound, to the chime's end.
@@ -8085,7 +8085,7 @@ expect_applied_late cancel-late-apply 2
 expect_restored cancel-late-apply
 # Only the chime cases count, each in its own assertions after its chime-relative checks
 # (chime_counted), never a scan of every case's output: cancel-underrun prints the NOTE, but its
-# assertions check its underrun FAIL, not a chime verdict (Sol's review of #156 at 428ab1a8). The
+# assertions check its underrun FAIL, not a chime verdict (the review of #156 at 428ab1a8). The
 # cases that fall back by design, and a chime case whose capture overran (cancel-capture-gap), must
 # not time an answer against its chime at all.
 for name in cancel-capture-gap cancel-no-audible cancel-leak-in-queue-no-audible cancel-leak-in-queue-disrupted; do
@@ -8093,7 +8093,7 @@ for name in cancel-capture-gap cancel-no-audible cancel-leak-in-queue-no-audible
     || check_failed "$name: its output shows a next answer timed against its chime, though the case falls back to first_audio"
 done
 # A run that counts no chime case tested none of the chime path, and never passes. When every chime
-# case overran, that is the machine's load (a devbox at a load average near 2000 does it), and the
+# case overran, that is the machine's load (a heavily loaded development machine does it), and the
 # run says so; when one ran with no overrun and still did not count, that is a defect, and it says so.
 if ((chime_cases == 0)); then
   if ((${#chime_uncounted[@]} > 0)); then
@@ -8126,15 +8126,15 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 #
 # Part 2 holds the follow-up section, whose cases wait more than they compute, and runs
 # voice_part_jobs[1] of them at once, more than the CPUs: each follow-up case waits through four
-# rounds of about 30 s and takes about 0.4 of a CPU. Under a 4-CPU quota with nothing else of the
+# rounds of about 30 s and takes about 0.4 of a CPU. Under a CPU quota, with nothing else of the
 # test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
 # Part 3 holds the write-acts section, at 0.25 but for audit-keep-slow (pi_pace), and the delivery
 # section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
 # (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
-# at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21).
+# at once: once writes ran at once, the part took 146 s at 5, green, on a loaded machine
+# (2026-12-21).
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state')

@@ -514,7 +514,7 @@ func seamWords(spans ...any) []timedWord {
 
 // TestTheSeamSplitsNoResult fails if a replacement could start where a result of the dropped
 // connection has words on both sides, which would leave that result's words to two connections
-// (Sol's reviews of #253 at a610e294, 910fdfb7, 1b80b1ba and f27e1da6 each found a score that
+// (the reviews of #253 at a610e294, 910fdfb7, 1b80b1ba and f27e1da6 each found a score that
 // changed at such a seam), or anywhere but the latest pause of at least the gap at or before the
 // end of the last final result: then the file's start, and with that split too, the connection's
 // start. The cases are the shapes those reviews found, each with a final "Okay." before it, on a
@@ -676,7 +676,7 @@ func TestMeasureTranscriptDoesNotReconnectAfterAStatusFailure(t *testing.T) {
 
 // TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults fails if a stream that Deepgram
 // dropped after it had sent all the corpus, with no audio left without a final result, ends UNKNOWN
-// (Sol's review of #253 at a4da5782). A replacement would send no audio, for which Deepgram need
+// (the review of #253 at a4da5782). A replacement would send no audio, for which Deepgram need
 // not reply to Finalize, so none opens: the run prints the same lines and exit code as with no
 // reset but for one final_drop line, and -saved replays it. The keyterms-on stream's first
 // connection is reset on CloseStream after Deepgram's reply to Finalize, which covers the audio to
@@ -734,7 +734,7 @@ func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing
 }
 
 // TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop fails if a stream dropped after its final
-// results completes on a cached status read (Sol's review of #253 at 1b80b1ba): the recorder starts
+// results completes on a cached status read (the review of #253 at 1b80b1ba): the recorder starts
 // recording as Deepgram receives the keyterms-on stream's CloseStream, the stream the verdict reads.
 // With a clean close, the control, the read after the close ends the run UNKNOWN, as on main; with a
 // reset after Finalize's reply, the run reads the status again before it accepts the drop, and ends
@@ -774,7 +774,7 @@ func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 }
 
 // TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead fails if a stream whose
-// context is cancelled during the fresh status read before a final drop counts as complete (Sol's
+// context is cancelled during the fresh status read before a final drop counts as complete (the
 // review of #253 at 593891be): the keyterms-on stream's first connection is reset on CloseStream
 // after Deepgram's reply to Finalize, and the recorder, still safe, answers the next status read
 // as the stream's context is cancelled. With a clean close, the control, the same cancellation
@@ -812,7 +812,7 @@ func TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead(t *
 }
 
 // TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing fails if a stream that
-// Deepgram closed normally with no reply to Finalize counts as complete or reconnects (Sol's
+// Deepgram closed normally with no reply to Finalize counts as complete or reconnects (the
 // reviews of #253 at ab1dacb1, 910fdfb7 and f27e1da6): no connection failed, and main rejects such
 // a stream, so it ends UNKNOWN with main's message, with no final_drop and no reconnect. Deepgram
 // closes after CloseStream; or right after the last audio, before Finalize; or so, and the socket
@@ -863,7 +863,7 @@ func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *test
 }
 
 // closeHold holds a socket's reader once it has answered Deepgram's close, until Finalize has run
-// (Sol's review of #253 at f27e1da6): answered closes once the answer went out, and release once
+// (the review of #253 at f27e1da6): answered closes once the answer went out, and release once
 // Finalize returned; ordered says Finalize went out after the answer, and err is what it returned.
 type closeHold struct {
 	answered, release chan struct{}
@@ -912,7 +912,7 @@ func (s finalizeAfterAnswer) Finalize() error {
 // It waits for the final result that reaches the corpus's end to arrive first, as it would before
 // a write failed: it waits for the stream's results, not for a time. A 200 ms sleep let the abort
 // come first under CI's load, and the run reconnected (sjawhar/ghost-wispr#257's first CI run). A
-// wait that expires fails the test (Sol's review of #257 at 7ae74c43): the final could still reach
+// wait that expires fails the test (the review of #257 at 7ae74c43): the final could still reach
 // the results before the stream's check, and the test would pass without the case it sets up.
 type finalizeFails struct {
 	*deepgramSocket
@@ -969,7 +969,7 @@ func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSock
 
 // TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults fails if a socket that
 // aborted itself, after all the corpus was sent and finalized, is taken for Deepgram's normal close
-// (Sol's review of #253 at d0b7bf73): its reader ends without a close cause, so the stream looks
+// (the review of #253 at d0b7bf73): its reader ends without a close cause, so the stream looks
 // closed with no error, though Deepgram never closed it. Its keyterms-on stream's first connection
 // has a final reaching the corpus's end and then either fails its Finalize write, or gets Deepgram's
 // reply to Finalize and no answer to CloseStream until the graceful close's 10 s deadline aborts

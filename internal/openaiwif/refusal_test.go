@@ -79,7 +79,7 @@ func TestARefusedExchangeNeverQuotesTheSubjectToken(t *testing.T) {
 			e := newTokenEndpoint(t, clock.Now)
 			e.status = http.StatusUnauthorized
 			message := "Invalid subject token"
-			const secret = "sol-review-synthetic-subject-not-a-real-token"
+			const secret = "review-synthetic-subject-not-a-real-token"
 			if echo {
 				message += ": " + secret
 			}

@@ -90,7 +90,7 @@ func vertexChecked(srv *httptest.Server, summarization, embedding, preset string
 // it (a call the predict permission alone admits, which costs nothing); if a
 // model the provider does not count (an embedding model's 400) reads as a
 // failure of the provider, or leaves it reading Works once another model was
-// counted, as GPT-6.1 Sol's review of 743fe02 found: that model is unproved,
+// counted, as the review of 743fe02 found: that model is unproved,
 // so the provider is only Signed in, naming it; if every model counted does
 // not read Works; if a model or location it does not serve (its 404) reads as
 // working; or if a refusal reads as working or is quoted.

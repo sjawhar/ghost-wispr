@@ -77,10 +77,10 @@ func probeResultFrame(text string, final bool) string {
 // TestProbeTranscribeNeedsAFinal fails if a probe's socket that sends no
 // final result counts as one that heard nothing: the false-wake probe then
 // scored a socket that sent no results at all as hours of speech with no
-// false wake (Sol's review of #135 at 21bbef7: finals 0, false_wakes 0,
+// false wake (the review of #135 at 21bbef7: finals 0, false_wakes 0,
 // per_hour 0). A socket that sends no result, or only an interim, must fail.
 // The controls send a final, which comes back marked final, and an empty
-// final, which comes back too, since it closes its interims' segment (Sol's
+// final, which comes back too, since it closes its interims' segment (the
 // review of #155 at 1ce434e).
 func TestProbeTranscribeNeedsAFinal(t *testing.T) {
 	useFastProbePeer(t)
@@ -124,7 +124,7 @@ func TestProbeTranscribeNeedsAFinal(t *testing.T) {
 
 // TestProbeClipsKeepWhetherEachResultWasFinal fails if a short probe's clip
 // keeps what it heard without saying which results were final: the saved
-// clips could not show that their last text was a final (Sol's review of
+// clips could not show that their last text was a final (the review of
 // #135 at 21bbef7).
 func TestProbeClipsKeepWhetherEachResultWasFinal(t *testing.T) {
 	raw, err := json.Marshal(probeClip{Heard: []probeResult{{Text: "Whisper, what", Final: false}, {Text: "Whisper, what's the status?", Final: true}}})
@@ -138,7 +138,7 @@ func TestProbeClipsKeepWhetherEachResultWasFinal(t *testing.T) {
 
 // TestEmptyFinalsSeparateFalseWakeStretches fails if the false-wake probe
 // counts two waking interims as one stretch when each is closed by an empty
-// final: the empty finals were dropped before the stretches were cut (Sol's
+// final: the empty finals were dropped before the stretches were cut (the
 // review of #155 at 1ce434e: one stretch, for both keyterm runs). The
 // meeting is cached silence, and a local endpoint gives the results, so no
 // request goes out.
@@ -190,7 +190,7 @@ func TestEmptyFinalsSeparateFalseWakeStretches(t *testing.T) {
 // TestAMIUtterancesSplitOnARealPause fails if a speaker's words split into
 // two utterances where the pause between them is under a second: they were
 // split by the time between the words' starts, so a 1.5 s word followed 0.1 s
-// later was taken for a pause (Sol's review of #135 at 21bbef7). The control
+// later was taken for a pause (the review of #135 at 21bbef7). The control
 // has a real 1.2 s pause, which splits.
 func TestAMIUtterancesSplitOnARealPause(t *testing.T) {
 	for _, tc := range []struct {
@@ -216,7 +216,7 @@ func TestAMIUtterancesSplitOnARealPause(t *testing.T) {
 // own sentence in by the words' estimated time rather than the speech's audio:
 // two utterances of 300 words, each 240 s of audio, were taken for 120 s each,
 // and the first sentence came at 480.6 s instead of after the first
-// utterance (Sol's review of #135 at 21bbef7). The speech is cached, so no
+// utterance (the review of #135 at 21bbef7). The speech is cached, so no
 // request goes out.
 func TestProbeMeetingInsertsBySpokenAudio(t *testing.T) {
 	runParallel(t)

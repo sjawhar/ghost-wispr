@@ -14,8 +14,8 @@ import (
 // on a stream Pa_CloseStream freed, every 10 ms. Close stopped the Stream it
 // found running, waited, then took the stream, so a Stream that registered in
 // between kept a stopping channel nothing closed. A pause, a light hold or
-// shutdown that lands as the mic loop enters Stream calls Close so (ReviewPR77
-// on #77, round 2, finding 1). The control: a Stream already running when
+// shutdown that lands as the mic loop enters Stream calls Close so (the review
+// of #77, round 2, finding 1). The control: a Stream already running when
 // Close begins.
 func TestMicCloseEndsAStreamThatBeganWhileCloseWaited(t *testing.T) {
 	for _, tc := range []struct {
@@ -51,7 +51,7 @@ func TestMicCloseEndsAStreamThatBeganWhileCloseWaited(t *testing.T) {
 				// registered, already stopped by it and returned. The
 				// condition is checked before each wait, so neither state
 				// is missed; a wait on the registration alone timed out when
-				// Stream had already ended (Sol's review of #198, round 2,
+				// Stream had already ended (the review of #198, round 2,
 				// R1). Either way Stream must end with errMicClosed and call
 				// no closed stream, which the checks below and the cleanup
 				// read.
@@ -147,7 +147,7 @@ func (s *slowCloseStream) Read() error                   { return nil }
 // TestMicIsOpenUntilItsCaptureStreamHasClosed fails if IsOpen, which the
 // light controller reads, reports the mic closed while Close is still
 // stopping or closing its capture stream: the input device is open then, and
-// the light could go off before the microphone closes (ReviewPR77 on #77,
+// the light could go off before the microphone closes (the review of #77,
 // round 2, finding 2).
 func TestMicIsOpenUntilItsCaptureStreamHasClosed(t *testing.T) {
 	for _, tc := range []struct {

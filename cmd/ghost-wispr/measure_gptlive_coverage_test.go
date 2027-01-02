@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// coverageSample reproduces Sol's position-correlated sample: eight answers,
+// coverageSample reproduces the position-correlated sample: eight answers,
 // each with 40 words and pauses of 1.5 seconds before words 21 and 36. With
 // faulty, the boundary words that follow no pause (positions 1-4 and 36-39)
 // have their audio 1,800 ms late after their text and slot, outside their
@@ -161,7 +161,7 @@ func TestPositionalCoverageNamesAnEmptyGroupInOneAnswer(t *testing.T) {
 	linesHold(t, report, "coverage answer 1 (q1.wav): 30/40 measured; first 5: 0/5; last 5: 0/5")
 }
 
-// TestObservedPauseWithoutReturnedWords ports Sol's round-five probe. The
+// TestObservedPauseWithoutReturnedWords ports the round-five probe. The
 // audio has a qualifying pause, but Deepgram omits every word after it in
 // answer 1. Other answers have measured post-pause words. A 0/0 group must
 // not be mistaken for an answer that never had a qualifying pause.

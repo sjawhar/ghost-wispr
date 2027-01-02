@@ -464,7 +464,7 @@ func TestResilientClient_OnStateChange(t *testing.T) {
 	rc.startReconnect()
 
 	// The callbacks run on a goroutine of their own: wait until both have
-	// run, not a fixed time a callback that waits for a CPU overruns (Sol's
+	// run, not a fixed time a callback that waits for a CPU overruns (the
 	// review of #222). Ten seconds is a hang guard: they run in milliseconds.
 	seen := func(want ConnectionState) bool {
 		mu.Lock()

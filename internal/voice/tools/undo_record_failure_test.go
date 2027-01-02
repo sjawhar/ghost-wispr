@@ -69,7 +69,7 @@ func (r *runnerRig) row(t *testing.T, act string) storage.VoiceItem {
 	return storage.VoiceItem{}
 }
 
-// TestACancelledUndoReleasesItsActWhenItsRecordFails is Sol's probe of PR
+// TestACancelledUndoReleasesItsActWhenItsRecordFails is a reviewer's probe of PR
 // #269: the room pauses as undo a2 of comment a1 is admitted, before it is
 // sent, and the record of the cancel fails once, so a2's row stays held.
 // Once a2's call has returned, nothing is undoing a1, so a new undo of it

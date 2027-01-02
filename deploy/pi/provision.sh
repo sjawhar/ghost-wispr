@@ -34,7 +34,7 @@ readonly STATUS_URL="${GHOST_WISPR_STATUS_URL:-http://127.0.0.1:8080/api/status}
 # Root's directory for what the join and the Serve apply run. Each run has a directory of its own in
 # it, RUN_DIR, named by its run id, for the join's token and route check and the run's serve-apply
 # (serve_apply_script), so no run replaces or removes a file of another run's join. It is on /run, a
-# tmpfs, so a boot clears a token that a stopped join could not remove (Sol's review of #203, round
+# tmpfs, so a boot clears a token that a stopped join could not remove (the review of #203, round
 # 3); the join unit's ExecStopPost removes it in every other case.
 readonly JOIN_DIR="${GHOST_WISPR_JOIN_DIR:-/run/ghost-wispr-join}"
 readonly SERVICE_USER=ghost-wispr
@@ -43,7 +43,7 @@ readonly SERVE_APPLY_BUSY=75
 # How long each tailscale call of provision.sh and of serve-apply may take, and serve-apply's read
 # of ghost-wispr.service's state: TAILSCALE_CALL_TIMEOUT s, then 5 s more before a kill. Each is a
 # local request to tailscaled or to the user manager over its socket, which answers in well under a
-# second (GPT-6.1 Sol's runs of the reset on a loaded dev box took 138 to 375 ms from the status
+# second (a reviewer's runs of the reset on a loaded dev box took 138 to 375 ms from the status
 # read). 30 s leaves room for a loaded Pi or a tailscaled that restarts, and keeps 4 tries of one
 # line within about 2.5 minutes.
 readonly TAILSCALE_CALL_TIMEOUT="${GHOST_WISPR_TAILSCALE_CALL_TIMEOUT:-30}"
@@ -101,12 +101,12 @@ refuse_busy() {
 }
 
 # reset_failed_units resets each unit of a run that systemd keeps failed, which would take the
-# unit's name from the next start (Sol's review of #203, round 6), and says so. A run with --collect
+# unit's name from the next start (the review of #203, round 6), and says so. A run with --collect
 # leaves none; a unit kept by hand, or by an older provision.sh, can. Before the reset, which leaves
 # the unit's state to no one, it prints why the unit failed: its ActiveState, Result and
-# ExecMainStatus (Sol's review of #203, round 7), and the command that shows its journal, which the
+# ExecMainStatus (the review of #203, round 7), and the command that shows its journal, which the
 # reset leaves. Never the journal's lines: a join's hold tailscale up's, its login URL among them,
-# and a run's output can be captured or shared (GPT-6.1 Sol's review of #208).
+# and a run's output can be captured or shared (the review of #208).
 reset_failed_units() {
   local unit show
   for unit in "$PI_LIB_PROVISION_UNIT" "$PI_LIB_PROVISION_JOIN_UNIT"; do
@@ -131,9 +131,9 @@ reset_failed_units() {
 # loses to another run's, it gives the same refusal, not systemd-run's line: the run marks its start
 # in the file GHOST_WISPR_PROVISION_STARTED names, so a run that never started is told from one that
 # failed. The marker goes when this caller ends, also by a signal, which ends it 130, 143 or 129
-# (Sol's review of #203, round 7): the run's unit, which does not depend on this caller, goes on. The
+# (the review of #203, round 7): the run's unit, which does not depend on this caller, goes on. The
 # run's end, by systemctl stop, a kill of its main process or its own end, ends every
-# process in its unit's control group: each command of the run that stays in it (GPT-6.1 Sol's
+# process in its unit's control group: each command of the run that stays in it (the
 # review of #203, round 5, where a lock descriptor stayed with each command that inherited it). A
 # root process that moves itself to another unit leaves that boundary. An SSH session that ends
 # does not end the run: over Tailscale SSH, the session's processes and the unit stay. Before it
@@ -440,7 +440,7 @@ compare_client_id() {
 # - reads the recorder's status at STATUS_URL immediately before the reset, with update.sh's rules
 #   (pi-lib.sh's PI_LIB_RECORDER_STATUS_FILTER and PI_LIB_BUSY_REASON_FILTER), and exits
 #   SERVE_APPLY_BUSY, changing nothing, while the recorder records a session or holds a call whose
-#   state is not none: a reset would cut the page and /call under a meeting (GPT-6.1 Sol's review of
+#   state is not none: a reset would cut the page and /call under a meeting (the review of
 #   PR #203). With no status it can read, it asks ghost-wispr's manager for ghost-wispr.service's
 #   state, and goes on only when the manager answers "inactive" in time; a manager that does not
 #   answer, a read that fails, or any other state refuses too (round 3: a manager that hung let the
@@ -476,7 +476,7 @@ else
   state=$(timeout --kill-after=5s "${call_timeout}s" systemctl --user --machine=ghost-wispr@ is-active ghost-wispr.service 2>/dev/null) || read_rc=$?
   # The exit status first: only exit 3, which is-active gives for a unit that is not active, with
   # exactly "inactive" lets the reset go on. A line from a read that timed out (124, 137) or failed
-  # is no answer (Sol's review of #203, round 4: "inactive" then a stall reset Serve).
+  # is no answer (the review of #203, round 4: "inactive" then a stall reset Serve).
   case $read_rc:$state in
     3:inactive) ;;
     124:* | 137:*) why="the state of ghost-wispr.service did not come within $call_timeout s, and /api/status gave no status" ;;
@@ -528,7 +528,7 @@ install_serve_apply() {
 
 # serve_status_json prints Tailscale Serve's setting, `tailscale serve status --json`, in at most
 # TAILSCALE_CALL_TIMEOUT s. Like each tailscale call of a run, its stderr goes nowhere: a run copies
-# no tailscale output into its own, which a person can capture or share (GPT-6.1 Sol's review of
+# no tailscale output into its own, which a person can capture or share (the review of
 # #208, round 2: a logged-out node's tailscale prints its login URL).
 serve_status_json() {
   timeout --kill-after=5s "${TAILSCALE_CALL_TIMEOUT}s" sudo tailscale serve status --json 2>/dev/null
@@ -549,7 +549,7 @@ serve_status_json() {
 # it. When the unit fails or does not end in time, it says what Serve is now
 # and the command to run. Of the unit it prints only how it ended, its exit, and the command that
 # reads its lines, never the lines: tailscale serve prints a login URL when the node is logged out
-# (GPT-6.1 Sol's review of #208, round 2). Of Serve's setting it prints only each port, path and
+# (the review of #208, round 2). Of Serve's setting it prints only each port, path and
 # kind of handler (serve_lines_from_status's shape), never a handler's text, redirect, proxy target
 # or file path, which are what someone set in Serve (round 3), and names the command that shows the
 # whole setting. Then it reads Serve again, as the nightly drift check reads it, and fails unless it
@@ -739,7 +739,7 @@ refuse_kept_key() {
 
 # provision_key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and prints its
 # certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi. The key is
-# the Pi's only one, so it goes in place durably (GPT-6.1 Sol's review of #212, round 2): each
+# the Pi's only one, so it goes in place durably (the review of #212, round 2): each
 # directory this makes is synced into its parent, openssl writes the key under a temporary name in
 # its directory, and pi-lib.sh's durable_rename syncs it, renames it over IDENTITY_KEY and syncs the
 # directory. A power cut then leaves no key or the whole key, never an empty key.pem. Only then does
@@ -978,12 +978,12 @@ provision_stop_traps
 # The run's start, which start_provision_unit reads to tell a run that failed from one that never
 # started. dd's conv=nocreat opens the caller's marker without O_CREAT, so the run makes no file in
 # place of a marker that a caller removed when a signal ended it, and no check comes before the
-# write for a removal to fall after (GPT-6.1 Sol's review of #208). Bash's > and <> create a file.
+# write for a removal to fall after (the review of #208). Bash's > and <> create a file.
 if [[ -n ${GHOST_WISPR_PROVISION_STARTED:-} ]]; then
   printf 'started\n' | dd of="$GHOST_WISPR_PROVISION_STARTED" conv=nocreat,notrunc status=none 2>/dev/null || true
 fi
 # The join again, now that this run holds the run's name: a join can have become active after the
-# check before the start (GPT-6.1 Sol's review of #203, round 6). Before any mode changes a file.
+# check before the start (the review of #203, round 6). Before any mode changes a file.
 refuse_busy "$PI_LIB_PROVISION_JOIN_UNIT"
 case ${1:-} in
   --models)
@@ -1006,7 +1006,7 @@ esac
 (($# == 0)) || fail "$USAGE"
 require_service_user
 # The run's id, which names its Serve unit and its directory under JOIN_DIR: two runs never share
-# one, as two runs in one second shared a name made of the time (Sol's review of #203, round 2).
+# one, as two runs in one second shared a name made of the time (the review of #203, round 2).
 RUN_ID=$(cat /proc/sys/kernel/random/uuid) && [[ $RUN_ID =~ ^[0-9a-f-]{36}$ ]] \
   || fail "could not read a run id from /proc/sys/kernel/random/uuid: nothing was changed"
 readonly RUN_ID
@@ -1079,7 +1079,7 @@ systemctl --user enable --now ghost-wispr-update.timer
 # restarts the recorder on them. A start of the unit, never a run of the launcher or update.sh, so
 # systemd joins it with a start of the timer at the same moment. The unit's lines are in the system
 # journal: the Pi keeps no user journal. The run says how the update ended and names the command
-# that reads this run's lines, as it copies no unit's lines into its own (GPT-6.1 Sol's review of
+# that reads this run's lines, as it copies no unit's lines into its own (the review of
 # #208, round 2).
 printf 'ghost-wispr provision: starting the nightly update now (systemctl --user start ghost-wispr-update.service)\n'
 update_status=0
@@ -1093,7 +1093,7 @@ systemctl --user enable ghost-wispr.service
 apply_serve
 
 # Whether the node is joined already, read in TAILSCALE_CALL_TIMEOUT s like each tailscale call: a
-# read that hangs would hold the run, and refuse every later one, for good (Sol's review of #203,
+# read that hangs would hold the run, and refuse every later one, for good (the review of #203,
 # round 3).
 if ! self_status=$(timeout --kill-after=5s "${TAILSCALE_CALL_TIMEOUT}s" tailscale status --self --json 2>/dev/null); then
   fail "could not read this device's tailnet status (tailscale status --self --json) before the join, in $TAILSCALE_CALL_TIMEOUT s: no join was started; run provision.sh again"
@@ -1155,7 +1155,7 @@ join_unit=$PI_LIB_PROVISION_JOIN_UNIT
 # later run refuses while it is active (start_provision_unit). Its RuntimeMaxSec keeps a join that
 # hangs from refusing every later run for good. It removes the token as soon as tailscale up ends,
 # and its ExecStopPost removes the run's directory, the token's among its files, whatever stopped the
-# unit: its end, a failure, a kill or its RuntimeMaxSec (Sol's review of #203, round 3: a killed or
+# unit: its end, a failure, a kill or its RuntimeMaxSec (the review of #203, round 3: a killed or
 # timed-out join left its token).
 join_command="tailscale up --force-reauth --client-id='$PI_TAILNET_CLIENT_ID?ephemeral=false&preauthorized=true'"
 join_command+=" --id-token=file:$JOIN_TOKEN --advertise-tags=tag:ghost-wispr --hostname=ghost-wispr --ssh --accept-routes=false;"

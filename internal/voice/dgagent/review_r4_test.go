@@ -20,15 +20,15 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// Sol's fourth review of PR #270 (infra1027-reports voice-debug, round 4 at
-// 68d4705d; probes in sol-pr270r4's review_r4_probe_test.go), ported as
+// The fourth review of PR #270 (infra1027-reports voice-debug, round 4 at
+// 68d4705d; probes in the review's review_r4_probe_test.go), ported as
 // permanent tests. TestReviewR4PlainHoldAfterSpeakerFailure,
 // TestReviewR4PlainHoldAfterExternalCancel and
 // TestReviewR4FailedWordsReachNextSeed failed at 68d4705d: a plain hold that
 // came after a speaker failure or an external Cancel, before that end's
 // settle watch decided, made the reply held, and its words reached the next
 // session through Seed.Held. The others passed there and pin the orders
-// Sol's review checked.
+// the review checked.
 
 // TestReviewR4AnswerDoneOrders fails if a call's answer completes an earlier
 // reply: with the earlier reply's AgentAudioDone before or after the answer,

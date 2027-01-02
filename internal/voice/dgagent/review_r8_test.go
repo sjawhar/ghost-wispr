@@ -10,7 +10,7 @@ import (
 // TestAContinuationsWordsNameTheReplyTheyContinue fails if the words of a
 // reply that a call's answer began while another reply was under way (no
 // AgentAudioDone yet: speech.cont) do not name, in their Said's Continues,
-// the reply they continue (Sol's seventh review, medium: the phone guessed
+// the reply they continue (the seventh review, medium: the phone guessed
 // the join from when the words came, so confirmed words of a continuation
 // whose text came before any audio were left out of its echo record). The
 // control: when the first reply had its AgentAudioDone before the call, the

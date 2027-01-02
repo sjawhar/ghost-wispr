@@ -9,7 +9,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The helpers Sol's ported probes (sol_review_test.go) read the session
+// The helpers the review's ported probes (review_r3_test.go) read the session
 // through. They ask what the probes ask, whether the room is taken to have
 // heard words, in terms each revision can answer: on the delivery contract,
 // a fragment's one Delivered; before it, the Said's Uncertain flag and a

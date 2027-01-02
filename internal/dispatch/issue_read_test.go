@@ -90,7 +90,7 @@ func readIssueView(t *testing.T, client *Client, ref string) (issueView, []byte)
 
 const abcIssue = `{
 	"key":"ABC-1","title":"One search tool","status":"in_progress","assignee":"person@example.com",
-	"claim":{"actor":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"at":"2026-12-01T10:00:00Z"},
+	"claim":{"actor":{"kind":"session","id":"aaaa","origin":{"session_title":"Legion architect · ABC-1"}},"at":"2026-12-01T10:00:00Z"},
 	"holder_state":"live",
 	"primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec"},{"id":"doc-2","slug":"notes"}],
 	"children":[
@@ -110,8 +110,8 @@ const abcIssue = `{
 const abcThreads = `{"threads":[
 	{"comment":{"id":"c-2","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-05T12:00:00Z","deleted_at":null,"body":"Second thoughts."},
 	 "replies":[{"id":"c-4","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-11T12:00:00Z","deleted_at":"2026-12-11T12:05:00Z","body":""}]},
-	{"comment":{"id":"c-1","author":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"created_at":"2026-12-01T09:00:00Z","deleted_at":null,"body":"First   note\n\nover two lines."},
-	 "replies":[{"id":"c-3","author":{"kind":"session","id":"01a2","origin":{"session_title":"Legion tester · ABC-1"}},"created_at":"2026-12-10T09:30:00Z","deleted_at":null,"body":"Tests **pass**; see [the plan](dispatch://ABC-1/spec)."}]}
+	{"comment":{"id":"c-1","author":{"kind":"session","id":"aaaa","origin":{"session_title":"Legion architect · ABC-1"}},"created_at":"2026-12-01T09:00:00Z","deleted_at":null,"body":"First   note\n\nover two lines."},
+	 "replies":[{"id":"c-3","author":{"kind":"session","id":"bbbb","origin":{"session_title":"Legion tester · ABC-1"}},"created_at":"2026-12-10T09:30:00Z","deleted_at":null,"body":"Tests **pass**; see [the plan](dispatch://ABC-1/spec)."}]}
 ],"before":null,"remaining":0}`
 
 // together answers each path's body only once every path has been asked, and
@@ -337,20 +337,20 @@ func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
 // author and whom an ask waits on are texts too, each cut with the marker,
 // and the read never comes back over 6 KiB: an issue whose identifiers alone
 // take more is an error. At ef20848e a 7,000-byte session title gave a read of
-// 7,248 bytes (Sol's review of #315).
+// 7,248 bytes (the review of #315).
 func TestEveryTextOfAnIssueReadIsCutToTheCap(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	huge := strings.Repeat("x", 7000)
 	type object = map[string]any
 	issue := object{
 		"key": "ABC-1", "title": strings.Repeat("A long title ", 250), "status": "in_progress", "assignee": huge,
-		"claim":         object{"actor": object{"kind": "session", "id": "01a1", "origin": object{"session_title": huge}}, "at": "2026-12-01T10:00:00Z"},
+		"claim":         object{"actor": object{"kind": "session", "id": "aaaa", "origin": object{"session_title": huge}}, "at": "2026-12-01T10:00:00Z"},
 		"holder_state":  "live",
 		"open_asks":     []object{{"id": "ask-1", "question": "Which runner?", "waiting_on_person": huge, "created_at": "2026-12-02T08:00:00Z"}},
 		"comment_count": 1,
 	}
 	threads := object{"threads": []object{{
-		"comment": object{"id": "c-1", "author": object{"kind": "session", "id": "01a2", "origin": object{"session_title": huge}}, "created_at": "2026-12-01T09:00:00Z", "body": "A note."},
+		"comment": object{"id": "c-1", "author": object{"kind": "session", "id": "bbbb", "origin": object{"session_title": huge}}, "created_at": "2026-12-01T09:00:00Z", "body": "A note."},
 		"replies": []object{},
 	}}}
 	for path, body := range map[string]object{"/api/v1/issues/ABC-1": issue, "/api/v1/issues/ABC-1/comments": threads} {
@@ -393,7 +393,7 @@ func TestEveryTextOfAnIssueReadIsCutToTheCap(t *testing.T) {
 // whose newest replies were deleted come first. The read takes ten threads,
 // and the newest comment that is not deleted is among its recent comments. At
 // ef20848e it took three threads, which here are the three with deleted
-// replies, and gave their older roots (Sol's review of #315).
+// replies, and gave their older roots (the review of #315).
 func TestRecentCommentsAreNotHiddenByDeletedReplies(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	fake.answer("/api/v1/issues/ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","comment_count":7}`)

@@ -18,7 +18,7 @@ let localPause = false;
 let loudSince = 0;
 let quietSince = 0;
 let pausedAt = 0;
-let noise = false; // the sound over this speech is not Sami
+let noise = false; // the sound over this speech is not the owner
 let floor = 0.01; // the room's level while the voice is quiet
 let lastFlushAt = 0;
 
@@ -78,7 +78,7 @@ function chime(kind) {
 
 // The local pause: while the voice plays, a voice louder than the room for
 // 150 ms pauses playback at once; 1.5 s of quiet with no flush resumes it.
-// Sami's voice brings a flush within MAX_PAUSE ms. Without one the sound is
+// The owner's voice brings a flush within MAX_PAUSE ms. Without one the sound is
 // noise: playback goes on, and this speech is not paused again.
 const MAX_PAUSE = 3000;
 function level(v) {

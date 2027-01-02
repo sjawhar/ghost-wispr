@@ -3,7 +3,7 @@
 # unit that pi-lib.sh's provision_unit_command starts, as provision.sh starts its run, with
 # provision.sh's stop traps (provision_stop_traps). It needs systemd as PID 1 and passwordless sudo,
 # as a GitHub runner and a dev box have, and fails, saying so, without them. For each command that
-# GPT-6.1 Sol's review of #203 (round 5) found keeping a run's lock after the run died, a nested
+# the review of #203 (round 5) found keeping a run's lock after the run died, a nested
 # $(...), a pipeline, jq, install and openssl, and for timeout, which runs each tailscale call and
 # moves itself to a process group of its own, each made to hang, it checks that:
 #   - while the run lives, pi-lib.sh's provision_units_busy names the unit, when it became active
@@ -126,7 +126,7 @@ done
 
 # The unit's settings (pi-lib.sh's provision_unit_settings) carry PATH and the provisioning settings,
 # never a credential of the caller's environment: a unit's Environment property is readable by any
-# local user (GPT-6.1 Sol's review of #203, round 6). Break it catches: settings made of every
+# local user (the review of #203, round 6). Break it catches: settings made of every
 # exported GHOST_WISPR_ variable.
 # The two credential names the recorder's deployment exports, each given a dummy value.
 credential_names=(GHOST_WISPR_DISPATCH_TOKEN GHOST_WISPR_DEEPGRAM_API_KEY)
