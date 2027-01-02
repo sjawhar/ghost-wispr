@@ -320,7 +320,9 @@ func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testi
 							t.Errorf("the refinement is %q once the stop's limit passed while it waited for the last take's words, want %q: claimed, the next start runs it again once; left %q, no start runs it", status, storage.RefinementRunning, status)
 						}
 						close(store.release)
-						<-flushed
+						// Next's flush ends once the store is released; what it
+						// returns past the stop's limit is not this case's question.
+						_ = <-flushed
 						synctest.Wait()
 						return
 					}
