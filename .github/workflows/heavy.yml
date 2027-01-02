@@ -94,8 +94,8 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
-      # The job's log, uploaded at its end whatever happens: how far the job got, then what the
-      # command printed.
+      # The job's log, uploaded at the job's end even when a step fails or the run is cancelled (a
+      # runner that is lost uploads nothing): how far the job got, then what the command printed.
       - name: Start the job's log
         env:
           REF: ${{ inputs.ref }}
@@ -162,6 +162,10 @@ jobs:
         working-directory: repo
         run: mkdir -p cmd/ghost-wispr/static && touch cmd/ghost-wispr/static/.gitkeep
 
+      # At the step's timeout, or when the run is cancelled, the runner stops only the step's shell
+      # (SIGINT, then SIGTERM 7.5 s later), not the command: the command and its tee may go on
+      # writing to the log after the line that says how the command ended. That line starts with a
+      # newline, so it starts a line of its own when the command's last line has none.
       - name: Run the command
         id: cmd
         working-directory: repo
@@ -172,18 +176,24 @@ jobs:
           HEAVY_SHARDS: ${{ inputs.runs }}
         run: |
           set +e
-          bash -c "$CMD" 2>&1 | tee -a "$RUNNER_TEMP/heavy.log"
+          log=$RUNNER_TEMP/heavy.log
+          bash -c "$CMD" 2>&1 | tee -a "$log"
           codes=("${PIPESTATUS[@]}")
-          echo "the command exited ${codes[0]}" | tee -a "$RUNNER_TEMP/heavy.log"
-          echo "${codes[0]}" >"$RUNNER_TEMP/heavy.exit"
-          if ((codes[1] != 0)); then
-            echo "::error::tee exited ${codes[1]}, so the log may lack some of the output"
+          printf '\nthe command exited %s\n' "${codes[0]}" | tee -a "$log"
+          ending_tee=${PIPESTATUS[1]}
+          if ! echo "${codes[0]}" >"$RUNNER_TEMP/heavy.exit"; then
+            echo "::error::the command's exit code could not be written to heavy.exit"
+            exit 1
+          fi
+          if ((codes[1] != 0 || ending_tee != 0)); then
+            echo "::error::tee exited ${codes[1]} for the output and $ending_tee for the line after it, so the log may lack some of the output or how the command ended"
             exit 1
           fi
           exit "${codes[0]}"
 
-      # A step that reaches its timeout, or a cancelled run, stops the command before the step above
-      # can write how it ended.
+      # The step above writes the command's exit code to heavy.exit once the command ends, and can
+      # fail all the same: the command may end in the 7.5 s after the step's timeout, or the log may
+      # not be writable. So this step logs the step's outcome whenever it is not success.
       - name: Say where the job stopped
         if: ${{ always() }}
         env:
@@ -194,11 +204,15 @@ jobs:
             HEAD check ${{ steps.head.outcome }}, Go ${{ steps.go.outcome }},
             packages ${{ steps.packages.outcome }}, placeholder ${{ steps.placeholder.outcome }}
         run: |
+          log=$RUNNER_TEMP/heavy.log
           if [[ $CMD_OUTCOME == skipped ]]; then
-            echo "the command did not run; the steps before it: $STEPS" | tee -a "$RUNNER_TEMP/heavy.log"
+            echo "the command did not run; the steps before it: $STEPS" | tee -a "$log"
           elif [[ ! -f $RUNNER_TEMP/heavy.exit ]]; then
-            echo "the command did not end: its step stopped ($CMD_OUTCOME) at its timeout of $TIMEOUT minutes, or the run was cancelled" |
-              tee -a "$RUNNER_TEMP/heavy.log"
+            printf '\nthe command did not end, or its exit code could not be written: its step stopped (%s) at its timeout of %s minutes or because the run was cancelled, or the write failed\n' \
+              "$CMD_OUTCOME" "$TIMEOUT" | tee -a "$log"
+          elif [[ $CMD_OUTCOME != success ]]; then
+            echo "the command's step ended as $CMD_OUTCOME, and the exit code it wrote for the command is $(<"$RUNNER_TEMP/heavy.exit")" |
+              tee -a "$log"
           fi
 
       - name: Upload the job's log

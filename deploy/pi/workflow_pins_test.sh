@@ -22,10 +22,11 @@ checked=0
 local_actions=0
 failed=0
 # A docker or JavaScript action runs what its image or script says, which no uses: line shows. Every
-# using: line must say composite, so a composite line in a description cannot hide another.
+# using: key, at a line's start or after a { or a comma in flow style, must be on a line that says
+# only composite, so a composite line in a description cannot hide another.
 composite='^[[:space:]]+using:[[:space:]]*["'\'']?composite["'\'']?[[:space:]]*$'
 for action in "${actions[@]}"; do
-  usings=$(grep -E '^[[:space:]]*["'\'']?using["'\'']?[[:space:]]*:' "$action" || true)
+  usings=$(grep -E '(^|[{,])[[:space:]]*["'\'']?using["'\'']?[[:space:]]*:' "$action" || true)
   if [[ -z $usings ]] || grep -Evq "$composite" <<<"$usings"; then
     printf '%s: not a composite action, so this test cannot read what it runs\n' \
       "${action#"$repo_root"/}" >&2
@@ -39,7 +40,7 @@ for file in "${workflows[@]}" "${actions[@]}"; do
   # The || reads a last line that has no newline.
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
-    if [[ $line =~ [{,][[:space:]]*[\"\']?uses[\"\']?[[:space:]]*: ]]; then
+    if [[ $line =~ [[{,][[:space:]]*[\"\']?uses[\"\']?[[:space:]]*: ]]; then
       printf '%s:%d: a uses: in flow style, which this test cannot read: %s\n' \
         "${file#"$repo_root"/}" "$line_number" "$line" >&2
       failed=$((failed + 1))

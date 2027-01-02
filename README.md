@@ -1388,9 +1388,10 @@ go test -tags kws ./...
 
 # A test run too heavy for your machine, on GitHub's runners: the Heavy workflow runs one command
 # at a pushed commit in 1 to 20 jobs side by side, each with HEAVY_SHARD (0 to runs-1) and
-# HEAVY_SHARDS set, and keeps each job's output as an artifact for 3 days
+# HEAVY_SHARDS set, and keeps each job's output as an artifact for 3 days. -timeout 0 lifts
+# go test's 10-minute limit; the workflow's timeout input (60 minutes by default) bounds the command
 gh workflow run heavy.yml -f ref="$(git rev-parse HEAD)" -f runs=4 \
-  -f cmd='go test -race -count=20 ./internal/voice'
+  -f cmd='go test -race -count=20 -timeout 0 ./internal/voice'
 
 # Run frontend tests
 cd web && npm test
