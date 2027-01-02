@@ -210,6 +210,13 @@ Steps:
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
 
+exchange, late-answer, wake-text and follow-up resume capture as test spans (POST
+/api/resume?test_session=true), so that each recording session they open is a test session: the
+unit never summarizes it, uploads it to Drive or announces it on Envoy. They refuse a build without
+test sessions before any change. A session of one of the step's voice exchanges that is no test
+session fails the step. The exit deletes every session of the run, and fails when a session of the
+step was no test session, had a Drive folder, or is still on the unit after its delete.
+
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
                       spoken clips, made with any speech synthesizer; each goes into the
@@ -1866,6 +1873,12 @@ unit_as_found() {
   return "$result"
 }
 
+# exchange, late-answer, wake-text and follow-up: each resume is a test span (resume_path), and the
+# exit deletes every session of the run (test_span_cleanup).
+test_span_step=false
+case $step in
+  exchange | late-answer | wake-text | follow-up) test_span_step=true ;;
+esac
 changed=false
 env_restored=false
 secret_dir=
@@ -1911,7 +1924,7 @@ on_exit() {
   if [[ $step == write-acts ]] && ! write_cleanup; then
     [[ $status == 2 ]] || status=1
   fi
-  if [[ $step == wake-text ]] && ! wake_text_cleanup; then
+  if [[ $test_span_step == true ]] && ! test_span_cleanup; then
     status=1
   fi
   stop_ws
@@ -2122,9 +2135,11 @@ subscribe_ws() {
 # the resume is the run's first change: the driver reads its clock, then the unit
 # (attached_unit_unchanged), then sets ARM, then POSTs, so that nothing that waits lies between its
 # last read of the unit and the POST.
-# The resume a step makes when it names none: a plain one, or a test span for wake-text, whose
-# sessions are then test sessions, whose words never leave the unit and which its exit deletes.
+# The resume a step makes when it names none: a test span for a test-span step (test_span_step),
+# whose sessions are then test sessions, whose words never leave the unit and which its exit
+# deletes; a plain resume for every other step.
 resume_path=/api/resume
+[[ $test_span_step == false ]] || resume_path='/api/resume?test_session=true'
 resume_sent=
 capturing_ms=
 connected_ms=
@@ -2157,6 +2172,184 @@ start_voice_run() {
     unknown "$step: this build refuses the voice: $voice_off_reason"
   fi
   fail "$step: the meeting voice is off: $voice_off_reason"
+}
+
+# ---- test spans: exchange, late-answer, wake-text and follow-up ----
+
+# Each resume of these steps is a test span (resume_path), so each recording session the step opens
+# is a test session: the unit never refines or summarizes its words, and so never uploads them to
+# Drive or announces them on Envoy (internal/session, ArmTestSessions), while its voice runs with the
+# same tools. An ordinary session of the step would leave the unit, and the API's DELETE does not
+# remove its Drive folder. None of the steps needs one: each reads the voice's events on /ws, its
+# timing lines in the journal and its record (GET /api/sessions/ID/voice-record), which a test
+# session has as an ordinary one does, and the session's end, which runs the voice's end of it for a
+# test session too; none reads a summary, a refinement or a Drive upload. The step checks the
+# session of each of its voice exchanges (check_test_session), and its exit deletes every session of
+# the run (test_span_cleanup).
+
+# test_span_precondition: before any change, that the unit offers test sessions (test_session on
+# POST /api/resume in GET /api/openapi.json), and every session the unit holds already, which the
+# exit leaves (known_session). A build without test sessions takes the flag as a plain resume, whose
+# sessions, and the words in them, leave the unit. The listing runs on the step's first day
+# (echo_day, which sessions_listed reads, as measure-echo's does) and today.
+test_span_precondition() {
+  local spec id
+  spec=$(api_get /api/openapi.json) || refuse "cannot read the unit's API description (GET /api/openapi.json)"
+  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
+    || refuse "this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume): its sessions would leave the unit; install a release that has them"
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
+  sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+}
+
+# check_test_session PREFIX SESSION: SESSION, the recording session one of the step's voice
+# exchanges ran in, is a test session (session.test_session true in GET /api/sessions/SESSION). One
+# that is not fails: the step's resume was no test span, and the unit summarizes an ordinary session,
+# uploads it to Drive and announces it on Envoy. A session the unit does not show is UNKNOWN. Either
+# way the exit deletes it (step_sessions, test_span_cleanup).
+step_sessions=()
+check_test_session() {
+  [[ $2 =~ ^[A-Za-z0-9_-]+$ ]] || unknown "${1}the voice named the recording session \"$2\", which is no session id"
+  step_sessions+=("$2")
+  http_get "$api/api/sessions/$2"
+  [[ $http_code == 200 ]] \
+    || unknown "${1}cannot read recording session $2 (GET /api/sessions/$2 answered $(http_says)), so whether it is a test session is not known"
+  jq -e '.session.test_session == true' "$http_body" >/dev/null 2>&1 \
+    || fail "${1}recording session $2 is no test session (GET /api/sessions/$2): the step's resume was no test span, and the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy"
+}
+
+# check_run_sessions PREFIX: check_test_session for each recording session a voice exchange of this
+# run of the unit ran in (voice_exchange_started on /ws), for a step that reads no session itself.
+check_run_sessions() {
+  local id
+  while IFS= read -r id; do
+    [[ -z $id ]] || check_test_session "$1" "$id"
+  done < <(jq -r -n 'inputs | select(type == "object" and .type == "voice_exchange_started") | .session_id | strings' "$ws_capture" 2>/dev/null | awk '!seen[$0]++')
+}
+
+# test_span_cleanup: the exit of a test-span step (test_span_step), once the run changed the unit. It
+# pauses capture, which ends a session the step left open, then takes each session of the run: each
+# the step checked (step_sessions); each that a voice exchange ran in or that session_started named,
+# on /ws in every run of the unit (ws.N.json), since the step can end before it names its own; and
+# each the unit lists that it did not list before the step (new_sessions), which finds one that /ws
+# never named. The step's own are those it checked and those its voice exchanges ran in: the
+# microphone is the loopback, so only the step's clips reach them. It deletes each test session, and
+# each of the step's own sessions that is no test session, at once, so that no summary or upload
+# still to come takes it. Any other session that is no test session it names and leaves: a person's
+# resume or call opened it, not the step. It then reads each session it deleted again, where the
+# unit must answer 404, and lists the sessions again, where no test session of the run may remain.
+# It fails for a session of the step that is no test session, for one with a Drive folder (the API's
+# DELETE does not remove one, so the FAIL line names it), for a delete that fails, for a session
+# still there and for a listing it cannot read, and returns 1 then.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+test_span_cleanup() {
+  local result=0 id type capture folder test
+  local -a ids=() deleted=()
+  local -A seen=() own=() reported=()
+  [[ $changed == true ]] || return 0
+  if ! api_post /api/pause >/dev/null 2>&1; then
+    printf 'FAIL: %s: cleanup: POST /api/pause failed, so the sessions of the run were not deleted: %s\n' "$step" "${step_sessions[*]:-none named}"
+    return 1
+  fi
+  ids=("${step_sessions[@]}")
+  for id in "${step_sessions[@]}"; do
+    own[$id]=1
+  done
+  for capture in "$work_dir"/ws.*.json; do
+    [[ -s $capture ]] || continue
+    while IFS=$'\t' read -r type id; do
+      [[ -n $id ]] || continue
+      ids+=("$id")
+      [[ $type != voice_exchange_started ]] || own[$id]=1
+    done < <(jq -r -n 'inputs | select(type == "object" and (.type == "session_started" or .type == "voice_exchange_started"))
+      | [.type, (.session_id | strings)] | @tsv' "$capture" 2>/dev/null)
+  done
+  if new_sessions; then
+    ids+=("${new_ids[@]}" "${new_ordinary[@]}")
+  else
+    printf "FAIL: %s: cleanup: cannot list the unit's sessions (GET /api/sessions?date=%s), so a session of the run that /ws did not name may remain; list them by hand\n" "$step" "$echo_day"
+    result=1
+  fi
+  for id in "${ids[@]}"; do
+    [[ -z ${seen[$id]+x} ]] || continue
+    seen[$id]=1
+    if [[ ! $id =~ ^[A-Za-z0-9_-]+$ ]]; then
+      printf 'FAIL: %s: cleanup: /ws named a session with an invalid id; nothing was deleted for it\n' "$step"
+      result=1
+      continue
+    fi
+    http_get "$api/api/sessions/$id"
+    if [[ $http_code == 404 ]]; then
+      continue
+    elif [[ $http_code != 200 ]]; then
+      reported[$id]=1
+      printf 'FAIL: %s: cleanup: GET /api/sessions/%s answered %s; delete it by hand: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "${http_code:-nothing}" "$api" "$id"
+      result=1
+      continue
+    fi
+    folder=$(jq -r '.session.gdrive_folder_id // "" | strings' "$http_body" 2>/dev/null)
+    test=true
+    if ! jq -e '.session.test_session == true' "$http_body" >/dev/null 2>&1; then
+      test=false
+      if [[ -z ${own[$id]+x} ]]; then
+        note "$step: cleanup: left session $id on the unit: it is no test session, so a person's resume opened it, not the step"
+        continue
+      fi
+      printf 'FAIL: %s: cleanup: session %s of the step is no test session, so its words leave the unit: the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy\n' "$step" "$id"
+      result=1
+    fi
+    if [[ -n $folder ]]; then
+      printf "FAIL: %s: cleanup: session %s has the Drive folder %s, so its words left the unit; the API's DELETE does not remove a Drive folder: remove it in Drive by hand\n" "$step" "$id" "$folder"
+      result=1
+    fi
+    if ! delete_session "$id"; then
+      reported[$id]=1
+      printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
+      result=1
+      continue
+    fi
+    deleted+=("$id")
+    if [[ $test == true ]]; then
+      pass "$step: cleanup: deleted test session $id"
+    else
+      note "$step: cleanup: deleted session $id from the unit"
+    fi
+  done
+  for id in "${deleted[@]}"; do
+    http_get "$api/api/sessions/$id"
+    case $http_code in
+      404) ;;
+      200)
+        reported[$id]=1
+        printf 'FAIL: %s: cleanup: session %s remains on the unit after its delete (GET /api/sessions/%s answers 200); delete it by hand: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$id" "$api" "$id"
+        result=1
+        ;;
+      *)
+        reported[$id]=1
+        printf 'FAIL: %s: cleanup: cannot read whether session %s remains on the unit (GET /api/sessions/%s answered %s)\n' "$step" "$id" "$id" "${http_code:-nothing}"
+        result=1
+        ;;
+    esac
+  done
+  if new_sessions; then
+    for id in "${new_ids[@]}"; do
+      [[ -z ${reported[$id]+x} ]] || continue
+      printf 'FAIL: %s: cleanup: test session %s of the run remains on the unit (GET /api/sessions lists it); delete it by hand: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$api" "$id"
+      result=1
+    done
+  else
+    printf "FAIL: %s: cleanup: cannot list the unit's sessions again (GET /api/sessions?date=%s), so whether a session of the run remains is not known; list them by hand\n" "$step" "$echo_day"
+    result=1
+  fi
+  if ((result == 0 && ${#deleted[@]} > 0)); then
+    pass "$step: cleanup: the unit holds no session of the step (${#deleted[@]} deleted, each a test session with no Drive folder; GET /api/sessions/ID answers 404 for each, and GET /api/sessions lists no test session of the run)"
+  elif ((result == 0)); then
+    note "$step: cleanup: the run left no session of the step on the unit to delete (GET /api/sessions lists no test session of the run)"
+  fi
+  return "$result"
 }
 
 # play_clip NAME FILE: play FILE into the microphone's side of the loopback; it returns once the clip
@@ -3044,6 +3237,7 @@ step_exchange() {
   exchange_ms=$event_at
   session=$(jq -r '.session_id' <<<"$exchange")
   [[ -n $session ]] || fail 'voice_exchange_started: its session_id is empty'
+  check_test_session 'exchange: ' "$session"
   ((exchange_ms >= wake_ms)) || fail "voice_exchange_started: $((wake_ms - exchange_ms)) ms before voice_wake"
   pass "voice_exchange_started $((exchange_ms - wake_ms)) ms after voice_wake, once GPT-Live's session opened or unmuted and the exchange had its recording session; session_id \"$session\""
 
@@ -3163,6 +3357,7 @@ step_late_answer() {
   wait_for_event voice_exchange_started 1 "$deadline" || fail 'late-answer: no voice exchange'
   session=$(jq -r '.session_id // empty' <<<"$event_json")
   [[ -n $session ]] || unknown 'late-answer: exchange has no session'
+  check_test_session 'late-answer: ' "$session"
   wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
   end=$timing_at
   # An acknowledgement inside the exchange is not the answer, which can still come late and be held.
@@ -3287,7 +3482,7 @@ step_late_answer() {
 # as this wake's, so it is UNKNOWN.
 #
 # Each resume is a test span (resume_path), so the three sessions are test sessions: their words
-# never leave the unit, and the step's exit deletes them (wake_text_cleanup), as write-acts does.
+# never leave the unit, and the step's exit deletes them (test_span_cleanup), as write-acts does.
 
 # wake_record SESSION: one read of SESSION's voice record, begun when it is called:
 # "WORDS OTHERS HELD PENDING LEFT IDS". Of the session's first exchange, WORDS is how many rows hold
@@ -3379,8 +3574,6 @@ wake_text_ended() {
 
 # The recorder session of the state before this one: each state needs a session of its own.
 wake_text_session=
-# Every session a state named, which the exit deletes (wake_text_cleanup).
-wake_text_sessions=()
 
 # wake_text_state STATE TEXT HELD: one recorder session in STATE, whose wake must have told the
 # voice TEXT with HELD results: 0, or 1 for the one late answer the step sets up. It leaves the unit
@@ -3403,7 +3596,7 @@ wake_text_state() {
   [[ $session != "$wake_text_session" ]] \
     || unknown "$step $state: the question went on in the recorder session of the state before it, which the pause ended; each state needs a session of its own"
   wake_text_session=$session
-  wake_text_sessions+=("$session")
+  check_test_session "$step $state: " "$session"
   wait_for_event voice_wake $((wakes + 1)) "$(($(now_ms) + event_timeout * 1000))" \
     || fail "$step $state: no wake for the question"
   if [[ $state != nothing-held ]]; then
@@ -3493,21 +3686,10 @@ wake_text_state() {
   pass "$step $state: the wake told $voice $text with the count 1, the one late answer the step set up"
 }
 
-# wake_text_precondition: before any change, that the unit offers test sessions (test_session on
-# POST /api/resume in GET /api/openapi.json). A build without them takes the flag as a plain resume,
-# whose sessions, and the room's words in them, leave the unit.
-wake_text_precondition() {
-  local spec
-  spec=$(api_get /api/openapi.json) || refuse "cannot read the unit's API description (GET /api/openapi.json)"
-  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
-    || refuse "this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume): its sessions would leave the unit; install a release that has them"
-}
-
 # step_wake_text: the three states of c-wake, each in a recorder session of its own: a wake that
 # finds nothing held, one that finds an answer held and decided, and one that cuts an answer still
 # undecided.
 step_wake_text() {
-  resume_path='/api/resume?test_session=true'
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   check_timing_log
   wake_text_state nothing-held nothing-held 0
@@ -3515,50 +3697,6 @@ step_wake_text() {
   wake_text_state held held 1
   resume_capture "$step cut: "
   wake_text_state cut held 1
-}
-
-# wake_text_cleanup: the exit of wake-text, once the run changed the unit. It pauses capture, which
-# ends a session a state left open, and deletes each test session of the run: each a state named,
-# and each other one session_started named on /ws, since a state can end before it names its own.
-# A session the unit does not mark a test session it names and leaves: a person's resume opened it,
-# and it is not the step's. It returns 1 when a session it should delete remains.
-# shellcheck disable=SC2329 # The EXIT trap calls it.
-wake_text_cleanup() {
-  local result=0 id ids=()
-  local -A seen=()
-  [[ $changed == true ]] || return 0
-  if ! api_post /api/pause >/dev/null 2>&1; then
-    printf 'FAIL: %s: cleanup: POST /api/pause failed, so the sessions of the run were not deleted: %s\n' "$step" "${wake_text_sessions[*]:-none named}"
-    return 1
-  fi
-  ids=("${wake_text_sessions[@]}")
-  if [[ -n ${ws_capture:-} && -s $ws_capture ]]; then
-    mapfile -t -O "${#ids[@]}" ids < <(jq -r -n 'inputs | select(type == "object" and .type == "session_started") | .session_id | strings' "$ws_capture" 2>/dev/null)
-  fi
-  for id in "${ids[@]}"; do
-    [[ -n $id && -z ${seen[$id]+x} ]] || continue
-    seen[$id]=1
-    if [[ ! $id =~ ^[A-Za-z0-9_-]+$ ]]; then
-      printf 'FAIL: %s: cleanup: /ws named a session with an invalid id; nothing was deleted for it\n' "$step"
-      result=1
-      continue
-    fi
-    http_get "$api/api/sessions/$id"
-    if [[ $http_code == 404 ]]; then
-      continue
-    elif [[ $http_code != 200 ]]; then
-      printf 'FAIL: %s: cleanup: GET /api/sessions/%s answered %s; delete it by hand: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "${http_code:-nothing}" "$api" "$id"
-      result=1
-    elif ! jq -e '.session.test_session == true' "$http_body" >/dev/null 2>&1; then
-      note "$step: cleanup: left session $id on the unit: it is no test session, so a person's resume opened it, not the step"
-    elif delete_session "$id"; then
-      pass "$step: cleanup: deleted test session $id"
-    else
-      printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
-      result=1
-    fi
-  done
-  return "$result"
 }
 
 # ---- follow-up: the voice's first audio and its exchange's 10 s window ----
@@ -4111,9 +4249,10 @@ follow_up_verdicts() {
 # step_follow_up: the voice's first audio and the 10 s window of its exchange (R5), on the loopback with
 # the speaker recorded, as the exchange step runs, for each --engine in turn: an engine
 # this build refuses is UNKNOWN, and the step goes on to the next. Each voice runs four rounds
-# (follow_up_rounds), judged once its recording ends (follow_up_verdicts). The step prints every
-# number in one JSON line, then its FAIL lines, which come before any UNKNOWN, else its PASS and
-# UNKNOWN lines.
+# (follow_up_rounds), judged once its recording ends (follow_up_verdicts); then the session of each of
+# its exchanges must be a test session (check_run_sessions), before the next voice's restart ends it.
+# The step prints every number in one JSON line, then its FAIL lines, which come before any UNKNOWN,
+# else its PASS and UNKNOWN lines.
 step_follow_up() {
   local engine
   for engine in "${engines[@]}"; do
@@ -4130,6 +4269,7 @@ step_follow_up() {
     sleep "$idle_seconds"
     follow_up_rounds "$engine"
     follow_up_verdicts "$engine"
+    check_run_sessions "follow-up $engine: "
   done
   printf 'JSON: %s\n' "$(jq -cn --argjson engines "[$(IFS=,; printf '%s' "${follow_engines[*]}")]" '{step: "follow-up", engines: $engines}')"
   if ((${#follow_fails[@]} > 0)); then
@@ -6341,7 +6481,7 @@ if [[ $restarts_unit == false ]]; then
 fi
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
-  wake-text) wake_text_precondition ;;
+  exchange | late-answer | wake-text | follow-up) test_span_precondition ;;
 esac
 
 if [[ $attached == true ]]; then
