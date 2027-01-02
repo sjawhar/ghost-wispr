@@ -108,6 +108,9 @@ func (r *liveHeldRecord) VoiceReplyByEvent(id string) (storage.VoiceItem, bool, 
 	}
 	return storage.VoiceItem{}, false, nil
 }
+func (*liveHeldRecord) VoiceAskByID(string) (storage.VoiceItem, bool, error) {
+	return storage.VoiceItem{}, false, nil
+}
 func (r *liveHeldRecord) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -600,6 +600,28 @@ func (s *SQLiteStore) VoiceItemByEvent(eventID string) (VoiceItem, bool, error) 
 	return item, true, nil
 }
 
+// VoiceAskByID finds the write row, of any session, of the ask_person act
+// that opened Dispatch ask askID; false when none did. The act keeps the ask
+// only in its link, dispatch://<key>/ask/<id> (internal/voice/tools,
+// acts.go), so the id is matched whole, after "/ask/", and as text, never as
+// a pattern.
+func (s *SQLiteStore) VoiceAskByID(askID string) (VoiceItem, bool, error) {
+	if askID == "" {
+		return VoiceItem{}, false, nil
+	}
+	suffix := "/ask/" + askID
+	item, err := scanVoiceItem(s.db.QueryRow(`SELECT `+voiceItemColumns+` FROM voice_record
+		WHERE kind = 'write' AND name = 'ask_person' AND substr(link, 1, 11) = 'dispatch://' AND substr(link, -length(?)) = ?
+		ORDER BY id LIMIT 1`, suffix, suffix))
+	if errors.Is(err, sql.ErrNoRows) {
+		return VoiceItem{}, false, nil
+	}
+	if err != nil {
+		return VoiceItem{}, false, err
+	}
+	return item, true, nil
+}
+
 // VoiceReplyByEvent finds a reply across sessions, or reports an erased event.
 func (s *SQLiteStore) VoiceReplyByEvent(eventID string) (VoiceItem, bool, error) {
 	if eventID == "" {

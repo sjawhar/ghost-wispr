@@ -51,6 +51,16 @@ type UnheardNotice struct {
 const noticeableReply = `COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
 	AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND test_session = 0)`
 
+// replyNamesNobody is the voice_record reply that names nobody to tell: no
+// agent's session. An event of Dispatch's the unit only follows is one, such
+// as a person's answer to an ask the voice opened (internal/voice,
+// Loop.Deliver).
+const replyNamesNobody = `COALESCE(target, '') = ''`
+
+// namesNobodyJournalLine is the journal line of a held message that names
+// nobody, which the end clears with no notice (logHeldRepliesNamingNobody).
+const namesNobodyJournalLine = "the end clears a held message that names nobody to tell, so nobody is told that nobody heard it"
+
 // clearHeldResults ends the hold of session sessionID's held results in tx,
 // the end's write (EndSession, endStaleSession), and first queues the
 // notices those rows owe (queueUnheardNotices): the queue and the clear are
@@ -61,6 +71,36 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 	}
 	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, sessionID); err != nil {
 		return fmt.Errorf("clear the held results of ending session %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// logHeldRepliesNamingNobody writes a line, in the end's write, for each held
+// message of session sessionID that names nobody to tell (replyNamesNobody).
+// The end queues no notice for it (noticeableReply), so the journal is the
+// only place that says nobody was told. The line names the session and the
+// event, never the words.
+func logHeldRepliesNamingNobody(tx *sql.Tx, sessionID string) error {
+	what := fmt.Sprintf("read the held messages of session %s that name nobody", sessionID)
+	rows, err := tx.Query(`SELECT COALESCE(event_id, '') FROM voice_record
+		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+replyNamesNobody+` ORDER BY id`, sessionID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var events []string
+	for rows.Next() {
+		var eventID string
+		if err := rows.Scan(&eventID); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		events = append(events, eventID)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	for _, eventID := range events {
+		slog.Info(namesNobodyJournalLine, "session_id", sessionID, "event_id", eventID)
 	}
 	return nil
 }
@@ -85,9 +125,14 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 // alone, so that no notice says nobody heard a message the voice said; the
 // end logs it.
 //
-// A test recorder session queues none (noticeableReply).
+// A test recorder session queues none (noticeableReply). A held message that
+// names nobody to tell gets a journal line instead of a notice
+// (logHeldRepliesNamingNobody).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
+	if err := logHeldRepliesNamingNobody(tx, sessionID); err != nil {
+		return err
+	}
 	rows, err := tx.Query(`SELECT target, event_id, COALESCE(text, ''), at FROM voice_record
 		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+noticeableReply, sessionID)
 	if err != nil {

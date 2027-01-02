@@ -56,7 +56,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		}
 	}
 	var original storage.VoiceItem
-	var found bool
+	var found, answersAsk bool
 	if message.InReplyTo != "" {
 		if rec == nil {
 			return errors.New("voice: no recorder for delivered reply")
@@ -70,6 +70,17 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			return fmt.Errorf("voice: find replied-to message: %w", err)
 		}
 		if !found {
+			// A person's answer to an ask the voice opened (ask_person)
+			// comes in reply to the ask, which no message of the record
+			// names: the write that opened it keeps the ask in its link. It
+			// is taken as a person's Dispatch message is, for the meeting
+			// recording now, whichever meeting opened the ask.
+			_, answersAsk, err = rec.VoiceAskByID(message.InReplyTo)
+			if err != nil {
+				return fmt.Errorf("voice: find the ask an answer is to: %w", err)
+			}
+		}
+		if !found && !answersAsk {
 			if sending {
 				return errReplyStillSending
 			}
@@ -92,7 +103,11 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
-		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
+		if answersAsk {
+			l.logf("voice: message %s answers the ask %s that the voice opened, and arrived with no recording meeting", message.EventID, message.InReplyTo)
+		} else {
+			l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
+		}
 		unlock() // telling a sender, either way, is a network call
 		return l.notice(ctx, message, storage.NoMeetingNotice)
 	}
