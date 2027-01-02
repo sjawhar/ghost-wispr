@@ -458,3 +458,41 @@ func TestAStoreThatPanicsLeavesTheSetFree(t *testing.T) {
 		})
 	}
 }
+
+// A call that panics counts as running no more: the room still hears of a later
+// call's issue, and of its question, where the voice says neither. The control:
+// the same with no panic.
+func TestAfterAPanicTheRoomHearsOfLaterResults(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		for _, verdict := range []ProjectVerdict{ProjectNamed, ProjectUnsure} {
+			t.Run(fmt.Sprintf("panics %v, %s", panics, verdict), func(t *testing.T) {
+				m := newMeeting()
+				set := New(&Config{Writer: &actWriter{}, Store: &panickyStore{panicked: !panics}, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return verdict, nil }})
+				m.room("Wispr, file the hatch in garden.")
+				func() {
+					defer func() {
+						if p := recover(); (p != nil) != panics {
+							t.Fatalf("control: the first call ended with %v", p)
+						}
+					}()
+					set.Run(context.Background(), m.call("call-1", "GARDEN", "The hatch"))
+				}()
+				m.room("And the latch.")
+				set.Run(context.Background(), m.call("call-2", "GARDEN", "The latch"))
+				if verdict == ProjectUnsure {
+					if key, ok := set.Unanswered("meeting-1", m.exchange, m.talk(0)); !ok || key != "GARDEN" {
+						t.Errorf("the question that the voice did not ask is owed: %q, %v; want GARDEN", key, ok)
+					}
+					return
+				}
+				want := 2
+				if panics {
+					want = 1 // the first call filed nothing
+				}
+				if n, ok := set.Notice("meeting-1", m.exchange, m.talk(0), false); !ok || len(n.Filed) != want {
+					t.Errorf("the room is owed %+v, %v; want %d filed", n, ok, want)
+				}
+			})
+		}
+	}
+}

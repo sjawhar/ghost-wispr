@@ -274,10 +274,14 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	ended := false
 	defer func() {
 		// A call that panics ends its filing too, for the calls that wait for
-		// it. Its write can have reached Dispatch.
+		// it, and its count (telling), or the room would hear of no later
+		// result. Its write can have reached Dispatch.
 		if !ended {
 			call.unanswered = true
-			s.endFiling(&call, Result{Status: StatusError})
+			result := s.endFiling(&call, Result{Status: StatusError})
+			if noteTold != nil {
+				noteTold(result)
+			}
 		}
 	}()
 	result := s.runCall(ctx, &call)
