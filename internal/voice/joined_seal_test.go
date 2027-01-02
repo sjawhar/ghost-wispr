@@ -8,6 +8,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // These tests hold the meeting's lines to the ranges the sealed hook fixes.
@@ -27,11 +28,16 @@ func (r *joinRig) seal(id string) {
 }
 
 // refine replaces meeting id's lines with one refined line, as the batch
-// refinement does.
+// refinement does. The rig's meetings end with no recording, and the store
+// starts a refinement only of a session that names one, so the meeting first
+// gets the recording its refinement reads (RecordKeptRecording).
 func (r *joinRig) refine(id string) {
 	r.t.Helper()
+	if _, recorded, err := r.store.RecordKeptRecording(id, "meeting.wav", nil); err != nil || !recorded {
+		r.t.Fatalf("give %s its recording: recorded %t, %v", id, recorded, err)
+	}
 	segments := []storage.RefinedSegment{{RecordingPath: "meeting.wav", RecordingSHA256: "0123", FirstWordOrdinal: 0, LastWordOrdinal: 0, Text: "the refined line", Start: 1, End: 2}}
-	if _, err := r.store.PublishRefinementAtGeneration(id, "the refined line", "refinement-model", nil, segments, 0); err != nil {
+	if _, _, err := storagetest.PublishRefinement(r.store, id, "the refined line", "refinement-model", nil, segments); err != nil {
 		r.t.Fatalf("refine %s: %v", id, err)
 	}
 }

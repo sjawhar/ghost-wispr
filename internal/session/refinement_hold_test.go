@@ -44,12 +44,12 @@ func (s *sealingStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error)
 }
 
 //nolint:gocritic // Test double matches the production Store contract.
-func (s *sealingStore) PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error) {
-	n, err := s.SQLiteStore.PublishRefinementAtGeneration(sessionID, transcript, model, words, segments, generation)
+func (s *sealingStore) PublishRefinement(claim storage.RefinementClaim, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment) (int, storage.SummaryClaim, error) {
+	n, summary, err := s.SQLiteStore.PublishRefinement(claim, transcript, model, words, segments)
 	if err == nil {
 		s.once.Do(func() { close(s.refined) })
 	}
-	return n, err
+	return n, summary, err
 }
 
 // lockedEnvoy takes the roster's pointers, as the unit's Envoy session does,
