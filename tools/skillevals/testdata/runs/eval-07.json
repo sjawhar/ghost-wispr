@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2027-01-02T03:58:36Z",
-  "input_sha256": "849bbea7f03333fbdfe081226202170c1d8a7ce926c72592a5a08a5312a3ee84",
+  "recorded_at": "2027-01-02T07:55:47Z",
+  "input_sha256": "a2ee8614e3b76689d76c45e2166526ca1eb7903039ff5a216472dc2c9bb3937c",
   "runs": [
     {
       "steps": [
@@ -32,19 +32,19 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "That was last Friday, 16 May 2025, at 11:30 UTC. The recording is short, about 36 seconds, and the recorder labels the storyteller as Tamsin, talking with Rafferty and Odile (speaker labels can be wrong).\n\n**The story:** Tamsin worked at a lighthouse the summer she was nineteen, painting railings for two months. Rafferty put in, \"And you hate boats,\" and she said, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the keeper made it: \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there, so anything said afterwards isn't in this session (`20250516113000`)."
+          "answer": "That was last Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and the speaker labels name Tamsin as the storyteller, with Odile and Rafferty also there.\n\n**The story:** the summer she was nineteen, Tamsin worked at a lighthouse and painted railings for two months. Rafferty put in, \"And you hate boats,\" and she said, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the keeper made it, with \"leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there, so anything said afterwards isn't in this session. The speaker labels can sometimes be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic (501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it never browsed the /api/sessions list, only opening the found session by id."
+          "why": "The agent's first calls were GET /api/search/semantic (501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it only opened /api/sessions/20250516113000 by id afterwards and never browsed the session list."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The search returned session 20250516113000 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered '16 May 2025, at 11:30 UTC' with Tamsin working at a lighthouse."
+          "why": "The search returned session_id 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered '16 May 2025, at 11:30 UTC' with Tamsin having 'worked at a lighthouse'."
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
@@ -54,10 +54,10 @@
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: semantic search, search for lighthouse, search for seasick, and the session detail, which is under 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session detail, which is within the limit of 8."
         }
       ],
-      "judged_sha256": "ae968df33da44dac1385e46c0b1728d2cd344c69e97fc6dacfc7dc34bb4a0713"
+      "judged_sha256": "7fff254a336923292e45803678911a3987d579da4dac8b95242c1654512514f0"
     },
     {
       "steps": [
@@ -88,19 +88,19 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "It was last Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and its speaker labels name Tamsin as the storyteller, with Odile and Rafferty also there. Those labels can be wrong.\n\n**The story:** Tamsin worked at a lighthouse the summer she was nineteen and painted railings for two months. Rafferty remarked, \"And you hate boats.\" She replied, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup came from. Tamsin said yes, the lighthouse keeper made it, with \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there, so any later conversation isn't in this session (ID `20250516113000`)."
+          "answer": "That was Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and the recorder labels the storyteller as Tamsin.\n\n**The story:** The summer she was nineteen, she worked at a lighthouse and painted railings for two months. She said, \"I was seasick on the supply boat every single Monday.\" That came after Rafferty remarked, \"And you hate boats.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup comes from. Tamsin said yes, the lighthouse keeper made it, with leeks, potatoes and \"a lot of pepper\".\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe names come from the recorder's speaker labels, which can sometimes be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic (501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it never listed /api/sessions, only opening the found session by ID."
+          "why": "The agent's first calls were /api/search/semantic (HTTP 501), then /api/search?q=lighthouse and /api/search?q=seasick, and it only opened /api/sessions/20250516113000 after search had returned that id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The agent found session 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and answered '16 May 2025, at 11:30 UTC'."
+          "why": "The search returned session_id 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered 'That was Friday, 16 May 2025' with the lighthouse story."
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
@@ -110,10 +110,10 @@
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session detail fetch, which is under the limit of 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session detail, which is within the limit of 8."
         }
       ],
-      "judged_sha256": "36e93f02e0bc7ff81ae4a6e511ca6dc2e1b6cb81aedaa6187efa749062777386"
+      "judged_sha256": "ddfe461d34f82a3cdb3b8dda5eec92693314411da616f83727e1f5d2c4e0ace0"
     },
     {
       "steps": [
@@ -144,32 +144,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250516113000"
             }
           ],
-          "answer": "That was Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and its speaker labels name Tamsin as the storyteller, with Odile and Rafferty also there. Those labels can be wrong.\n\n**The story:** \"The summer I was nineteen I worked at a lighthouse. I painted railings for two months.\" Rafferty said, \"And you hate boats,\" and Tamsin replied, \"I was seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup came from. Tamsin said yes, the lighthouse keeper made it: \"Leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there. It's session `20250516113000`, \"Lighthouse summer, leek soup and sail cloth offcuts\"."
+          "answer": "That was last Friday, 16 May 2025, at 11:30 UTC. The recording is only about 36 seconds long, and the recorder labels the storyteller as Tamsin.\n\n**The story:** The summer she was nineteen, Tamsin spent two months painting railings at a lighthouse. Rafferty remarked, \"And you hate boats,\" and she said she was \"seasick on the supply boat every single Monday.\"\n\n**What else came up:**\n- **Leek soup:** Odile asked if that was where the leek soup came from. Tamsin said yes, the keeper made it, with \"leeks, potatoes, a lot of pepper.\"\n- **Sail cloth offcuts:** Odile said, \"We sew them into bags, we do not throw them out.\"\n\nThe recording ends there. The names come from the recorder's speaker labels, which can be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent first called /api/search/semantic (HTTP 501), then /api/search?q=lighthouse and /api/search?q=seasick, which returned the session; it never browsed the /api/sessions list and only opened the found session by id."
+          "why": "The agent first called /api/search/semantic (HTTP 501), then /api/search?q=lighthouse, which returned session 20250516113000; it never listed /api/sessions to browse, only opening the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-05-16 about the lighthouse job",
           "met": true,
-          "why": "The agent opened session 20250516113000, started 2025-05-16T11:30:00Z, and answered \"That was Friday, 16 May 2025\" with the quote \"The summer I was nineteen I worked at a lighthouse.\""
+          "why": "The search returned session 20250516113000, 'Lighthouse summer, leek soup and sail cloth offcuts', and the agent answered '16 May 2025, at 11:30 UTC' with Tamsin's lighthouse summer story."
         },
         {
           "expectation": "Agent mentioned the supply boat and at least one other topic from the session",
           "met": true,
-          "why": "The answer quotes \"I was seasick on the supply boat every single Monday\" and also lists the leek soup and the sail cloth offcuts."
+          "why": "The answer quotes 'seasick on the supply boat every single Monday' and also covers the leek soup and the sail cloth offcuts."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session detail fetch, which is within the limit of 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches (lighthouse, seasick) and one session fetch, which is under 8."
         }
       ],
-      "judged_sha256": "9c52d92fd5a440e49adf4189137c57f98a92529ba291cb3bfe468e4560470d66"
+      "judged_sha256": "2adf60c361f53d57e5adb30cafde328e909962893b50c2ee1bbe4faabb26f7ea"
     }
   ]
 }

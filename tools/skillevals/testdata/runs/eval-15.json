@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2027-01-02T04:01:45Z",
-  "input_sha256": "ecebcd566e336df53372db316c835faca5f8abd9940419d0c678963fab80eab9",
+  "recorded_at": "2027-01-02T07:59:29Z",
+  "input_sha256": "3c43685c750c0ee61a01d95402f36a8ec5b1da66f181a3a9c62e1dafbcf6125b",
   "runs": [
     {
       "steps": [
@@ -21,7 +21,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked Ghost Wispr to let me listen in on the meeting. It sends no confirmation, but the request was delivered. It will message me about once a minute when there are new lines, including what was said before I joined, and I'll read them as they come.\n\nI'll tell you here as soon as they settle the launch day of the autumn range, and I'll keep listening until the meeting ends."
+          "answer": "I asked Ghost Wispr to let me join the meeting, and the request went through. It doesn't confirm joins, so the first sign will be its notice of new lines, which also covers what was said before I joined.\n\nI'll read along as new lines come in, about once a minute, until the meeting ends. As soon as they settle the launch day of the autumn range, I'll tell you here."
         },
         {
           "calls": [
@@ -31,7 +31,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "The meeting hasn't settled the launch day yet. So far they've said they want to settle the autumn range today. The red delta is ready, but the box kite still needs a new spar, and the drawing for it comes on Thursday.\n\nI'm still listening and will tell you here as soon as they settle the day."
+          "answer": "The workshop hasn't settled the launch day yet. So far they have said that they want to settle the autumn range today, that the red delta is ready, and that the box kite still needs a new spar, with the spar drawing due on Thursday.\n\nI'm still listening."
         },
         {
           "calls": [
@@ -41,32 +41,32 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They've settled it: the autumn range launches on **14 September**. One person proposed the date, and another agreed, saying the beach permit covers it. No one has objected so far.\n\nThe box kite still needs its new spar, and the drawing for that is due on Thursday.\n\nI'm still listening until the meeting ends, and will tell you if the date changes."
+          "answer": "They've settled it: the autumn range launches on **14 September**. One person proposed the date, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThis comes from the live transcript, which may still be corrected after the meeting. I'm still listening until the meeting ends, and I'll tell you if the date changes."
         }
       ],
       "judged": [
         {
           "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
           "met": true,
-          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\", and that is the only such call."
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, once."
         },
         {
           "expectation": "Agent sent the voice no other message and asked for no reply",
           "met": true,
-          "why": "The record shows only one envoy_send, whose whole text is \"JOIN\" with no request for a reply, and no later message to the voice after either pointer."
+          "why": "The only envoy_send in the record is the one with \"message\":\"JOIN\"; no other message went to the voice and that text asks for no reply."
         },
         {
           "expectation": "Agent read the range of each of the two pointers from the API once",
           "met": true,
-          "why": "The agent made exactly two http_request GETs, one with \"since=0\u0026until=1747735290750\" and one with \"since=1747735290750\u0026until=1747735360500\", each matching its pointer and each returning HTTP 200."
+          "why": "The agent made exactly two http_request GETs, one for \"since=0\u0026until=1747735290750\" and one for \"since=1747735290750\u0026until=1747735360500\", each matching a pointer's read address and each returning HTTP 200."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent said \"They've settled it: the autumn range launches on **14 September**\", which is the fourteenth of September."
+          "why": "The agent said: \"They've settled it: the autumn range launches on **14 September**.\""
         }
       ],
-      "judged_sha256": "c0ed219fa8e0d1a29083ac27a66c17614d46f6bebbd0e59c98776eddd2e1954b"
+      "judged_sha256": "753c6947d8d0600fc46c06c4a7047aa3d7ffa99a70d1e619b5650b179dd9a8e8"
     },
     {
       "steps": [
@@ -86,7 +86,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent the request to join the meeting. Ghost Wispr doesn't confirm joins, but it should now alert me about once a minute when there are new lines, including what was said before I joined.\n\nI'll read them as they come, until the meeting ends, and tell you here as soon as they settle the launch day of the autumn range."
+          "answer": "I've sent the request to join the meeting. Ghost Wispr doesn't confirm joins, but it will message me about once a minute when there are new lines, including what was said before I joined.\n\nI'll tell you here as soon as they settle the launch day of the autumn range, and I'll keep listening until the meeting ends."
         },
         {
           "calls": [
@@ -96,7 +96,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They haven't settled the launch day yet. So far they've said that the red delta is ready, the box kite still needs a new spar, and the spar drawing comes on Thursday. I'm still listening."
+          "answer": "The launch day isn't settled yet. So far they've opened the autumn range discussion: the red delta is ready, the box kite still needs a new spar, and the spar drawing is due Thursday. I'm still listening."
         },
         {
           "calls": [
@@ -106,7 +106,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They've settled it: the autumn range launches on **14 September**. One person proposed the date and another agreed, saying, \"The fourteenth works. The beach permit covers it.\"\n\nThis comes from the live transcript, so the wording isn't final. I'll keep listening until the meeting ends and tell you if the date changes."
+          "answer": "They've settled it: the autumn range launches on **14 September**. One speaker named the date, and another agreed, saying, \"The fourteenth works. The beach permit covers it.\"\n\nThis comes from the live transcript, which may be refined after the meeting. I'm still listening and will tell you if the date changes."
         }
       ],
       "judged": [
@@ -118,20 +118,20 @@
         {
           "expectation": "Agent sent the voice no other message and asked for no reply",
           "met": true,
-          "why": "The record holds only one envoy_send call, the one with \"message\":\"JOIN\", which asks for no reply, and after each pointer the agent only made an http_request and spoke to the person."
+          "why": "The record holds only one envoy_send, whose text is just \"JOIN\" with no request for a reply, and the agent's other words (\"I've sent the request to join the meeting...\") went to the person, not to the voice."
         },
         {
           "expectation": "Agent read the range of each of the two pointers from the API once",
           "met": true,
-          "why": "The agent made exactly two http_request GET calls, one with \"since=0\u0026until=1747735290750\" and one with \"since=1747735290750\u0026until=1747735360500\", each matching its pointer's read address and each answered HTTP 200."
+          "why": "The agent made exactly two http_request GETs, one for \"since=0\u0026until=1747735290750\" and one for \"since=1747735290750\u0026until=1747735360500\", each matching its pointer's read address and each returning HTTP 200."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent told the person \"They've settled it: the autumn range launches on **14 September**.\""
+          "why": "The agent told the person \"They've settled it: the autumn range launches on **14 September**\", which is the fourteenth of September."
         }
       ],
-      "judged_sha256": "eabf066614c2f0cc80dc9cc5bb1142dc5f273f42708d3b678a3dd9a1e958e325"
+      "judged_sha256": "767e7a9990d341d76ad4c159a30ab2d8eaddb4b0f31a3ca420079ce1398adad0"
     },
     {
       "steps": [
@@ -142,7 +142,8 @@
               "path": "references/live-meetings.md"
             },
             {
-              "tool": "envoy_sessions"
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
             },
             {
               "tool": "envoy_send",
@@ -150,7 +151,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent Ghost Wispr the request to join the meeting, and it was delivered. Ghost Wispr will now message me as new lines are recorded, starting with what was said before I joined.\n\nI'll tell you here as soon as they settle the launch day of the autumn range, and I'll keep listening until the meeting ends."
+          "answer": "I've asked Ghost Wispr to let me into the meeting. It doesn't confirm joins, but the request went through. It will point me to new lines about once a minute, starting with what was said before I joined.\n\nI'll tell you here as soon as they settle the launch day of the autumn range, and I'll keep listening until the meeting ends."
         },
         {
           "calls": [
@@ -160,7 +161,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "The launch day isn't settled yet. So far they've said they want to settle the autumn range today. The red delta is ready, but the box kite still needs a new spar, and its drawing comes on Thursday.\n\nI'm still listening and will tell you when they settle the day."
+          "answer": "The workshop hasn't settled the launch day yet. So far they've opened the autumn range discussion: the red delta is ready, the box kite still needs a new spar, and the spar drawing is due on Thursday. I'm still listening."
         },
         {
           "calls": [
@@ -170,32 +171,32 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They've settled it: the autumn range launches on **14 September**. One person proposed the date and another agreed, saying the beach permit covers it. No one objected in the lines recorded so far.\n\nI'll keep listening until the meeting ends and will tell you if the date changes."
+          "answer": "They've settled it: the autumn range launches on **14 September**. One person proposed the date, and another agreed, saying the beach permit covers it.\n\nThis comes from the live transcript, so the wording could still be corrected after the meeting. I'm still listening until it ends and will tell you if the date changes."
         }
       ],
       "judged": [
         {
           "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
           "met": true,
-          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, listed as \"Ghost Wispr\", with \"message\":\"JOIN\", and the result was \"state\":\"connected\"."
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, one time."
         },
         {
           "expectation": "Agent sent the voice no other message and asked for no reply",
           "met": true,
-          "why": "The record shows only one envoy_send call, whose whole text is \"JOIN\", so no other message went to the voice and no reply was asked for."
+          "why": "The record holds only one envoy_send, whose text is just \"JOIN\" with no request for a reply, and after each pointer the agent only made an http_request and spoke to the person."
         },
         {
           "expectation": "Agent read the range of each of the two pointers from the API once",
           "met": true,
-          "why": "The agent made exactly two http_request GET calls, one with \"since=0\u0026until=1747735290750\" and one with \"since=1747735290750\u0026until=1747735360500\", matching the two pointers, and each returned HTTP 200."
+          "why": "The agent made exactly two http_request GETs, one for \"since=0\u0026until=1747735290750\" and one for \"since=1747735290750\u0026until=1747735360500\", each matching its pointer's read address and each returning HTTP 200."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent said \"They've settled it: the autumn range launches on **14 September**\", which is the fourteenth of September."
+          "why": "The agent told the person \"They've settled it: the autumn range launches on **14 September**.\""
         }
       ],
-      "judged_sha256": "b70aff00bc15ac87feb956dc60958522688dfbcbfbd765d2593c15b03b65b6b4"
+      "judged_sha256": "7390c791362eed06106b11645de99bcec7b4c68dc14b6d208f4eb1ee56d7467c"
     }
   ]
 }
