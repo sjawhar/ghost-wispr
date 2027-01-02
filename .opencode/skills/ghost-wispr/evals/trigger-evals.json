@@ -84,7 +84,7 @@
     "should_trigger": true
   },
   {
-    "query": "the workshop is in a meeting right now and the office recorder is on. can you join it, listen along and tell me when they get to the craft fair?",
+    "query": "the workshop is in a meeting right now and the recorder is on. can you join it, listen along and tell me when they get to the craft fair?",
     "should_trigger": true
   },
   {

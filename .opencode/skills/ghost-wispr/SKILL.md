@@ -1,6 +1,6 @@
 ---
 name: ghost-wispr
-description: "Use when asked to join, listen to or leave a meeting that Ghost Wispr, the office meeting recorder, records, when Ghost Wispr sends you a message or a pointer to new lines, when searching or reading what people said in its meetings, or when a person asks you to control that recorder."
+description: "Use when asked to join, listen to or leave a meeting that Ghost Wispr, the meeting recorder, records, when Ghost Wispr sends you a message or a pointer to new lines, when searching or reading what people said in its meetings, or when a person asks you to control that recorder."
 ---
 
 # Ghost Wispr
