@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -257,7 +258,8 @@ type voiceDeps struct {
 	red         func() bool // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
+	notices     *voice.Outbox // sends the queued notices of the messages the room never heard
+	answer      func(context.Context, *envoy.DispatchDelivery, string) error
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
@@ -278,8 +280,10 @@ func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
 // startUnheardNotices is the unit's outbox of the notices store owes the
-// agents whose held messages the room never heard: it sends through agents'
-// Envoy session under the queue's own key. It sends what is queued each time
+// senders of held messages nobody asked for: it sends an agent's through
+// agents' Envoy session under the queue's own key, and answers a message
+// Dispatch delivered, which names no Envoy session, through answer
+// (dispatchAnswer), as that session. It sends what is queued each time
 // that session opens, as work the stop waits for (work.Go), and holds the
 // notices while the session is closed; those a start's recovery queued wait
 // for the first open. Its hooks carry the run's generation, so a close that
@@ -291,15 +295,42 @@ func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 // loop gets the same outbox, so a meeting's end sends what its write queued
 // (startVoice, LoopConfig.Unheard). A nil clock is the wall clock, which the
 // unit runs on; a test gives its own.
-func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
+func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, answer voice.DispatchAnswer, envoySession *envoyLifetime, work interface {
 	Go(func(context.Context))
 }, clock voice.LoopTime) *voice.Outbox {
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, clock, work.Go, nil)
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, answer, clock, work.Go, nil)
 	envoySession.whenOpened(func(generation uint64) {
 		work.Go(func(ctx context.Context) { notices.EnvoyOpened(ctx, generation) })
 	})
 	envoySession.whenClosed(notices.EnvoyClosed)
 	return notices
+}
+
+// voiceMessages is where the voice's messages go: the notice to an agent,
+// the answer to a message Dispatch delivered (dispatchAnswer), and the outbox
+// of the notices owed to the senders of held messages nobody heard
+// (startUnheardNotices), which sends with the same answer.
+type voiceMessages struct {
+	notice  func(context.Context, string, string, string) error
+	answer  voice.DispatchAnswer
+	notices *voice.Outbox
+}
+
+// wireVoiceMessages wires the voice's messages, as main does and the tests
+// do: to agents through agents, to Dispatch through records (nil for a unit
+// with no Dispatch client) as the unit's Envoy session, with the outbox's
+// rounds the work of work. Give them to the voice with into.
+func wireVoiceMessages(store voice.NoticeStore, agents *unitAgents, records *dispatch.Client, envoySession *envoyLifetime, work interface {
+	Go(func(context.Context))
+}, clock voice.LoopTime, logger *slog.Logger) voiceMessages {
+	answer := dispatchAnswer(records, logger)
+	return voiceMessages{notice: agents.notice, answer: answer, notices: startUnheardNotices(store, agents, answer, envoySession, work, clock)}
+}
+
+// into gives deps the voice's messages, and returns deps.
+func (m voiceMessages) into(deps *voiceDeps) *voiceDeps {
+	deps.notice, deps.answer, deps.notices = m.notice, m.answer, m.notices
+	return deps
 }
 
 // startVoice starts the exchange loop over the speaker output and the
@@ -335,6 +366,7 @@ func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopC
 		Notify:         deps.notify,
 		Notice:         deps.notice,
 		Unheard:        deps.notices,
+		Answer:         deps.answer,
 	}
 }
 
@@ -351,6 +383,48 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 		return nil
 	}
 	return client
+}
+
+// dispatchAnswer answers, through records, a message that Dispatch delivered
+// to the unit: at once when nothing records (LoopConfig.Answer), and as the
+// queued notice of one held and cleared unheard (startUnheardNotices). It
+// alone decides which failures can pass. It returns only those (no answer
+// from Dispatch, a 5xx or 429, a reply address Dispatch no longer serves, no
+// open Envoy session to answer as), so that Envoy delivers the message again,
+// or the outbox keeps the notice for a later round. It logs every other one,
+// such as the refusal for a message its writer deleted, and ends the message
+// or the notice: Dispatch would refuse each redelivery too, and each would
+// hold the Envoy session's resume point back. Without a Dispatch client it
+// logs that nobody is told.
+func dispatchAnswer(records *dispatch.Client, logger *slog.Logger) voice.DispatchAnswer {
+	return func(ctx context.Context, to *envoy.DispatchDelivery, text string) error {
+		if records == nil {
+			logger.Warn("the unit has no Dispatch client, so nobody is told that nobody heard their Dispatch message", "id", to.ID)
+			return nil
+		}
+		err := records.Answer(ctx, to.ID, to.Target, to.Attempt, text)
+		if err == nil || errors.Is(err, dispatch.ErrUnreachable) || errors.Is(err, dispatch.ErrNoActor) {
+			return err
+		}
+		var refused *dispatch.Refusal
+		if errors.As(err, &refused) && answerCanPass(refused) {
+			return err
+		}
+		logger.Warn("Dispatch did not take the voice's answer to a message nobody heard, and will not", "id", to.ID, "error", err)
+		return nil
+	}
+}
+
+// answerCanPass says whether Dispatch may take an answer it refused now,
+// later: it was busy (a 5xx or 429), or it refused the address, not the
+// message (Refusal.RouteGone): the route, and the one Client.Answer tried in
+// its place, had ended or was not served yet. The message is still there, and
+// a unit that sends the answer to the route that replaced them can still
+// answer it. Every other refusal is final, such as a reply that mentions
+// somebody in a direct conversation (400 MENTION_INPUT), which Dispatch
+// refuses each time.
+func answerCanPass(refused *dispatch.Refusal) bool {
+	return refused.Status >= http.StatusInternalServerError || refused.Status == http.StatusTooManyRequests || refused.RouteGone()
 }
 
 type voiceFunctionOptions struct {

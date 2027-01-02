@@ -14,13 +14,28 @@ import (
 
 // QueuedMessage is one message the unit owes an Envoy session: the key that
 // names each send of it, the session it goes to, the message it answers, its
-// words, and when the unit took it on.
+// words, and when the unit took it on. A message that answers a Dispatch
+// delivery names no session and goes to the delivery instead (Dispatch), as
+// the unit's Envoy session.
 type QueuedMessage struct {
 	Key       string
 	Target    string
 	InReplyTo string
 	Text      string
 	QueuedAt  time.Time
+	Dispatch  *envoy.DispatchDelivery
+}
+
+// to names where the message goes, for the log.
+func (m *QueuedMessage) to() string {
+	switch {
+	case m.Dispatch == nil:
+		return m.Target
+	case m.Dispatch.Comment:
+		return "the Dispatch comment " + m.Dispatch.ID
+	default:
+		return "the Dispatch message " + m.Dispatch.ID
+	}
 }
 
 // MessageQueue is a store of the messages the unit owes. An Outbox reads it
@@ -40,8 +55,17 @@ type MessageQueue interface {
 // re-entrant, and the call would wait for its own round.
 type MessageSender func(ctx context.Context, to, inReplyTo, text, key string) error
 
+// DispatchAnswer answers, in Dispatch, the delivery to: as the unit's Envoy
+// session, on the delivery's own reply route (internal/dispatch,
+// Client.Answer), where Dispatch keeps the first answer to an attempt, so a
+// caller may send it again. It returns an error only for a failure that can
+// pass. Inside a round it must not call Outbox.Send, as a MessageSender must
+// not.
+type DispatchAnswer func(ctx context.Context, to *envoy.DispatchDelivery, text string) error
+
 // SendAttempt is what one send of a queued message came to. Err is nil when
-// Envoy stored it. Trying is how long the unit has been sending this
+// Envoy stored it, or when Dispatch stored it or will never take it
+// (DispatchAnswer). Trying is how long the unit has been sending this
 // message, measured from its first attempt in this run, so a message queued
 // while the Envoy session was closed has spent none of it. At is when the
 // attempt ended, on the outbox's clock.
@@ -63,6 +87,12 @@ type Retention func(message *QueuedMessage, attempt SendAttempt) bool
 type OutboxConfig struct {
 	Queue MessageQueue
 	Send  MessageSender
+	// Answer sends each message that answers a Dispatch delivery
+	// (QueuedMessage.Dispatch), which Send cannot: it names no Envoy
+	// session. Dispatch takes it only from the unit's open Envoy session,
+	// so it too waits for the open. Nil drops such a message, with a log
+	// line.
+	Answer DispatchAnswer
 	// Keep decides what becomes of each message; nil keeps a message whose
 	// send failed and forgets one Envoy stored.
 	Keep Retention
@@ -88,7 +118,9 @@ type OutboxConfig struct {
 // session opens — the start queues a notice for a meeting a crash left open,
 // before the voice has a session to send it with — waits for it, as a
 // recovered session's lifecycle event waits for its publisher
-// (cmd/ghost-wispr, publishRecoveredEnds).
+// (cmd/ghost-wispr, publishRecoveredEnds). A message that answers a Dispatch
+// delivery waits for it too: Dispatch takes the answer only as the unit's
+// Envoy session (OutboxConfig.Answer).
 //
 // Each open and close names the Envoy session's run (cmd/ghost-wispr,
 // envoyLifetime): an open or a close of a run the outbox has left behind
@@ -102,6 +134,8 @@ type Outbox struct {
 	clock LoopTime
 	work  func(func(context.Context))
 	logf  func(format string, args ...any)
+	// answer sends each message send cannot (OutboxConfig.Answer).
+	answer DispatchAnswer
 
 	// turn admits one round at a time, so no message is sent twice: a
 	// caller holds it for its own round, and a caller that finds it taken
@@ -129,8 +163,8 @@ type Outbox struct {
 	timer    interface{ Stop() bool }
 }
 
-// NewOutbox builds the outbox cfg describes.
-func NewOutbox(cfg OutboxConfig) *Outbox {
+// NewOutbox builds the outbox cfg describes. It only reads cfg.
+func NewOutbox(cfg *OutboxConfig) *Outbox {
 	logf := cfg.Logf
 	if logf == nil {
 		logf = log.Printf
@@ -143,7 +177,7 @@ func NewOutbox(cfg OutboxConfig) *Outbox {
 	if keep == nil {
 		keep = func(_ *QueuedMessage, attempt SendAttempt) bool { return attempt.Err != nil }
 	}
-	return &Outbox{queue: cfg.Queue, send: cfg.Send, keep: keep, retry: cfg.Retry, clock: clock, work: cfg.Go, logf: logf,
+	return &Outbox{queue: cfg.Queue, send: cfg.Send, answer: cfg.Answer, keep: keep, retry: cfg.Retry, clock: clock, work: cfg.Go, logf: logf,
 		turn: make(chan struct{}, 1), firstTry: map[string]time.Time{}}
 }
 
@@ -304,8 +338,7 @@ func (o *Outbox) round(ctx context.Context) {
 			left += len(messages) - i
 			break
 		}
-		if err := envoy.ValidSessionID(message.Target); err != nil {
-			o.logf("voice: Envoy carries no address %q, so the message %q is dropped: %v", message.Target, message.Key, err)
+		if o.unaddressed(message) {
 			if !o.forget(message) {
 				left++
 			}
@@ -313,7 +346,7 @@ func (o *Outbox) round(ctx context.Context) {
 		}
 		attempt := o.attempt(ctx, message)
 		if attempt.Err != nil {
-			o.logf("voice: send %q to %q: %v", message.Key, message.Target, attempt.Err)
+			o.logf("voice: send %q to %q: %v", message.Key, message.to(), attempt.Err)
 			if ctx.Err() != nil || errors.Is(attempt.Err, context.Canceled) {
 				left++
 				continue
@@ -324,13 +357,31 @@ func (o *Outbox) round(ctx context.Context) {
 			continue
 		}
 		if attempt.Err != nil {
-			o.logf("voice: the unit stops sending %q to %q after %s of trying", message.Key, message.Target, attempt.Trying.Round(time.Minute))
+			o.logf("voice: the unit stops sending %q to %q after %s of trying", message.Key, message.to(), attempt.Trying.Round(time.Minute))
 		}
 		if !o.forget(message) {
 			left++
 		}
 	}
 	o.armRetry(ctx, left)
+}
+
+// unaddressed reports, with a log line, a message that no send can place:
+// one to an address Envoy does not carry, or one that answers a Dispatch
+// delivery while the outbox has no Dispatch answer (OutboxConfig.Answer).
+func (o *Outbox) unaddressed(message *QueuedMessage) bool {
+	if message.Dispatch != nil {
+		if o.answer == nil {
+			o.logf("voice: the unit has no Dispatch answer, so the message %q to %s is dropped", message.Key, message.to())
+			return true
+		}
+		return false
+	}
+	if err := envoy.ValidSessionID(message.Target); err != nil {
+		o.logf("voice: Envoy carries no address %q, so the message %q is dropped: %v", message.Target, message.Key, err)
+		return true
+	}
+	return false
 }
 
 // attempt sends one message, and reports how long the unit has been sending
@@ -345,6 +396,10 @@ func (o *Outbox) attempt(ctx context.Context, message *QueuedMessage) (attempt S
 		attempt.At = o.clock.Now()
 		attempt.Trying = attempt.At.Sub(first)
 	}()
+	if message.Dispatch != nil {
+		attempt.Err = o.answer(ctx, message.Dispatch, message.Text)
+		return attempt
+	}
 	attempt.Err = o.send(ctx, message.Target, message.InReplyTo, message.Text, message.Key)
 	return attempt
 }
@@ -385,7 +440,7 @@ func (o *Outbox) keepOnly(messages []QueuedMessage) {
 // tried afresh.
 func (o *Outbox) forget(message *QueuedMessage) bool {
 	if err := o.queue.ForgetMessage(message.Key); err != nil {
-		o.logf("voice: forget the message %q to %q: %v", message.Key, message.Target, err)
+		o.logf("voice: forget the message %q to %q: %v", message.Key, message.to(), err)
 		return false
 	}
 	o.mu.Lock()

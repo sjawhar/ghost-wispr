@@ -947,6 +947,20 @@ func (*fakeLoopRecorder) VoiceReplyByEvent(string) (storage.VoiceItem, bool, err
 	return storage.VoiceItem{}, false, nil
 }
 
+// VoiceAskByID finds the ask_person write whose link names ask id, whole,
+// after "/ask/", as the store does (storage.SQLiteStore.VoiceAskByID).
+func (r *fakeLoopRecorder) VoiceAskByID(id string) (storage.VoiceItem, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		item := &r.items[i]
+		if id != "" && item.Kind == "write" && item.Name == "ask_person" && strings.HasSuffix(item.Link, "/ask/"+id) {
+			return *item, true, nil
+		}
+	}
+	return storage.VoiceItem{}, false, nil
+}
+
 func (r *fakeLoopRecorder) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

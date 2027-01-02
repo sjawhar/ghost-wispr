@@ -60,7 +60,7 @@ func TestACloseOfAnOlderRunLeavesTheNewRunsGateOpen(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
 	var sent atomic.Int64
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error { sent.Add(1); return nil }})
 	outbox.EnvoyOpened(context.Background(), 1)
 	if sent.Load() != 1 || queue.left() != 0 {
@@ -84,7 +84,7 @@ func TestAnOpenOfAClosedRunChangesNothing(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
 	var sent atomic.Int64
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error { sent.Add(1); return nil }})
 	outbox.EnvoyClosed(1)
 	outbox.EnvoyOpened(context.Background(), 1)
@@ -105,7 +105,7 @@ func TestASendHoldsNoLockTheCloseNeeds(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
 	sending, release := make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			close(sending)
 			<-release
@@ -135,7 +135,7 @@ func TestACallerBehindARoundReturnsOnceItsMessageIsSent(t *testing.T) {
 	var mu sync.Mutex
 	var sent []string
 	sending, release := make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(_ context.Context, _, _, _, key string) error {
 			if key == "key-1" {
 				close(sending)
@@ -195,7 +195,7 @@ func TestARoundRunsUnderTheOpenRunNotItsCaller(t *testing.T) {
 	var sent []string
 	sending, release := make(chan struct{}), make(chan struct{})
 	var held, cutOff atomic.Bool
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(ctx context.Context, _, _, _, key string) error {
 			if key == "key-1" && !held.Swap(true) {
 				close(sending)
@@ -263,7 +263,7 @@ func TestANewerOpenCutsTheOlderRunsSend(t *testing.T) {
 	var sent []string
 	sending, giveUp := make(chan struct{}), make(chan struct{})
 	var held, cutOff atomic.Bool
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(ctx context.Context, _, _, _, key string) error {
 			if !held.Swap(true) {
 				close(sending)
@@ -314,7 +314,7 @@ func TestAnOpenOfTheRunAlreadyOpenKeepsItsRound(t *testing.T) {
 	var sent []string
 	sending, release := make(chan struct{}), make(chan struct{})
 	var held, cutOff atomic.Bool
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(ctx context.Context, _, _, _, key string) error {
 			if key == "key-1" && !held.Swap(true) {
 				close(sending)
@@ -375,7 +375,7 @@ func TestADoneCallerSendsNothing(t *testing.T) {
 	runParallel(t)
 	queue := &countingMessages{}
 	var sends atomic.Int64
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error { sends.Add(1); return nil }})
 	outbox.EnvoyOpened(context.Background(), 1)
 	if queue.reads.Load() != 1 || sends.Load() != 0 {
@@ -404,7 +404,7 @@ func TestAWaiterWhoseContextEndsStopsWaiting(t *testing.T) {
 	runParallel(t)
 	queue := oneCountedMessage()
 	sending, release := make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			close(sending)
 			select {
@@ -453,7 +453,7 @@ func TestAWaiterWhoseContextEndsAsTheTurnFreesRunsNoRound(t *testing.T) {
 	for range tries {
 		queue := oneCountedMessage()
 		sending, release := make(chan struct{}), make(chan struct{})
-		outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 			Send: func(context.Context, string, string, string, string) error {
 				close(sending)
 				<-release
@@ -489,7 +489,7 @@ func TestARetryRunsAsTheGivenWork(t *testing.T) {
 	const retry = 5 * time.Minute
 	var works, sends, outside atomic.Int64
 	var inside, opened atomic.Bool
-	outbox := NewOutbox(OutboxConfig{Queue: oneMessage(), Clock: clock, Retry: retry, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: oneMessage(), Clock: clock, Retry: retry, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			sends.Add(1)
 			if opened.Load() && !inside.Load() {
@@ -523,7 +523,7 @@ func TestARetryRunsAsTheGivenWork(t *testing.T) {
 func TestASendSoonWithNoOpenRunStartsNoWork(t *testing.T) {
 	runParallel(t)
 	var works, sends atomic.Int64
-	outbox := NewOutbox(OutboxConfig{Queue: oneMessage(), Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: oneMessage(), Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			sends.Add(1)
 			return errors.New("the listener did not answer")
@@ -559,7 +559,7 @@ func TestManyCallersLoseNoMessageAndSendNoneTwice(t *testing.T) {
 		queue := &heldMessages{}
 		var mu sync.Mutex
 		sends := map[string]int{}
-		outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 			Send: func(_ context.Context, _, _, _, key string) error {
 				// A send takes a while, so callers find rounds in flight.
 				time.Sleep(100 * time.Microsecond)
@@ -631,7 +631,7 @@ func TestAMessageQueuedAgainStartsItsTryingAfresh(t *testing.T) {
 			queue := oneMessage()
 			clock := fakeclock.New(t, loopBase)
 			var tried []time.Duration
-			outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Logf: t.Logf,
+			outbox := NewOutbox(&OutboxConfig{Queue: queue, Clock: clock, Logf: t.Logf,
 				Send: func(context.Context, string, string, string, string) error {
 					return errors.New("the listener did not answer")
 				},
@@ -677,7 +677,7 @@ func TestAReopenedSessionTriesOnItsOwnSchedule(t *testing.T) {
 	queue := oneCountedMessage()
 	clock := fakeclock.New(t, loopBase)
 	var tries []time.Duration
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			tries = append(tries, clock.Now().Sub(loopBase))
 			return errors.New("the listener did not answer")
@@ -729,7 +729,7 @@ func TestASenderPanicKeepsItsMessageAndTheRound(t *testing.T) {
 	queue := oneMessage()
 	queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
 	var sent []string
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+	outbox := NewOutbox(&OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(_ context.Context, to, _, _, _ string) error {
 			if to == "agent-1" {
 				panic("the sender fell over")
@@ -757,7 +757,7 @@ func TestAnotherUserRunsOnTheSameOutbox(t *testing.T) {
 		{Key: "pointer-gone", Target: "agent-gone", InReplyTo: "", Text: `{"session":"sess-1","ended":true}`, QueuedAt: loopBase},
 	}}
 	gone := &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusNotFound, State: string(envoy.StateGone)}
-	outbox := NewOutbox(OutboxConfig{
+	outbox := NewOutbox(&OutboxConfig{
 		Queue: pointers,
 		Send: func(_ context.Context, to, _, _, _ string) error {
 			if to == "agent-gone" {

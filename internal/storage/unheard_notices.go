@@ -3,18 +3,19 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-// unheardNoticeText is what an agent is told when the meeting ended before
-// the room heard the message it held.
+// unheardNoticeText is what the sender of a held message is told when the
+// meeting ended before anyone in it asked for the message.
 const unheardNoticeText = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
 
-// NoMeetingNotice is what an agent is told when its message reached the unit
-// with no meeting recording, or as the meeting it was for ended.
+// NoMeetingNotice is what the sender of a message is told when it reached the
+// unit with no meeting recording, or as the meeting it was for ended.
 const NoMeetingNotice = "No meeting is recording on the office recorder, so nobody heard this message"
 
 // unheardNoticeNamespace scopes the idempotency keys of those notices: each
@@ -30,25 +31,69 @@ func unheardNoticeKey(eventID string) string {
 	return uuid.NewSHA1(unheardNoticeNamespace, []byte(eventID)).String()
 }
 
+// DispatchAddress names one attempt of Dispatch's to deliver a message to
+// the unit's session, or a comment that mentions it (Comment): the message's
+// or comment's id, the attempt, and the target it was delivered for, a
+// comment's mention or a message's own target (Target). Dispatch takes one
+// answer to each attempt, on the comment's reply route, which a message
+// shares under its own id and which takes the target every time
+// (internal/dispatch, Client.Answer); an address stored before the target
+// was kept names none. A message Dispatch delivered names no Envoy session,
+// so this is the only way back to its sender.
+type DispatchAddress struct {
+	Comment bool
+	ID      string
+	Attempt int
+	Target  string
+}
+
+// voiceDispatchColumns hold a DispatchAddress, in voice_record for the reply
+// a delivery brought and in unheard_notices for the notice it is owed. A row
+// with no address holds NULL in each.
+const voiceDispatchColumns = `dispatch_comment, dispatch_id, dispatch_attempt, dispatch_target`
+
+// dispatchValues are the values of voiceDispatchColumns for address a.
+func dispatchValues(a *DispatchAddress) (comment, id, attempt, target any) {
+	if a == nil {
+		return nil, nil, nil, nil
+	}
+	return a.Comment, optionalText(a.ID), a.Attempt, optionalText(a.Target)
+}
+
 // UnheardNotice is one notice waiting for the unit's Envoy session: the
 // agent's session, the message it replies to, its words, the key that names
-// its send, and when the unit took it on.
+// its send, and when the unit took it on. A notice of a message Dispatch
+// delivered names no session (Target is "") and goes to the delivery's
+// Dispatch address instead, as the unit's Envoy session.
 type UnheardNotice struct {
 	Key      string
 	Target   string
 	EventID  string
 	Text     string
 	QueuedAt time.Time
+	Dispatch *DispatchAddress
 }
 
-// noticeableReply is the voice_record row a notice can name: a reply with an
-// agent to tell and a message to answer, in a session that is not a test
-// session, which sends no other event either (queueLifecycleEvent): nothing
-// of it leaves the unit. target and event_id are nullable
-// (voiceRecordSchema), and optionalText writes NULL for "", so the filter
-// also keeps a NULL from the scan of a query that reads them.
-const noticeableReply = `COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
+// noticeableReply is the voice_record row a notice can name: a reply to
+// answer, with a sender to tell, an agent's session or a Dispatch delivery,
+// in a session that is not a test session, which sends no other event either
+// (queueLifecycleEvent): nothing of it leaves the unit. A followed Dispatch
+// event names neither (internal/voice, Loop.Deliver), so it is owed none.
+// target, event_id and dispatch_id are nullable (voiceRecordSchema), and
+// optionalText writes NULL for "", so the filter also keeps a NULL from the
+// scan of a query that reads them.
+const noticeableReply = `COALESCE(event_id, '') != '' AND (COALESCE(target, '') != '' OR COALESCE(dispatch_id, '') != '')
 	AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND test_session = 0)`
+
+// replyNamesNobody is the voice_record reply that names nobody to tell: no
+// agent's session and no Dispatch delivery. An event of Dispatch's the unit
+// only follows is one, such as a person's answer to an ask the voice opened
+// (internal/voice, Loop.Deliver).
+const replyNamesNobody = `COALESCE(target, '') = '' AND COALESCE(dispatch_id, '') = ''`
+
+// namesNobodyJournalLine is the journal line of a held message that names
+// nobody, which the end clears with no notice (logHeldRepliesNamingNobody).
+const namesNobodyJournalLine = "the end clears a held message that names nobody to tell, so nobody is told that nobody heard it"
 
 // clearHeldResults ends the hold of session sessionID's held results in tx,
 // the end's write (EndSession, endStaleSession), and first queues the
@@ -64,27 +109,66 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 	return nil
 }
 
+// logHeldRepliesNamingNobody writes a line, in the end's write, for each held
+// message of session sessionID that names nobody to tell (replyNamesNobody).
+// The end queues no notice for it (noticeableReply), so the journal is the
+// only place that says nobody was told. The line names the session and the
+// event, never the words.
+func logHeldRepliesNamingNobody(tx *sql.Tx, sessionID string) error {
+	what := fmt.Sprintf("read the held messages of session %s that name nobody", sessionID)
+	rows, err := tx.Query(`SELECT COALESCE(event_id, '') FROM voice_record
+		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+replyNamesNobody+` ORDER BY id`, sessionID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var events []string
+	for rows.Next() {
+		var eventID string
+		if err := rows.Scan(&eventID); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		events = append(events, eventID)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	for _, eventID := range events {
+		slog.Info(namesNobodyJournalLine, "session_id", sessionID, "event_id", eventID)
+	}
+	return nil
+}
+
 // queueUnheardNotices queues, in tx, a notice for each held message of
-// session sessionID that an agent sent and the voice never said: a reply
-// still held whose said mark is not set. It runs in the end's write
-// (clearHeldResults). The voice loop decides which messages it said, from its
-// own words, and sets their marks before the end's write (SetHeldSaid). A
-// message the room heard is held no more (ClearHeldResult).
+// session sessionID whose sender the row names, an agent's session or a
+// Dispatch delivery, and the voice never said: a reply still held whose said
+// mark is not set. It runs in the end's write (clearHeldResults). The voice
+// loop decides which messages it said, from its own words, and sets their
+// marks before the end's write (SetHeldSaid). A message the room heard is held
+// no more (ClearHeldResult).
 //
-// A test recorder session queues none (noticeableReply).
+// A test recorder session queues none (noticeableReply). A held message that
+// names nobody to tell gets a journal line instead of a notice
+// (logHeldRepliesNamingNobody).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
-	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
+	if err := logHeldRepliesNamingNobody(tx, sessionID); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT id, event_id FROM voice_record
 		WHERE session_id = ? AND held != 0 AND said = 0 AND kind = 'reply' AND `+noticeableReply, sessionID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
-	type heldReply struct{ target, eventID string }
+	type heldReply struct {
+		id      int64
+		eventID string
+	}
 	var replies []heldReply
 	for rows.Next() {
 		var reply heldReply
-		if err := rows.Scan(&reply.target, &reply.eventID); err != nil {
+		if err := rows.Scan(&reply.id, &reply.eventID); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 		replies = append(replies, reply)
@@ -99,8 +183,12 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
-			unheardNoticeKey(reply.eventID), reply.target, reply.eventID, unheardNoticeText, queuedAt); err != nil {
+		// The notice copies the row's sender, an agent's session or a
+		// Dispatch delivery, so it needs no row once the write is done: a
+		// delete of the meeting leaves it owed.
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at, `+voiceDispatchColumns+`)
+			SELECT ?, COALESCE(target, ''), event_id, ?, ?, `+voiceDispatchColumns+` FROM voice_record WHERE id = ?`,
+			unheardNoticeKey(reply.eventID), unheardNoticeText, queuedAt, reply.id); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 	}
@@ -172,11 +260,11 @@ func (s *SQLiteStore) SetHeldSaid(sessionID string, said []int64) error {
 // queueNoMeetingNotice queues, in tx, the notice of reply row id, which its
 // write asked held and stored unheld: the meeting it was for was no longer
 // recording, so no end's write will queue a notice for it. It takes the end's
-// filter (noticeableReply) and key (queueUnheardNotices), so the agent gets
+// filter (noticeableReply) and key (queueUnheardNotices), so the sender gets
 // one notice whichever write queues it, and none for a test session.
 func queueNoMeetingNotice(tx *sql.Tx, id int64, eventID string) error {
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at)
-		SELECT ?, target, event_id, ?, ? FROM voice_record
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at, `+voiceDispatchColumns+`)
+		SELECT ?, COALESCE(target, ''), event_id, ?, ?, `+voiceDispatchColumns+` FROM voice_record
 		WHERE id = ? AND held = 0 AND `+noticeableReply,
 		unheardNoticeKey(eventID), NoMeetingNotice, recordTime(time.Now().UTC()), id); err != nil {
 		return fmt.Errorf("queue the notice of reply %d, stored as its meeting ended: %w", id, err)
@@ -185,9 +273,9 @@ func queueNoMeetingNotice(tx *sql.Tx, id int64, eventID string) error {
 }
 
 // PendingUnheardNotices are the queued notices no send has placed with
-// Envoy yet, oldest first.
+// Envoy or Dispatch yet, oldest first.
 func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
-	rows, err := s.db.Query(`SELECT idempotency_key, target, event_id, text, queued_at FROM unheard_notices ORDER BY rowid ASC`)
+	rows, err := s.db.Query(`SELECT idempotency_key, target, event_id, text, queued_at, ` + voiceDispatchColumns + ` FROM unheard_notices ORDER BY rowid ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query the queued unheard notices: %w", err)
 	}
@@ -196,8 +284,14 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 	for rows.Next() {
 		var notice UnheardNotice
 		var queuedAt string
-		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt); err != nil {
+		var comment sql.NullBool
+		var id, target sql.NullString
+		var attempt sql.NullInt64
+		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt, &comment, &id, &attempt, &target); err != nil {
 			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
+		}
+		if id.String != "" {
+			notice.Dispatch = &DispatchAddress{Comment: comment.Bool, ID: id.String, Attempt: int(attempt.Int64), Target: target.String}
 		}
 		// A queued_at that cannot be read is the zero time, which the
 		// notice's rule exempts from the age bound and retires after 72
@@ -215,7 +309,7 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 }
 
 // ForgetUnheardNotice drops the notice key names: the unit owes it no more,
-// because Envoy has stored it or its age retired it.
+// because Envoy or Dispatch has stored it, or the unit gave it up.
 func (s *SQLiteStore) ForgetUnheardNotice(key string) error {
 	if _, err := s.db.Exec(`DELETE FROM unheard_notices WHERE idempotency_key = ?`, key); err != nil {
 		return fmt.Errorf("forget the unheard notice %s: %w", key, err)

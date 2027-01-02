@@ -130,3 +130,18 @@ type Refusal struct {
 	Status int
 	Code   string
 }
+
+// RouteGone reports whether Dispatch refused the address, not the request:
+// the route has ended (410 API_ROUTE_ENDED, or API_V1_ENDED for a route of
+// /api/v1) or Dispatch serves no such route (404 NO_ROUTE). Dispatch stored
+// nothing, and the route that took its place may take the same request.
+func (r *Refusal) RouteGone() bool {
+	switch r.Status {
+	case 410:
+		return r.Code == "API_ROUTE_ENDED" || r.Code == "API_V1_ENDED"
+	case 404:
+		return r.Code == "NO_ROUTE"
+	default:
+		return false
+	}
+}

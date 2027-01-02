@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -38,15 +39,17 @@ const unheardNoticeKept = 72 * time.Hour
 const unheardNoticeRetry = 5 * time.Minute
 
 // NewUnheardNotices is the outbox of the notices store owes, sent through
-// send. A notice is kept while its send fails, and dropped once Envoy has
-// stored it or a failed send finds it past unheardNoticeKept. A nil clock
-// is the wall clock, which the unit runs on; a test gives its own. goWork
-// runs each retry as a piece of work (OutboxConfig.Go); nil runs it on the
-// timer's goroutine.
-func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, goWork func(func(context.Context)), logf func(format string, args ...any)) *Outbox {
-	return NewOutbox(OutboxConfig{
-		Queue: noticeQueue{store: store},
-		Send:  send,
+// send, or through answer for a message Dispatch delivered, which names no
+// Envoy session (OutboxConfig.Answer). A notice is kept while its send
+// fails, and dropped once it is stored or a failed send finds it past
+// unheardNoticeKept, whichever way it goes. A nil clock is the wall clock,
+// which the unit runs on; a test gives its own. goWork runs each retry as a
+// piece of work (OutboxConfig.Go); nil runs it on the timer's goroutine.
+func NewUnheardNotices(store NoticeStore, send MessageSender, answer DispatchAnswer, clock LoopTime, goWork func(func(context.Context)), logf func(format string, args ...any)) *Outbox {
+	return NewOutbox(&OutboxConfig{
+		Queue:  noticeQueue{store: store},
+		Send:   send,
+		Answer: answer,
 		Keep: func(message *QueuedMessage, attempt SendAttempt) bool {
 			if attempt.Err == nil {
 				return false
@@ -78,10 +81,14 @@ func (q noticeQueue) PendingMessages() ([]QueuedMessage, error) {
 	messages := make([]QueuedMessage, 0, len(notices))
 	for i := range notices {
 		notice := &notices[i]
-		messages = append(messages, QueuedMessage{
+		message := QueuedMessage{
 			Key: notice.Key, Target: notice.Target, InReplyTo: notice.EventID,
 			Text: notice.Text, QueuedAt: notice.QueuedAt,
-		})
+		}
+		if to := notice.Dispatch; to != nil {
+			message.Dispatch = &envoy.DispatchDelivery{Comment: to.Comment, ID: to.ID, Attempt: to.Attempt, Target: to.Target}
+		}
+		messages = append(messages, message)
 	}
 	return messages, nil
 }

@@ -239,6 +239,25 @@ type Message struct {
 	// longer than its one-line summary, else the summary.
 	Text     string
 	IssuedAt time.Time
+	// Dispatch is where an answer to this message goes in Dispatch; nil for
+	// a message no Dispatch delivery carried.
+	Dispatch *DispatchDelivery
+	// Followed marks an event of Dispatch's that the session only follows,
+	// which carries no delivery: nobody addressed the session, so nobody is
+	// owed a notice that the room did not hear it.
+	Followed bool
+}
+
+// DispatchDelivery names one attempt of Dispatch's to deliver a message, or a
+// comment that mentions the session, as its frame names it. A delivery names
+// no sender session, so this is the only way back to its writer. It is an
+// address and no proof: Dispatch refuses an answer to an attempt it did not
+// make to the session that answers.
+type DispatchDelivery struct {
+	Comment bool // a comment that mentions the session, not a message
+	ID      string
+	Attempt int
+	Target  string // what the delivery was for: a comment's mention, or a message's target (session:<id> or role:<name>)
 }
 
 // SessionConfig configures the unit's Envoy session.
@@ -647,19 +666,24 @@ func (s *Session) flushResume() {
 }
 
 // dispatchText is what a host is given for a Dispatch delivery, where source,
-// payload and summary are an envelope's. Dispatch carries a person's words
-// inside an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
-// and a host that says what it is given out loud, as Ghost Wispr's voice does,
-// would otherwise say that JSON in the room.
+// payload and summary are an envelope's. Dispatch sends two shapes of
+// payload. A message addressed to this session comes inside an event frame,
+// {"event":{"payload":{"body":...}},"delivery":{...}}; an event the session
+// only follows, such as a comment on an issue it filed, comes as the event
+// itself, {"type":...,"payload":{"body":...}}, with no event key and no
+// delivery. A host that says what it is given out loud, as Ghost Wispr's
+// voice does, would otherwise say either JSON in the room.
 //
-// So a payload that names an event is a frame, whatever the types inside it,
-// and a frame is never spoken raw: it gives its body where every step down to
-// it is the type the hub sends, and the summary the hub rendered beside it in
-// every other case, an event that carries no body among them. A host must not
-// fall back to the frame because the hub wrote a field it did not expect, so
-// the raw payload stands only for a payload that is no frame at all. The last
-// resort, a frame with no readable body and no summary, the hub does not send:
-// its envelope schema refuses an empty payload_summary.
+// So no payload of Dispatch's that is shaped like a frame is spoken raw,
+// whatever the types inside it: a frame is JSON the hub built, and a person's
+// words are a string inside it. It gives its body where every step down to it
+// is the type the hub sends, from the event it names, or from the payload
+// itself where it names none; else, for a person's answer to an ask, the
+// answer the event carries (askAnswered); else the summary the hub rendered
+// beside it, which is all an event with no words has; else no words, which
+// the hub does not send, as its envelope schema refuses an empty
+// payload_summary. A payload that is no JSON object is a sender's own text,
+// and stays as it came.
 //
 // A body Dispatch cut at its limit says so in the words it gives, because the
 // frame that carried the flag is gone. The listener's own client reads the
@@ -667,10 +691,7 @@ func (s *Session) flushResume() {
 // back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
 // differences are on purpose, since a frame of Dispatch's that names no
 // delivery still carries a person's words, and a host that speaks what it is
-// given has nothing better to say for an event that carries none. The hub
-// builds the envelope's source from the sender's own request (the listener's
-// api.go, Source: body.Source), so a sender can claim Dispatch's; a forged
-// source gains nothing, since the sender already chooses the text.
+// given has nothing better to say for an event that carries none.
 func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" {
 		return "", false
@@ -678,18 +699,21 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	if !frameShaped(payload) {
 		return "", false
 	}
+	data := []byte(payload)
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+	if err := json.Unmarshal(data, &fields); err != nil {
 		// A frame the reader cannot take apart is still a frame, and takes the
 		// summary rather than going to the room as JSON. encoding/json gives
 		// up past 10,000 levels of nesting, which a frame can reach in a field
 		// this reading never looks at, and a limit of the reader is no reason
 		// to say the words it was there to keep out.
-		return summary, summary != ""
+		return summary, true
 	}
-	event, isFrame := frameEvent(fields)
-	if !isFrame {
-		return "", false
+	event, named := frameEvent(fields)
+	if !named {
+		// An event the session only follows is the event, so its own payload
+		// carries the body.
+		event = data
 	}
 	// A body of white space alone is nothing to say, and takes the summary as
 	// an unreadable one does.
@@ -699,7 +723,129 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		}
 		return body, true
 	}
-	return summary, summary != ""
+	if _, answer := askAnswered(event); strings.TrimSpace(answer) != "" {
+		return answer, true
+	}
+	return summary, true
+}
+
+// dispatchAskID is the ask a person's answer in a payload of Dispatch's
+// answers (askAnswered), read as dispatchText reads the payload: from the
+// event it names, or from the payload itself where it names none. It is
+// empty for any other payload.
+func dispatchAskID(source, payload string) string {
+	if source != "dispatch" || !frameShaped(payload) {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return ""
+	}
+	event, named := frameEvent(fields)
+	if !named {
+		event = json.RawMessage(payload)
+	}
+	askID, _ := askAnswered(event)
+	return askID
+}
+
+// askAnswered reads a person's answer to an ask, an ask.answered event of
+// Dispatch's, which Dispatch sends the ask's author as an event it follows:
+// the id of the ask the event's payload carries, and the answer in
+// Dispatch's one line (its model.AskAnswer.Line), the labels chosen with ", "
+// between them, then " - " and the typed text, either half alone where the
+// other is empty. The summary beside the event holds that line cut at 120
+// runes, and is cut again at 160, with nothing added to show either cut, so
+// the words come from the answer itself. Any other event gives neither, and
+// an answer whose fields are not the types the hub sends gives no line.
+func askAnswered(event json.RawMessage) (askID, line string) {
+	var carried struct {
+		Type    json.RawMessage `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	var kind string
+	if json.Unmarshal(event, &carried) != nil || json.Unmarshal(carried.Type, &kind) != nil || kind != "ask.answered" {
+		return "", ""
+	}
+	var ask struct {
+		ID     json.RawMessage `json:"id"`
+		Answer json.RawMessage `json:"answer"`
+	}
+	if json.Unmarshal(carried.Payload, &ask) != nil || json.Unmarshal(ask.ID, &askID) != nil {
+		return "", ""
+	}
+	var answer *struct {
+		Selected []string `json:"selected"`
+		Text     *string  `json:"text"`
+	}
+	if json.Unmarshal(ask.Answer, &answer) != nil || answer == nil {
+		return askID, ""
+	}
+	selected := strings.Join(answer.Selected, ", ")
+	written := ""
+	if answer.Text != nil {
+		written = *answer.Text
+	}
+	switch {
+	case written == "":
+		return askID, selected
+	case selected == "":
+		return askID, written
+	default:
+		return askID, selected + " - " + written
+	}
+}
+
+// dispatchFrame reads a payload of Dispatch's: the delivery it names, nil
+// where it names none, and whether it is an event the session only follows,
+// which is a payload of Dispatch's that names no delivery at all, or a
+// person's answer to an ask in any frame: nobody addressed the session, and
+// the voice cannot tell the person who answered. A delivery whose fields the
+// reader cannot use gives no address, but is still a delivery: someone
+// addressed the session. The address names the target the delivery was for,
+// which Dispatch's reply route takes for every answer: the delivery's
+// target, or, for a direct message, whose delivery names none, the message's
+// own target.
+func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
+	if source != "dispatch" || !frameShaped(payload) {
+		return nil, false
+	}
+	if dispatchAskID(source, payload) != "" {
+		return nil, true
+	}
+	var frame struct {
+		Event struct {
+			Payload struct {
+				ID     string `json:"id"`
+				Target string `json:"target"`
+			} `json:"payload"`
+		} `json:"event"`
+		Delivery *struct {
+			Attempt   int    `json:"attempt"`
+			CommentID string `json:"comment_id"`
+			Target    string `json:"target"`
+		} `json:"delivery"`
+	}
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+		return nil, false
+	}
+	if frame.Delivery == nil {
+		return nil, true
+	}
+	if frame.Delivery.Attempt < 1 {
+		return nil, false
+	}
+	if frame.Delivery.CommentID != "" {
+		return &DispatchDelivery{Comment: true, ID: frame.Delivery.CommentID, Attempt: frame.Delivery.Attempt, Target: frame.Delivery.Target}, false
+	}
+	if frame.Event.Payload.ID == "" {
+		return nil, false
+	}
+	target := frame.Delivery.Target
+	if target == "" {
+		target = frame.Event.Payload.Target
+	}
+	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt, Target: target}, false
 }
 
 // frameShaped reports whether a Dispatch payload is shaped like a frame: a
@@ -811,11 +957,19 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
 	}
-	// This is the one read of the envelope's source, and Message carries none:
-	// nothing downstream can attribute or admit a message by it, which is what
-	// keeps a forged source worth nothing. A field on Message would end that.
+	// The envelope's source decides only how the message is read and where
+	// an answer to it goes, never whether it is believed: the listener takes
+	// the source dispatch from Dispatch's own credential alone (its api.go,
+	// dispatchFieldRefusal).
 	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
 		message.Text = text
+	}
+	message.Dispatch, message.Followed = dispatchFrame(envelope.Source, envelope.Payload)
+	// A person's answer answers the ask: Dispatch names the ask as the
+	// envelope's in_reply_to, and where an envelope names nothing there, the
+	// ask its event carries is the one it answers.
+	if message.InReplyTo == "" {
+		message.InReplyTo = dispatchAskID(envelope.Source, envelope.Payload)
 	}
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID

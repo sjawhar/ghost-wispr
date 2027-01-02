@@ -162,6 +162,63 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.ID}, nil
 }
 
+// Answer answers one attempt of Dispatch's to deliver comment id to the
+// current session, for target, the mention or the route it was delivered for
+// (session:<id> or role:<name>). Dispatch keeps the first answer to an attempt
+// and posts no second, so a caller may send it again. A direct message is a
+// comment with the same id, and Dispatch's replies route takes the target
+// every time; an address stored before the target was kept names none, and
+// was delivered to the current session.
+//
+// The address is built here, when the answer is sent, from what the caller
+// stored: a held message is answered hours after its delivery. Where the
+// comment's reply route has ended (410) or is gone (404 NO_ROUTE), the same
+// answer goes once to the delivery's own reply route, which names the comment
+// and the target in its id and takes no target in its body. Neither request
+// carries an Idempotency-Key, so the second cannot reuse the first's.
+//
+// The words mention nobody: an address of an agent or a role in them is put
+// in a code span (quotePartyAddresses), as Dispatch refuses a reply in a
+// direct conversation that mentions somebody (400 MENTION_INPUT).
+func (c *Client) Answer(ctx context.Context, id, target string, attempt int, body string) error {
+	actor, err := c.writeActor()
+	if err != nil {
+		return err
+	}
+	if !validSlug(id) {
+		return errors.New("dispatch: the delivery names no id this client may put in a path")
+	}
+	if target == "" {
+		target = actor.Kind + ":" + actor.ID
+	}
+	if !validTarget(target) {
+		return errors.New("dispatch: the delivery names no session or role this client may answer for")
+	}
+	body = quotePartyAddresses(body)
+	err = c.write(ctx, http.MethodPost, "/api/v2/comments/"+id+"/replies", struct {
+		Body    string     `json:"body"`
+		Attempt int        `json:"attempt"`
+		Target  string     `json:"target"`
+		Actor   writeActor `json:"actor"`
+	}{body, attempt, target, actor}, nil, false)
+	var refused *Refusal
+	if !errors.As(err, &refused) || !refused.RouteGone() {
+		return err
+	}
+	return c.write(ctx, http.MethodPost, "/api/v2/deliveries/"+id+":"+target+"/replies", struct {
+		Body    string     `json:"body"`
+		Attempt int        `json:"attempt"`
+		Actor   writeActor `json:"actor"`
+	}{body, attempt, actor}, nil, false)
+}
+
+// validTarget reports whether target names a session or a role, as a
+// delivery's target does, in a form that a path segment can hold.
+func validTarget(target string) bool {
+	kind, name, found := strings.Cut(target, ":")
+	return found && (kind == "session" || kind == "role") && validSlug(name)
+}
+
 // OpenAsk opens a question on an issue.
 func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, error) {
 	actor, err := c.writeActor()

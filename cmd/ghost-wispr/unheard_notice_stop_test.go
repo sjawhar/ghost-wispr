@@ -82,7 +82,7 @@ func TestAShutdownSendsTheEndsNoticeBeforeEnvoyCloses(t *testing.T) {
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	pi := &orderedSession{}
 	lifetime := openingLifetime(t, pi)
-	notices := startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, lifetime, manager, nil)
+	notices := startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, nil, lifetime, manager, nil)
 	loop := voice.NewLoop(&voice.LoopConfig{Recorder: store, Unheard: notices})
 	manager.SetSessionEndedHook(loop.SessionEnded)
 	lifetime.followEnabled(true)
@@ -126,7 +126,7 @@ func TestNoNoticeRetryRunsAfterTheStopsWorkHasStopped(t *testing.T) {
 	clock := fakeclock.New(t, time.Now().UTC())
 	pi := &orderedSession{fail: errors.New("the listener did not answer")}
 	lifetime := openingLifetime(t, pi)
-	startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, lifetime, manager, clock)
+	startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, nil, lifetime, manager, clock)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the open's send", func() bool { return len(pi.log()) == 1 })
 	// The open's round is work the stop waits for, so it has ended once the

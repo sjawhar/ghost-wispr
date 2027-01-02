@@ -16,6 +16,7 @@ import (
 	"weak"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -58,6 +59,9 @@ type LoopConfig struct {
 	// heard, at each session's end, and soon after Deliver stores a message
 	// that arrived as its meeting ended (NewUnheardNotices); nil sends none.
 	Unheard *Outbox
+	// Answer answers, in Dispatch, a message Dispatch delivered. It returns
+	// an error only where Envoy should deliver the message again.
+	Answer func(context.Context, *envoy.DispatchDelivery, string) error
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
 	// Logf is where the loop logs its lines (a replay's redacted output);

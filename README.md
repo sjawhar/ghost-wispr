@@ -969,9 +969,12 @@ What the voice hears, and where the room's words go:
 - A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
   held result as an agent's answer does: it goes where held results go, to the voice's model when
   a session opens and at each wake, and Wispr says it in the room when someone asks for it. If
-  nobody asks for it before the meeting ends, nobody is told: unlike an agent's message, it names no
-  Envoy session to send a notice to. One that arrives while nothing records is taken and dropped:
-  nothing is stored, and nobody is told.
+  nobody asks for it before the meeting ends, the voice answers it once in Dispatch, under the
+  message or in the comment's thread, to say that nobody heard it. One that arrives while nothing
+  records is not stored, and gets the same answer at once. A person's answer to an ask that Wispr
+  opened (`ask_person`) is held in the same way, with the labels they chose and the whole text they
+  typed. It names no delivery to answer, so when nobody hears it, or it arrives while nothing
+  records, the unit logs it and tells nobody.
 - A write leaves the unit, and so does a message to an agent: deleting a segment or the session
   recalls neither. An agent that read the transcript through the unit's API keeps what it read.
 - The voice record (`voice_record`), which the session's page shows, holds what the room said to
@@ -1116,12 +1119,18 @@ session is open while the voice is enabled; it is titled "Ghost Wispr", in the d
 (`GET /v1/sessions?title=Ghost%20Wispr`). The message becomes a held result of the meeting that
 records now: the answer sound plays, LED 2 flashes, and Wispr says it when someone asks. It stays in
 writing on the session's page. A message that comes while no meeting records is not kept, and its
-sender gets a notice that nobody heard it. A sender whose held message nobody asked for before the
-meeting ended is told so too, in a message of its own, once the voice's Envoy session is open:
-when the meeting ends, or when the next start finds a meeting a crash left open. A held message
-whose words the voice said gets no notice, also when the unit had not confirmed that their audio
-played, or the end cut that audio before any of it played. A reply to a message the unit sent goes
-to that message's
+sender gets a notice that nobody heard it: an agent that sent it through Envoy is told there, and a
+message that came through Dispatch, which names no Envoy sender, is answered in Dispatch, under the
+direct message or issue message, or in the thread of the comment that mentioned the voice. Each
+delivery gets one answer; with Dispatch unreachable the voice does not take the message, so Envoy
+delivers it again, and a meeting recording by then hears it instead. A Dispatch event the voice only
+follows, such as a comment on an issue it filed, is not a message to it and gets no notice. A sender
+whose held message nobody asked for before the meeting ended is told so too, once the voice's Envoy
+session is open: when the meeting ends, or when the next start finds a meeting a crash left open. An
+agent gets an Envoy message, and a message that came through Dispatch gets its answer in Dispatch,
+which keeps one answer to each delivery. A held message whose words the voice said gets no notice,
+also when the unit had not confirmed that their audio played, or the end cut that audio before any
+of it played. A reply to a message the unit sent goes to that message's
 meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
 meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
 unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which

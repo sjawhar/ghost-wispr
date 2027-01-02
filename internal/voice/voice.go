@@ -317,4 +317,8 @@ type Recorder interface {
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)
 	VoiceReplyByEvent(string) (storage.VoiceItem, bool, error)
+	// VoiceAskByID finds the write row of the ask_person act that opened
+	// Dispatch ask id, whose link names it (storage.SQLiteStore.VoiceAskByID):
+	// a person's answer comes in reply to the ask.
+	VoiceAskByID(string) (storage.VoiceItem, bool, error)
 }

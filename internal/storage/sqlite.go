@@ -1008,7 +1008,7 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create voice_record table: %w", err)
 	}
 	if err := addColumns(s.db, "voice_record", `announced_at TEXT`, `reason TEXT`, `arguments TEXT`, `speech INTEGER NOT NULL DEFAULT 0`,
-		`said INTEGER NOT NULL DEFAULT 0`); err != nil {
+		`dispatch_comment INTEGER`, `dispatch_id TEXT`, `dispatch_attempt INTEGER`, `dispatch_target TEXT`, `said INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
@@ -1143,22 +1143,31 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("record owed drive replacement folders: %w", err)
 	}
-	// unheard_notices: the notices the unit owes the agents whose held
-	// messages the room never heard (unheard_notices.go). A notice outlives
-	// its meeting, so it names no session and has no foreign key: the agent
+	// unheard_notices: the notices the unit owes the senders of held
+	// messages nobody asked for (unheard_notices.go). A notice outlives
+	// its meeting, so it names no session and has no foreign key: the sender
 	// is owed it after the meeting is deleted, and it holds no word of it.
-	// queued_at bounds how long the unit keeps trying to send one an agent
-	// that has gone away cannot take.
+	// queued_at bounds how long the unit keeps trying to send one a sender
+	// that has gone away cannot take. A notice goes to an agent's session
+	// (target), or, for a message Dispatch delivered, which names no
+	// session, to that delivery (voiceDispatchColumns), with target ''.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS unheard_notices (
 			idempotency_key TEXT PRIMARY KEY,
 			target TEXT NOT NULL,
 			event_id TEXT NOT NULL,
 			text TEXT NOT NULL,
-			queued_at TEXT NOT NULL
+			queued_at TEXT NOT NULL,
+			dispatch_comment INTEGER,
+			dispatch_id TEXT,
+			dispatch_attempt INTEGER,
+			dispatch_target TEXT
 		);
 	`); err != nil {
 		return fmt.Errorf("create unheard notices table: %w", err)
+	}
+	if err := addColumns(s.db, "unheard_notices", `dispatch_comment INTEGER`, `dispatch_id TEXT`, `dispatch_attempt INTEGER`, `dispatch_target TEXT`); err != nil {
+		return err
 	}
 	// Finish the erase of deletions it was owed for when the app stopped. The
 	// backup taken at this start holds none of their words.

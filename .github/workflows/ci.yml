@@ -274,11 +274,12 @@ jobs:
               deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh
               deploy/pi/recording_times_test.sh deploy/bridge/release_images_test.sh deploy/pi/auth_report_test.sh
               deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh deploy/pi/ci_deploy_tests_test.sh
+              deploy/pi/accept_person_reply_test.sh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # accept_voice_test.sh and auth_report_test.sh build deploy/pi/journalrecords, the logger of
-      # their fake journals.
+      # accept_voice_test.sh, auth_report_test.sh and accept_person_reply_test.sh build
+      # deploy/pi/journalrecords, the logger of their fake journals.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
