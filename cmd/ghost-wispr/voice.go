@@ -368,6 +368,28 @@ func requestStands(store interface{ Get() config.Config }) func(context.Context,
 	}
 }
 
+// offerFileIssue takes file_issue from functions, whichever voice runs, when
+// the model that reviews each filing (projectReviewClient) does not resolve
+// at start: every filing would fail. It logs the setting to fix, once.
+func offerFileIssue(functions *tools.Set, store interface{ Get() config.Config }, logger *slog.Logger) {
+	var others []string
+	offered := false
+	for _, f := range functions.Functions() {
+		if f.Name == "file_issue" {
+			offered = true
+		} else {
+			others = append(others, f.Name)
+		}
+	}
+	if !offered {
+		return
+	}
+	if _, err := projectReviewClient(store); err != nil {
+		functions.Only(others)
+		logger.Warn("the voice files no issues: the model that reviews each filing, voice.backend_model on the provider of voice.gptlive.model, does not resolve; fix it and restart", "error", err)
+	}
+}
+
 // voiceFunctions builds the loop's functions over the unit's dependencies.
 // Without a Dispatch client it declares no Dispatch reads or writes.
 func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {

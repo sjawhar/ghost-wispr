@@ -1975,6 +1975,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
 			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
 		}
+		offerFileIssue(functions, cfgStore, appLogger)
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,

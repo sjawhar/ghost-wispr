@@ -833,8 +833,9 @@ this issue in that project. The review gets what the room and Wispr said from th
 call's, or from the exchange of the first call for the same title when that is earlier, each line with
 its exchange and its speaker, the words that can be Wispr's own marked so, and the project keys, the key
 that the voice chose and the title. The request goes to the provider of `voice.gptlive.model`, also when
-the Deepgram voice runs: without an OpenAI provider that serves the model, no voice files an issue. The
-review answers yes, no or unsure, and only a yes files:
+the Deepgram voice runs. When at start `voice.backend_model` is blank or `voice.gptlive.model` names no
+OpenAI provider, neither voice is offered `file_issue`, and the unit logs one line that names those
+settings; fix them and restart. The review answers yes, no or unsure, and only a yes files:
 
 - Unsure: the room used a word like the project's key, but perhaps not to say where to file: to
   describe the problem ("we ran into a web issue"), in the title, or inside a longer name ("in open

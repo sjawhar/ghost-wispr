@@ -689,8 +689,19 @@ func validateRoles(cfg *Config) []string {
 		if _, err := cfg.ResolveProvider(RoleVoiceAgent, cfg.Voice.DGAgent.Provider); err != nil {
 			warnings = append(warnings, "Invalid "+err.Error()+" — voice C is off.")
 		}
+		if filesIssues(cfg) {
+			if _, err := cfg.ResolveModel(RoleGPTLive, cfg.Voice.GPTLive.Model); err != nil {
+				warnings = append(warnings, "Invalid "+err.Error()+" — voice C files no issues.")
+			}
+		}
 	}
 	return warnings
+}
+
+// filesIssues is whether the voice can file issues: the unit has its Dispatch
+// token and URL. GPT-Live's provider reviews each filing, whichever voice runs.
+func filesIssues(cfg *Config) bool {
+	return cfg.DispatchToken != "" && cfg.Voice.DispatchURL != ""
 }
 
 // roleUse is a role the config turns on, with its provider/model, or with
@@ -744,6 +755,10 @@ func rolesInUse(cfg *Config) []roleUse {
 		uses = append(uses, roleUse{role: RoleGPTLive, ref: cfg.Voice.GPTLive.Model})
 	case VoiceEngineDGAgent:
 		uses = append(uses, roleUse{role: RoleVoiceAgent, ref: cfg.Voice.DGAgent.Provider, alone: true})
+		// Voice C's filings are reviewed on GPT-Live's provider.
+		if provider, _, err := ParseModelRef(cfg.Voice.GPTLive.Model); err == nil && filesIssues(cfg) {
+			uses = append(uses, roleUse{role: RoleGPTLive, ref: provider, alone: true, label: "the review of voice C's filings (voice.gptlive.model)"})
+		}
 	}
 	return slices.DeleteFunc(uses, func(u roleUse) bool { return strings.TrimSpace(u.ref) == "" })
 }
