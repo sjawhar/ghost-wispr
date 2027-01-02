@@ -596,6 +596,9 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 	if cfg.IndicatorLight != "" && cfg.IndicatorLight != IndicatorLightBlink1 {
 		return loaded{cfg: cfg, warnings: l.warnings}, fmt.Errorf("indicator_light %q is not a known light: set it to %q, or leave it unset for a recorder with no light", cfg.IndicatorLight, IndicatorLightBlink1)
 	}
+	if err := checkAudioDir(cfg.AudioDir); err != nil {
+		return loaded{cfg: cfg, warnings: l.warnings}, err
+	}
 	credentialPath := cfg.GoogleCredentialsFile
 	if credentialPath == "" {
 		credentialPath = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
@@ -703,6 +706,23 @@ func (c *Config) SampleRateCandidates() []int {
 		result = append(result, rate)
 	}
 	return result
+}
+
+// checkAudioDir refuses an audio directory whose path holds a comma. A
+// session's audio path lists its recordings separated by commas
+// (recording.Entries), so a recording in such a directory would be split
+// into paths that do not exist: its refinement, its deletions' cuts and its
+// Retry could not find it. The check fails closed, at load and at each
+// change, and names where the directory came from.
+func checkAudioDir(dir string) error {
+	if !strings.Contains(dir, ",") {
+		return nil
+	}
+	where := "audio_dir"
+	if os.Getenv(EnvPrefix+"AUDIO_DIR") == dir {
+		where = EnvPrefix + "AUDIO_DIR"
+	}
+	return fmt.Errorf("%s %q holds a comma: a session's audio path lists its recordings separated by commas, so a recording there could not be found again. Choose a directory whose path has no comma", where, dir)
 }
 
 // applyEnvOverrides sets each setting its environment variable names, and
