@@ -1947,6 +1947,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
+			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
+		}
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
