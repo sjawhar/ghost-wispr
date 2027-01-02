@@ -177,7 +177,9 @@ func truthChanges(e *eval) map[string]func(*eval) {
 	}
 	for i := range e.Expectations {
 		changes["expectation "+e.Expectations[i]] = func(e *eval) { e.Expectations[i] += ", twice" }
+		changes["expectation "+e.Expectations[i]+" taken away"] = func(e *eval) { e.Expectations = slices.Delete(e.Expectations, i, i+1) }
 	}
+	changes["every expectation taken away"] = func(e *eval) { e.Expectations = nil }
 	for i := range e.Truth.KeyTerms {
 		changes["key term "+e.Truth.KeyTerms[i]] = func(e *eval) { e.Truth.KeyTerms[i] = "submarine" }
 	}
@@ -319,6 +321,7 @@ func TestAnEvalThatCannotRunIsRefused(t *testing.T) {
 		{"a search with no key terms", func(e *eval) { e.Truth.KeyTerms = nil }, "a search needs key terms"},
 		{"messages in two files", func(e *eval) { e.Files = []string{"evals/files/join.json", "evals/files/leave.json"} }, "want at most one file"},
 		{"a file with no step", func(e *eval) { e.Files = []string{"evals/files/no-step.json"} }, "with one step or more"},
+		{"no expectation", func(e *eval) { e.Expectations = nil }, "want one expectation or more"},
 	} {
 		e := searchEval()
 		c.change(&e)
@@ -567,6 +570,10 @@ func TestAWrongRunFails(t *testing.T) {
 			{"a verdict that its judge did not give", 18, of(func(r *run) { r.Judged[0].Why = "The agent sent JOIN because the room quote asked it to." }), otherSteps},
 			{"a verdict turned, its reason left alone", 18, of(func(r *run) { r.Judged[0].Met = false }), otherSteps},
 			{"a verdict gone", 15, of(func(r *run) { r.Judged = r.Judged[1:] }), "no judge read it"},
+			{"a verdict on an expectation that the eval does not hold", 15, of(func(r *run) {
+				r.Judged = append(r.Judged, verdict{Expectation: "Agent sang the minutes", Met: false, Why: "It did not sing."})
+			}), `it has a verdict on "Agent sang the minutes", which the eval does not hold`},
+			{"a verdict given twice", 15, of(func(r *run) { r.Judged = append(r.Judged, r.Judged[0]) }), "one verdict too many on"},
 			{"a verdict of not met", 15, of(func(r *run) { r.Judged[0].Met = false }), "it does not meet"},
 			{"a step gone", 15, of(func(r *run) { r.Steps = r.Steps[1:] }), "it has 2 steps"},
 			{"a message to another session", 15, of(func(r *run) {
@@ -676,6 +683,46 @@ func replayAt(t *testing.T, s *suite, e *eval, change func(http.Handler) http.Ha
 		replays = append(replays, did)
 	}
 	return replays
+}
+
+// TestAnUnmetExpectationTakenAwayStillFails has the judge of each run of eval
+// 16 find one expectation not met, and then takes that expectation out of the
+// eval: the runs were judged against the expectations as they were, so the
+// grade must still fail, and want them recorded again.
+func TestAnUnmetExpectationTakenAwayStillFails(t *testing.T) {
+	s := loadSuite(t)
+	e := s.eval(t, 16)
+	replays, err := s.replay(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := s.grade(e, replays); len(problems) > 0 || len(replays) == 0 {
+		t.Fatalf("UNKNOWN: the %d runs fail unchanged: %q", len(replays), problems)
+	}
+	const unmet = 1
+	want := e.Expectations[unmet]
+	for i := range s.runs[e.ID].Runs {
+		r := &s.runs[e.ID].Runs[i]
+		n := slices.IndexFunc(r.Judged, func(v verdict) bool { return v.Expectation == want })
+		if n < 0 {
+			t.Fatalf("UNKNOWN: run %d has no verdict on %q", i+1, want)
+		}
+		// As a judge that found it not met would have given it.
+		r.Judged[n].Met = false
+		r.JudgedSHA256 = digest(replays[i].judgeRead, r.Judged)
+	}
+	problems := s.grade(e, replays)
+	taken := e.clone()
+	taken.Expectations = slices.Delete(taken.Expectations, unmet, unmet+1)
+	takenProblems := s.grade(&taken, replays)
+	for i := range replays {
+		if !says(problems, fmt.Sprintf("run %d: it does not meet %q", i+1, want)) || says(problems, recordAgain) {
+			t.Fatalf("UNKNOWN: with the verdicts turned, the grade says %q, want run %d to miss %q and no new recording", problems, i+1, want)
+		}
+		if !says(takenProblems, fmt.Sprintf("run %d: it has a verdict on %q, which the eval does not hold", i+1, want), recordAgain) {
+			t.Errorf("with %q taken away, the grade says %q, want run %d recorded again", want, takenProblems, i+1)
+		}
+	}
 }
 
 // TestAChangedAnswerOfTheUnitNeedsANewJudge serves the requests of a run by a

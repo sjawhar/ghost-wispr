@@ -1297,7 +1297,9 @@ request of a run served again by this build's API, and fails when:
   and tools changed after the runs were recorded;
 - a run, an answer that it got or a verdict on it is not what its judge read and gave, for example
   because the API now answers a request of the run in another form;
-- an expectation is new or changed, since no judge read it;
+- an expectation is new, changed or taken away, since the judge of each run read the expectations
+  as they were;
+- an eval has no expectation, so no judge reads its runs;
 - a file of runs belongs to no eval, or runs belong to no request. Delete that file; the command
   itself drops the runs of a request that is gone.
 

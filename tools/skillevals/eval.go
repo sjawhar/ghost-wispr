@@ -170,7 +170,10 @@ func readJSON(path string, v any) error {
 }
 
 // readSuite reads the skill in skillDir and the runs in runsDir. A run file
-// that is not there is no error here: its eval grades as UNKNOWN.
+// that is not there is no error here: its eval grades as UNKNOWN. It refuses
+// an eval that no run can pass or that no judge reads: messages in more than
+// one file or in a file with no step, a search with no key terms, or no
+// expectation.
 func readSuite(skillDir, runsDir string) (*suite, error) {
 	raw, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
 	if err != nil {
@@ -247,6 +250,9 @@ func readSuite(skillDir, runsDir string) (*suite, error) {
 		if e.Truth.Sends == nil && len(e.Truth.KeyTerms) == 0 {
 			return nil, fmt.Errorf("eval %d: a search needs key terms, which tell its meeting from another of the same date", e.ID)
 		}
+		if len(e.Expectations) == 0 {
+			return nil, fmt.Errorf("eval %d: want one expectation or more, which a judge reads each run against", e.ID)
+		}
 		record := &evalRecord{}
 		if err := readJSON(runFile(runsDir, e.ID), record); err == nil {
 			s.runs[e.ID] = record
@@ -276,7 +282,7 @@ func digest(parts ...any) string {
 // evalInput digests the text behind every run of e: what the agent is given,
 // what the unit holds, and what the judge is asked. Two things are left out.
 // What one run did and got has a digest of its own (JudgedSHA256), and a
-// verdict names the expectation it is of.
+// verdict names the expectation it is of, which stale holds to the eval's.
 func (s *suite) evalInput(e *eval) string {
 	return digest(s.systemPrompt(e), s.filesText(), agentTools, e.Prompt, e.scenario, string(s.workshopRaw),
 		judgeSystem, judgeAsks, judgeNumber, judgeTool, maxTokens, e.ExpectedOutput)
@@ -530,7 +536,8 @@ func namesDate(text, day string) bool {
 // stale says why the recorded runs of e, replayed, say nothing about e as it
 // is now: nothing for a record that stands. A record stands when it has enough
 // runs, of the right model and of today's text, no run is a copy of another,
-// and each run's judge read what the replay gives, against each expectation.
+// and each run's judge read what the replay gives, against each expectation
+// of e and no other.
 // The grade and the recorder both ask it, so CI never wants a recording that
 // the recorder would not make.
 func (s *suite) stale(e *eval, replays []replayed) []string {
@@ -557,10 +564,21 @@ func (s *suite) stale(e *eval, replays []replayed) []string {
 		if n := slices.IndexFunc(record.Runs[:i], func(o run) bool { return o.JudgedSHA256 == r.JudgedSHA256 }); n >= 0 {
 			why = append(why, fmt.Sprintf("run %d has the judged_sha256 of run %d: one run cannot stand in for two", i+1, n+1))
 		}
-		for _, want := range e.Expectations {
-			if !slices.ContainsFunc(r.Judged, func(v verdict) bool { return v.Expectation == want }) {
-				why = append(why, fmt.Sprintf("run %d: no judge read it against %q", i+1, want))
+		// Each verdict is of an expectation that e holds, and each of those has one.
+		unjudged := slices.Clone(e.Expectations)
+		for _, v := range r.Judged {
+			n := slices.Index(unjudged, v.Expectation)
+			switch {
+			case n >= 0:
+				unjudged = slices.Delete(unjudged, n, n+1)
+			case slices.Contains(e.Expectations, v.Expectation):
+				why = append(why, fmt.Sprintf("run %d: it has one verdict too many on %q", i+1, v.Expectation))
+			default:
+				why = append(why, fmt.Sprintf("run %d: it has a verdict on %q, which the eval does not hold", i+1, v.Expectation))
 			}
+		}
+		for _, want := range unjudged {
+			why = append(why, fmt.Sprintf("run %d: no judge read it against %q", i+1, want))
 		}
 	}
 	return why
