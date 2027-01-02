@@ -393,6 +393,24 @@ func TestTheNextCallAfterAnUndoAndADeleteFiles(t *testing.T) {
 	})
 }
 
+// A line whose words were deleted in place is in no request to a model.
+func TestNoRequestHoldsALineWithoutWords(t *testing.T) {
+	m := newMeeting()
+	m.room("The door code is four four two.")
+	m.deleteLast()
+	m.room("Wispr, file it in garden.")
+	r := &review{key: "GARDEN", title: "The gate sticks", talk: m.talk}
+	now, _ := r.read()
+	if len(now.Lines) != 2 {
+		t.Fatalf("control: the meeting holds %+v; want the cleared line and the request", now.Lines)
+	}
+	for _, echoes := range []bool{false, true} {
+		if said := r.question(now, echoes).Conversation; len(said) != 1 || said[0].Words != "Wispr, file it in garden." {
+			t.Errorf("echoes %v: the request holds %+v; want the one line with words", echoes, said)
+		}
+	}
+}
+
 // A call that read the meeting before a delete does not take back that another
 // call saw it.
 func TestAnOlderReadDoesNotTakeADeleteBack(t *testing.T) {

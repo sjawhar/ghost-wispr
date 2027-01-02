@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -186,25 +187,49 @@ func TestADeleteWhileACallIsReviewedFilesNothing(t *testing.T) {
 	}
 }
 
-// A delete during the review before the write stops the write too, and the
-// voice is told that the delete did.
+// A delete while both requests of the check before the write are out stops the
+// write too, and the voice is told that the delete did. No request goes out after
+// it, so only the last look at the meeting sees it. The control: with no delete
+// the issue is filed.
 func TestADeleteDuringTheLastReviewFilesNothing(t *testing.T) {
-	writer, m, reviews := &actWriter{}, newMeeting(), 0
-	var mu sync.Mutex // a call's readings are reviewed side by side
-	set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch reviews++; reviews {
-		case 1:
-			m.room("Thanks.")
-		case 2:
-			m.deleteLast()
-		}
-		return idealJudge(q), nil
-	}})
-	m.room("Wispr, file an issue in garden: the gate sticks.")
-	if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")); len(writer.issues) != 0 || reviews != 2 || !byKeyAlone(r.Output, "GARDEN") || !strings.Contains(r.Output, "were deleted while the issue was checked") {
-		t.Fatalf("%+v, writes %+v, %d reviews; want nothing filed after two reviews, the delete named, and the key", r, writer.issues, reviews)
+	for _, deleted := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			writer, m, answer := &actWriter{}, newMeeting(), make(chan struct{})
+			var reviews, checks atomic.Int32
+			set := New(&Config{Writer: writer, Store: &actStore{},
+				NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+					if reviews.Add(1) == 1 {
+						m.room("Thanks.") // so the meeting is judged again before the write
+						return ProjectNamed, nil
+					}
+					<-answer
+					return ProjectNamed, nil
+				},
+				RequestStands: func(context.Context, *ProjectQuestion) (StandsVerdict, error) {
+					checks.Add(1)
+					<-answer
+					return Stands, nil
+				}})
+			m.room("Wispr, file an issue in garden: the gate sticks.")
+			done := make(chan Result, 1)
+			go func() { done <- set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")) }()
+			synctest.Wait()
+			reviewed, checked := reviews.Load(), checks.Load()
+			if reviewed < 2 || checked == 0 {
+				t.Errorf("control: %d reviews and %d request checks are out before the write; want the second review and a request check", reviewed, checked)
+			}
+			if deleted {
+				m.deleteLast()
+			}
+			close(answer)
+			r := <-done
+			if filed := len(writer.issues) == 1; filed == deleted || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted || byKeyAlone(r.Output, "GARDEN") != deleted {
+				t.Errorf("deleted %v: %+v, writes %+v", deleted, r, writer.issues)
+			}
+			if reviews.Load() != reviewed || checks.Load() != checked {
+				t.Errorf("control: a request went out after the delete: %d reviews and %d request checks, and %d and %d before it", reviews.Load(), checks.Load(), reviewed, checked)
+			}
+		})
 	}
 }
 
