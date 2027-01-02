@@ -36,8 +36,12 @@ func (s *Set) projectOf(project string) (key string, keys []string, found bool) 
 
 // projectKeyInstructions describes the snapshot at session open. Admission
 // resolves the call against the latest snapshot, which can since have changed.
-func projectKeyInstructions(keys []string) string {
-	instructions := "Supply the project's key, not its name. If the project is unclear, ask the room."
+func projectKeyInstructions(keys []string, person bool) string {
+	who := "the room"
+	if person {
+		who = "the caller"
+	}
+	instructions := "Supply the project's key, not its name. If the project is unclear, ask " + who + "."
 	if len(keys) != 0 {
 		instructions += " Current project keys: " + strings.Join(keys, ", ") + "."
 	}

@@ -428,8 +428,10 @@ func TestAWriteOutlivesItsCall(t *testing.T) {
 	conv, c := testCall(t, f)
 	conv.call("c1", "tell_agent", tellWatch)
 	waitFor(t, "the write to begin", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.running == 1 })
+	conv.atEnd = func() {
+		conv.call("c2", "comment", `{"issue":"ISSUE-1","body":"Hi."}`)
+	}
 	c.cancel()
-	conv.events <- voice.TalkEvent{Kind: voice.Call, CallID: "c2", Call: tools.Call{ID: "c2", Name: "comment", Args: json.RawMessage(`{"issue":"ISSUE-1","body":"Hi."}`)}}
 	c.Close()
 	close(s.hold)
 	waitFor(t, "the message and the comment", func() bool { return len(s.took()) == 2 })

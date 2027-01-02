@@ -76,19 +76,21 @@ type Call struct {
 	done    chan struct{}
 	remove  func()
 	logf    func(string, ...any)
+	review  *reviewTurns
 
-	mu        sync.Mutex
-	pcm       []int16 // microphone samples short of a frame
-	heard     string  // Sami's last words
-	heards    int     // how often Sami was heard
-	speaking  bool
-	speech    uint64
-	newest    uint64 // the newest speech the voice has words of
-	cutSpeech uint64
-	fragments map[string]string // fragment to text, until delivered
-	recent    []saidAt
-	runs      map[string]*callRun
-	running   int // the runs not done
+	mu           sync.Mutex
+	pcm          []int16 // microphone samples short of a frame
+	heard        string  // the caller's last words
+	heards       int     // the number of caller turns
+	exchangeBase int     // the last write's exchange before this call resumed
+	speaking     bool
+	speech       uint64
+	newest       uint64 // the newest speech the voice has words of
+	cutSpeech    uint64
+	fragments    map[string]string // fragment to text, until delivered
+	recent       []saidAt
+	runs         map[string]*callRun
+	running      int // the runs not done
 	// busyUntil is when the call counts as quiet again (attend). due is
 	// what the voice has not answered yet, since dueAt: Sami's words, or a
 	// note; asked says it was asked for the answer again.
@@ -105,6 +107,42 @@ type Call struct {
 type saidAt struct {
 	text string
 	at   time.Time
+}
+
+// reviewTurns keeps the latest caller turns across connections to the same
+// conversation. Each write remembers the turn at which it was requested.
+type reviewTurns struct {
+	mu    sync.Mutex
+	heard int
+	turns []string
+}
+
+func (r *reviewTurns) add(text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	const limit = 10
+	r.heard++
+	if len(r.turns) == limit {
+		r.turns = slices.Delete(r.turns, 0, 1)
+	}
+	r.turns = append(r.turns, text)
+}
+
+func (r *reviewTurns) snapshot(filing bool) (int, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !filing {
+		return r.heard, nil
+	}
+	return r.heard, append([]string{}, r.turns...)
+}
+
+func (r *reviewTurns) wrote(through int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A caller can speak again while a write is in flight.
+	covered := len(r.turns) - (r.heard - through)
+	r.turns = slices.Delete(r.turns, 0, max(0, covered))
 }
 
 // callRun is one function call the voice made.
@@ -152,7 +190,7 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 			return c.speaker, SpeakerRate, nil
 		},
 	})
-	cfg.Functions.begin(cfg.SessionID, len(cfg.Seed.Turns) > 0)
+	c.exchangeBase, c.review = cfg.Functions.begin(cfg.SessionID, len(cfg.Seed.Turns) > 0)
 	conv, err := cfg.Voice.Open(c.ctx, &voice.Start{SessionID: cfg.SessionID, Seed: cfg.Seed, Functions: cfg.Functions.Functions(), Audio: c.mic, Out: c.out})
 	if err != nil {
 		c.cancel()
@@ -415,6 +453,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	c.busyUntil = now.Add(quietWait)
 	if !echo {
 		c.heards++
+		c.review.add(text)
 		// A note given as Sami began to speak may go unsaid: it waits for
 		// the next quiet.
 		c.againLocked()
@@ -516,13 +555,8 @@ func (c *Call) onCall(call *tools.Call) {
 			again, x.reused = x, true
 		}
 	}
-	// A write is made whole, whatever Sami says next and whenever the call
-	// ends.
-	ctx := c.ctx
-	if r.writes {
-		ctx = context.WithoutCancel(ctx)
-	}
-	ctx, r.cancel = context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(c.ctx)
+	r.cancel = cancel
 	c.runs[call.ID] = r
 	c.running++
 	c.due = ""
@@ -530,24 +564,31 @@ func (c *Call) onCall(call *tools.Call) {
 	if call.At.IsZero() {
 		call.At = time.Now()
 	}
+	call.Exchange = c.exchangeBase + c.heards
+	var callerTurn int
+	if r.writes && again == nil {
+		callerTurn, call.ReviewTurns = c.review.snapshot(call.Name == "file_issue")
+	}
 	c.mu.Unlock()
 	if r.writes && again == nil {
-		c.cfg.Functions.order(call)
+		if err := c.cfg.Functions.reserve(call); err != nil {
+			c.logf("phone: reserve %s: %v", call.Name, err)
+		}
 	}
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
 	c.cfg.Functions.Go(func() {
 		defer r.cancel()
-		c.run(ctx, call, r, again)
+		c.run(ctx, call, r, again, callerTurn)
 	})
 }
 
-func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
+func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun, callerTurn int) {
 	var result tools.Result
 	if again != nil {
 		<-again.done
 		result = again.result
 	} else {
-		result = c.cfg.Functions.Run(ctx, call)
+		result = c.cfg.Functions.run(ctx, call, func() { c.review.wrote(callerTurn) })
 	}
 	r.result = result
 	close(r.done)

@@ -133,5 +133,5 @@ func alreadyFiled(f *filing) Result {
 	if err != nil {
 		return errorResult(err)
 	}
-	return Result{Status: StatusRefused, Output: string(out), reason: why}
+	return Result{Status: StatusRefused, Output: string(out), reason: why, repeated: f}
 }

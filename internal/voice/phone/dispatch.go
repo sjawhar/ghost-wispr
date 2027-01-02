@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
 
 // maxAnswer bounds an answer the client reads from Dispatch or GitHub.
@@ -537,16 +539,8 @@ func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string
 	return answer.ID, nil
 }
 
-// NewIssue is an issue to create.
-type NewIssue struct {
-	Project string `json:"project"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	Parent  string `json:"parent"`
-}
-
 // CreateIssue creates n as the token's person and returns its key.
-func (d *Dispatch) CreateIssue(ctx context.Context, n *NewIssue) (string, error) {
+func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue) (string, error) {
 	in := map[string]string{"project": strings.ToUpper(strings.TrimSpace(n.Project)), "title": n.Title, "spec": n.Body}
 	if n.Parent != "" {
 		in["parent"] = strings.ToUpper(strings.TrimSpace(n.Parent))

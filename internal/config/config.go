@@ -127,6 +127,8 @@ type Voice struct {
 	// DispatchTokenEnv is that variable's name, and so whom the voice acts
 	// as; "" is the unit's own, GHOST_WISPR_DISPATCH_TOKEN.
 	DispatchTokenEnv string `yaml:"dispatch_token_env,omitempty"`
+	// WriteSignature is the attribution line under a person's voice writes.
+	WriteSignature string `yaml:"write_signature,omitempty"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
 }

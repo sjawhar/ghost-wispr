@@ -2,6 +2,7 @@ package phone
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -144,7 +146,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/comments"):
 		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
 	case path == "/issues":
-		out(map[string]any{"key": "WORK-7"})
+		out(map[string]any{"key": "WORK-7", "route": nil, "assignee": nil})
 	default:
 		out(map[string]any{"ok": true})
 	}
@@ -165,7 +167,14 @@ func testFunctions(t *testing.T, s *standIn) *Functions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(&FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf})
+	records, err := dispatch.NewClient(srv.URL, "token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFunctions(&FunctionsConfig{Records: records, Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf,
+		Signature: "(by voice)", NamesProject: func(_ context.Context, _ *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+			return tools.ProjectNamed, nil
+		}})
 	t.Cleanup(f.Close)
 	f.begin("", false) // the calls of call(t, f, …) have no session
 	return f

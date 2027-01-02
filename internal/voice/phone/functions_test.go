@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -26,15 +25,15 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		body                       map[string]string // fields it must send, as JSON
 	}{
 		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/asks/ask-0001/answer", map[string]string{"selected": `["Cut the hosted query service"]`}},
-		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/answer", map[string]string{"text": `"Neither: ask me next week.\n\n(Sami, by voice)"`}},
+		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/answer", map[string]string{"text": `"Neither: ask me next week.\n\n(by voice)"`}},
 		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/answer", map[string]string{"selected": `["Approve"]`}},
 		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/answer",
-			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(Sami, by voice)"`}},
-		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(Sami, by voice)"`}},
+			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(by voice)"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments", map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`}},
 		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`}},
-		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(Sami, by voice)"`}},
+		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(by voice)"`}},
 		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
-		{"an issue", "create_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"WORK"`, "title": `"Fix the page"`}},
+		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues", map[string]string{"project": `"WORK"`, "title": `"Fix the page"`}},
 		{"any other route", "dispatch_api", `{"method":"post","path":"/api/v1/issues/WORK-7/status-change","body":"{\"status\":\"done\"}"}`, "/issues/WORK-7/status-change", map[string]string{"status": `"done"`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -161,7 +160,7 @@ func TestSentListsEveryWrite(t *testing.T) {
 	call(t, f, "undo", `{}`)
 	s.fail = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(http.StatusForbidden); return true }
 	call(t, f, "comment", `{"issue":"ISSUE-2","body":"Yes."}`)
-	if got, want := sentStates(t, f), []string{"answer_ask done", "comment taken back", "undo done", "comment failed"}; !slices.Equal(got, want) {
+	if got, want := sentStates(t, f), []string{"answer_ask done", "comment taken back", "undo done", "comment refused"}; !slices.Equal(got, want) {
 		t.Errorf("sent = %q, want %q", got, want)
 	}
 }
@@ -228,7 +227,7 @@ func TestSentWaitsForAnUndo(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); call(t, f, "undo", `{}`) }()
 	waitFor(t, "the undo to begin", func() bool { return len(sentStates(t, f)) == 2 })
-	waitFor(t, "the comment to be held", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.written[0].undone })
+	waitFor(t, "the comment to be held", func() bool { return slices.Contains(sentStates(t, f), "comment being taken back") })
 	if got, want := sentStates(t, f), []string{"comment being taken back", "undo still being made"}; !slices.Equal(got, want) {
 		t.Errorf("during the undo: sent = %q, want %q", got, want)
 	}
@@ -544,11 +543,6 @@ func TestTheVoiceHasOnlyTheFunctionsNamed(t *testing.T) {
 		{nil, nil, nil},
 	} {
 		f := testFunctions(t, s)
-		records, err := dispatch.NewClient("http://dispatch.test", "token", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.cfg.Set = tools.New(&tools.Config{Records: records})
 		if n := len(f.Functions()); n < 15 {
 			t.Fatalf("control: %d functions are declared before any is left out", n)
 		}

@@ -248,8 +248,20 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	}
 	asked := s.askedAbout(c.SessionID, key, title)
 	room := c.Heard
+	if c.ReviewTurns != nil {
+		room = ""
+		if n := len(c.ReviewTurns); n > 0 {
+			room = c.ReviewTurns[n-1]
+		}
+	}
 	for again := false; ; again = true {
 		q := projectQuestion(asked, c.Exchange, room)
+		if turns := c.ReviewTurns; turns != nil {
+			if q.Answer != "" && len(turns) > 0 {
+				turns = turns[:len(turns)-1]
+			}
+			q.Room = strings.Join(turns, "\n")
+		}
 		q.Projects, q.Chosen, q.Title = keys, key, title
 		if q.Answer != "" && asked.project == key {
 			if yes, _ := s.oneMeaning(asked, key, q.Answer, c.Exchange, room); !yes {
@@ -294,12 +306,20 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 			givenUp = asked // the room wants this project instead, for the same issue
 		}
 		_, onlyLonger := keyIn(judged, key)
+		projectWords := judged
+		// An explicit key in the latest turn can settle an earlier mention
+		// of a similar key when the reviewer confirms the order.
+		if c.ReviewTurns != nil && q.Asked == "" {
+			if whole, _ := keyIn(room, key); whole {
+				projectWords = room
+			}
+		}
 		oneMeaning := true
 		if q.Asked != "" {
 			yes, said := s.oneMeaning(asked, key, q.Answer, c.Exchange, room)
 			oneMeaning = yes || said
 		}
-		if verdict == ProjectNamed && (unread != "" || onlyLonger || eitherKey(judged, key, keys) || !oneMeaning) {
+		if verdict == ProjectNamed && (unread != "" || onlyLonger || eitherKey(projectWords, key, keys) || !oneMeaning) {
 			// No review has read the last words, the room may have named
 			// something else, or its answer may be to something else.
 			verdict = ProjectUnsure
