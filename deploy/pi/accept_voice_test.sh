@@ -96,7 +96,7 @@ scale_of() {
 # against a container's memory limit, the run's files there take that memory. The fakes then keep
 # the pace of that directory's file system, which on a busy disk can be too slow for a timed check.
 if [[ ${GHOST_WISPR_TEST_TMP_ON_DISK:-} == 1 ]]; then
-  root=$(mktemp -d)
+  root=$(mktemp -d) || { printf 'voice acceptance test: cannot make its directory in %s\n' "${TMPDIR:-/tmp}"; exit 1; }
   printf 'voice acceptance test: GHOST_WISPR_TEST_TMP_ON_DISK=1: the run keeps its files in %s, not in /dev/shm\n' "$root" >&2
 else
   shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
@@ -106,7 +106,7 @@ else
       "${shm_kind:-missing}" "${shm_free_kb:-no}"
     exit 1
   fi
-  root=$(mktemp -d -p /dev/shm)
+  root=$(mktemp -d -p /dev/shm) || { printf 'voice acceptance test: cannot make its directory in /dev/shm\n'; exit 1; }
 fi
 cleanup() {
   local pid_file
