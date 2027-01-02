@@ -6488,12 +6488,14 @@ meeting_speech() {
     child=$!
     [[ $stopping == false ]] || break
     wait "$child"
+    child=
     [[ $stopping == false ]] || break
     aplay -q -D "$injection_device" "$1" 2>>"$work_dir/meeting-speech.err" &
     child=$!
     [[ $stopping == false ]] || break
     wait "$child"
     code=$?
+    child=
     [[ $stopping == false ]] || break
     if ((code == 0)); then
       printf 'played\n' >>"$work_dir/meeting-speech.log"
@@ -6501,8 +6503,10 @@ meeting_speech() {
       printf 'failed\n' >>"$work_dir/meeting-speech.log"
     fi
   done
-  kill "$child" 2>/dev/null
-  wait "$child" 2>/dev/null
+  if [[ -n $child ]]; then
+    kill "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+  fi
   exit 0
 }
 
@@ -6559,7 +6563,8 @@ drive_credentials() {
 # waited on for drive_folder_wait_s: a meeting whose folder the step never learns is one it leaves on
 # Drive. A session the unit discarded as short, and a test session, it never syncs (internal/session,
 # manager.go, endSession), so neither has a folder to wait for; nor has a session whose summary
-# failed, since the unit syncs a meeting once its summary is made (generateSummary); nor has any
+# failed, which the unit syncs only in its sweep, unless that sweep is syncing it now (sync_state
+# SYNCING): it makes the folder before it records it (internal/gdrive); nor has any
 # session of a unit that syncs nothing, as /api/config says: Drive sync off (gdrive.sync_enabled), no
 # folder to sync into (gdrive.folder_id) or no Google identity (gdrive.has_credentials). It returns 0
 # with the folder, or with none when the session is one of those; 1 when the session cannot be read;
@@ -6575,7 +6580,8 @@ drive_folder_of() {
     drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
     valid_drive_id "$drive_folder" && return 0
     drive_folder=
-    ! jq -e '.session.status == "discarded" or .session.test_session == true or .session.summary_status == "failed"' >/dev/null 2>&1 <<<"$detail" \
+    ! jq -e '.session.status == "discarded" or .session.test_session == true
+      or (.session.summary_status == "failed" and .session.sync_state != "SYNCING")' >/dev/null 2>&1 <<<"$detail" \
       || return 0
     ! api_get /api/config 2>/dev/null \
       | jq -e '.gdrive | .sync_enabled == false or .folder_id == "" or .has_credentials == false' >/dev/null 2>&1 \
@@ -6634,7 +6640,7 @@ drive_delete() {
 # the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 meeting_cleanup() {
-  local result=0 id folder folder_read drive_gone left=() status_json
+  local result=0 id folder folder_read drive_gone left=() kept=() status_json
   stop_speaking
   if [[ $meeting_fixed == false ]]; then
     if ! status_json=$(api_status 2>/dev/null); then
@@ -6672,7 +6678,7 @@ meeting_cleanup() {
         "$step" "$id" "$drive_folder_wait_s"
     elif [[ -z $folder ]]; then
       drive_gone=true
-      note "$step: cleanup: recorder session $id names no Drive folder: the unit discarded it as short, it is a test session, its summary failed, or the unit syncs nothing to Drive, so the step deleted none"
+      note "$step: cleanup: recorder session $id names no Drive folder: the unit discarded it as short, it is a test session, its summary failed and no sync of it runs, or the unit syncs nothing to Drive, so the step deleted none"
     elif drive_delete "$folder"; then
       drive_gone=true
       pass "$step: cleanup: deleted the Drive folder $folder of recorder session $id with the Pi's own Google identity"
@@ -6682,6 +6688,7 @@ meeting_cleanup() {
     if [[ $drive_gone == false ]]; then
       # The session holds the folder's id (gdrive_folder_id): kept, a person can still find the
       # folder from it and delete both.
+      kept+=("$id")
       printf 'FAIL: %s: cleanup: kept recorder session %s on the unit, which names its Drive folder: delete that folder by hand with the Pi'"'"'s own identity, then the session (curl --request DELETE %s/api/sessions/%s)\n' \
         "$step" "$id" "$api" "$id"
       result=1
@@ -6698,7 +6705,9 @@ meeting_cleanup() {
   done
   if new_sessions; then
     for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
-      if [[ " ${meeting_sessions[*]} " == *" $id "* ]]; then
+      if [[ " ${kept[*]} " == *" $id "* ]]; then
+        continue
+      elif [[ " ${meeting_sessions[*]} " == *" $id "* ]]; then
         left+=("$id")
       elif [[ $meeting_listed == true ]]; then
         note "$step: cleanup: left session $id on the unit: it started during the step, after the step's meeting ended"
@@ -6706,9 +6715,9 @@ meeting_cleanup() {
         note "$step: cleanup: left session $id on the unit: it started during the step, and the step could not list the unit's sessions at its pause to tell whether it is its own; delete it by hand if it holds the step's speech"
       fi
     done
-    if ((${#left[@]} == 0)); then
+    if ((${#left[@]} == 0 && ${#kept[@]} == 0)); then
       pass "$step: cleanup: the unit lists none of the ${#meeting_sessions[@]} recorder sessions the step made"
-    else
+    elif ((${#left[@]} > 0)); then
       printf 'FAIL: %s: cleanup: the unit still lists the recorder sessions %s the step made; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
         "$step" "${left[*]}" "$api"
       result=1

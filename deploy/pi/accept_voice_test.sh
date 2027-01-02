@@ -1940,8 +1940,8 @@ def unheard_send(data):
 # the speech plays again, within the step's 240 s wait for the row. A driver that waits 60 s between
 # plays still plays twice in it, so that the check of the gap's upper bound can fail.
 UNHEARD_LONG_HELD_MS = 100_000
-# unheard-folder-late: the unit records the meeting's Drive folder this long after the meeting ends,
-# inside the cleanup's 120 s wait for it (drive_folder_wait_s).
+# unheard-folder-late: the unit records the meeting's Drive folder this long after the first read
+# of the ended meeting, which is the cleanup's, inside its 120 s wait for it (drive_folder_wait_s).
 UNHEARD_FOLDER_LATE_MS = 60_000
 
 
@@ -3561,20 +3561,29 @@ def echo_api(method, path, body, answer):
                     segments.append({"text": "final delayed transcript"})
                 # A meeting the unit kept is synced to Drive, which records its folder, once its
                 # summary is made; a test session and one the unit discarded as short are never
-                # synced. unheard-summary-failed: the summary failed, so the unit never syncs it.
-                # unheard-folder-late: the sync records the folder UNHEARD_FOLDER_LATE_MS after the
-                # meeting's end; unheard-folder-never: never, though the unit syncs.
+                # synced. unheard-summary-failed: the summary failed, and no sync of it runs (the
+                # unit's sweep would sync it later); unheard-summary-syncing: the summary failed and
+                # the sweep syncs it now (SYNCING), so its folder comes late, as in
+                # unheard-folder-late. unheard-folder-late: the sync records the folder
+                # UNHEARD_FOLDER_LATE_MS after the first read of the ended meeting, the cleanup's;
+                # unheard-folder-never: never, though the unit syncs.
                 # unheard-session-unreadable: after the step's pause the unit cannot read it.
                 if "unheard-session-unreadable" in SCENARIO and read("delivery-paused-at").strip():
                     return answer(500, {"error": "get session: the database is locked"})
-                summary = "failed" if "unheard-summary-failed" in SCENARIO else "completed" if status == "ended" else "pending"
-                folder = "folder-" + s["id"] if status == "ended" and not s.get("test") and summary == "completed" \
+                syncing = "unheard-summary-syncing" in SCENARIO
+                summary = "failed" if SCENARIO & {"unheard-summary-failed", "unheard-summary-syncing"} \
+                    else "completed" if status == "ended" else "pending"
+                folder = "folder-" + s["id"] if status == "ended" and not s.get("test") and (summary == "completed" or syncing) \
                     and not SCENARIO & {"unheard-no-sync", "unheard-folder-never"} else ""
-                if "unheard-folder-late" in SCENARIO and t < (s["ends_at"] or 0) + UNHEARD_FOLDER_LATE_MS:
-                    folder = ""
+                if SCENARIO & {"unheard-folder-late", "unheard-summary-syncing"} and folder:
+                    if not read("folder-late-first").strip():
+                        write("folder-late-first", "%d\n" % t)
+                    if t < int(read("folder-late-first")) + UNHEARD_FOLDER_LATE_MS:
+                        folder = ""
+                sync = "SYNCED" if folder else "SYNCING" if syncing and status == "ended" else "PENDING"
                 return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
                                                 "test_session": s.get("test", False), "gdrive_folder_id": folder,
-                                                "summary_status": summary},
+                                                "summary_status": summary, "sync_state": sync},
                                     "segments": segments})
         return answer(404, {"error": "get session: not found"})
     if method == "DELETE":
@@ -3634,7 +3643,8 @@ def google_api(method, url, authorization, answer, form, tls, data):
     if url.startswith("https://iam.example/"):
         if authorization != "Bearer %s" % federated:
             return answer(401, {"error": {"code": 401, "message": "no federated token"}})
-        if data != {"scope": ["https://www.googleapis.com/auth/drive.file"], "lifetime": "600s"} or tls.get("--cert") != certificate:
+        if data != {"scope": ["https://www.googleapis.com/auth/drive.file"], "lifetime": "600s"} \
+                or tls.get("--cert") != certificate or tls.get("--key") != key:
             return answer(400, {"error": {"code": 400, "message": "the impersonation asks for more than Drive's file scope"}})
         minted = sum(1 for line in read("google-mints.log").splitlines() if line == "iam")
         log_to("google-mints.log", "iam")
@@ -8310,7 +8320,7 @@ readonly unheard_args='--step unheard-notice --speech @speech.wav --event-timeou
 readonly unheard_scenarios=(silent old answer two wrong-text early late slow long other stranger no-key not-held
   wake probe-dies no-event-id test-session short no-sync timeout edge edge-other after resumed creds-unreadable
   delete-refused env-blocked person person-live token-refused token-expired folder-gone folder-late folder-never
-  session-unreadable summary-failed duplicate)
+  session-unreadable summary-failed summary-syncing duplicate)
 
 run_unheard_notice_cases() {
   local scenario
@@ -8658,6 +8668,8 @@ PY
   expect_rc unheard-folder-never 1
   expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: recorder session echo-1 named no Drive folder within 120 s'
   expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+  # A kept session is deleted after its folder, by hand: no line tells a reader to delete it alone.
+  expect_no_line unheard-folder-never 'delete each by hand'
   [[ ! -s $root/unheard-folder-never/state/deleted.log ]] || check_failed 'unheard-folder-never: the step deleted the session whose folder it never learned'
   expect_rc unheard-session-unreadable 1
   expect_line unheard-session-unreadable 'FAIL: unheard-notice: cleanup: cannot read recorder session echo-1 (GET /api/sessions/echo-1)'
@@ -8667,6 +8679,10 @@ PY
   expect_line unheard-summary-failed 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder:'
   expect_no_line unheard-summary-failed 'named no Drive folder within'
   expect_unheard_deleted unheard-summary-failed echo-1 -
+  # The summary failed, but the unit's sweep syncs the meeting now: the cleanup waits for its folder.
+  expect_rc unheard-summary-syncing 0
+  expect_unheard_deleted unheard-summary-syncing echo-1 folder-echo-1
+  expect_no_line unheard-summary-syncing 'names no Drive folder:'
   # The hub delivers the notice twice (a lost acknowledgement): one message, which passes.
   expect_rc unheard-duplicate 0
   expect_line unheard-duplicate 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
