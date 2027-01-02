@@ -66,6 +66,20 @@ describe('JoinedAgents', () => {
     expect(section()).toBeNull()
   })
 
+  // The tab holds the agents of every meeting it read, so a card must list
+  // the agents of its own meeting and of no other.
+  it('lists only the agents of its own meeting', () => {
+    appState.joinedAgents = new Map([
+      ['s1', { agents: [listening], error: '' }],
+      ['s2', { agents: [left], error: '' }],
+    ])
+    render(JoinedAgents, { sessionId: 's2' })
+
+    const rows = within(section()!).getAllByRole('listitem')
+    expect(rows).toHaveLength(1)
+    expect(within(rows[0]).getByText('Laptop helper')).toBeTruthy()
+  })
+
   it('says why the agents could not be read', () => {
     show('s1', [], 'get session: not found')
     render(JoinedAgents, { sessionId: 's1' })
