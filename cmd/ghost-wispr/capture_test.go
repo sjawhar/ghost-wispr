@@ -976,7 +976,7 @@ func TestCaptureGateRunsTransitionStepsInOrder(t *testing.T) {
 			steps = append(steps, fmt.Sprintf("%s(closed=%v)", name, capture.isClosed()))
 		}
 	}
-	capture = newCaptureGate(step("onPause"), step("settle"), step("beforeResume"))
+	capture = newCaptureGate(step("onPause"), settleWith(step("settle")), step("beforeResume"))
 
 	capture.Pause()
 	capture.Pause()
@@ -1021,7 +1021,7 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 // microphone back.
 func TestCaptureGateSettlesPastAWedgedInflightWrite(t *testing.T) {
 	settled := make(chan struct{})
-	capture := newCaptureGate(nil, func() { close(settled) }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { close(settled) }), nil)
 	capture.writeWait = 50 * time.Millisecond
 	dst := &blockingWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	t.Cleanup(func() { close(dst.release) })
@@ -1044,7 +1044,7 @@ func TestCaptureGateSettlesPastAWedgedInflightWrite(t *testing.T) {
 // write is done, so the session ends after its last audio.
 func TestCaptureGateSettlesAfterInflightWrite(t *testing.T) {
 	settled := make(chan struct{})
-	capture := newCaptureGate(nil, func() { close(settled) }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { close(settled) }), nil)
 	dst := &blockingWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	writer := capture.Writer(dst)
 
@@ -1096,10 +1096,10 @@ func TestCaptureGateControlsDoNotWaitForSettle(t *testing.T) {
 	var settled, resumedEarly atomic.Bool
 	var beforeResumes atomic.Int32
 	capture := newCaptureGate(nil,
-		func() {
+		settleWith(func() {
 			<-release
 			settled.Store(true)
-		},
+		}),
 		func() {
 			if !settled.Load() {
 				resumedEarly.Store(true)
@@ -1149,7 +1149,7 @@ func TestCaptureGateStaysClosedWhenBeforeResumeRepause(t *testing.T) {
 func TestCaptureGatePauseCancelsPendingResume(t *testing.T) {
 	runParallel(t)
 	release := make(chan struct{})
-	capture := newCaptureGate(nil, func() { <-release }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-release }), nil)
 
 	capture.Pause()
 	returnsAtOnce(t, "Resume", capture.Resume)
@@ -1174,14 +1174,14 @@ func TestCaptureGateStaleResumeDoesNotOpenALaterPause(t *testing.T) {
 	runParallel(t)
 	first, release := make(chan struct{}), make(chan struct{})
 	var settles atomic.Int32
-	capture := newCaptureGate(nil, func() {
+	capture := newCaptureGate(nil, settleWith(func() {
 		switch settles.Add(1) {
 		case 1:
 			<-first
 		case 2:
 			<-release
 		}
-	}, nil)
+	}), nil)
 
 	// Two Resumes wait on the first pause; one of them opens the gate.
 	capture.Pause()
@@ -1213,14 +1213,14 @@ func TestCaptureGateStaleOpeningDoesNotOpenALaterPause(t *testing.T) {
 	runParallel(t)
 	first, release := make(chan struct{}), make(chan struct{})
 	var settles atomic.Int32
-	capture := newCaptureGate(nil, func() {
+	capture := newCaptureGate(nil, settleWith(func() {
 		switch settles.Add(1) {
 		case 1:
 			<-first
 		case 2:
 			<-release
 		}
-	}, nil)
+	}), nil)
 	bothChecking, staleRelease := make(chan struct{}), make(chan struct{})
 	var staleOnce, releaseOnce sync.Once
 	letStale := func() { staleOnce.Do(func() { close(staleRelease) }) }
@@ -1304,7 +1304,7 @@ func TestCaptureGateResumeAfterAQueuedPauseIsNotLost(t *testing.T) {
 // Pause and Resume from many callers at once (HTTP requests, a hardware
 // button) neither panic nor leave the gate half switched.
 func TestCaptureGateConcurrentPauseResume(t *testing.T) {
-	capture := newCaptureGate(func() {}, func() {}, func() {})
+	capture := newCaptureGate(func() {}, settleWith(func() {}), func() {})
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Add(1)
@@ -1502,6 +1502,11 @@ func (f *fakeSessions) finalizeReply() {
 	close(f.finalized)
 }
 
+// EndContext ends with ctx: the fake's end waits for nothing.
+func (f *fakeSessions) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+
 func (f *fakeSessions) ForceEndSession(context.Context) error {
 	f.log.add("end-session")
 	f.mu.Lock()
@@ -1662,7 +1667,7 @@ func TestWedgedDeepgramFinalizeDoesNotKeepTheMicOff(t *testing.T) {
 func TestCaptureStateReportsAStalledResume(t *testing.T) {
 	runParallel(t)
 	release := make(chan struct{})
-	capture := newCaptureGate(nil, func() { <-release }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-release }), nil)
 	capture.stallAfter = 50 * time.Millisecond
 	open := fakeMicState(true)
 
@@ -2200,7 +2205,7 @@ func (g countingResumeGate) resumeWith(t resumeTicket, persist func() error) err
 // if the refusal callback runs while openAfter still holds g.control.
 func TestGateOpenRefusalDoesNotDeadlockConcurrentResume(t *testing.T) {
 	settled := make(chan struct{})
-	capture := newCaptureGate(nil, func() { <-settled }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-settled }), nil)
 	store := &pauseStoreFake{}
 	var resumeCalls atomic.Int32
 	secondRequest := make(chan struct{})
@@ -2257,5 +2262,16 @@ func TestGateOpenRefusalDoesNotDeadlockConcurrentResume(t *testing.T) {
 	case <-refused:
 	case <-time.After(testWait):
 		t.Fatal("gate-open refusal callback deadlocked")
+	}
+}
+
+// settleWith is a gate's settle step that runs f and releases no session
+// end's context (newCaptureGate).
+func settleWith(f func()) func() (release func()) {
+	return func() func() {
+		if f != nil {
+			f()
+		}
+		return nil
 	}
 }

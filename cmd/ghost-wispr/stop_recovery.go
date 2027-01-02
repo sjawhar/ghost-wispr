@@ -191,8 +191,12 @@ func (r *stopRecovery) retry(ctx context.Context, warnings *warningsRegistry, re
 // (backgroundWork: what a session's end leaves running, the merge hook, the
 // retries, the sweeps), which the stop cuts off, and for the start's
 // retries, which the stop has cancelled, so the database closes under none of
-// them and the stop still ends on time. A refinement or summary cut off stays
-// running in the store, for the next start (stopping.ErrStopped).
+// them. The words flushes took, a pause's session end that finishes an end
+// the stop's own end left failed, and the stop's own end once the words it
+// waited for are stored, are waited for up to the session manager's
+// stored-words grace (session.DefaultStoredWordsGrace) past the deadline,
+// so the stop ends under systemd's stop timeout. A refinement or summary cut
+// off stays running in the store, for the next start (stopping.ErrStopped).
 func (r *stopRecovery) stop(shutdownCtx context.Context, manager shutdownSessionEnder, lifecycleWait time.Duration) {
 	if err := manager.ForceEndSession(shutdownCtx); err != nil {
 		slog.Warn("force end session failed", "error", err)

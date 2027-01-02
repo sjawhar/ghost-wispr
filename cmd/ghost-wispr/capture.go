@@ -104,8 +104,10 @@ var errClosedSinceMicOpen = errors.New("the capture gate closed while the microp
 // A transition runs up to three steps. onPause runs inside Pause, just before
 // the gate closes, and must not wait on anything: audio passes until it
 // returns. settle runs in the background once no write that passed the gate
-// before the pause is still running. beforeResume runs after the pause has
-// settled and before the gate opens.
+// before the pause is still running; it can return the release of the
+// context its session end ran on (session.Manager.EndContext), which runs
+// once the settlement's work has ended (startSettling). beforeResume runs
+// after the pause has settled and before the gate opens.
 //
 // Pause and Resume never wait for settle (it ends the session, which can take
 // as long as encoding its recording). Resume moves the switch at once; the gate
@@ -116,7 +118,7 @@ var errClosedSinceMicOpen = errors.New("the capture gate closed while the microp
 // ReleaseLightHold, through the same settle and checks as a Resume.
 type captureGate struct {
 	onPause             func()
-	settle              func()
+	settle              func() (release func())
 	beforeResume        func()
 	beforeResumeRequest func() error
 	beforeGateOpen      func() error
@@ -226,7 +228,7 @@ func (g *captureGate) audioFlowing() bool {
 	return at == 0 || time.Since(time.Unix(0, at)) <= g.audioStall
 }
 
-func newCaptureGate(onPause, settle, beforeResume func()) *captureGate {
+func newCaptureGate(onPause func(), settle func() (release func()), beforeResume func()) *captureGate {
 	resumed := make(chan struct{})
 	close(resumed)
 	g := &captureGate{
@@ -530,9 +532,13 @@ func (g *captureGate) closeGate() {
 // session, which flushes its buffered words to the store. It runs as work the
 // stop waits for (background), so the store closes under none of it; once the
 // stop has run it does not run, and settled still closes. With no background
-// it runs on a goroutine of its own.
+// it runs on a goroutine of its own. The context settle's session end ran on
+// is released only once that work has ended: a stop past its deadline that
+// found the end released and its work still running would give up on the
+// work, and return its deadline's error for a pause's end that finished
+// within the stored-words grace.
 func (g *captureGate) startSettling(settled chan struct{}) {
-	settle := func() {
+	settle := func() (release func()) {
 		if !g.waitForInflightWrites() {
 			// Its chunk is from before the pause. Nothing orders it before
 			// the resume: it can reach Deepgram late, and if it reaches the
@@ -540,20 +546,25 @@ func (g *captureGate) startSettling(settled chan struct{}) {
 			// next session's recording.
 			slog.Warn("capture pause: an audio write was still running; settling without it", "waited", g.writeWait)
 		}
-		if g.settle != nil {
-			g.settle()
+		if g.settle == nil {
+			return nil
 		}
+		return g.settle()
 	}
 	go func() {
 		defer close(settled)
+		var release func()
 		if g.background == nil {
-			settle()
-			return
+			release = settle()
+		} else {
+			_ = g.background.Run(context.Background(), func(context.Context) error {
+				release = settle()
+				return nil
+			})
 		}
-		_ = g.background.Run(context.Background(), func(context.Context) error {
-			settle()
-			return nil
-		})
+		if release != nil {
+			release()
+		}
 	}()
 }
 
@@ -1380,6 +1391,7 @@ type captureSessions interface {
 	ResumeCapture()
 	ActiveSession() (string, time.Time)
 	AwaitFinalize() <-chan struct{}
+	EndContext(ctx context.Context) (context.Context, context.CancelFunc)
 	ForceEndSession(ctx context.Context) error
 }
 
@@ -1416,13 +1428,16 @@ type deepgramFinalizer interface{ Finalize() error }
 // file that never returns, keeps the microphone off until it recovers or the
 // process restarts; the capture reports resuming, then stalled, meanwhile.
 //
-// At shutdown (ctx ends) the pause stops retrying the session end, and the
-// gate's opening opens nothing (stopCtx): the mic loops drop every buffer
-// written after shutdown began anyway, and end.
+// At shutdown (ctx ends) the pause starts no retry of the session end, and
+// the gate's opening opens nothing (stopCtx): the mic loops drop every buffer
+// written after shutdown began anyway, and end. An attempt under way, or one
+// that begins after ctx ended, goes on up to the stop's limit
+// (session.Manager.EndContext): it waits for the stop's own end of the
+// session, then finishes it if it failed.
 func newSessionCaptureGate(ctx context.Context, sessions captureSessions, preroll interface{ DiscardPreroll() }, deepgram func() deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) *captureGate {
 	g := newCaptureGate(
 		sessions.PauseCapture,
-		func() { settleCapturePause(ctx, sessions, deepgram(), finalizeWait, endRetry, logf) },
+		func() func() { return settleCapturePause(ctx, sessions, deepgram(), finalizeWait, endRetry, logf) },
 		func() {
 			preroll.DiscardPreroll()
 			sessions.ResumeCapture()
@@ -1433,7 +1448,10 @@ func newSessionCaptureGate(ctx context.Context, sessions captureSessions, prerol
 	return g
 }
 
-func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) {
+// settleCapturePause ends the paused session, and returns the release of the
+// context its last end ran on, which the caller runs once the work it runs
+// in has ended (startSettling); it is never nil.
+func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) (release func()) {
 	// A session start under way finishes before anything else, so its session
 	// is the one this pause ends. Its database writes are not bounded.
 	sessions.WaitForSessionStarts()
@@ -1474,20 +1492,23 @@ func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgr
 	// the recorder's encode time limit) and writes the database, which is not.
 	// An end that fails leaves the session current, so it is retried until it
 	// succeeds, or until shutdown; giving up would open the gate onto that
-	// session.
+	// session. A failed attempt's context is released before the wait for the
+	// retry, so a stop past its deadline does not wait for that wait.
 	wait := endRetry
 	for {
-		err := sessions.ForceEndSession(ctx)
+		end, cancel := sessions.EndContext(ctx)
+		err := sessions.ForceEndSession(end)
 		if err == nil || errors.Is(err, session.ErrNoActiveSession) || ctx.Err() != nil {
-			return
+			return cancel
 		}
+		cancel()
 		slog.Warn("end session on capture pause failed; retrying", "retry_in", wait, "error", err)
 		retry := time.NewTimer(wait)
 		select {
 		case <-retry.C:
 		case <-ctx.Done():
 			retry.Stop()
-			return
+			return func() {}
 		}
 		wait = min(2*wait, captureEndRetryMax)
 	}

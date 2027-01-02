@@ -80,7 +80,7 @@ func TestALateWakeFromBeforeAPauseDoesNotReachTheVoice(t *testing.T) {
 				return ok
 			})
 			manager.PauseCapture()
-			settleCapturePause(ctx, manager, rc, 200*time.Millisecond, testEndRetry, nopLogf)
+			settleCapturePause(ctx, manager, rc, 200*time.Millisecond, testEndRetry, nopLogf)()
 			recorder.DiscardPreroll()
 			manager.ResumeCapture()
 			say(20, 21, 22, 23) // "Seven quiet violins play.", said after the resume

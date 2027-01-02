@@ -6,18 +6,24 @@ import (
 	"time"
 )
 
+// TestDetectorSilenceTriggersSessionEnd fails if the silence timer does not
+// run out, or if its callback is not given the session the timer was armed
+// for.
 func TestDetectorSilenceTriggersSessionEnd(t *testing.T) {
 	detector := NewDetector(30 * time.Millisecond)
 
-	done := make(chan struct{}, 1)
-	detector.OnSessionEnd(func() {
-		done <- struct{}{}
+	done := make(chan string, 1)
+	detector.OnSessionEnd(func(session string) {
+		done <- session
 	})
 
-	detector.OnUtteranceEnd()
+	detector.OnUtteranceEnd("armed")
 
 	select {
-	case <-done:
+	case session := <-done:
+		if session != "armed" {
+			t.Fatalf("the callback was given session %q, want the one the timer was armed for", session)
+		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("expected session end callback to fire")
 	}
@@ -27,11 +33,11 @@ func TestDetectorSpeechResetsTimer(t *testing.T) {
 	detector := NewDetector(80 * time.Millisecond)
 
 	var fired atomic.Int32
-	detector.OnSessionEnd(func() {
+	detector.OnSessionEnd(func(string) {
 		fired.Add(1)
 	})
 
-	detector.OnUtteranceEnd()
+	detector.OnUtteranceEnd("")
 	time.Sleep(20 * time.Millisecond)
 	detector.OnSpeech()
 
@@ -48,11 +54,11 @@ func TestDetectorSupportsConfigurableTimeout(t *testing.T) {
 	shortDone := make(chan struct{}, 1)
 	longDone := make(chan struct{}, 1)
 
-	short.OnSessionEnd(func() { shortDone <- struct{}{} })
-	long.OnSessionEnd(func() { longDone <- struct{}{} })
+	short.OnSessionEnd(func(string) { shortDone <- struct{}{} })
+	long.OnSessionEnd(func(string) { longDone <- struct{}{} })
 
-	short.OnUtteranceEnd()
-	long.OnUtteranceEnd()
+	short.OnUtteranceEnd("")
+	long.OnUtteranceEnd("")
 
 	select {
 	case <-shortDone:
@@ -77,13 +83,13 @@ func TestDetector_SetTimeout(t *testing.T) {
 	d := NewDetector(10 * time.Second) // Long timeout initially
 
 	var called atomic.Int32
-	d.OnSessionEnd(func() { called.Add(1) })
+	d.OnSessionEnd(func(string) { called.Add(1) })
 
 	// Update to very short timeout.
 	d.SetTimeout(20 * time.Millisecond)
 
 	// Trigger utterance end — should use new short timeout.
-	d.OnUtteranceEnd()
+	d.OnUtteranceEnd("")
 
 	<-time.After(200 * time.Millisecond)
 
@@ -97,9 +103,9 @@ func TestDetector_SetTimeout_IgnoresZero(t *testing.T) {
 	d.SetTimeout(0) // Should be ignored
 
 	var called atomic.Int32
-	d.OnSessionEnd(func() { called.Add(1) })
+	d.OnSessionEnd(func(string) { called.Add(1) })
 
-	d.OnUtteranceEnd()
+	d.OnUtteranceEnd("")
 
 	<-time.After(200 * time.Millisecond)
 
