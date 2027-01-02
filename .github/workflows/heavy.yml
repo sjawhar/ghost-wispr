@@ -4,10 +4,10 @@ name: Heavy
 # too heavy for a shared machine, such as a -race run of a whole package or a high -count. Each job
 # runs the command once at the root of the commit's tree, with HEAVY_SHARD (0 to runs - 1) and
 # HEAVY_SHARDS (runs) set, so the command can split its work between the jobs. Each job uploads its
-# log, which says how far the job got and then holds what the command printed, as the artifact
-# log-shard-<shard>, kept 3 days. The run is named for the token, so the caller that dispatched it
-# finds it among the others. The repository is public, and so are a run's inputs, logs and
-# artifacts.
+# log, which says how far the job got, holds what the command printed and says how the command
+# ended, as the artifact log-shard-<shard>, kept 3 days. The run is named for the token, so the
+# caller that dispatched it finds it among the others. The repository is public, and so are a
+# run's inputs, logs and artifacts.
 #
 # GitHub shows each job as a check on the commit at the tip of the branch the run was dispatched on
 # (main, unless the caller names another branch), not on the commit under test: a command that
@@ -171,18 +171,35 @@ jobs:
           HEAVY_SHARD: ${{ matrix.shard }}
           HEAVY_SHARDS: ${{ inputs.runs }}
         run: |
-          set -o pipefail
+          set +e
           bash -c "$CMD" 2>&1 | tee -a "$RUNNER_TEMP/heavy.log"
+          codes=("${PIPESTATUS[@]}")
+          echo "the command exited ${codes[0]}" | tee -a "$RUNNER_TEMP/heavy.log"
+          echo "${codes[0]}" >"$RUNNER_TEMP/heavy.exit"
+          if ((codes[1] != 0)); then
+            echo "::error::tee exited ${codes[1]}, so the log may lack some of the output"
+            exit 1
+          fi
+          exit "${codes[0]}"
 
+      # A step that reaches its timeout, or a cancelled run, stops the command before the step above
+      # can write how it ended.
       - name: Say where the job stopped
-        if: ${{ always() && steps.cmd.outcome == 'skipped' }}
+        if: ${{ always() }}
         env:
+          CMD_OUTCOME: ${{ steps.cmd.outcome }}
+          TIMEOUT: ${{ inputs.timeout }}
           STEPS: >-
             workflow checkout ${{ steps.workflow-checkout.outcome }}, commit checkout ${{ steps.checkout.outcome }},
             HEAD check ${{ steps.head.outcome }}, Go ${{ steps.go.outcome }},
             packages ${{ steps.packages.outcome }}, placeholder ${{ steps.placeholder.outcome }}
         run: |
-          echo "the command did not run; the steps before it: $STEPS" | tee -a "$RUNNER_TEMP/heavy.log"
+          if [[ $CMD_OUTCOME == skipped ]]; then
+            echo "the command did not run; the steps before it: $STEPS" | tee -a "$RUNNER_TEMP/heavy.log"
+          elif [[ ! -f $RUNNER_TEMP/heavy.exit ]]; then
+            echo "the command did not end: its step stopped ($CMD_OUTCOME) at its timeout of $TIMEOUT minutes, or the run was cancelled" |
+              tee -a "$RUNNER_TEMP/heavy.log"
+          fi
 
       - name: Upload the job's log
         if: ${{ always() }}

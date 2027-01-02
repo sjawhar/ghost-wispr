@@ -21,21 +21,32 @@ actions=("$repo_root"/.github/actions/*/action.yml "$repo_root"/.github/actions/
 checked=0
 local_actions=0
 failed=0
-# A docker or JavaScript action runs what its image or script says, which no uses: line shows.
+# A docker or JavaScript action runs what its image or script says, which no uses: line shows. Every
+# using: line must say composite, so a composite line in a description cannot hide another.
+composite='^[[:space:]]+using:[[:space:]]*["'\'']?composite["'\'']?[[:space:]]*$'
 for action in "${actions[@]}"; do
-  if ! grep -Eq '^[[:space:]]+using:[[:space:]]*["'\'']?composite["'\'']?[[:space:]]*$' "$action"; then
+  usings=$(grep -E '^[[:space:]]*["'\'']?using["'\'']?[[:space:]]*:' "$action" || true)
+  if [[ -z $usings ]] || grep -Evq "$composite" <<<"$usings"; then
     printf '%s: not a composite action, so this test cannot read what it runs\n' \
       "${action#"$repo_root"/}" >&2
     failed=$((failed + 1))
   fi
 done
+# A uses key in quotes or with a space before its colon is still a uses: line to YAML.
+odd_uses='^[[:space:]]*-?[[:space:]]*("uses"|'\''uses'\''|uses[[:space:]]+)[[:space:]]*:'
 for file in "${workflows[@]}" "${actions[@]}"; do
   line_number=0
   # The || reads a last line that has no newline.
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
-    if [[ $line =~ [{,][[:space:]]*uses: ]]; then
+    if [[ $line =~ [{,][[:space:]]*[\"\']?uses[\"\']?[[:space:]]*: ]]; then
       printf '%s:%d: a uses: in flow style, which this test cannot read: %s\n' \
+        "${file#"$repo_root"/}" "$line_number" "$line" >&2
+      failed=$((failed + 1))
+      continue
+    fi
+    if [[ $line =~ $odd_uses ]]; then
+      printf '%s:%d: a uses key this test cannot read; write it as uses: with no quotes: %s\n' \
         "${file#"$repo_root"/}" "$line_number" "$line" >&2
       failed=$((failed + 1))
       continue
