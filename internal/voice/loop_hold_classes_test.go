@@ -554,7 +554,7 @@ type edgeResult struct {
 }
 
 // runEdge runs o with the hold or without it.
-func runEdge(t *testing.T, keeps, held bool, o edgeOrder) (got edgeResult) {
+func runEdge(t *testing.T, keeps, held bool, o *edgeOrder) (got edgeResult) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ok := tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK}
@@ -671,8 +671,9 @@ func runEdge(t *testing.T, keeps, held bool, o edgeOrder) (got edgeResult) {
 		}
 		release()
 		got.heard = roomWords(t, r)
-		for _, run := range r.tools.runsNow() {
-			got.runs[run.ID] = run.SessionID
+		runs := r.tools.runsNow()
+		for i := range runs {
+			got.runs[runs[i].ID] = runs[i].SessionID
 		}
 		r.voice.mu.Lock()
 		talks := slices.Clone(r.voice.talks)
@@ -684,8 +685,10 @@ func runEdge(t *testing.T, keeps, held bool, o edgeOrder) (got edgeResult) {
 				}
 			}
 		}
-		for _, row := range r.rec.rows("said") {
-			got.said[row.SessionID] = append(got.said[row.SessionID], row.Text)
+		said := r.rec.rows("said")
+		for i := range said {
+			id := said[i].SessionID
+			got.said[id] = append(got.said[id], said[i].Text)
 		}
 	})
 	return got
@@ -694,7 +697,7 @@ func runEdge(t *testing.T, keeps, held bool, o edgeOrder) (got edgeResult) {
 // keepsWhatNoHoldKeeps fails t if the run with the hold lost a word of the room, a function,
 // a result or an answer that the same events without the hold keep. With
 // limit, the hold refuses the one speech of the late voice that is taken without it, and no more.
-func keepsWhatNoHoldKeeps(t *testing.T, o edgeOrder, plain, got edgeResult, limit bool) {
+func keepsWhatNoHoldKeeps(t *testing.T, o *edgeOrder, plain, got edgeResult, limit bool) {
 	t.Helper()
 	all := func(m map[string][]string) []string { return slices.Concat(slices.Collect(maps.Values(m))...) }
 	if plain.took["c1"] != 1 {
@@ -801,7 +804,7 @@ func TestTheSettlePeriodsOfAHeldAnswer(t *testing.T) {
 			for _, p := range tc.edges {
 				t.Run(fmt.Sprintf("%s/%s/%d tenths", tc.name, lc.name, p), func(t *testing.T) {
 					o := tc.order(p)
-					plain, got := runEdge(t, lc.keeps, false, o), runEdge(t, lc.keeps, true, o)
+					plain, got := runEdge(t, lc.keeps, false, &o), runEdge(t, lc.keeps, true, &o)
 					for path, res := range map[string]edgeResult{"without the hold": plain, "with the hold": got} {
 						t.Logf("%s: exchange %v, found %v, called %v, runs %v, took %v, heard %v, said %v, lost %v",
 							path, res.exchange, res.found, res.called, res.runs, res.took, res.heard, res.said, res.lost)
@@ -809,7 +812,7 @@ func TestTheSettlePeriodsOfAHeldAnswer(t *testing.T) {
 							tc.check(t, p, path, res)
 						}
 					}
-					keepsWhatNoHoldKeeps(t, o, plain, got, lc.keeps && slices.Contains(tc.limit, p))
+					keepsWhatNoHoldKeeps(t, &o, plain, got, lc.keeps && slices.Contains(tc.limit, p))
 				})
 			}
 		}

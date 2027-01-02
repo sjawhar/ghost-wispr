@@ -165,17 +165,17 @@ func runOrder(t *testing.T, o timedOrder, holds bool) orderResult {
 			})
 		}
 		runs := r.tools.runsNow()
-		for _, call := range runs[ran:] {
+		for ; ran < len(runs); ran++ {
 			moved = true
-			d, ok := slow[call.ID]
+			id := runs[ran].ID
+			d, ok := slow[id]
 			if !ok {
 				d = o.function
 			}
 			after(d, func() {
-				r.tools.release(call.ID, tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+				r.tools.release(id, tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
 			})
 		}
-		ran = len(runs)
 		r.voice.mu.Lock()
 		talks := slices.Clone(r.voice.talks)
 		r.voice.mu.Unlock()
@@ -214,7 +214,9 @@ func runOrder(t *testing.T, o timedOrder, holds bool) orderResult {
 	}
 	drainRecord(t, r)
 	got := orderResult{map[string][]string{}, map[string][]string{}}
-	for _, row := range r.rec.all() {
+	rows := r.rec.all()
+	for i := range rows {
+		row := &rows[i]
 		if deleted && row.SessionID == "sess-1" {
 			continue
 		}

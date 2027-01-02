@@ -66,9 +66,10 @@ func (c *wordsTalk) send(t *testing.T, events ...voice.TalkEvent) {
 	t.Helper()
 	c.sendMu.RLock()
 	defer c.sendMu.RUnlock()
-	for _, e := range append(events, voice.TalkEvent{}) { // the loop takes the empty one once it handled those before
+	events = append(events, voice.TalkEvent{}) // the loop takes the empty one once it handled those before
+	for i := range events {
 		select {
-		case c.events <- e:
+		case c.events <- events[i]:
 		case <-c.stop:
 			t.Fatal("the conversation closed before the loop took its event")
 		case <-time.After(testWait):
@@ -416,9 +417,9 @@ func (r *wordsRig) heardIn(ids ...string) []string {
 		if err != nil {
 			r.t.Fatal(err)
 		}
-		for _, row := range rows {
-			if row.Kind == "heard" {
-				heard = append(heard, row.Text)
+		for i := range rows {
+			if rows[i].Kind == "heard" {
+				heard = append(heard, rows[i].Text)
 			}
 		}
 	}
