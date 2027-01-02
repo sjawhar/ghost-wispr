@@ -177,7 +177,7 @@ func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
 		if time.Now().After(deadline) {
 			close(release)
 			pages.Wait()
-			t.Fatalf("while the read of agent-1 was out, at most %d of %d page reads waited for it at once; the others did not wait for its answer", most, readers)
+			t.Fatalf("while the read of agent-1 was out, the most page reads seen waiting for it at once was %d of %d; the others did not wait for its answer", most, readers)
 		}
 	}
 	close(release)

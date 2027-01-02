@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/svelte'
+import { cleanup, render, screen, within } from '@testing-library/svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import JoinedAgents from '../JoinedAgents.svelte'
 import { appState, resetState } from '../../lib/state.svelte'
@@ -67,17 +67,24 @@ describe('JoinedAgents', () => {
   })
 
   // The tab holds the agents of every meeting it read, so a card must list
-  // the agents of its own meeting and of no other.
+  // the agents of its own meeting and of no other. Each meeting's card is
+  // checked, so a card that reads one fixed entry of the tab fails one check.
   it('lists only the agents of its own meeting', () => {
     appState.joinedAgents = new Map([
       ['s1', { agents: [listening], error: '' }],
       ['s2', { agents: [left], error: '' }],
     ])
-    render(JoinedAgents, { sessionId: 's2' })
-
-    const rows = within(section()!).getAllByRole('listitem')
-    expect(rows).toHaveLength(1)
-    expect(within(rows[0]).getByText('Laptop helper')).toBeTruthy()
+    const cards: [sessionId: string, title: string][] = [
+      ['s1', 'Agents join a meeting'],
+      ['s2', 'Laptop helper'],
+    ]
+    for (const [sessionId, title] of cards) {
+      render(JoinedAgents, { sessionId })
+      const rows = within(section()!).getAllByRole('listitem')
+      expect(rows, `the card of ${sessionId}`).toHaveLength(1)
+      expect(within(rows[0]).getByText(title)).toBeTruthy()
+      cleanup()
+    }
   })
 
   it('says why the agents could not be read', () => {
