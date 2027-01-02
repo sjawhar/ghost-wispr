@@ -226,16 +226,21 @@ func stopFenceManager(t *testing.T, manager *Manager) {
 }
 
 // TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks fails if a
-// run of the search index over a session's older text, which ends after a
-// run over its newer text, leaves a chunk of the older text stored. The
-// session's summary indexes its live words. That run waits before its first
-// read of the stored chunks while a refinement publishes other words at the
-// same transcript generation, and the summary the publication started, made
-// as the refinement's commit makes it, indexes them. Then the older run goes
-// on. Only the newer run's chunks may be left.
-// When the newer text is shorter, the older run's writes would leave chunks
-// past the newer text's end; when it is longer, the older run's removal of
-// the chunks past its own end would take the newer run's.
+// run of the search index over a session's older text, which goes on after a
+// run over its newer text ended, leaves a chunk of the older text stored, or
+// embeds a chunk once it goes on. The session's summary indexes its live
+// words. That run waits before its first read of the stored chunks while a
+// refinement publishes other words at the same transcript generation, and
+// the summary the publication started, made as the refinement's commit
+// makes it, indexes them. Then the older run goes on. Its first write, the
+// removal of the chunks past its text's end, must be refused, since the
+// session no longer has that text; it then reads the newer text, every chunk
+// of which is stored, and embeds nothing. Only the newer run's chunks may be
+// left.
+// The chunks alone do not show a removal the store took although the text
+// changed: when the newer text is longer, the older run removes the newer
+// run's chunks past its own end, and its re-read embeds them and writes them
+// back. The older run's embedding calls show it, in both cases.
 func TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks(t *testing.T) {
 	for _, tc := range []struct{ name, older, newer string }{
 		{"the newer text is shorter", fenceLongText, fenceShortText},
@@ -244,8 +249,9 @@ func TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFenceSession(t, tc.older)
 			held := newHeldReadStore(store)
+			embedder := &wordCountEmbedder{}
 			manager := NewManager(store, nil, summarizerMock{}, nil, nil, 0)
-			manager.SetIndexer(embedding.NewIndexer(&wordCountEmbedder{}, held, fenceChunkWords))
+			manager.SetIndexer(embedding.NewIndexer(embedder, held, fenceChunkWords))
 
 			held.armed.Store(true)
 			summarizeFence(t, manager, "s")
@@ -254,11 +260,15 @@ func TestAnOlderIndexThatEndsAfterANewerOneLeavesOnlyTheNewerChunks(t *testing.T
 			refineFence(t, manager, store, "s", tc.newer)
 			want := fenceChunksOf(tc.newer)
 			waitForFenceChunks(t, store, "s", want)
+			callsBefore := embedder.calls.Load()
 
 			close(held.release)
 			stopFenceManager(t, manager)
 			if got := fenceStoredChunks(t, store, "s"); !maps.Equal(got, want) {
 				t.Fatalf("after the older run ended, the session has chunks %v; want only the newer run's, %v (the older text's are %v)", got, want, fenceChunksOf(tc.older))
+			}
+			if calls := embedder.calls.Load() - callsBefore; calls != 0 {
+				t.Fatalf("the older run made %d embedding calls once it went on; want none: the store must refuse its removal of the chunks past its text's end, and every chunk of the newer text is stored", calls)
 			}
 		})
 	}
