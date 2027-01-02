@@ -27,7 +27,8 @@
 # With --runs N the driver first names both revisions: the driver's, the checkout's HEAD, with no
 # change under deploy/pi; and the unit's, the commit /api/version gives. Then it reads four
 # preconditions, prints each, and refuses to go on if one fails:
-#   1. each agent session prints the unit's address, https://PI_HOST, in GHOST_WISPR_HOST;
+#   1. each agent session, and the control session, prints the unit's address, https://PI_HOST, in
+#      GHOST_WISPR_HOST;
 #   2. the catalog pins the plugin at the pin commit; each agent session started after the commit
 #      that pinned it, from the time its id carries (a version 7 UUID); and each lists the skill in
 #      `omp skill list`, and the control session does not;
@@ -656,18 +657,25 @@ read_catalog() {
   pass "precondition: the catalog $catalog_repo pins $catalog_plugin at $catalog_pin, since $since"
 }
 
+# check_host SESSION NAME: agent session SESSION, named NAME in the lines, prints the unit's address
+# in GHOST_WISPR_HOST.
+check_host() {
+  local value
+  if ! value=$(agent_exec "$1" 'printenv GHOST_WISPR_HOST' 2>"$work/exec.err"); then
+    if [[ -s $work/exec.err ]]; then
+      unknown "cannot run a command in agent session $1: $(tail -n 1 "$work/exec.err")"
+    fi
+    precondition_fails "$2 prints no GHOST_WISPR_HOST"
+  elif [[ $value != "$unit_address" ]]; then
+    precondition_fails "$2 prints GHOST_WISPR_HOST $value, not $unit_address"
+  else
+    pass "precondition: $2 prints GHOST_WISPR_HOST $value"
+  fi
+}
+
 check_agent() {
   local session=$1 value started
-  if ! value=$(agent_exec "$session" 'printenv GHOST_WISPR_HOST' 2>"$work/exec.err"); then
-    if [[ -s $work/exec.err ]]; then
-      unknown "cannot run a command in agent session $session: $(tail -n 1 "$work/exec.err")"
-    fi
-    precondition_fails "$session prints no GHOST_WISPR_HOST"
-  elif [[ $value != "$unit_address" ]]; then
-    precondition_fails "$session prints GHOST_WISPR_HOST $value, not $unit_address"
-  else
-    pass "precondition: $session prints GHOST_WISPR_HOST $value"
-  fi
+  check_host "$session" "$session"
   if ! started=$(uuid_ms "$session"); then
     unknown "agent session $session is not a version 7 UUID, so the driver cannot read when it started"
   elif [[ -z $pinned_ms ]]; then
@@ -686,8 +694,12 @@ check_agent() {
   fi
 }
 
+# check_control_agent: the control session reaches the unit as the nine do, so that its absence from
+# the list and the log is the skill's absence, not an agent that cannot reach the unit; and it lacks
+# the skill.
 check_control_agent() {
   local value
+  check_host "$control" "the control session $control"
   value=$(agent_exec "$control" 'omp skill list' 2>"$work/exec.err") \
     || unknown "cannot run omp skill list in the control session $control: $(tail -n 1 "$work/exec.err")"
   ! grep -Eq "^$skill([[:space:]]|\$)" <<<"$value" \

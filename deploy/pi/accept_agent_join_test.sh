@@ -182,6 +182,10 @@ def setup(flags):
         agents[control]["behaviour"] = {"joins": False, "reads": True}
     if "control-has-skill" in flags:
         agents[control]["skills"] = True
+    if "control-no-host" in flags:
+        agents[control]["host"] = None
+    if "control-other-host" in flags:
+        agents[control]["host"] = "https://other.example-tailnet.ts.net"
     if "agent-no-host" in flags:
         agents[ids[0]]["host"] = None
     if "agent-other-host" in flags:
@@ -719,6 +723,7 @@ want_line '^PASS: precondition: the unit records 20270102100000, which is not a 
 want_line '^PASS: control: the test Envoy session [0-9a-f-]{36} is in the list of agents that listen to 20270102100000'
 want_line '^PASS: control: the log shows the test Envoy session [0-9a-f-]{36} read a range of 20270102100000 as the reader'
 want_line '^PASS: control: the test Envoy session [0-9a-f-]{36} left the list'
+want_line "^PASS: precondition: the control session $control prints GHOST_WISPR_HOST https://ghost-wispr\\.example-tailnet\\.ts\\.net\$"
 want_line "^PASS: negative control: $control, which lacks the skill, is not in the list of agents that listen to 20270102100000"
 want_line "^PASS: negative control: the log holds no read by $control, and it shows the driver's marker read"
 want_line '^RESULT: PASS'
@@ -821,7 +826,8 @@ want_line "^UNKNOWN: .*journal"
 
 # ---- the preconditions ----
 
-for scenario in agent-no-host agent-other-host agent-no-skill agent-before-pin pin-not-moved unit-older no-route; do
+for scenario in agent-no-host agent-other-host agent-no-skill agent-before-pin pin-not-moved unit-older no-route \
+  control-no-host control-other-host; do
   setup "$scenario"
   run_driver --runs 1 --window 2
   want_rc 1
@@ -852,6 +858,14 @@ want_line "^FAIL: precondition: the unit runs $other_rev, which does not hold th
 setup no-route
 run_driver --runs 1 --window 2
 want_line '^FAIL: precondition: GET /api/sessions/20270102100000/joined-agents answered 404'
+# A control session that cannot reach the unit would pass the negative control for that reason, not
+# for the skill it lacks.
+setup control-no-host
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: the control session $control prints no GHOST_WISPR_HOST\$"
+setup control-other-host
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: the control session $control prints GHOST_WISPR_HOST https://other\\.example-tailnet\\.ts\\.net, not https://ghost-wispr\\.example-tailnet\\.ts\\.net"
 
 for scenario in no-recording test-session control-has-skill reviewer not-live no-delivery already-joined; do
   setup "$scenario"
