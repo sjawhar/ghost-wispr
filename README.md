@@ -1385,6 +1385,9 @@ go test ./...
 # filesystem. Where /dev/shm counts against a container's memory limit, keep them on disk: with
 # GHOST_WISPR_TEST_TMP_ON_DISK=1 they stay in GOTMPDIR, else TMPDIR, else /tmp
 GHOST_WISPR_TEST_TMP_ON_DISK=1 go test ./...
+# The voice acceptance test keeps its fake Pi's files in /dev/shm too; the same setting keeps them
+# in TMPDIR, else /tmp
+GHOST_WISPR_TEST_TMP_ON_DISK=1 bash deploy/pi/accept_voice_test.sh
 
 # The build with the paused listener, as CI and the release build it: fetch sherpa-onnx's static
 # libraries and its model (checked against pinned sha256s), then build and test with -tags kws

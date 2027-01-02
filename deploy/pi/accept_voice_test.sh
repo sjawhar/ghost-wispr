@@ -91,14 +91,23 @@ scale_of() {
 # XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
 # over a minute, and held a fake service in the kernel for over 150 s once, while in /dev/shm the
 # most was 0.6 ms (2026-11-29). A run holds about 75 MB at its end; the test asks for 256 MB free.
-shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
-shm_free_kb=$(df -k --output=avail /dev/shm 2>/dev/null | tail -n 1)
-if [[ $shm_kind != tmpfs || ! ${shm_free_kb// /} =~ ^[0-9]+$ ]] || ((shm_free_kb < 256 * 1024)); then
-  printf 'voice acceptance test: /dev/shm is %s with %s KB free; its fakes need a memory filesystem (tmpfs) with 256 MB free to keep their pace\n' \
-    "${shm_kind:-missing}" "${shm_free_kb:-no}"
-  exit 1
+# With GHOST_WISPR_TEST_TMP_ON_DISK=1, as for the Go tests (internal/tempdirtest), the run's files
+# are under TMPDIR, else /tmp, and the test neither checks nor writes /dev/shm: where /dev/shm counts
+# against a container's memory limit, the run's files there take that memory. The fakes then keep
+# the pace of that directory's file system, which on a busy disk can be too slow for a timed check.
+if [[ ${GHOST_WISPR_TEST_TMP_ON_DISK:-} == 1 ]]; then
+  root=$(mktemp -d)
+  printf 'voice acceptance test: GHOST_WISPR_TEST_TMP_ON_DISK=1: the run keeps its files in %s, not in /dev/shm\n' "$root" >&2
+else
+  shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
+  shm_free_kb=$(df -k --output=avail /dev/shm 2>/dev/null | tail -n 1)
+  if [[ $shm_kind != tmpfs || ! ${shm_free_kb// /} =~ ^[0-9]+$ ]] || ((shm_free_kb < 256 * 1024)); then
+    printf 'voice acceptance test: /dev/shm is %s with %s KB free; its fakes need a memory filesystem (tmpfs) with 256 MB free to keep their pace\n' \
+      "${shm_kind:-missing}" "${shm_free_kb:-no}"
+    exit 1
+  fi
+  root=$(mktemp -d -p /dev/shm)
 fi
-root=$(mktemp -d -p /dev/shm)
 cleanup() {
   local pid_file
   for pid_file in "$root"/*/state/main.pid; do
