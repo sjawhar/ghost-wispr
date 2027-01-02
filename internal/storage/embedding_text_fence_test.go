@@ -13,8 +13,10 @@ import (
 // index run's chunk write, or its removal of the chunks past its text's end,
 // is made once the session's canonical transcript is no longer the text the
 // run read, or once its transcript generation is no longer the one the run
-// read with that text (a deletion), the text being the same. The first case
-// is the control: a run of the session's text at its generation writes.
+// read with that text (a deletion), the text being the same; or if either
+// refusal does not return sql.ErrNoRows, which tells the run to read the text
+// again. The first case is the control: a run of the session's text at its
+// generation writes, and a removal with nothing left to remove returns nil.
 func TestAnIndexWritesOnlyWhileTheSessionHasItsTextAtItsGeneration(t *testing.T) {
 	runParallel(t)
 	const read = "alpha bravo charlie delta"
@@ -55,9 +57,7 @@ func TestAnIndexWritesOnlyWhileTheSessionHasItsTextAtItsGeneration(t *testing.T)
 			}
 
 			storeErr := store.StoreEmbeddingAtText("s", 0, []float32{2}, "after", "model", text)
-			if err := store.DeleteEmbeddingChunksAtOrAfterText("s", 1, text); err != nil {
-				t.Fatalf("remove the chunks past chunk 0: %v", err)
-			}
+			removeErr := store.DeleteEmbeddingChunksAtOrAfterText("s", 1, text)
 			embeddings, err := store.GetEmbeddings("s")
 			if err != nil {
 				t.Fatal(err)
@@ -72,8 +72,19 @@ func TestAnIndexWritesOnlyWhileTheSessionHasItsTextAtItsGeneration(t *testing.T)
 				if storeErr != nil {
 					t.Fatalf("a chunk write of the session's text at its generation: %v", storeErr)
 				}
-			} else if !errors.Is(storeErr, sql.ErrNoRows) {
-				t.Fatalf("a chunk write after the change returned %v; want sql.ErrNoRows", storeErr)
+				if removeErr != nil {
+					t.Fatalf("a removal of the chunks past chunk 0 of the session's text at its generation: %v", removeErr)
+				}
+				if err := store.DeleteEmbeddingChunksAtOrAfterText("s", 1, text); err != nil {
+					t.Fatalf("a removal with nothing left to remove, of the session's text at its generation, returned %v; want nil", err)
+				}
+			} else {
+				if !errors.Is(storeErr, sql.ErrNoRows) {
+					t.Fatalf("a chunk write after the change returned %v; want sql.ErrNoRows", storeErr)
+				}
+				if !errors.Is(removeErr, sql.ErrNoRows) {
+					t.Fatalf("a removal of the chunks past chunk 0 after the change returned %v; want sql.ErrNoRows", removeErr)
+				}
 			}
 			if !maps.Equal(got, want) {
 				t.Fatalf("the session has chunks %v; want %v", got, want)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,5 +176,43 @@ func TestAnIndexStopsOnceTheGenerationMoved(t *testing.T) {
 	}
 	if calls, passes := client.calls.Load(), reads.reads.Load(); calls != 1 || passes != 1 {
 		t.Fatalf("the run made %d embedding calls and %d passes; want 1 and 1: once the generation moved it indexes neither text again", calls, passes)
+	}
+}
+
+// indexStoredText indexes text, session s's text at generation, and fails
+// the test unless every chunk of it is then stored.
+func indexStoredText(t *testing.T, store *storage.SQLiteStore, indexer *Indexer, text string, generation int) {
+	t.Helper()
+	if err := indexer.IndexSessionAtGeneration(context.Background(), "s", text, generation); err != nil {
+		t.Fatalf("index %q: %v", text, err)
+	}
+	if got := rereadStoredChunks(t, store); !maps.Equal(got, rereadChunksOf(text)) {
+		t.Fatalf("UNKNOWN: after its index the session has chunks %v; the test needs every chunk of %q, %v", got, text, rereadChunksOf(text))
+	}
+}
+
+// TestAnIndexOfStoredTextFollowsTheTextThatReplacedIt fails if an index run
+// of a text whose every chunk is stored leaves those chunks once the
+// session's text changed at the same generation. The run has nothing to
+// embed or write, so the one write the store can refuse is its removal of
+// the chunks past its text's end: that refusal must make it read the text
+// again and index the new one, as a refused chunk write does.
+func TestAnIndexOfStoredTextFollowsTheTextThatReplacedIt(t *testing.T) {
+	const (
+		older = "alpha bravo charlie delta echo"
+		newer = "foxtrot golf hotel"
+	)
+	store, generation := rereadStore(t, older)
+	indexer := NewIndexer(&gateClient{}, store, rereadChunkWords)
+	indexStoredText(t, store, indexer, older, generation)
+	if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 's'`, newer); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := indexer.IndexSessionAtGeneration(context.Background(), "s", older, generation); err != nil {
+		t.Fatalf("the index of the older text once the session has the newer returned %v; want the newer text indexed", err)
+	}
+	if got := rereadStoredChunks(t, store); !maps.Equal(got, rereadChunksOf(newer)) {
+		t.Fatalf("the session has chunks %v; want the newer text's, %v (the older's are %v)", got, rereadChunksOf(newer), rereadChunksOf(older))
 	}
 }

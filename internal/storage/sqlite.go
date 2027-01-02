@@ -3710,15 +3710,34 @@ func (s *SQLiteStore) StoreEmbeddingAtText(sessionID string, chunkIndex int, vec
 
 // DeleteEmbeddingChunksAtOrAfterText removes the session's chunks from
 // chunkIndex on, the ones past the end of text, only while the session still
-// has that text at that generation (IndexedText).
+// has that text at that generation (IndexedText). When it removed none and
+// the session no longer has that text at that generation, it returns
+// sql.ErrNoRows, as a refused write does; with none to remove of the text the
+// session has, it returns nil.
 func (s *SQLiteStore) DeleteEmbeddingChunksAtOrAfterText(sessionID string, chunkIndex int, text IndexedText) error {
-	_, err := s.db.Exec(`
+	res, err := s.db.Exec(`
 		DELETE FROM embeddings
 		WHERE session_id = ? AND chunk_index >= ?
 		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ? AND canonical_transcript = ?)`,
 		sessionID, chunkIndex, sessionID, text.Generation, text.Transcript)
 	if err != nil {
 		return fmt.Errorf("delete trailing embeddings for session %s: %w", sessionID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count trailing embeddings deleted for session %s: %w", sessionID, err)
+	}
+	if rows > 0 {
+		return nil
+	}
+	// Nothing removed: none was past the end, or the fence refused it.
+	var has bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ? AND canonical_transcript = ?)`,
+		sessionID, text.Generation, text.Transcript).Scan(&has); err != nil {
+		return fmt.Errorf("read whether session %s still has the indexed text: %w", sessionID, err)
+	}
+	if !has {
+		return sql.ErrNoRows
 	}
 	return nil
 }
