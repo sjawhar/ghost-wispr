@@ -186,7 +186,8 @@ func TestADeleteWhileACallIsReviewedFilesNothing(t *testing.T) {
 	}
 }
 
-// A delete during the review before the write stops the write too.
+// A delete during the review before the write stops the write too, and the
+// voice is told that the delete did.
 func TestADeleteDuringTheLastReviewFilesNothing(t *testing.T) {
 	writer, m, reviews := &actWriter{}, newMeeting(), 0
 	var mu sync.Mutex // a call's readings are reviewed side by side
@@ -202,8 +203,8 @@ func TestADeleteDuringTheLastReviewFilesNothing(t *testing.T) {
 		return idealJudge(q), nil
 	}})
 	m.room("Wispr, file an issue in garden: the gate sticks.")
-	if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")); len(writer.issues) != 0 || reviews != 2 || !byKeyAlone(r.Output, "GARDEN") {
-		t.Fatalf("%+v, writes %+v, %d reviews; want nothing filed after two reviews, and the key", r, writer.issues, reviews)
+	if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")); len(writer.issues) != 0 || reviews != 2 || !byKeyAlone(r.Output, "GARDEN") || !strings.Contains(r.Output, "were deleted while the issue was checked") {
+		t.Fatalf("%+v, writes %+v, %d reviews; want nothing filed after two reviews, the delete named, and the key", r, writer.issues, reviews)
 	}
 }
 

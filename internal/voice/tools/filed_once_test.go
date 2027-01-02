@@ -387,8 +387,9 @@ func TestAWriteThatPanicsLeavesNoCallWaiting(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			g := newFiledRig(yesToAll, sameThing)
 			g.m.room("Wispr, the gate squeaks, file it in garden.")
+			writes := 0
 			g.writer.hooks["The gate squeaks"] = func(context.Context) error {
-				if panics {
+				if writes++; panics && writes == 1 {
 					panic("the write failed")
 				}
 				return nil
