@@ -171,6 +171,26 @@ func (f *Functions) register() {
 	}
 }
 
+// Only leaves the voice the functions named, and returns the names there is
+// no function for. It comes before the first call.
+func (f *Functions) Only(names []string) (missing []string) {
+	for name := range f.handlers {
+		if !slices.Contains(names, name) {
+			delete(f.handlers, name)
+		}
+	}
+	for _, name := range names {
+		if _, mine := f.handlers[name]; !mine {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 || f.cfg.Set == nil {
+		f.cfg.Set = nil
+		return missing
+	}
+	return f.cfg.Set.Only(missing)
+}
+
 // Functions declares the set's functions and the phone's, ordered by name.
 func (f *Functions) Functions() []tools.Function {
 	var out []tools.Function

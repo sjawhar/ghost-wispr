@@ -3,17 +3,14 @@
 // (Deepgram's Voice Agent or GPT-Live), the function set's Dispatch reads
 // and the functions of internal/voice/phone, which act as that person.
 //
-// Environment (every value is the deployment's; none is built in):
+// What the voice is told and can do, its engine and its models are the voice
+// section of its configuration (GHOST_WISPR_CONFIG, such as
+// deploy/inbox/inbox.yaml), as the meeting voice's are. The environment holds
+// what belongs to the box:
 //
-//	DISPATCH_URL          the Dispatch server
-//	DISPATCH_TOKEN_ENV    the name of the variable that holds the person's Dispatch token
+//	the variables the configuration names: voice.dispatch_token_env, and the
+//	                      key of each provider (auth.env)
 //	INBOX_ASSIGNEE        the Inbox to read (default "me": the token's person)
-//	VOICE_ENGINE          dgagent (default) or gptlive
-//	DEEPGRAM_API_KEY      dgagent's key (DEEPGRAM_ADMIN_KEY is read when it is unset)
-//	DGAGENT_THINK_MODEL   dgagent's think model (default: defaultThinkModel)
-//	GPTLIVE_URL           gptlive's socket, such as a gateway's /v1/live/sessions
-//	GPTLIVE_TOKEN_CMD     a shell command that prints gptlive's bearer token
-//	GPTLIVE_MODEL, GPTLIVE_BACKEND_MODEL  (defaults gpt-live-1.1 and gpt-6-luna)
 //	GITHUB_TOKEN_FILE     a JSON file of account to token for GitHub reads, read for each request
 //	GITHUB_TOKEN          one token for every account (else `gh auth token`; none: no GitHub functions)
 //	GITHUB_OWNERS         comma-separated owners GitHub reads may name (none: any)
@@ -25,10 +22,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -36,24 +36,22 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
-	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
-	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
+	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
 	"github.com/sjawhar/ghost-wispr/internal/voice/phone"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
-
-// defaultThinkModel is the dgagent voice's think model. It works the
-// functions by itself over several steps, so it is larger than the one the
-// meeting voice runs on. In the live calls of 1 January 2027 it did the same
-// tasks as anthropic/claude-sonnet-5-5 and began to speak sooner.
-const defaultThinkModel = "open_ai/gpt-6.1-terra"
 
 // revision is the commit the binary was built from (the build sets it).
 var revision = "dev"
@@ -75,14 +73,59 @@ func list(name string) []string {
 	return out
 }
 
+// loadSetUp is the configuration at path, with its local settings. One that
+// would give another voice than its author meant is refused. The loader reads
+// past a missing file and a key it does not know, and gives a voice that is
+// told nothing the meeting's words and tools, so these are found here.
+func loadSetUp(path string) (*config.Config, error) {
+	var own config.Config
+	for _, file := range []string{path, config.LocalSettingsPath(path)} {
+		data, err := os.ReadFile(file)
+		if errors.Is(err, fs.ErrNotExist) && file != path {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys := yaml.NewDecoder(bytes.NewReader(data))
+		keys.KnownFields(true)
+		if err := keys.Decode(&own); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+	}
+	cfg, warnings, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	var unset []string
+	for _, s := range []struct {
+		key string
+		set bool
+	}{{"instructions", strings.TrimSpace(own.Voice.Instructions) != ""}, {"tools", len(own.Voice.Tools) > 0}, {"dispatch_url", cfg.Voice.DispatchURL != ""}} {
+		if !s.set {
+			unset = append(unset, "voice."+s.key)
+		}
+	}
+	if len(unset) > 0 {
+		return nil, fmt.Errorf("%s does not set %s", path, strings.Join(unset, ", "))
+	}
+	if len(warnings) > 0 {
+		return nil, fmt.Errorf("%s: %s", path, strings.Join(warnings, " "))
+	}
+	if cfg.DispatchToken == "" {
+		return nil, fmt.Errorf("%s is not set: %s names it for the Dispatch token", cmp.Or(cfg.Voice.DispatchTokenEnv, config.EnvPrefix+"DISPATCH_TOKEN"), path)
+	}
+	return &cfg, nil
+}
+
 func run() error {
 	logf := log.Printf
-	dispatchURL := strings.TrimSpace(os.Getenv("DISPATCH_URL"))
-	tokenEnv := strings.TrimSpace(os.Getenv("DISPATCH_TOKEN_ENV"))
-	if dispatchURL == "" || tokenEnv == "" || os.Getenv(tokenEnv) == "" {
-		return errors.New("set DISPATCH_URL, and DISPATCH_TOKEN_ENV to the name of a set variable that holds the Dispatch token")
+	path := config.PathFromEnvironment()
+	cfg, err := loadSetUp(path)
+	if err != nil {
+		return err
 	}
-	token := os.Getenv(tokenEnv)
+	dispatchURL, token := cfg.Voice.DispatchURL, cfg.DispatchToken
 	d := phone.NewDispatch(dispatchURL, token, nil)
 	d.Assignee = cmp.Or(strings.TrimSpace(os.Getenv("INBOX_ASSIGNEE")), "me")
 	records, err := dispatch.NewClient(dispatchURL, token, nil)
@@ -95,7 +138,7 @@ func run() error {
 	if ghToken := githubToken(); ghToken != nil {
 		gh = phone.NewGitHub(os.Getenv("GITHUB_API_URL"), ghToken, list("GITHUB_OWNERS"), nil)
 	} else {
-		logf("inbox-voice: no GitHub token; the GitHub functions are not declared")
+		logf("inbox-voice: no GitHub token: the voice has no GitHub functions")
 	}
 
 	stateDir := cmp.Or(os.Getenv("STATE_DIR"), ".")
@@ -109,11 +152,19 @@ func run() error {
 	defer func() { _ = audit.Close() }()
 	functions := phone.NewFunctions(&phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf})
 
-	v, err := newVoice(nil)
-	if err != nil {
+	missing := functions.Only(cfg.Voice.Tools)
+	if gh == nil {
+		missing = slices.DeleteFunc(missing, func(name string) bool { return strings.HasPrefix(name, "github_") })
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s: voice.tools names %s, which the program does not have", path, strings.Join(missing, ", "))
+	}
+
+	signIn := providers.New(cfg, providers.Options{})
+	if _, err := engines.New(cfg, signIn, nil); err != nil {
 		return err
 	}
-	engine := v.Engine()
+	engine := cfg.Voice.Engine
 
 	var mu sync.Mutex
 	var current *phone.Call
@@ -126,7 +177,7 @@ func run() error {
 			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			names := functions.Names(nctx)
 			cancel()
-			v, err := newVoice(names)
+			v, err := engines.New(cfg, signIn, append(slices.Clone(cfg.Voice.Keyterms), names...))
 			if err != nil {
 				return nil, err
 			}
@@ -170,50 +221,6 @@ func run() error {
 	}
 	functions.Close()
 	return nil
-}
-
-// newVoice is the voice VOICE_ENGINE names. names are words its
-// speech-to-text listens for; gptlive takes none.
-func newVoice(names []string) (voice.Voice, error) {
-	switch engine := cmp.Or(os.Getenv("VOICE_ENGINE"), "dgagent"); engine {
-	case "dgagent":
-		key := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
-		if key == "" {
-			return nil, errors.New("set DEEPGRAM_API_KEY for the dgagent voice")
-		}
-		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: cmp.Or(os.Getenv("DGAGENT_THINK_MODEL"), defaultThinkModel),
-			Instructions: phone.Instructions, Keyterms: append([]string{"Wispr", "Dispatch", "Inbox"}, names...)})
-	case "gptlive":
-		url, cmd := os.Getenv("GPTLIVE_URL"), os.Getenv("GPTLIVE_TOKEN_CMD")
-		if url == "" || cmd == "" {
-			return nil, errors.New("set GPTLIVE_URL and GPTLIVE_TOKEN_CMD for the gptlive voice")
-		}
-		return gptlive.New(&gptlive.Config{URL: url, Model: cmp.Or(os.Getenv("GPTLIVE_MODEL"), gptlive.DefaultModel),
-			BackendModel: cmp.Or(os.Getenv("GPTLIVE_BACKEND_MODEL"), "gpt-6-luna"), Token: commandToken(cmd),
-			Instructions: phone.Instructions, BackendInstructions: phone.Instructions})
-	default:
-		return nil, fmt.Errorf("VOICE_ENGINE %q is neither dgagent nor gptlive", engine)
-	}
-}
-
-// commandToken runs cmd for a bearer token, at most every 10 minutes.
-func commandToken(cmd string) func(context.Context) (string, error) {
-	var mu sync.Mutex
-	var token string
-	var at time.Time
-	return func(ctx context.Context) (string, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if token != "" && time.Since(at) < 10*time.Minute {
-			return token, nil
-		}
-		out, err := exec.CommandContext(ctx, "sh", "-c", cmd).Output()
-		if err != nil {
-			return "", fmt.Errorf("the token command failed: %w", err)
-		}
-		token, at = strings.TrimSpace(string(out)), time.Now()
-		return token, nil
-	}
 }
 
 // githubToken is what gives the GitHub token for an account, nil with none.
