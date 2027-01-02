@@ -4553,7 +4553,7 @@ send_state_failed=false
 # it must, so the run does not show that the step reads that state: UNKNOWN.
 send_control_verdict() {
   if [[ $send_state_failed == true ]]; then
-    note "agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while $unit was stopped, so the step reads that state: the control passes. The step waits for no notice, as no voice runs to send one"
+    note "agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while $unit was stopped, so the step reads that state: this reading passes, and the control passes if each restore: line below is PASS. The step waits for no notice, as no voice runs to send one"
   else
     printf 'UNKNOWN: agent-send-state: control not-live: the step passed Envoy'\''s answer (state %s, recipient state %s) while %s was stopped, so this run does not show that the step reads the state Envoy gives the sender\n' \
       "${send_state:-none}" "${send_recipient_state:-none}" "$unit"

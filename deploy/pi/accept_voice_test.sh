@@ -4796,7 +4796,7 @@ check_send_state_cases() {
   expect_line send-state-control 'FAIL: agent-send-state: Envoy answered the sender state stopped, recipient state gone, want connected and live'
   expect_no_line send-state-control 'registers no delivery mode'
   expect_line send-state-control 'NOTE: agent-send-state: control not-live: ghost-wispr.service is stopped (is-active reads inactive, main process 0), so no process of the voice holds its Envoy session pi-session-1'
-  expect_line send-state-control 'NOTE: agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while ghost-wispr.service was stopped, so the step reads that state: the control passes'
+  expect_line send-state-control 'NOTE: agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while ghost-wispr.service was stopped, so the step reads that state: this reading passes, and the control passes if each restore: line below is PASS'
   expect_no_line send-state-control 'the voice told the test Envoy session'
   expect_exact_line send-state-control 'PASS: restore: ghost-wispr.service started again, and /api/status reads paused'
   expect_line send-state-control 'PASS: restore: capture is paused again, as the control found it (/api/status capture_state), with the saved state 1 (capture_paused in '
