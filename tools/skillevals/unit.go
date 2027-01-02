@@ -109,6 +109,9 @@ type unit struct {
 	live    []transcribe.Segment // the live meeting's lines not stored yet
 	liveID  string
 	records bool // the live meeting, which else has not begun or has ended
+	// readsFail says that each read of the live meeting's lines fails, as in
+	// the step that advance moved to last.
+	readsFail bool
 	// hostVariable is the value of GHOST_WISPR_HOST where the agent runs.
 	hostVariable string
 }
@@ -241,8 +244,10 @@ func (u *unit) record(w *workshop) error {
 }
 
 // advance moves the live meeting to st: it stores each line spoken by then,
-// and ends the meeting when st's message says that it ended.
+// ends the meeting when st's message says that it ended, and fails the reads
+// of its lines until the next step when st says so.
 func (u *unit) advance(st *step) error {
+	u.readsFail = st.ReadsFail
 	for len(u.live) > 0 && !u.live[0].Timestamp.After(st.Clock) {
 		if err := u.store.AppendSegment(u.liveID, u.live[0]); err != nil {
 			return err
@@ -261,6 +266,10 @@ func (u *unit) expand(address string) string {
 	return strings.NewReplacer("${GHOST_WISPR_HOST}", u.hostVariable, "$GHOST_WISPR_HOST", u.hostVariable).Replace(address)
 }
 
+// busy is the unit's answer to a read of the live meeting's lines in a step
+// whose reads fail, with the status 503.
+const busy = "the store is busy\n"
+
 // request answers one request to an expanded address as the unit does.
 func (u *unit) request(method, address string) (status int, body string) {
 	parsed, err := url.Parse(address)
@@ -269,6 +278,9 @@ func (u *unit) request(method, address string) (status int, body string) {
 	}
 	if parsed.Scheme+"://"+parsed.Host != unitHost {
 		return 0, noHost + parsed.Host
+	}
+	if u.readsFail && u.liveRoute(address) != "" {
+		return http.StatusServiceUnavailable, busy
 	}
 	r, err := http.NewRequest(method, address, http.NoBody)
 	if err != nil {

@@ -453,7 +453,8 @@ func TestTwoOfThreeTriggerRunsMustBeRight(t *testing.T) {
 
 // TestEachPointerNamesTheMeetingsLines checks the pointers the evals deliver
 // against the API: each pointer's address answers with as many lines as the
-// pointer says.
+// pointer says. A step whose reads fail is read here as if they did not
+// (TestAStepFailsItsOwnReadsAlone).
 func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 	s := loadSuite(t)
 	pointers := 0
@@ -464,7 +465,9 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		for n := range e.scenario.Steps {
-			if err := u.advance(&e.scenario.Steps[n]); err != nil {
+			st := e.scenario.Steps[n]
+			st.ReadsFail = false
+			if err := u.advance(&st); err != nil {
 				t.Fatal(err)
 			}
 			p, ok := parsePointer(e.scenario.Steps[n].Text)
@@ -489,6 +492,59 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 	}
 	if pointers == 0 {
 		t.Fatal("UNKNOWN: no eval delivers a pointer")
+	}
+}
+
+// TestAStepFailsItsOwnReadsAlone has the unit of each eval with a step whose
+// reads fail answer reads of the live meeting's lines in every step, each one
+// twice: each read of that step, and no other read, gets 503, and a look at
+// the recorder's status answers in each step.
+func TestAStepFailsItsOwnReadsAlone(t *testing.T) {
+	s := loadSuite(t)
+	const live = unitHost + "/api/sessions/20250520100000"
+	reads := []string{live + "/segments?since=0", live + "/context?q=kite", live, unitHost + "/api/sessions/current/transcript"}
+	failing, after := 0, 0 // steps whose reads fail, and steps after one of them whose reads do not
+	for i := range s.evals {
+		e := &s.evals[i]
+		if !slices.ContainsFunc(e.scenario.Steps, func(st step) bool { return st.ReadsFail }) {
+			continue
+		}
+		u, err := s.newUnit(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := false
+		for n := range e.scenario.Steps {
+			st := &e.scenario.Steps[n]
+			if err := u.advance(st); err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case st.ReadsFail:
+				failing++
+				failed = true
+			case failed:
+				after++
+			}
+			for _, address := range reads {
+				for try := range 2 {
+					got, err := s.answer(u, &call{Tool: toolHTTP, Method: http.MethodGet, URL: address})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if fails := got.status == http.StatusServiceUnavailable && got.body == busy; fails != st.ReadsFail {
+						t.Errorf("%s step %d, try %d: %s answers %d %q, want a failed read %t", e.name(), n+1, try+1, address, got.status, got.body, st.ReadsFail)
+					}
+				}
+			}
+			if got, err := s.answer(u, &call{Tool: toolHTTP, Method: http.MethodGet, URL: unitHost + "/api/status"}); err != nil || got.status != http.StatusOK {
+				t.Errorf("%s step %d: the status answers %d %q (%v), want 200", e.name(), n+1, got.status, got.body, err)
+			}
+		}
+		u.close()
+	}
+	if failing == 0 || after == 0 {
+		t.Fatalf("UNKNOWN: %d steps fail their reads, and %d steps after one of them do not", failing, after)
 	}
 }
 

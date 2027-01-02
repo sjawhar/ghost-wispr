@@ -79,6 +79,9 @@ type step struct {
 	Clock time.Time `json:"clock"`
 	From  string    `json:"from,omitempty"`
 	Text  string    `json:"text,omitempty"`
+	// ReadsFail says that the unit answers each read of the live meeting's
+	// lines in this step, every try, with 503 (unit.advance).
+	ReadsFail bool `json:"reads_fail,omitempty"`
 }
 
 type trigger struct {
