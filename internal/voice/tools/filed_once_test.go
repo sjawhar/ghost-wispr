@@ -29,6 +29,9 @@ type countingWriter struct {
 
 //nolint:gocritic // Writer takes NewIssue by value.
 func (w *countingWriter) CreateIssue(ctx context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
+	if err := readyNow(&n); err != nil {
+		return dispatch.Created{}, err
+	}
 	if w.hold != nil {
 		<-w.hold
 	}

@@ -73,7 +73,20 @@ type actWriter struct {
 }
 
 //nolint:gocritic // Writer takes NewIssue by value.
+// readyNow asks n's Ready, as dispatch.Client does right before it sends n, and
+// once: a writer that holds another one asks as its own write starts.
+func readyNow(n *dispatch.NewIssue) error {
+	ready := n.Ready
+	if n.Ready = nil; ready == nil {
+		return nil
+	}
+	return ready()
+}
+
 func (w *actWriter) CreateIssue(_ context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
+	if err := readyNow(&n); err != nil {
+		return dispatch.Created{}, err
+	}
 	w.issues = append(w.issues, n)
 	if n.Parent != "" && w.refuseParent {
 		return dispatch.Created{}, dispatch.ErrParentRefused
