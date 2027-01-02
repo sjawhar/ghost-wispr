@@ -2352,18 +2352,24 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    its own test span) resumes capture as a test span (`POST /api/resume?test_session=true`, which
    only a process on the Pi may send), so each session it opens is a test session: the unit never
    summarizes it, uploads it to Drive or announces it on Envoy. The voice and its tools are the same
-   in a test session, and no step reads a summary. Before it changes anything, the step refuses a
-   build without test sessions (`GET /api/openapi.json` lists no `test_session` on
-   `POST /api/resume`). A session of one of the step's voice exchanges that is no test session fails
-   the step at once, and a session of an earlier run of the unit fails it before the next restart.
-   Once the unit runs on the loopback, it hears only the step's clips, so each session that starts
-   from then on is the step's. On every exit, Ctrl-C included, the step pauses capture and deletes
-   each: each its exchanges ran in, each `/ws` named, and each the unit lists that it did not list
-   when it first ran on the loopback. It then reads each session again and lists them again. It
-   fails for a session that is no test session, for one with a Drive folder (the API's `DELETE`
-   does not remove the folder, so the line names it: remove it in Drive by hand), and for one that
-   remains. A session that started before the restart, such as a meeting a person opened on the
-   Jabra while the step asked about the rig, it leaves.
+   in a test session, and no step reads a summary. One difference remains: an ordinary session's end
+   also encodes its recording and starts its refinement and summary, so a test session's end loads
+   the unit less, and `playback-cancel` and `pause-closes-vendors` time what follows a pause without
+   that load. Before it changes anything, the step refuses a build without test sessions
+   (`GET /api/openapi.json` lists no `test_session` on `POST /api/resume`). A session of one of the
+   step's voice exchanges that is no test session fails the step once the voice first speaks, before
+   any pause of the step ends it, and a session of an earlier run of the unit fails it before the
+   next restart. Once the unit runs on the loopback, it hears only the step's clips. On every exit,
+   Ctrl-C included, the step pauses capture and deletes each session its exchanges ran in or `/ws`
+   named, and each test session the unit lists that it did not list when it first ran on the
+   loopback. It then reads each session again and lists them again. It fails for a session that is
+   no test session, for one with a Drive folder (the API's `DELETE` does not remove the folder, so
+   the line names it: remove it in Drive by hand), and for one that remains. An ordinary session
+   that only the listing shows it fails for and leaves: a person's merge or Drive restore on the
+   page makes one, and the `DELETE` of a merged session deletes the sessions merged into it too. A
+   session that started before the restart, such as a meeting a person opened on the Jabra while
+   the step asked about the rig, it leaves. If its pause fails, it tries each delete once, and names
+   each session that still records.
 
    The other record checks each run one step:
 
@@ -2427,7 +2433,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
 4. Whatever the result, and on Ctrl-C, it pauses capture, deletes the sessions of the run (each
-   step that runs on the loopback but `states`, as in point 3), stops the service,
+   step that runs on the loopback, as in point 3, and `states`), stops the service,
    writes `.env` back byte for byte and the saved capture state it read, starts the service and
    checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2587,7 +2593,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      and asks the person whether the Jabra's ring shows Muted. In listening it checks that the
      service holds no socket to Deepgram or OpenAI, by the certificate each port-443 peer serves,
      and that its sockets to the Envoy hub send at most 2048 bytes while `--speech` plays for
-     `--hub-seconds`. It also reads `LimitCORE=0` and `MemorySwapMax=0` from the unit.
+     `--hub-seconds`. It also reads `LimitCORE=0` and `MemorySwapMax=0` from the unit. Its resumes
+     are plain, since they are what it checks, and a plain resume ends a test span. Its run opens
+     no session when it runs as it should: the unit starts one only at words, and the loopback is
+     quiet while it records. Its exit still deletes each session `/ws` named, as a false wake in
+     listening opens one, and fails for it as point 3 says; with `--unit` it deletes none, and
+     fails naming each.
    - `--step listener-cpu --speech speech.wav` reads the whole process's CPU time from
      `/proc/<MainPID>/stat` for `--cpu-seconds` (600 by default) in listening and again in closed,
      each quiet and with `--speech` played in, and passes when the listener's share of one core is

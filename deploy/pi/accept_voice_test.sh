@@ -1206,6 +1206,11 @@ def voice_session(session, t):
         segment = {"speaker": 0, "text": "the question", "start_time": 0, "end_time": 0, "timestamp": iso(t)}
         sessions.append({"id": session, "started_at": iso(t), "ends_at": None, "segments": [segment, dict(segment)],
                          "test": test})
+        if "merge-during-run" in SCENARIO:
+            # A person's merge on the page as the step runs: an ordinary session, ended, that the
+            # unit lists and /ws never names, dated as the earliest of its sources.
+            sessions.append({"id": "merged-1", "started_at": iso(t - 60000), "ends_at": t - 30000,
+                             "segments": [segment, dict(segment)], "test": False})
         return True
 
     if sessions_state(add):
@@ -3909,9 +3914,10 @@ pi_pace() {
 }
 
 # plain_resume_driver NAME: run case NAME (case_driver) on the driver as it resumed before these steps
-# resumed as test spans: without its one line that makes exchange, late-answer, wake-text and
-# follow-up resume as test spans, so that they resume plainly and open ordinary sessions, as each did
-# on a real unit. The copy is made once, beside the files the driver reads from its directory.
+# resumed as test spans: without its one line that makes every step that restarts the unit on the
+# loopback but states and write-acts resume as a test span, so that each resumes plainly and opens
+# ordinary sessions, as each did on a real unit. The copy is made once, beside the files the driver
+# reads from its directory.
 plain_resume_driver() {
   local dir="$root/plain-resume"
   if [[ ! -e $dir/accept-voice.sh ]]; then
@@ -4138,6 +4144,14 @@ expect_either_line() {
 expect_no_line() {
   if grep -Fq -- "$2" "$root/$1/out"; then
     check_failed "$1: a line holds \"$2\""
+  fi
+}
+
+# expect_no_step_pass NAME TEXT: no line of NAME's output holds TEXT, but the exit's cleanup lines
+# (": cleanup: "), which report the sessions of the run and not the step's own checks.
+expect_no_step_pass() {
+  if grep -F -- "$2" "$root/$1/out" | grep -Fvq ': cleanup: '; then
+    check_failed "$1: a line other than the cleanup's holds \"$2\": $(grep -F -- "$2" "$root/$1/out" | grep -Fv ': cleanup: ' | head -n 3 | tr '\n' '|')"
   fi
 }
 
@@ -4575,9 +4589,9 @@ run_ask_agent_cases() {
 check_ask_agent_cases() {
   local scenario
   # The voice's session was a test session, which the exit deleted; on the driver as it resumed
-  # before, an ordinary one, which fails.
+  # before, an ordinary one, which fails the step as soon as the exchange names it.
   expect_test_span agent-pass ask-agent 1
-  expect_plain_resume agent-plain-resume ask-agent
+  expect_plain_resume agent-plain-resume ask-agent 'ask-agent: '
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
     if fake_overran "agent-$scenario"; then
@@ -5724,10 +5738,12 @@ wait
 
 check_vendor_cases() {
 local name
-# The 40 rounds ran in one test session, which the exit deleted; on the driver as it resumed before,
-# in an ordinary one, which fails.
+# The 40 rounds ran in test sessions, which the exit deleted; on the driver as it resumed before,
+# in an ordinary one, which fails the step in its first round, before its first pause. The fake
+# opens one session for the voice's whole run, where the unit opens one each time capture resumes;
+# wake-text's cases run the cleanup over several.
 expect_test_span vendor-pass pause-closes-vendors 1
-expect_plain_resume vendor-plain-resume pause-closes-vendors
+expect_plain_resume vendor-plain-resume pause-closes-vendors 'pause-closes-vendors gptlive round 1: '
 expect_rc vendor-pass 0
 expect_line vendor-pass 'PASS: pause-closes-vendors gptlive: 20 rounds'
 expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
@@ -5747,12 +5763,12 @@ expect_restored vendor-stuck-no-bytes
 for name in vendor-blind vendor-ss-error vendor-missing vendor-silent; do
   expect_rc "$name" 2
   expect_line "$name" 'UNKNOWN:'
-  expect_no_line "$name" 'PASS: pause-closes-vendors'
+  expect_no_step_pass "$name" 'PASS: pause-closes-vendors'
   expect_restored "$name"
 done
 expect_rc vendor-slow 2
 expect_line vendor-slow 'UNKNOWN: pause-closes-vendors gptlive round 1: the voice socket closed by'
-expect_no_line vendor-slow 'PASS: pause-closes-vendors'
+expect_no_step_pass vendor-slow 'PASS: pause-closes-vendors'
 expect_restored vendor-slow
 expect_rc vendor-audio-drain 1
 expect_line vendor-audio-drain 'FAIL: pause-closes-vendors gptlive round 1: sound continued'
@@ -5825,6 +5841,10 @@ launch exchange-no-test-sessions pass,no-test-sessions '' -- --question @questio
 # A person's meeting on the Jabra that ended as the step first restarted the unit: it is not the
 # step's, so the exit leaves it.
 launch exchange-person-before pass,person-before-restart '' -- --question @question.wav --event-timeout 10
+# A person's merge on the page while the step runs: an ordinary session, ended, with a Drive folder,
+# that the unit lists and /ws never names. The exit fails naming it and leaves it, since the DELETE of
+# a merged session deletes the sessions merged into it too.
+launch exchange-merge-during-run pass,merge-during-run '' -- --question @question.wav --event-timeout 10
 
 # Refusals: each happens before any change.
 launch session-active session-active '' -- --question @question.wav
@@ -5849,6 +5869,10 @@ done
 # shellcheck disable=SC2086
 launch_person states-listener-late listener-late -- ${states_args/--event-timeout 10/--event-timeout 30}
 launch states-needs pass '' -- --step states
+# The unit hears words as a resume opens capture (resume-words): states' resumes are plain, so the
+# session is an ordinary one, which the exit fails for, with its Drive folder, and deletes.
+# shellcheck disable=SC2086
+launch_person states-resume-words pass,resume-words -- $states_args
 # listener-cpu (c-listener-cpu): a pass on 4 threads, the check's control setting; a listener that
 # takes 60 % of a core; a listener whose spotter loads late (listener-late), as a 4-thread spotter on
 # the Pi did (a pause before then closes the microphone for good), alone and with the unit's answers
@@ -6012,6 +6036,10 @@ branch_env[states-unit-listening]=$states_settings
 initial_saved[states-unit-listening]=2
 # shellcheck disable=SC2086
 launch_person states-unit-listening pass -- $states_args $unit_flag
+# The same with --unit: the exit names the session and deletes nothing.
+branch_env[states-unit-resume-words]=$states_settings
+# shellcheck disable=SC2086
+launch_person states-unit-resume-words pass,resume-words -- $states_args $unit_flag
 # The runbook's own control of the states control, as docs/pi-setup.md gives it (the --env settings of
 # the block after its accept_voice_test.sh marker), with a .env that routes the microphone to the
 # loopback, as a run left unrestored would; the unit inherits the .env (Sol's review of #245 at
@@ -6748,13 +6776,21 @@ expect_line pause-fails 'FAIL: restore: POST /api/pause failed'
 expect_line pause-fails 'PASS: restore: the saved capture state is 1 again'
 expect_line pause-fails 'PASS: restore: /api/status reads paused'
 expect_restored pause-fails
+# The exit's own pause fails too, so a session of the run may still record: the exit deletes each
+# once, with no wait, and the one that still records answers 409, which it names.
+expect_exact_line pause-fails 'FAIL: exchange: cleanup: POST /api/pause failed, so a session of the run may still record: the exit deletes each once, with no wait, and one that still records answers 409 and remains'
+if grep -q '^session-1 ' "$root/pause-fails/state/voice-sessions.log" 2>/dev/null; then
+  expect_line pause-fails 'FAIL: exchange: cleanup: DELETE /api/sessions/session-1 answered 409'
+else
+  check_failed 'pause-fails: the voice opened no session, so the case shows nothing of the cleanup'
+fi
 
 # The test span. A delete the unit answers and does not do: the session remains, and the exit fails,
 # naming it once.
 expect_rc exchange-session-stays 1
 expect_line exchange-session-stays 'PASS: speech '
 expect_line exchange-session-stays 'FAIL: exchange: cleanup: session session-1 remains on the unit after its delete (GET /api/sessions/session-1 answers 200); delete it by hand: curl --request DELETE '
-expect_no_line exchange-session-stays 'test session session-1 of the run remains'
+expect_no_line exchange-session-stays 'session session-1 of the run remains on the unit'
 expect_no_line exchange-session-stays 'PASS: exchange: cleanup: the unit holds no session of the step'
 grep -Fxq session-1 "$root/exchange-session-stays/state/delete-ignored.log" 2>/dev/null \
   || check_failed 'exchange-session-stays: the step never asked the unit to delete session-1'
@@ -6790,6 +6826,20 @@ expect_no_line exchange-person-before 'person-0'
 [[ $(jq -r '[.[].id] | join(" ")' "$root/exchange-person-before/state/sessions.json" 2>/dev/null) == 'earlier-1 person-0' ]] \
   || check_failed "exchange-person-before: the fake holds $(jq -c '[.[].id]' "$root/exchange-person-before/state/sessions.json" 2>/dev/null), want the meeting before the step and the person's"
 expect_restored exchange-person-before
+# A person's merge during the run: the exit deletes the step's test session, and fails naming the
+# merged session and its Drive folder, which it leaves.
+expect_rc exchange-merge-during-run 1
+expect_exact_line exchange-merge-during-run 'PASS: exchange: cleanup: deleted test session session-1'
+expect_line exchange-merge-during-run "FAIL: exchange: cleanup: the unit lists session merged-1, no test session, that started during the run and that the run never named, so the exit leaves it: a person's merge or Drive restore makes one"
+expect_line exchange-merge-during-run '/api/sessions/merged-1) and remove its Drive folder drive-merged-1'
+expect_no_line exchange-merge-during-run 'session merged-1 of the run remains'
+expect_no_line exchange-merge-during-run 'deleted session merged-1'
+if grep -Fxq merged-1 "$root/exchange-merge-during-run/state/deleted.log" 2>/dev/null; then
+  check_failed 'exchange-merge-during-run: the step deleted the merged session, and with it the sessions merged into it'
+fi
+[[ $(jq -r '[.[].id] | join(" ")' "$root/exchange-merge-during-run/state/sessions.json" 2>/dev/null) == 'earlier-1 merged-1' ]] \
+  || check_failed "exchange-merge-during-run: the fake holds $(jq -c '[.[].id]' "$root/exchange-merge-during-run/state/sessions.json" 2>/dev/null), want the meeting before the step and the merged session"
+expect_restored exchange-merge-during-run
 
 expect_rc sigint 130
 expect_line sigint 'interrupted'
@@ -7013,6 +7063,8 @@ done
 expect_no_line states-pass 'FAIL'
 expect_no_line states-pass '40010'
 expect_restored states-pass
+# states' resumes are plain, and its run opens no session: the exit says so.
+expect_line states-pass 'NOTE: states: cleanup: the run left no session on the unit to delete'
 # The control of the build's binary: without --unit, the release's runs, with the .env's settings.
 expect_builds states-pass release -
 grep -Fqx GHOST_WISPR_VOICE_PAUSED_LISTENER=true "$root/states-pass/state/started-env.2" \
@@ -7058,6 +7110,18 @@ expect_restored states-listener-late
 expect_rc states-needs 2
 expect_line states-needs 'UNKNOWN: states needs: --phrase ("Wispr, start recording", spoken); --speech ('
 expect_untouched states-needs
+# A session that a resume of states opens is an ordinary one: the step's own checks pass, and the exit
+# fails for the session and its Drive folder, and deletes it.
+expect_rc states-resume-words 1
+for line in "${states_lines[@]}"; do
+  expect_line states-resume-words "$line"
+done
+expect_exact_line states-resume-words 'FAIL: states: cleanup: session session-1 of the step is no test session, so its words leave the unit: the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy'
+expect_exact_line states-resume-words "FAIL: states: cleanup: session session-1 has the Drive folder drive-session-1, so its words left the unit; the API's DELETE does not remove a Drive folder: remove it in Drive by hand"
+expect_exact_line states-resume-words 'NOTE: states: cleanup: deleted session session-1 from the unit'
+[[ $(jq -r '[.[].id] | join(" ")' "$root/states-resume-words/state/sessions.json" 2>/dev/null) == 'earlier-1' ]] \
+  || check_failed "states-resume-words: the fake holds $(jq -c '[.[].id]' "$root/states-resume-words/state/sessions.json" 2>/dev/null), want the meeting before the step alone"
+expect_restored states-resume-words
 
 # listener-cpu.
 expect_rc listener-cpu 0
@@ -7135,6 +7199,13 @@ done
 expect_no_line states-unit 'FAIL'
 expect_attached_restore states-unit
 expect_builds states-unit branch unit-settings
+expect_line states-unit 'NOTE: states: cleanup: /ws named no session of the run'
+# With --unit, the session a resume opens the exit names, and deletes nothing.
+expect_rc states-unit-resume-words 1
+expect_line states-unit-resume-words "FAIL: states: cleanup: session session-1 opened during the run, on the pull request's build, which may summarize it, upload it to Drive and announce it on Envoy; with --unit the exit deletes nothing: delete it by hand (curl --request DELETE "
+[[ ! -s $root/states-unit-resume-words/state/deleted.log ]] \
+  || check_failed "states-unit-resume-words: with --unit the exit deleted $(tr '\n' ' ' <"$root/states-unit-resume-words/state/deleted.log")"
+expect_attached_restore states-unit-resume-words
 # Found listening: put back to listening, through the API alone, the unit and .env as found.
 expect_rc states-unit-listening 0
 expect_no_line states-unit-listening 'FAIL'
@@ -7320,7 +7391,9 @@ expect_builds states-unit-env-loopback branch unit-settings
 # wake-sound.
 expect_rc wake 0
 expect_test_span wake wake-sound 1
-expect_plain_resume wake-plain-resume wake-sound
+# On the driver as it resumed before, the first call's session is an ordinary one: it fails the step
+# once the voice has spoken.
+expect_plain_resume wake-plain-resume wake-sound 'wake-sound call 1: '
 expect_line wake 'PASS: rig microphone: the room peaks at -62.0 dB'
 expect_line wake 'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart'
 expect_line wake 'PASS: wake-sound: no call passed 400 ms'
@@ -7335,7 +7408,7 @@ expect_between 'wake-lag: median' "$(measured wake-lag 'wake-sound: median')" 60
 expect_restored wake-lag
 expect_rc wake-overrun 2
 expect_line wake-overrun 'UNKNOWN: wake-sound: the longest call from wake_heard to the wake sound at the Jabra: between -100 and '
-expect_no_line wake-overrun 'PASS: wake-sound: '
+expect_no_step_pass wake-overrun 'PASS: wake-sound: '
 expect_restored wake-overrun
 fake_overran wake-write-stall \
   || check_failed 'wake-write-stall: the fake held a sample about 70 ms unwritten, past the 61 ms its buffer allows, and logged no overrun'
@@ -7584,10 +7657,11 @@ check_cancel_cases() {
 # arecord's header, as a loaded machine can, the step reads UNKNOWN before it prints them (each
 # such case read so with arecord-hold-200 and sampler-late-100 added, 2026-11-29).
 expect_load_case cancel
-# The answers ran in one test session, which the exit deleted; on the driver as it resumed before,
-# in an ordinary one, which fails.
+# The answers ran in test sessions, which the exit deleted; on the driver as it resumed before, in
+# an ordinary one, which fails the step at its first stop, before the pause. The fake opens one
+# session for the run, where the unit opens one each time capture resumes.
 expect_test_span cancel playback-cancel 1
-expect_plain_resume cancel-plain-resume playback-cancel
+expect_plain_resume cancel-plain-resume playback-cancel 'playback-cancel stop 1: '
 expect_line cancel 'PASS: playback-cancel: the poller sees the speaker'\''s stream run at '
 # Each stop is a POST /api/pause during the answer, and capture resumes after it; no clip stops it.
 # The fake plays the start sound at each resume, a sound at the rig after the stop that the step
