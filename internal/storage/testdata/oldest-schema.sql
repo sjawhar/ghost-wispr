@@ -65,6 +65,20 @@ CREATE TABLE envoy_lifecycle_events (
 	session_id TEXT NOT NULL,
 	PRIMARY KEY (event_type, session_id)
 );
+CREATE TABLE envoy_native_answers (
+	kind TEXT NOT NULL,
+	item TEXT NOT NULL,
+	given_at INTEGER NOT NULL DEFAULT 0,
+	answer TEXT NOT NULL,
+	answered_at INTEGER NOT NULL,
+	PRIMARY KEY (kind, item, given_at)
+);
+CREATE TABLE envoy_native_mail (
+	envoy_session TEXT NOT NULL,
+	state TEXT NOT NULL,
+	list_confirmed_at INTEGER NOT NULL,
+	PRIMARY KEY (envoy_session)
+);
 CREATE TABLE erase_directories (
 	path TEXT NOT NULL,
 	device INTEGER NOT NULL,

@@ -228,13 +228,75 @@ To check it, on the Pi as `ghost-wispr`:
    tries its open again, with a longer wait each time. A `GHOST_WISPR_ENVOY_BROKER_URL` that is not
    an `https` URL gives a start warning, and no call goes to the hub until it is fixed.
 
-It is the one Envoy setting a line of `.env` gives. An operator's own entry stays the one entry:
-the Pi adds none beside it, keeps it as it keeps every line it does not own, and neither the
+It is one of the two Envoy settings a line of `.env` gives; the other is the native servers'
+address ("Move the voice's Envoy mail to the native path"). An operator's own entry stays the one
+entry: the Pi adds none beside it, keeps it as it keeps every line it does not own, and neither the
 update, `provision.sh` nor the models step refuses it, as they refuse `GHOST_WISPR_ENVOY_ENABLED`,
 `GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_VOICE_ENVOY_URL` ("Turn on the meeting voice",
 step 1). To stop presenting the token, set the entry empty, `GHOST_WISPR_ENVOY_BROKER_URL=`, and
 restart `ghost-wispr.service` outside a meeting: a removed line comes back at the next write of
 `.env`.
+
+## Move the voice's Envoy mail to the native path
+
+Envoy gives a session its mail on one of two paths. On the legacy path, the recorder registers the
+voice's session at the hub's listener (`voice.envoy_url`) and takes each message as a relay frame
+on the hub's NATS server. On the native path, the session takes its own mail from Envoy's message
+servers, over a WebSocket, with Envoy's Go library (`third_party/envoy`, which
+`third_party/copy-envoy.sh` copies from Envoy's repository at one commit). Envoy's operator moves a
+session from one path to the other. Each broker token names the session's path, and the recorder
+follows it with no restart. Sends, lookups and publishes stay on the listener's HTTP API on both
+paths.
+
+The recorder runs the legacy path alone until its config names the native servers:
+`voice.envoy_native_url` (`GHOST_WISPR_VOICE_ENVOY_NATIVE_URL`), a `wss://` URL, empty in the
+template. No file of this repository holds that address, so the Pi gets it from a line of `.env`
+that a person writes. The nightly update keeps the line, as it keeps each line it does not own, and
+refuses nothing for it. With the setting, each token the recorder asks the broker for names both
+paths; Envoy's operator cannot move a session whose last sign-in did not name the native path. The
+recorder follows the path only when `.env` names the broker ("Give the recorder its broker"). With
+no broker it logs `envoy: voice.envoy_native_url is set, but no GHOST_WISPR_ENVOY_BROKER_URL names
+the broker that tells the unit's session its path; the session stays on the legacy path`.
+
+On the Pi as `ghost-wispr`, outside a meeting:
+
+1. Check that the Pi reaches the native servers. This check is read-only and sends no credential:
+
+   ```bash
+   h=NATIVE_SERVERS_HOST_NAME
+   getent ahosts "$h"
+   timeout 20 curl --http1.1 -sS -N --max-time 8 -D /dev/stderr -H 'Connection: Upgrade' \
+     -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+     -H "Sec-WebSocket-Key: $(head -c 16 /dev/urandom | base64)" "https://$h/" |
+     head -c 900 | tr -c '[:print:]\n' '.'
+   ```
+
+   It passes when the headers say `HTTP/1.1 101` and a line `INFO {...}` follows that holds
+   `"auth_required":true` and a `"nonce"`. The servers then close the connection, as it does not
+   sign in. No address from `getent`, or no `101`, means that the Pi cannot reach the servers: do
+   not go on.
+2. Add the line `GHOST_WISPR_VOICE_ENVOY_NATIVE_URL=wss://NATIVE_SERVERS_HOST_NAME` to
+   `/opt/ghost-wispr/.env`, and restart `ghost-wispr.service`.
+3. The journal of the recorder's process then holds
+   `envoy: the broker names the legacy path for the unit's session`,
+   `envoy: the unit's session runs on the legacy path` and `envoy: session is open`: the session is
+   still on the legacy path, and its tokens now name both paths. The session id is in the line
+   `envoy: traded the unit's Google identity for a broker token`.
+4. Envoy's operator moves the session to the native path. A move takes up to about 13 minutes, and
+   the messages sent in that time wait. Then the journal holds
+   `envoy: the broker names the native path for the unit's session` and
+   `envoy: the unit's session runs on the native path`, and the recorder no longer registers at
+   the listener. An agent's message to the meeting reaches the voice as before.
+
+To go back, Envoy's operator moves the session to the legacy path. The journal then holds
+`envoy: the broker names the legacy path for the unit's session` and
+`envoy: the unit's session runs on the legacy path`. Remove the `.env` line only after that, and
+restart `ghost-wispr.service` outside a meeting: a recorder with no native servers runs the legacy
+path alone, and on it a session that is on the native path gets no mail.
+
+On the native path the recorder keeps a record of each message it handled, in its database, for 96
+hours, so a message that comes again after a restart is not given to the voice twice. It writes the
+record before it tells Envoy that it handled the message.
 
 ## Flash the card
 

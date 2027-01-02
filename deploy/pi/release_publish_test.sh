@@ -446,6 +446,10 @@ mkdir -- "$checkout" "$work/go-bin"
 ln -s -- "$repo_root/deploy" "$checkout/deploy"
 ln -s -- "$repo_root/wait-for-network.sh" "$checkout/wait-for-network.sh"
 cp -p -- "$repo_root/THIRD_PARTY_NOTICES.md" "$checkout/"
+mkdir -p -- "$checkout/third_party/envoy"
+cp -p -- "$repo_root/third_party/envoy/COMMIT" "$checkout/third_party/envoy/"
+envoy_commit=$(<"$repo_root/third_party/envoy/COMMIT")
+[[ $envoy_commit =~ ^[0-9a-f]{40}$ ]] || fail "third_party/envoy/COMMIT holds [$envoy_commit], not a full commit"
 fake_binary "$work/built-binary" '[1,2]' '' 0
 cat >"$work/go-bin/go" <<'EOF'
 #!/usr/bin/env bash
@@ -480,6 +484,8 @@ build_of() {
     [[ $run == 'build -tags '"$2"' '* && $run == *' ./cmd/ghost-wispr' ]] \
       || fail "the step built $1 as [go $run], not go build -tags $2 of ./cmd/ghost-wispr"
     [[ $run == *"-X main.Commit=$commit "* ]] || fail "the step built $1 as [go $run], not of commit $commit"
+    [[ $run == *"-X github.com/sjawhar/envoy/internal/buildversion.commit=$envoy_commit"[\ \"]* ]] \
+      || fail "the step built $1 as [go $run], without the stamp of the Envoy library's commit $envoy_commit"
   done
   ((matches == 1)) || fail "the step built $1 $matches times"
   [[ $(tail -n 1 "$checkout/$1") == "# tags: $2" ]] || fail "$1 is not the binary go built with -tags $2"

@@ -28,7 +28,10 @@ PI_LIB_CONFIG_FILE_VARIABLE='GHOST_WISPR_CONFIG'
 # voice.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting
 # of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker. update.sh writes
 # its .env line when .env has no such entry (envoy_broker_line), and an operator's own entry stays,
-# so no check refuses it and env_kept_lines keeps it.
+# so no check refuses it and env_kept_lines keeps it. GHOST_WISPR_VOICE_ENVOY_NATIVE_URL is not one
+# either: the release's config names no native Envoy servers, so an operator's .env line is where
+# the Pi gets them (docs/pi-setup.md, "Move the voice's Envoy mail to the native path"), and
+# env_kept_lines keeps it.
 PI_LIB_ENVOY_OVERRIDE_VARIABLES='GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_VOICE_ENVOY_URL'
 # The .env variable that names the secrets broker, where the recorder trades its Google identity for
 # the token each of its calls to the Envoy hub presents (README, "Envoy events").

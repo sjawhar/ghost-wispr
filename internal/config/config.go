@@ -128,6 +128,13 @@ type Voice struct {
 	DispatchTokenEnv string `yaml:"dispatch_token_env,omitempty"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
+	// EnvoyNativeURL is the address of Envoy's native message servers, such
+	// as wss://envoy-native.example.test:443/; empty, the unit runs its
+	// session on the listener's path alone. With it, each broker token the
+	// unit asks for says it can run both paths, and the session runs on the
+	// path the broker's answer names (internal/envoynative). Sending, lookups
+	// and publishing stay on the listener's HTTP API (EnvoyURL) either way.
+	EnvoyNativeURL string `yaml:"envoy_native_url,omitempty"`
 }
 
 // GPTLive configures voice B (voice.engine gptlive).
@@ -848,6 +855,7 @@ func applyEnvOverrides(cfg *Config) []string {
 		"VOICE_GPTLIVE_SERVICE_TIER":     &cfg.Voice.GPTLive.ServiceTier,
 		"VOICE_DISPATCH_URL":             &cfg.Voice.DispatchURL,
 		"VOICE_ENVOY_URL":                &cfg.Voice.EnvoyURL,
+		"VOICE_ENVOY_NATIVE_URL":         &cfg.Voice.EnvoyNativeURL,
 	} {
 		if v := strings.TrimSpace(os.Getenv(EnvPrefix + key)); v != "" {
 			*field = v
@@ -1016,6 +1024,7 @@ func validate(cfg *Config) []string {
 	}
 
 	warnings = append(warnings, validateVoice(cfg)...)
+	warnings = append(warnings, validateEnvoyNativeURL(&cfg.Voice)...)
 	warnings = append(warnings, validateGPTLive(&cfg.Voice.GPTLive)...)
 	warnings = append(warnings, validateAuth(&cfg.Auth)...)
 	warnings = append(warnings, validateCall(&cfg.Call)...)
@@ -1165,6 +1174,29 @@ func validateVoice(cfg *Config) []string {
 		}
 	}
 	return warnings
+}
+
+// EnvoyNativeSchemes are the schemes voice.envoy_native_url may name: wss,
+// the native servers' address for a program outside their cluster, and the
+// NATS schemes nats and tls, which reach a server directly.
+var EnvoyNativeSchemes = []string{"wss", "nats", "tls"}
+
+// validateEnvoyNativeURL drops, with a warning, a voice.envoy_native_url that
+// is no absolute URL of EnvoyNativeSchemes: the unit then says to no broker
+// that it can run the native path, and stays on the listener's. It checks
+// the setting with the voice off too, since every broker token the unit asks
+// for names the paths it can run.
+func validateEnvoyNativeURL(v *Voice) []string {
+	raw := strings.TrimSpace(v.EnvoyNativeURL)
+	v.EnvoyNativeURL = raw
+	if raw == "" {
+		return nil
+	}
+	if u, err := url.Parse(raw); err == nil && slices.Contains(EnvoyNativeSchemes, u.Scheme) && u.Host != "" && u.User == nil {
+		return nil
+	}
+	v.EnvoyNativeURL = ""
+	return []string{"voice.envoy_native_url must be an absolute wss, nats or tls URL with no user info — ignoring it: the unit's Envoy session stays on the listener's path."}
 }
 
 // validateGPTLive gives voice B's backend reasoning effort and service tier

@@ -267,6 +267,12 @@ type SessionConfig struct {
 	// credential-free user. A session given one dials nothing until it holds
 	// a token, and connects with no credential never.
 	Credential NATSCredential
+	// Disconnected, when set, is called each time the session's NATS
+	// connection ends with an error, and not at its close, from nats.go's
+	// callback goroutine: the hub ends it, for one, when the session moves to
+	// Envoy's native path, so the unit then asks the broker for its path
+	// (internal/envoynative). It returns at once.
+	Disconnected func()
 	// credentialRetry is the window after a failed token read in which each
 	// redial fails at once (zero: defaultCredentialRetry). Tests shorten it.
 	credentialRetry time.Duration
@@ -375,8 +381,12 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 		nats.FlusherTimeout(natsWriteTimeout),
 		nats.ReconnectHandler(func(*nats.Conn) { session.reconnected() }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			if err != nil {
-				session.logger.Warn("envoy session lost its NATS connection", "error", session.natsError(err))
+			if err == nil {
+				return
+			}
+			session.logger.Warn("envoy session lost its NATS connection", "error", session.natsError(err))
+			if cfg.Disconnected != nil {
+				cfg.Disconnected()
 			}
 		}),
 	}
@@ -766,6 +776,51 @@ func frameBody(event json.RawMessage) (string, bool) {
 	return body, string(bytes.TrimSpace(carried.Payload.Cut)) == "true"
 }
 
+// MessageFromEnvelope is the Message an Envoy envelope's text gives, the
+// text of a relay frame on the listener's path and of a session mail copy's
+// body on the native path alike, so both paths give a host the same message
+// (internal/envoynative). ok is false for a text that is no envelope with an
+// event id, which no delivery again can fix.
+func MessageFromEnvelope(data []byte) (message Message, ok bool) {
+	var envelope struct {
+		EventID        string `json:"event_id"`
+		Source         string `json:"source"`
+		SourceSession  string `json:"source_session"`
+		Topic          string `json:"topic"`
+		InReplyTo      string `json:"in_reply_to"`
+		Supersedes     string `json:"supersedes"`
+		PayloadSummary string `json:"payload_summary"`
+		Payload        string `json:"payload"`
+		IssuedAt       int64  `json:"issued_at"`
+		Sender         *struct {
+			SessionID string `json:"session_id"`
+		} `json:"sender"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil || envelope.EventID == "" {
+		return Message{}, false
+	}
+	message = Message{
+		EventID: envelope.EventID, SourceSession: envelope.SourceSession, Topic: envelope.Topic,
+		InReplyTo: envelope.InReplyTo, Supersedes: envelope.Supersedes, Text: envelope.PayloadSummary,
+	}
+	if envelope.Payload != "" {
+		message.Text = envelope.Payload
+	}
+	// This is the one read of the envelope's source, and Message carries none:
+	// nothing downstream can attribute or admit a message by it, which is what
+	// keeps a forged source worth nothing. A field on Message would end that.
+	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
+		message.Text = text
+	}
+	if message.SourceSession == "" && envelope.Sender != nil {
+		message.SourceSession = envelope.Sender.SessionID
+	}
+	if envelope.IssuedAt > 0 {
+		message.IssuedAt = time.UnixMilli(envelope.IssuedAt)
+	}
+	return message, true
+}
+
 // handle answers one relay message: a probe done at once, a frame that does
 // not decode done (a redelivery cannot fix it), and a frame received, then
 // progress every progressEvery while Deliver holds it, then done once Deliver
@@ -784,44 +839,12 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 		return
 	}
 	respond("received")
-	var envelope struct {
-		EventID        string `json:"event_id"`
-		Source         string `json:"source"`
-		SourceSession  string `json:"source_session"`
-		Topic          string `json:"topic"`
-		InReplyTo      string `json:"in_reply_to"`
-		Supersedes     string `json:"supersedes"`
-		PayloadSummary string `json:"payload_summary"`
-		Payload        string `json:"payload"`
-		IssuedAt       int64  `json:"issued_at"`
-		Sender         *struct {
-			SessionID string `json:"session_id"`
-		} `json:"sender"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil || envelope.EventID == "" {
+	message, ok := MessageFromEnvelope(data)
+	if !ok {
 		s.logger.Warn("envoy session dropped a relay frame that carries no envelope", "seq", seq)
 		respond("done")
 		s.wrote(streamID, seq)
 		return
-	}
-	message := Message{
-		EventID: envelope.EventID, SourceSession: envelope.SourceSession, Topic: envelope.Topic,
-		InReplyTo: envelope.InReplyTo, Supersedes: envelope.Supersedes, Text: envelope.PayloadSummary,
-	}
-	if envelope.Payload != "" {
-		message.Text = envelope.Payload
-	}
-	// This is the one read of the envelope's source, and Message carries none:
-	// nothing downstream can attribute or admit a message by it, which is what
-	// keeps a forged source worth nothing. A field on Message would end that.
-	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
-		message.Text = text
-	}
-	if message.SourceSession == "" && envelope.Sender != nil {
-		message.SourceSession = envelope.Sender.SessionID
-	}
-	if envelope.IssuedAt > 0 {
-		message.IssuedAt = time.UnixMilli(envelope.IssuedAt)
 	}
 	if s.cfg.Deliver != nil {
 		ctx, cancel := context.WithTimeout(s.life, deliverTimeout)
@@ -904,13 +927,18 @@ type SendResult struct {
 
 // Send sends a message from this session with the reply policy in request.
 func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
+	return s.Listener.send(ctx, s.cfg.SessionID, request)
+}
+
+// send sends a message from session from with the reply policy in request.
+func (l *Listener) send(ctx context.Context, from string, request *SendRequest) (SendResult, error) {
 	if err := ValidSessionID(request.Target); err != nil {
 		return SendResult{}, err
 	}
 	expectsReply, urgency := request.Reply.fields()
 	body := map[string]any{
 		"source":          "agent",
-		"source_session":  s.cfg.SessionID,
+		"source_session":  from,
 		"target_session":  request.Target,
 		"message":         request.Message,
 		"idempotency_key": request.IdempotencyKey,
@@ -929,7 +957,7 @@ func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, e
 		State          string `json:"state"`
 		Duplicate      bool   `json:"duplicate"`
 	}
-	if err := s.do(ctx, http.MethodPost, "/v1/messages/send", nil, body, &answer); err != nil {
+	if err := l.do(ctx, http.MethodPost, "/v1/messages/send", nil, body, &answer); err != nil {
 		return SendResult{}, err
 	}
 	if answer.EventID == "" {

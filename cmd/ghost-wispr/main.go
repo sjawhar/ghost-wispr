@@ -1945,7 +1945,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// exchange loop, which holds it as a result.
 		voiceEnvoy = &envoyLifetime{
 			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
-			opener: envoyOpener{hub: envoyCredential},
+			opener: envoyOpener{hub: envoyCredential}, native: newEnvoyNativeSetup(&cfg, store, appLogger),
 		}
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))

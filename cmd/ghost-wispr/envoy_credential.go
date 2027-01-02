@@ -21,7 +21,9 @@ import (
 // session the voice registers, so the hub takes that session's registration
 // and sends as its own. A publish names no session, and the same token is good
 // for it. The start reads the URL and the credential file once. A trade that
-// fails, the session id's read included, sends no call.
+// fails, the session id's read included, sends no call. Where
+// voice.envoy_native_url is set, each trade names both mail paths
+// (envoyPaths), so Envoy can move the session to its native path.
 //
 // It is nil when no broker is named: those calls then carry no credential,
 // which it logs whenever the unit calls the hub at all. A broker named that
@@ -43,6 +45,7 @@ func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.L
 			return googleauth.IDToken(ctx, credentials, audience)
 		},
 		Logger: logger,
+		Paths:  envoyPaths(cfg),
 	})
 	if err != nil {
 		logger.Error("envoy: no call goes to the Envoy hub until "+config.EnvPrefix+"ENVOY_BROKER_URL is fixed", "error", err)
