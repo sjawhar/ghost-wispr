@@ -1391,6 +1391,22 @@ GHOST_WISPR_TEST_TMP_ON_DISK=1 go test ./...
 deploy/sherpa/fetch.sh
 go test -tags kws ./...
 
+# A test run too heavy for your machine, on GitHub's runners: the Heavy workflow runs one command
+# at a pushed commit in 1 to 20 jobs side by side, each with HEAVY_SHARD (0 to runs-1) and
+# HEAVY_SHARDS set, and keeps each job's output as an artifact for 3 days. GitHub shows the run's
+# jobs as checks on the commit at the tip of the branch the run is dispatched on, so dispatch it on
+# a scratch branch whose tip is an empty commit of its own (on main, so the run uses main's
+# heavy.yml): then no Heavy check lands on main's newest commit or on a pull request's commits.
+# -timeout 0 lifts go test's 10-minute limit; the workflow's timeout input (60 minutes by default)
+# bounds the command.
+git fetch origin main
+scratch=$(git commit-tree -p origin/main -m 'scratch: dispatch a Heavy run' 'origin/main^{tree}')
+branch=heavy-scratch-$(git rev-parse --short HEAD)
+git push origin "$scratch:refs/heads/$branch"
+gh workflow run heavy.yml --ref "$branch" -f ref="$(git rev-parse HEAD)" -f runs=4 \
+  -f cmd='go test -race -count=20 -timeout 0 ./internal/voice'
+# When the run has ended: git push origin --delete "$branch"
+
 # Run frontend tests
 cd web && npm test
 
