@@ -182,6 +182,8 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   measure labels     score Deepgram's speaker labels on a meeting WAV against hand labels (-audio FILE -vendors deepgram [-labels FILE]; recorder paused; -status-url URL)
   measure cut-phrases  cut a 16 kHz mono WAV of one person saying the start phrase N times into DIR/01.wav ... one clip a phrase, for measure wake -phrases (-audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]; reads FILE alone)
   measure corpus     build the 10 h corpus of measure wake -mode listener or -mode transcript from WAV speech a person supplies (-mode, -out; reads nothing of the room)
+  measure align      find where a played source lies in a recording of it by cross-correlation, and map its labels or cut it (-source A.wav -recording B.wav [-search-from DUR] [-search-to DUR] [-min-ratio 2] [-labels IN.json -labels-out OUT.json] [-cut OUT.wav [-cut-margin 250ms]]; reads the two WAVs alone)
+  measure staged-meeting  build a staged meeting and its hand labels from one AMI meeting's Mix-Headset WAV and segments (-audio ID.Mix-Headset.wav -segments DIR -meeting ID -out DIR [-from DUR] [-to DUR] [-control-seconds 10s]; reads nothing of the room)
   agent-probe        exercise Envoy agent messaging
   voice replay       replay recorded meetings' audio through the ALSA loopback into the meeting voice's exchange loop, dry, and report each request of a corpus useful or not (--session, --corpus, --engine, --dry-run-acts)
   play-sound NAME    play one of Wispr's sounds (wake, answer, start or error) once on the speaker
