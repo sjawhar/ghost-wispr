@@ -309,7 +309,7 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 	if cfg.DispatchToken == "" || cfg.Voice.DispatchURL == "" {
 		return nil
 	}
-	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := newDispatchClient(cfg, logger)
 	if err != nil {
 		logger.Warn("the unit's Dispatch client", "error", err)
 		return nil

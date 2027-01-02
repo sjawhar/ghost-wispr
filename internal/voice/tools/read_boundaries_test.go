@@ -17,12 +17,12 @@ import (
 
 func TestDispatchReadPreservesAnAnsweredAsksDecision(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/asks/approval" {
+		if r.URL.Path != "/api/v2/asks/approval" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ask":{"id":"approval","question":"Ship the release?","kind":"approval","options":[{"id":"approve","label":"Approve"},{"id":"reject","label":"Request changes"}],"state":"answered","answer":{"user":"reviewer@example.test","selected":["Approve"],"text":"Ship after the repair.","at":"2026-12-02T06:53:41Z"}}}`))
+		_, _ = w.Write([]byte(`{"id":"approval","question":"Ship the release?","kind":"approval","options":[{"id":"approve","label":"Approve"},{"id":"reject","label":"Request changes"}],"state":"answered","answer":{"user":"reviewer@example.test","selected":["Approve"],"text":"Ship after the repair.","at":"2026-12-02T06:53:41Z"}}`))
 	}))
 	t.Cleanup(server.Close)
 	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())

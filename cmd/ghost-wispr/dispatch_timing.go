@@ -9,7 +9,21 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
+	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
+
+// newDispatchClient is the unit's Dispatch client. It names the program and
+// its commit, by which Dispatch's request log tells who still calls an
+// address that ends.
+func newDispatchClient(cfg *config.Config, logger *slog.Logger) (*dispatch.Client, error) {
+	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	if err != nil {
+		return nil, err
+	}
+	client.UserAgent = "ghost-wispr/" + Commit
+	return client, nil
+}
 
 // newDispatchHTTP is the voice's HTTP client for Dispatch: the dispatch
 // package's 15 s bound, with each call timed (timedCalls).
@@ -36,7 +50,7 @@ func newEnvoyHTTP(logger *slog.Logger, credential *brokertoken.Source) *http.Cli
 // room's words. A route named "" is not logged.
 type timedCalls struct {
 	msg    string
-	route  func(path string) string
+	route  func(*http.Request) string
 	next   http.RoundTripper
 	logger *slog.Logger
 }
@@ -44,7 +58,7 @@ type timedCalls struct {
 func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 	start := time.Now()
 	response, err := t.next.RoundTrip(request)
-	route := t.route(request.URL.Path)
+	route := t.route(request)
 	if route == "" {
 		return response, err
 	}
@@ -64,11 +78,10 @@ func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 // now: "cancelled" when its caller cancelled it (the voice's call was
 // withdrawn, or its exchange ended); "bound" when its deadline passed, its
 // caller's or the client's timeout, whose own cancel can end the call before
-// the context reports its deadline (Sol's review of #216); else "error"
-// (Dispatch or Envoy refused the connection, or it broke). A cancel the
-// context already holds wins over a deadline that passed after it (Sol's
-// third review). It never holds the error's text, which names the URL, and
-// so a search's words.
+// the context reports its deadline; else "error" (Dispatch or Envoy refused
+// the connection, or it broke). A cancel the context already holds wins over
+// a deadline that passed after it. It never holds the error's text, which
+// names the URL, and so a search's words.
 func callEnd(ctx context.Context, now time.Time) string {
 	switch err := ctx.Err(); {
 	case errors.Is(err, context.Canceled):
@@ -85,8 +98,8 @@ func callEnd(ctx context.Context, now time.Time) string {
 // envoyRoute names the listener's routes the voice waits on: a session's
 // liveness (registry) and a message (send). The unit's own registration and
 // close are not logged.
-func envoyRoute(path string) string {
-	switch {
+func envoyRoute(request *http.Request) string {
+	switch path := request.URL.Path; {
 	case strings.HasPrefix(path, "/v1/registry/"):
 		return "registry"
 	case path == "/v1/messages/send":
@@ -95,31 +108,32 @@ func envoyRoute(path string) string {
 	return ""
 }
 
-// dispatchRoute names a Dispatch API path by its route, as dispatch.APIError
+// dispatchRoute names a read of Dispatch by its route, as dispatch.APIError
 // does: projects, search, search_keywords, issue, events, role_holders,
-// document, else other.
-func dispatchRoute(path string) string {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	if len(parts) < 3 || parts[0] != "api" || parts[1] != "v1" {
+// document, else other, as each write is.
+func dispatchRoute(request *http.Request) string {
+	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
+	if request.Method != http.MethodGet || len(parts) < 3 || parts[0] != "api" || parts[1] != "v2" {
 		return "other"
 	}
 	switch {
 	case len(parts) == 3 && parts[2] == "projects":
 		return "projects"
-	case len(parts) == 3 && parts[2] == "search":
+	case len(parts) == 3 && parts[2] == "search-results":
+		if request.URL.Query().Get("keywords_only") == "true" {
+			return "search_keywords"
+		}
 		return "search"
-	case len(parts) == 4 && parts[2] == "search" && parts[3] == "results":
-		return "search_keywords" // the keyword search (keywords_only)
+	case parts[2] == "artifacts", len(parts) == 5 && parts[4] == "artifacts":
+		return "document"
 	case parts[2] != "issues":
 		return "other"
 	case len(parts) == 4:
 		return "issue"
 	case len(parts) == 5 && parts[4] == "events":
 		return "events"
-	case len(parts) == 5 && parts[4] == "role-holders":
+	case len(parts) == 5 && parts[4] == "runs":
 		return "role_holders"
-	case len(parts) == 7 && parts[4] == "artifacts" && parts[6] == "text":
-		return "document"
 	}
 	return "other"
 }

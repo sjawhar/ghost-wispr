@@ -10,13 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
 // TestTheEnvoyClientUsesTheHubTransport fails if the unit's Envoy client,
 // whose session registers every 60 s, keeps a pooled connection past the
-// hub's idle limit, as Go's default transport does (dispatch://INFRA-6965).
+// hub's idle limit, as Go's default transport does.
 func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
 	calls, ok := newEnvoyHTTP(slog.Default(), nil).Transport.(timedCalls)
 	if !ok {
@@ -33,11 +34,13 @@ func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
 func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/search"):
-			_, _ = w.Write([]byte(`{"results":[]}`))
+		switch r.URL.Path {
+		case "/api/v2/search-results":
+			_, _ = w.Write([]byte(`{"items":[],"total":0,"limit":5,"offset":0}`))
+		case "/api/v2/issues/ABC-12":
+			_, _ = w.Write([]byte(`{"key":"ABC-12","title":"t","status":"in_progress","open_asks":[],"reach":{"holder_state":null,"last_seen":null}}`))
 		default:
-			_, _ = w.Write([]byte(`{"issue":{"key":"ABC-12","title":"t","status":"in_progress"}}`))
+			w.WriteHeader(http.StatusGone)
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -99,7 +102,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 			return context.WithTimeout(context.Background(), 100*time.Millisecond)
 		}},
 		// Cancelled before its deadline, and called after it passed: the
-		// cancel is why (Sol's third review of #216).
+		// cancel is why.
 		{"the caller cancelled it before its bound", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 			cancel()
@@ -144,8 +147,8 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 // TestAClientTimeoutIsLoggedAsItsBound fails if a call that the Dispatch
 // client's own Timeout ends is logged as anything but why=bound: Go's client
 // also ends such a call through Request.Cancel, which can return before the
-// request's context reports its deadline. Sol's review of #216 saw 17 of 400
-// such calls logged why=error. It makes 300 calls with a 4 ms Timeout.
+// request's context reports its deadline. Few calls meet that, so it makes
+// 300 with a 4 ms Timeout.
 func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 	runParallel(t)
 	held := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
@@ -176,20 +179,48 @@ func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 
 // TestDispatchRoutes fails if a path is named by anything but its route.
 func TestDispatchRoutes(t *testing.T) {
-	for path, want := range map[string]string{
-		"/api/v1/projects":                       "projects",
-		"/api/v1/search":                         "search",
-		"/api/v1/search/results":                 "search_keywords",
-		"/api/v1/issues/ABC-12":                  "issue",
-		"/api/v1/issues/ABC-12/events":           "events",
-		"/api/v1/issues/ABC-12/role-holders":     "role_holders",
-		"/api/v1/issues/ABC-12/artifacts/s/text": "document",
-		"/api/v1/issues/ABC-12/claims":           "other",
-		"/health":                                "other",
+	for call, want := range map[string]string{
+		"GET /api/v2/projects?limit=200":                             "projects",
+		"GET /api/v2/search-results?q=x&limit=5":                     "search",
+		"GET /api/v2/search-results?keywords_only=true&q=x":          "search_keywords",
+		"GET /api/v2/issues/ABC-12?include=reach":                    "issue",
+		"GET /api/v2/issues/ABC-12/events":                           "events",
+		"GET /api/v2/issues/ABC-12/runs":                             "role_holders",
+		"GET /api/v2/issues/ABC-12/artifacts?slug=s&include=text":    "document",
+		"GET /api/v2/projects/ABC/artifacts?issue=none&slug=s":       "document",
+		"GET /api/v2/artifacts/00000000-0000-7000-8000-000000000001": "document",
+		"GET /api/v2/artifacts/00000000-0000-7000-8000-1/versions/3": "document",
+		"GET /api/v2/issues/ABC-12/comment-threads":                  "other",
+		"PATCH /api/v2/issues/ABC-12":                                "other",
+		"GET /health":                                                "other",
 	} {
-		if got := dispatchRoute(path); got != want {
-			t.Errorf("dispatchRoute(%q) = %q, want %q", path, got, want)
+		method, target, _ := strings.Cut(call, " ")
+		if got := dispatchRoute(httptest.NewRequest(method, target, http.NoBody)); got != want {
+			t.Errorf("dispatchRoute(%q) = %q, want %q", call, got, want)
 		}
+	}
+}
+
+// TestTheUnitNamesItselfToDispatch fails if a call of the unit's client does
+// not carry the program's name and commit.
+func TestTheUnitNamesItselfToDispatch(t *testing.T) {
+	agents := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agents <- r.Header.Get("User-Agent")
+		_, _ = w.Write([]byte(`{"items":[],"total":0,"limit":200,"offset":0}`))
+	}))
+	t.Cleanup(server.Close)
+	cfg := &config.Config{DispatchToken: strings.Repeat("k", 8)}
+	cfg.Voice.DispatchURL = server.URL
+	client, err := newDispatchClient(cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Projects(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-agents; got != "ghost-wispr/"+Commit || Commit == "" {
+		t.Errorf("User-Agent = %q, want ghost-wispr and the commit %q", got, Commit)
 	}
 }
 
@@ -202,7 +233,7 @@ func TestEnvoyRoutes(t *testing.T) {
 		"/v1/interests/subscribe": "",
 		"/v1/sessions/unit-1":     "",
 	} {
-		if got := envoyRoute(path); got != want {
+		if got := envoyRoute(httptest.NewRequest(http.MethodGet, path, http.NoBody)); got != want {
 			t.Errorf("envoyRoute(%q) = %q, want %q", path, got, want)
 		}
 	}

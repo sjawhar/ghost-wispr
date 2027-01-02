@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
 
 // projectKeysEvery is how often the unit reads Dispatch's project keys again.
@@ -42,7 +41,7 @@ func unitProjectKeys(ctx context.Context, cfg *config.Config, logger *slog.Logge
 	if !cfg.SpeakerEnabled || cfg.DispatchToken == "" || cfg.Voice.DispatchURL == "" {
 		return
 	}
-	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := newDispatchClient(cfg, logger)
 	if err != nil {
 		slog.Warn("Dispatch's project keys", "error", err)
 		return

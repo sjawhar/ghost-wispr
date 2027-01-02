@@ -484,10 +484,10 @@ func startReplayDispatch(t *testing.T) string {
 	t.Helper()
 	now := time.Now().UTC()
 	claimed := func(key, title, session, sessionTitle string) string {
-		return fmt.Sprintf(`{"key":%q,"title":%q,"status":"in_progress","updated_at":%q,"claim":{"actor":{"kind":"session","id":%q,"origin":{"session_title":%q}},"at":%q}}`,
+		return fmt.Sprintf(`{"key":%q,"title":%q,"status":"in_progress","updated_at":%q,"claim":{"actor":{"kind":"session","id":%q,"origin":{"session_title":%q}},"at":%q},"open_asks":[],"children":[],"comment_count":1,"reach":{"holder_state":"live","last_seen":null}}`,
 			key, title, now.Add(-2*time.Hour).Format(time.RFC3339), session, sessionTitle, now.Add(-time.Hour).Format(time.RFC3339))
 	}
-	events := fmt.Sprintf(`[{"seq":1,"type":"comment.created","created_at":%q,"actor":{"kind":"user","id":"lead@example.com"},"payload":{"body":"PR 80 is in review."}}]`, now.Add(-5*time.Minute).Format(time.RFC3339))
+	events := fmt.Sprintf(`{"items":[{"seq":1,"type":"comment.created","created_at":%q,"actor":{"kind":"user","id":"lead@example.com"},"payload":{"body":"PR 80 is in review."}}],"total":1,"limit":50,"offset":0}`, now.Add(-5*time.Minute).Format(time.RFC3339))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("Authorization") != "Bearer "+replayToken {
@@ -496,20 +496,20 @@ func startReplayDispatch(t *testing.T) string {
 			return
 		}
 		switch r.URL.Path {
-		case "/api/v1/projects":
-			_, _ = fmt.Fprint(w, `[{"key":"ABC"},{"key":"DEF"},{"key":"GHI"}]`)
-		case "/api/v1/issues/ABC-12":
+		case "/api/v2/projects":
+			_, _ = fmt.Fprint(w, `{"items":[{"key":"ABC"},{"key":"DEF"},{"key":"GHI"}],"total":3,"limit":200,"offset":0}`)
+		case "/api/v2/issues/ABC-12":
 			_, _ = fmt.Fprint(w, claimed("ABC-12", "Merge the tap", "agent-7", "Tap worker"))
-		case "/api/v1/issues/DEF-34":
+		case "/api/v2/issues/DEF-34":
 			_, _ = fmt.Fprint(w, claimed("DEF-34", "Fix the build", "agent-8", "Build worker"))
-		case "/api/v1/issues/ABC-1863":
+		case "/api/v2/issues/ABC-1863":
 			_, _ = fmt.Fprint(w, claimed("ABC-1863", "Unit tests in the image", "agent-7", "Tap worker"))
-		case "/api/v1/issues/ABC-12/events", "/api/v1/issues/DEF-34/events", "/api/v1/issues/ABC-1863/events":
+		case "/api/v2/issues/ABC-12/events", "/api/v2/issues/DEF-34/events", "/api/v2/issues/ABC-1863/events":
 			_, _ = fmt.Fprint(w, events)
-		case "/api/v1/issues/ABC-12/role-holders", "/api/v1/issues/DEF-34/role-holders", "/api/v1/issues/ABC-1863/role-holders":
+		case "/api/v2/issues/ABC-12/runs", "/api/v2/issues/DEF-34/runs", "/api/v2/issues/ABC-1863/runs":
 			_, _ = fmt.Fprint(w, `{"holders":[]}`)
-		case "/api/v1/search", "/api/v1/search/results":
-			_, _ = fmt.Fprint(w, `{"results":[]}`)
+		case "/api/v2/search-results":
+			_, _ = fmt.Fprint(w, `{"items":[],"total":0,"limit":50,"offset":0}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = fmt.Fprint(w, `{"error":"not found","code":"not_found"}`)
@@ -1352,9 +1352,8 @@ func TestAnOperationKeepsTheMeetingItBeganIn(t *testing.T) {
 // TestASendsOwnLookupNamesItsTitle fails if a dry send whose recipient no
 // earlier lookup read, so that the send's own registry lookup reads it, is
 // not credited for a title target: the lookup finishes after the send's
-// beginning, and the title is the send's evidence (Sol's fourth review of
-// #224). The controls: the session target is credited, and an unrelated
-// title is not.
+// beginning, and the title is the send's evidence. The controls: the session
+// target is credited, and an unrelated title is not.
 func TestASendsOwnLookupNamesItsTitle(t *testing.T) {
 	sessions := &replaySessions{}
 	sessions.begin("S1")
@@ -1445,9 +1444,9 @@ func titleVerdict(log *replayLog, target corpusTarget) []bool {
 // TestATitleReadInAnEarlierMeetingNamesTheNextSend fails if a send in the
 // second of two meetings, whose recipient a lookup of the first meeting read
 // so that the send needs no lookup of its own, is not credited for its title
-// target: each send keeps the title known when it began (Sol's fifth review
-// of #224). The controls: the first meeting's send is credited, and an
-// unrelated title is credited in neither.
+// target: each send keeps the title known when it began. The controls: the
+// first meeting's send is credited, and an unrelated title is credited in
+// neither.
 func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 	sessions := &replaySessions{}
 	sessions.begin("S1")
@@ -1479,7 +1478,7 @@ func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 // TestACleanedTitleNamesNothing fails if a recipient whose title a newer
 // lookup read as empty still satisfies its old title target, or if a lookup
 // that failed takes the title away: a successful empty title clears it, a
-// failure is no evidence (Sol's fifth review of #224).
+// failure is no evidence.
 func TestACleanedTitleNamesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

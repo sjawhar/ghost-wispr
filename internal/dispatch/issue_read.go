@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -57,7 +56,7 @@ var (
 	githubPull   = regexp.MustCompile(`^https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)`)
 )
 
-// issueAnswer is what a read takes of GET /api/v1/issues/{key}.
+// issueAnswer is what a read takes of GET /api/v2/issues/{key}.
 type issueAnswer struct {
 	Issue
 	OpenAsks []struct {
@@ -90,19 +89,12 @@ type commentEntry struct {
 	Body      string     `json:"body"`
 }
 
-// commentPage is one page of GET /api/v1/issues/{key}/comments?order=activity:
-// the threads with the newest last activity first. A comment on an ask is in
-// no thread.
-type commentPage struct {
-	Threads []struct {
-		Comment commentEntry   `json:"comment"`
-		Replies []commentEntry `json:"replies"`
-	} `json:"threads"`
-}
-
-type specText struct {
-	Markdown string `json:"markdown"`
-	Version  int    `json:"version"`
+// commentThread is one row of GET /api/v2/issues/{key}/comment-threads, which
+// gives the thread with the newest last activity first. A comment on an ask is
+// in no thread.
+type commentThread struct {
+	commentEntry
+	Replies []commentEntry `json:"replies"`
 }
 
 // readIssue reads the issue, its comment threads with the latest activity and
@@ -113,39 +105,40 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	key := ref.issue
-	base := "/api/v1/issues/" + key
 	var (
 		reads                         sync.WaitGroup
 		issue                         issueAnswer
-		threads                       commentPage
-		spec                          specText
+		threads                       []commentThread
+		spec                          document
 		issueErr, threadsErr, specErr error
 	)
 	reads.Go(func() {
-		// The read shows no count of the references to the issue, which
-		// Dispatch then does not count.
-		if issueErr = c.get(ctx, "issue", base, url.Values{"referenced_by_count": {"none"}}, &issue); issueErr != nil {
+		if issueErr = c.issue(ctx, key, &issue, "open_asks", "children", "comment_count", "pull_request", "reach"); issueErr != nil {
 			cancel()
 		}
 	})
 	reads.Go(func() {
-		params := url.Values{"order": {"activity"}, "limit": {strconv.Itoa(commentThreads)}}
-		threadsErr = c.get(ctx, "comments", base+"/comments", params, &threads)
+		threads, threadsErr = onePage[commentThread](ctx, c, "comments", apiRoot+"issues/"+key+"/comment-threads?limit="+strconv.Itoa(commentThreads))
 	})
 	reads.Go(func() {
-		specErr = c.get(ctx, "document", base+"/artifacts/"+specSlug+"/text", nil, &spec)
+		spec, specErr = c.findDocument(ctx, &reference{issue: key, slug: specSlug}, "text")
 	})
 	reads.Wait()
 	if issueErr != nil {
 		return Item{}, issueErr
 	}
-	switch slug := issue.PrimaryDocument(); slug {
-	case specSlug:
+	opening := ""
+	switch issue.PrimaryDocument() {
 	case "":
-		spec, specErr = specText{}, nil
+		specErr = nil
+	case specSlug:
+		if specErr == nil {
+			opening, specErr = spec.text()
+		}
 	default:
-		spec = specText{}
-		specErr = c.get(ctx, "document", base+"/artifacts/"+slug+"/text", nil, &spec)
+		if spec, specErr = c.document(ctx, issue.PrimaryArtifactID, "text"); specErr == nil {
+			opening, specErr = spec.text()
+		}
 	}
 
 	digest := &IssueDigest{
@@ -157,13 +150,13 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	}
 	if specErr != nil {
 		digest.Unread = append(digest.Unread, "spec")
-	} else if strings.TrimSpace(spec.Markdown) != "" {
-		digest.Spec = &SpecOpening{Ref: "dispatch://" + key + "/spec", Version: spec.Version, Opening: excerpt(spec.Markdown, specOpeningBytes)}
+	} else if strings.TrimSpace(opening) != "" {
+		digest.Spec = &SpecOpening{Ref: "dispatch://" + key + "/spec", Version: spec.Version, Opening: excerpt(opening, specOpeningBytes)}
 	}
 	if threadsErr != nil {
 		digest.Unread = append(digest.Unread, "recent_comments")
 	} else {
-		digest.RecentComments = recent(key, &threads, issue.CommentCount)
+		digest.RecentComments = recent(key, threads, issue.CommentCount)
 	}
 	item := Item{
 		Kind: string(referenceIssue), Ref: ref.ref, Title: bound(issue.Title, excerptBytes),
@@ -186,8 +179,8 @@ func holder(issue *Issue) string {
 		return ""
 	}
 	name := bound(issue.Claim.Actor.Title(), nameBytes)
-	if issue.HolderState != "" {
-		name += " (" + bound(issue.HolderState, nameBytes) + ")"
+	if state := issue.Reach.HolderState; state != "" {
+		name += " (" + bound(state, nameBytes) + ")"
 	}
 	return name
 }
@@ -260,11 +253,11 @@ func openAsks(key string, issue *issueAnswer) *OpenAsks {
 
 // recent is the newest comments of the threads read that are not deleted,
 // newest first. total is the issue's comment count.
-func recent(key string, page *commentPage, total int) *RecentComments {
+func recent(key string, threads []commentThread, total int) *RecentComments {
 	var entries []commentEntry
-	for i := range page.Threads {
-		entries = append(entries, page.Threads[i].Comment)
-		entries = append(entries, page.Threads[i].Replies...)
+	for i := range threads {
+		entries = append(entries, threads[i].commentEntry)
+		entries = append(entries, threads[i].Replies...)
 	}
 	entries = slices.DeleteFunc(entries, func(entry commentEntry) bool {
 		return entry.DeletedAt != nil || strings.TrimSpace(entry.Body) == ""

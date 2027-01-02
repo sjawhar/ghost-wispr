@@ -16,9 +16,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// TestTheRoomCanAskForFiftyActsInOneExchange: no number of acts is refused
-// (dispatch://INFRA-7459/ask/7fa61516-6e3d-40a8-b965-ea76b88b9583). In one
-// exchange, within one minute, the room asks for 50 comments and 50 agent
+// TestTheRoomCanAskForFiftyActsInOneExchange: no number of acts is refused. In
+// one exchange, within one minute, the room asks for 50 comments and 50 agent
 // messages, then undoes the 25th comment. The function set is wired as
 // voiceFunctions wires it on the Pi: the Dispatch client reads and writes,
 // Envoy is configured, and the record is the SQLite store.
@@ -30,12 +29,12 @@ func TestTheRoomCanAskForFiftyActsInOneExchange(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/issues/SMOKE-134/comments":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/issues/SMOKE-134/comments":
 			comments++
 			w.WriteHeader(http.StatusCreated)
 			_, _ = fmt.Fprintf(w, `{"id":"comment-%d"}`, comments)
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/comments/"):
-			id := strings.TrimPrefix(r.URL.Path, "/api/v1/comments/")
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2/comments/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v2/comments/")
 			deleted = append(deleted, id)
 			_, _ = fmt.Fprintf(w, `{"id":%q,"deleted_at":"2026-12-14T03:14:50Z"}`, id)
 		default:

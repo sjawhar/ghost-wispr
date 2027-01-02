@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -74,6 +75,7 @@ func (c *Client) Read(ctx context.Context, ref string) (Item, error) {
 
 func (c *Client) readDocument(ctx context.Context, ref *reference) (Item, error) {
 	item := Item{Kind: string(referenceDocument), Ref: ref.ref}
+	id := ""
 	if ref.issue != "" {
 		issue, err := c.Issue(ctx, ref.issue)
 		if err != nil {
@@ -85,9 +87,14 @@ func (c *Client) readDocument(ctx context.Context, ref *reference) (Item, error)
 				return Item{}, refuseReference("issue %s has no primary document for spec", ref.issue)
 			}
 		}
+		for _, artifact := range issue.Artifacts {
+			if artifact.Slug == ref.slug {
+				id = artifact.ID
+			}
+		}
 		item.Title, item.Status = issue.Title, issue.Status
 	}
-	text, err := c.documentText(ctx, ref)
+	text, err := c.documentText(ctx, ref, id)
 	if err != nil {
 		return Item{}, err
 	}
@@ -95,33 +102,92 @@ func (c *Client) readDocument(ctx context.Context, ref *reference) (Item, error)
 	return item, nil
 }
 
-func (c *Client) documentText(ctx context.Context, ref *reference) (string, error) {
-	var answer struct {
-		Markdown string          `json:"markdown"`
-		Blocks   json.RawMessage `json:"blocks"`
+// document is one document as Dispatch answers it. A file or an image has no
+// Markdown, and neither has a document whose text the read did not include.
+type document struct {
+	ID       string          `json:"id"`
+	Slug     string          `json:"slug"`
+	Markdown *string         `json:"markdown"`
+	Version  int             `json:"version"`
+	Blocks   json.RawMessage `json:"blocks"`
+}
+
+func (d *document) text() (string, error) {
+	if d.Markdown == nil {
+		return "", &APIError{Status: http.StatusBadRequest, Code: "NOT_DOCUMENT", Route: "document"}
 	}
-	path := ""
-	if ref.issue != "" {
-		path = "/api/v1/issues/" + ref.issue + "/artifacts/" + ref.slug
-	} else {
-		path = "/api/v1/projects/" + ref.project + "/artifacts/" + ref.slug
+	return *d.Markdown, nil
+}
+
+// document reads the document at path, an id or an id with a version.
+func (c *Client) document(ctx context.Context, path, include string) (document, error) {
+	path = apiRoot + "artifacts/" + path
+	if include != "" {
+		path += "?include=" + include
 	}
-	if ref.version > 0 {
-		path += "/versions/" + strconv.Itoa(ref.version)
-	} else {
-		path += "/text"
+	var found document
+	err := c.get(ctx, "document", path, &found)
+	return found, err
+}
+
+// findDocument reads the document of ref's issue or project at ref's slug, a
+// retired one too, or the one whose file name that is. Where there is none,
+// Dispatch answers a list with no rows.
+func (c *Client) findDocument(ctx context.Context, ref *reference, include string) (document, error) {
+	params := url.Values{"slug": {ref.slug}}
+	if include != "" {
+		params.Set("include", include)
 	}
-	params := url.Values(nil)
+	owner := "issues/" + ref.issue
+	if ref.issue == "" {
+		// The list of a project also holds the documents of its issues.
+		owner = "projects/" + ref.project
+		params.Set("issue", "none")
+	}
+	rows, err := onePage[document](ctx, c, "document", apiRoot+owner+"/artifacts?"+params.Encode())
+	if err != nil {
+		return document{}, err
+	}
+	for i := range rows {
+		if rows[i].Slug == ref.slug || len(rows) == 1 {
+			return rows[i], nil
+		}
+	}
+	return document{}, &APIError{Status: http.StatusNotFound, Code: "ARTIFACT_NOT_FOUND", Route: "document"}
+}
+
+// documentText reads the text that ref names. id is the document's id where
+// the caller has it.
+func (c *Client) documentText(ctx context.Context, ref *reference, id string) (string, error) {
+	var found document
+	var err error
+	// A version always holds its text.
+	current, pinned := "text", ""
 	if ref.block != "" {
-		params = url.Values{"blocks": {"true"}}
+		current, pinned = "text,blocks", "blocks"
 	}
-	if err := c.get(ctx, "document", path, params, &answer); err != nil {
+	switch {
+	case ref.version > 0:
+		if id == "" {
+			if found, err = c.findDocument(ctx, ref, ""); err != nil {
+				return "", err
+			}
+			id = found.ID
+		}
+		found, err = c.document(ctx, id+"/versions/"+strconv.Itoa(ref.version), pinned)
+	case id != "":
+		found, err = c.document(ctx, id, current)
+	default:
+		found, err = c.findDocument(ctx, ref, current)
+	}
+	if err != nil {
 		return "", err
 	}
-	if ref.block != "" {
-		return documentBlock(answer.Markdown, answer.Blocks, ref.block)
+	text, err := found.text()
+	if err != nil || ref.block == "" {
+		return text, err
 	}
-	return answer.Markdown, nil
+	return documentBlock(text, found.Blocks, ref.block)
 }
 
 func documentBlock(markdown string, encoded json.RawMessage, id string) (string, error) {
@@ -150,66 +216,39 @@ func documentBlock(markdown string, encoded json.RawMessage, id string) (string,
 
 func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 	var answer struct {
-		Comment struct {
-			Body string `json:"body"`
-		} `json:"comment"`
-		Ask struct {
-			Question string          `json:"question"`
-			State    string          `json:"state"`
-			Options  json.RawMessage `json:"options"`
-			Answer   json.RawMessage `json:"answer"`
-		} `json:"ask"`
-		Message struct {
-			ID   string `json:"id"`
-			Body string `json:"body"`
-		} `json:"message"`
-		Replies []struct {
-			ID   string `json:"id"`
-			Body string `json:"body"`
-		} `json:"replies"`
+		ID       string          `json:"id"`
+		Body     string          `json:"body"`
+		Question string          `json:"question"`
+		State    string          `json:"state"`
+		Options  json.RawMessage `json:"options"`
+		Answer   json.RawMessage `json:"answer"`
 	}
-	var path, text, status string
+	path := ""
 	switch ref.kind {
-	case referenceComment:
-		path = "/api/v1/comments/" + ref.id
+	case referenceComment, referenceMessage:
+		path = apiRoot + "comments/" + ref.id
 	case referenceAsk:
-		path = "/api/v1/asks/" + ref.id
-	case referenceMessage:
-		path = "/api/v1/messages/" + ref.id
+		path = apiRoot + "asks/" + ref.id
 	default:
 		return Item{}, refuseReference("that reference kind is not readable")
 	}
-	if err := c.get(ctx, string(ref.kind), path, nil, &answer); err != nil {
+	if err := c.get(ctx, string(ref.kind), path, &answer); err != nil {
 		return Item{}, err
 	}
-	switch ref.kind {
-	case referenceComment:
-		text = answer.Comment.Body
-	case referenceAsk:
-		text = answer.Ask.Question
-		status = answer.Ask.State
-		if len(answer.Ask.Options) != 0 {
-			text += "\nOptions: " + string(answer.Ask.Options)
+	if answer.ID == "" {
+		return Item{}, fmt.Errorf("dispatch: the %s answer holds no %s", ref.kind, ref.kind)
+	}
+	item := Item{Kind: string(ref.kind), Ref: ref.ref, Text: answer.Body}
+	if ref.kind == referenceAsk {
+		item.Text, item.Status = answer.Question, answer.State
+		if len(answer.Options) != 0 {
+			item.Text += "\nOptions: " + string(answer.Options)
 		}
-		if len(answer.Ask.Answer) != 0 && string(answer.Ask.Answer) != "null" {
-			text += "\nAnswer: " + string(answer.Ask.Answer)
-		}
-	case referenceMessage:
-		if answer.Message.ID == ref.id {
-			text = answer.Message.Body
-			break
-		}
-		for _, reply := range answer.Replies {
-			if reply.ID == ref.id {
-				text = reply.Body
-				break
-			}
-		}
-		if text == "" {
-			return Item{}, refuseReference("message %q was not returned in its thread", ref.id)
+		if len(answer.Answer) != 0 && string(answer.Answer) != "null" {
+			item.Text += "\nAnswer: " + string(answer.Answer)
 		}
 	}
-	return Item{Kind: string(ref.kind), Ref: ref.ref, Status: status, Text: text}, nil
+	return item, nil
 }
 
 func parseReference(raw string) (reference, error) {
