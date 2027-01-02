@@ -1,0 +1,233 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+// readsOf is how many times Envoy's registry was asked about agent, by any
+// read: a JOIN's, a round's or a page's.
+func (e *joinEnvoy) readsOf(agent string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, read := range e.reads {
+		if read == agent {
+			n++
+		}
+	}
+	return n
+}
+
+// pageAgents are the three agents the page read tests join to sess-1.
+var pageAgents = []string{"agent-1", "agent-2", "agent-3"}
+
+// newPageRig is a rig recording sess-1, with each of pageAgents live and
+// joined to it. No line is stored, so no agent is owed a pointer and no
+// round of an agent reads Envoy: each read the tests count after this is a
+// page read's.
+func newPageRig(t *testing.T) *joinRig {
+	t.Helper()
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	for _, agent := range pageAgents {
+		rig.join(agent)
+	}
+	return rig
+}
+
+// pageReads is how many registry reads each of pageAgents has had since
+// before, a count taken by pageReadCounts.
+func pageReads(rig *joinRig, before map[string]int) map[string]int {
+	reads := map[string]int{}
+	for _, agent := range pageAgents {
+		reads[agent] = rig.envoy.readsOf(agent) - before[agent]
+	}
+	return reads
+}
+
+// pageReadCounts is each of pageAgents' registry reads so far.
+func pageReadCounts(rig *joinRig) map[string]int {
+	return pageReads(rig, map[string]int{})
+}
+
+// TestPageReadsAskEnvoyAboutEachAgentAtMostOnceAMinute fails if the page
+// reads of a meeting ask Envoy about one agent more than once in
+// listedReadEvery, however many readers load the page, or if a page read
+// made a minute or more after the last one does not ask again. At #348's
+// head each page read asked about each agent still listening, so twenty
+// loads in a minute made twenty reads of each, all at once, each up to 15 s.
+// The limit holds also while the registry fails: a failed read is a read
+// made, and a registry that fails is the one the reads would load most.
+func TestPageReadsAskEnvoyAboutEachAgentAtMostOnceAMinute(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name  string
+		fails bool
+	}{
+		{name: "the registry answers"},
+		{name: "the registry fails every read", fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newPageRig(t)
+			if tc.fails {
+				rig.useEnvoy(&failingRegistry{joinEnvoy: rig.envoy})
+			}
+			before := pageReadCounts(rig)
+			// Twenty loads of the page spread over 57 s, as twenty readers
+			// who open it in the same minute would make.
+			const loads = 20
+			for i := range loads {
+				readThePage(t, rig, "sess-1")
+				if i < loads-1 {
+					rig.clock.Advance(3 * time.Second)
+				}
+			}
+			for agent, n := range pageReads(rig, before) {
+				if n != 1 {
+					t.Errorf("%d page reads in %s asked Envoy about %s %d times, want 1", loads, 3*time.Second*(loads-1), agent, n)
+				}
+			}
+			// One minute after the first read, the next page read asks
+			// again.
+			rig.clock.Advance(listedReadEvery - 3*time.Second*(loads-1))
+			readThePage(t, rig, "sess-1")
+			for agent, n := range pageReads(rig, before) {
+				if n != 2 {
+					t.Errorf("the page read one minute after the first left %s with %d registry reads, want 2: it must ask again", agent, n)
+				}
+			}
+		})
+	}
+}
+
+// failingRegistry is Envoy whose registry fails every read, and counts each.
+type failingRegistry struct {
+	*joinEnvoy
+}
+
+func (e *failingRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	_, _ = e.joinEnvoy.Lookup(ctx, id)
+	return envoy.SessionInfo{}, errors.New("the registry did not answer")
+}
+
+// TestPageReadsWhileAReadIsOutShareItsAnswer fails if a page read made while
+// another page read's registry read of an agent is still out asks Envoy
+// again, or lists the agent before that read's answer is applied: a limit
+// that only skips the read would show those readers an agent as listening
+// that the answer on its way says has gone. Five readers load the page
+// while the read of agent-1 is held; Envoy reports agent-1 gone with no last
+// registration, so the answer ends its join now (goneAt). Each reader must
+// list agent-1's join ended for "session gone", and Envoy must see one read.
+func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
+	runParallel(t)
+	rig := newPageRig(t)
+	rig.envoy.gone("agent-1", time.Time{})
+	before := pageReadCounts(rig)
+	started, release := rig.envoy.holdNextLookupOf("agent-1")
+
+	const readers = 5
+	lists := make([][]storage.JoinedAgent, readers)
+	errs := make([]error, readers)
+	var pages sync.WaitGroup
+	for i := range readers {
+		pages.Go(func() { lists[i], errs[i] = rig.roster.Listed(t.Context(), "sess-1") })
+	}
+	<-started
+	close(release)
+	pages.Wait()
+	rig.settled()
+
+	if n := pageReads(rig, before)["agent-1"]; n != 1 {
+		t.Errorf("%d page reads made while one read of agent-1 was out asked Envoy about it %d times, want 1", readers, n)
+	}
+	for i := range readers {
+		if errs[i] != nil {
+			t.Fatalf("page read %d: %v", i, errs[i])
+		}
+		found := false
+		for _, a := range lists[i] {
+			if a.Agent != "agent-1" {
+				continue
+			}
+			found = true
+			if a.LeaveReason != storage.LeaveSessionGone {
+				t.Errorf("page read %d lists agent-1 as %+v, want its join ended for %q by the answer of the read it waited for", i, a, storage.LeaveSessionGone)
+			}
+		}
+		if !found {
+			t.Errorf("page read %d does not list agent-1", i)
+		}
+	}
+}
+
+// TestAReaderWhoLeavesStopsWaitingAndTheReadGoesOn fails if a page read
+// whose reader left (its context ended) keeps waiting for the registry, or
+// if the read it started ends with it: the read is every reader's in that
+// minute, so it must apply its answer for the next reader, who must not ask
+// Envoy again.
+func TestAReaderWhoLeavesStopsWaitingAndTheReadGoesOn(t *testing.T) {
+	runParallel(t)
+	rig := newPageRig(t)
+	rig.envoy.gone("agent-1", time.Time{})
+	before := pageReadCounts(rig)
+	started, release := rig.envoy.holdNextLookupOf("agent-1")
+
+	ctx, leave := context.WithCancel(t.Context())
+	listed := make(chan error, 1)
+	go func() {
+		_, err := rig.roster.Listed(ctx, "sess-1")
+		listed <- err
+	}()
+	<-started
+	leave()
+	select {
+	case <-listed:
+	case <-time.After(testWait):
+		t.Fatal("the page read whose reader left still waits for the held registry read")
+	}
+	close(release)
+	rig.settled()
+
+	readThePage(t, rig, "sess-1")
+	if n := pageReads(rig, before)["agent-1"]; n != 1 {
+		t.Errorf("the reader who came after the one who left had Envoy asked about agent-1 again: %d reads, want 1", n)
+	}
+	for _, a := range rig.listed("sess-1") {
+		if a.Agent == "agent-1" && a.LeaveReason != storage.LeaveSessionGone {
+			t.Errorf("sess-1 lists agent-1 as %+v, want its join ended for %q by the read the first reader started", a, storage.LeaveSessionGone)
+		}
+	}
+}
+
+// TestThePageReadsForgetAnAgentAfterAMinute fails if the roster keeps the
+// time of a page read's registry read after listedReadEvery: each agent a
+// page ever listed would then hold its entry for the life of the process.
+// The control reads the count before the minute ends.
+func TestThePageReadsForgetAnAgentAfterAMinute(t *testing.T) {
+	runParallel(t)
+	rig := newPageRig(t)
+	readThePage(t, rig, "sess-1")
+	if n := rig.roster.listedReadsKept(); n != len(pageAgents) {
+		t.Fatalf("control: after one page read the roster keeps %d reads, want %d", n, len(pageAgents))
+	}
+	rig.clock.Advance(listedReadEvery)
+	rig.record("sess-2")
+	readThePage(t, rig, "sess-2")
+	if n := rig.roster.listedReadsKept(); n != 0 {
+		t.Errorf("a minute after the page read of sess-1, a page read of sess-2, which no agent listens to, leaves %d reads kept, want 0", n)
+	}
+}
+
+// listedReadsKept is how many agents' page reads the roster keeps.
+func (r *JoinedAgents) listedReadsKept() int {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	return len(r.listed)
+}
