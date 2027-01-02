@@ -1,54 +1,30 @@
 package main
 
 import (
-	"fmt"
 	"log/slog"
 	"strings"
 )
-
-// refinementModelWarningKeyPrefix keys the warning a refinement sets when it
-// refused to publish because the model a "Delete text" was recorded under
-// cannot be used, followed by the session's id.
-const refinementModelWarningKeyPrefix = "refinement-model-"
-
-// refinementModelWarningHook is the session manager's refinement warning
-// hook: a refinement that cannot use the model a "Delete text" was recorded
-// under publishes nothing and says so on GET /api/status, until the session
-// refines (an empty warning).
-func refinementModelWarningHook(registry *warningsRegistry) func(sessionID, warning string) {
-	return func(sessionID, warning string) {
-		key := refinementModelWarningKeyPrefix + sessionID
-		if warning == "" {
-			registry.Clear(key)
-			return
-		}
-		registry.Set(key, fmt.Sprintf("Session %s was not refined, and keeps its deleted text out: %s", sessionID, warning))
-	}
-}
 
 // sessionWarningKeyPrefixes are the registry keys of the warnings about one
 // session, each followed by the session's id:
 //   - recordingMismatchWarningPrefix: GC found the recording does not match
 //     its Drive copy;
-//   - refinementRetryWarningKeyPrefix: a "Retry refinement" failed;
-//   - refinementModelWarningKeyPrefix: a refinement could not use the model a
-//     "Delete text" was recorded under;
 //   - driveReplacementWarningKeyPrefix: Drive has been owed a replacement too
 //     long (refreshDriveReplacementWarnings sets it from the store again);
-//   - pendingSpliceWarningKeyPrefix and pendingSpliceRefinementKeyPrefix: a
-//     segment deletion needs audio recovery, or its refinement failed; the id
-//     ends at a NUL, and the recording follows (segmentDeletionWarningKey).
+//   - pendingSpliceWarningKeyPrefix: a segment deletion needs audio
+//     recovery; the id ends at a NUL, and the recording follows
+//     (segmentDeletionWarningKey).
+//
+// A session's refinement warnings are not in the registry: GET /api/status
+// reads them from the session's row (refinementWarnings).
 //
 // The raw captures a restore could not put back
 // (rawEraseReservationWarningKeyPrefix) are set from the store, whose rows of
 // a session go with it, so refreshRawEraseReservationWarnings clears them.
 var sessionWarningKeyPrefixes = []string{
 	recordingMismatchWarningPrefix,
-	refinementRetryWarningKeyPrefix,
-	refinementModelWarningKeyPrefix,
 	driveReplacementWarningKeyPrefix,
 	pendingSpliceWarningKeyPrefix,
-	pendingSpliceRefinementKeyPrefix,
 }
 
 // warningSession returns the session the registry key of a warning names
@@ -59,7 +35,7 @@ func warningSession(key string) string {
 		if !ok {
 			continue
 		}
-		if prefix != pendingSpliceWarningKeyPrefix && prefix != pendingSpliceRefinementKeyPrefix {
+		if prefix != pendingSpliceWarningKeyPrefix {
 			return rest
 		}
 		// The start-up cleanup and recovery warnings share the prefix and

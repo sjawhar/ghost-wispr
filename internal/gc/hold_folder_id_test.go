@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // namingDrive answers as Drive does when it cannot say: its error names the
@@ -52,7 +53,7 @@ func TestAGCHoldNamesNoDriveFolder(t *testing.T) {
 			dir := t.TempDir()
 			const id = "20260901100000"
 			endWithRecording(t, store, dir, id, daysAgo(60), 1024)
-			if err := store.UpdateSummaryAtGeneration(id, "Standup", "A summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+			if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Standup", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 				t.Fatal(err)
 			}
 			syncTo(t, store, id, storage.SyncStateSynced, folder, 0, "")

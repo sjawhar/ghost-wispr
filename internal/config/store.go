@@ -240,6 +240,9 @@ func (s *Store) copyConfig() Config {
 
 // validateForUpdate checks fields that the user can change via the API.
 func (s *Store) validateForUpdate() error {
+	if err := checkAudioDir(s.cfg.AudioDir); err != nil {
+		return err
+	}
 	if _, err := time.ParseDuration(s.cfg.SilenceTimeout); err != nil {
 		return fmt.Errorf("invalid silence_timeout %q: %w", s.cfg.SilenceTimeout, err)
 	}

@@ -19,12 +19,11 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 	runParallel(t)
 	store, path := gatedStore(t)
 	generation := claimTestSession(t, store, "s")
-	attempt, err := store.StartBatchSummary("s")
+	claim, err := store.StartBatchSummary("s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim := SummaryClaim{Generation: generation, Attempt: attempt}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": claim}); err != nil {
+	if err := store.RecordSummaryBatch("batches/one", "gemini", []SummaryClaim{claim}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -33,15 +32,15 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 	for name, write := range map[string]func() error{
 		"StartBatchSummary": func() error { _, err := store.StartBatchSummary("s"); return err },
 		"RecordSummaryBatch": func() error {
-			return store.RecordSummaryBatch("batches/two", "gemini", map[string]SummaryClaim{"s": claim})
+			return store.RecordSummaryBatch("batches/two", "gemini", []SummaryClaim{claim})
 		},
 		"MarkSummaryBatchSessionDone": func() error { return store.MarkSummaryBatchSessionDone("batches/one", "s", "succeeded") },
-		"UpdateSummaryAtClaim": func() error {
-			return store.UpdateSummaryAtClaim("s", "After", "Written after the close.", SummaryCompleted, "default", "{}", "model-a", claim)
+		"UpdateSummary": func() error {
+			return store.UpdateSummary(claim, SummaryReadAt(generation), SummaryFields{Title: "After", Summary: "Written after the close.", Preset: "default", SpeakerNames: "{}", Model: "model-a"})
 		},
-		"FailSummaryAtClaim":          func() error { _, err := store.FailSummaryAtClaim("s", "failed after the close", claim); return err },
+		"FailSummary":                 func() error { _, err := store.FailSummary(claim, "failed after the close"); return err },
 		"StartBackfillSummary":        func() error { _, err := store.StartBackfillSummary("s"); return err },
-		"ReleaseSummary":              func() error { _, err := store.ReleaseSummary("s", attempt); return err },
+		"ReleaseSummary":              func() error { _, err := store.ReleaseSummary(claim); return err },
 		"RecoverInterruptedSummaries": func() error { _, err := store.RecoverInterruptedSummaries(); return err },
 		"CanonicalizeForSummaryAt":    func() error { _, _, _, err := store.CanonicalizeForSummaryAt("s"); return err },
 	} {
@@ -66,8 +65,8 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := claims["s"]; len(claims) != 1 || got.Attempt != attempt || got.State != "pending" {
-		t.Errorf("after writes refused at Close batches/one holds %+v; want s's claim at attempt %d, pending", claims, attempt)
+	if got := claims["s"]; len(claims) != 1 || got.Claim != claim || got.State != "pending" {
+		t.Errorf("after writes refused at Close batches/one holds %+v; want s's claim %+v, pending", claims, claim)
 	}
 	if _, err := reopened.SummaryBatchProvider("batches/two"); !errors.Is(err, ErrUnknownSummaryBatch) {
 		t.Errorf("a batch recorded after Close reads %v, want %v: none was recorded", err, ErrUnknownSummaryBatch)

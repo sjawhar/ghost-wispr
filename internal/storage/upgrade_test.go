@@ -55,8 +55,8 @@ func TestUnverifiedDocumentsHoldOffTheAgePolicy(t *testing.T) {
 	if err := store.EndSession(id, started.Add(time.Minute), audio, ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", "A summary.", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: "Standup", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 	sync := func(claim string) {
 		t.Helper()

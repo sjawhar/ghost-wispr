@@ -383,6 +383,25 @@ describe('SessionCard', () => {
     expect(screen.queryByTestId('audio-removed-badge')).toBeNull()
   })
 
+  it('says a unit that does not refine recordings does not refine the session, and offers no retry', () => {
+    render({
+      session: { ...baseSession, refinement_status: RefinementStatus.Off },
+      detail: undefined,
+      expanded: false,
+      presets: {},
+      onToggle: vi.fn(),
+      onLoadDetail: vi.fn(),
+      onResummarize: vi.fn(),
+      onDelete: vi.fn(),
+    })
+
+    const badge = screen.getByTestId('refinement-badge')
+    expect(badge.textContent?.trim()).toBe('Refine: off')
+    expect(badge.getAttribute('title')).toBe('This unit does not refine recordings')
+    expect(badge.classList.contains('off')).toBe(true)
+    expect(screen.queryByTestId('retry-refinement-btn')).toBeNull()
+  })
+
   it.each([
     [
       'a listed Drive recording',
@@ -419,6 +438,37 @@ describe('SessionCard', () => {
         sync_state: SyncState.Synced,
         gdrive_folder_id: 'folder-1',
       },
+      false,
+    ],
+    [
+      // What a person's Retry leaves on a unit that refines no recording:
+      // the recording is back and the refinement did not run, so it is
+      // failed (internal/storage, RestoreAudioForRefinement).
+      'a session whose Retry brought its recording back without refining it',
+      {
+        ...baseSession,
+        audio_path: '/audio/a.mp3',
+        audio_removed_at: '',
+        refinement_status: RefinementStatus.Failed,
+        sync_status: SyncStatus.Synced,
+        sync_state: SyncState.Synced,
+        gdrive_folder_id: 'folder-1',
+      } as SessionSummary & { gdrive_folder_id: string },
+      true,
+    ],
+    [
+      // The state the store must never leave such a row in: no_audio with
+      // the recording back offers neither this button nor the player.
+      'no recording, said of a session whose recording is on the unit',
+      {
+        ...baseSession,
+        audio_path: '/audio/a.mp3',
+        audio_removed_at: '',
+        refinement_status: RefinementStatus.NoAudio,
+        sync_status: SyncStatus.Synced,
+        sync_state: SyncState.Synced,
+        gdrive_folder_id: 'folder-1',
+      } as SessionSummary & { gdrive_folder_id: string },
       false,
     ],
   ])('offers Retry refinement only for %s', (_, session, wantsRetry) => {

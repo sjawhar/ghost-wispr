@@ -90,7 +90,7 @@ func TestABatchJobIsPolledWithTheProviderThatTookIt(t *testing.T) {
 			}
 			store, _, _ := newDeletionTestStore(t, "recording.mp3")
 			hub := &recordingBroadcaster{}
-			batch, count, err := newSummaryBatchSubmitter(store, hub, summaries, held)(t.Context(), []string{"session"})
+			batch, count, err := newSummaryBatchSubmitter(store, hub, summaries, held, nil)(t.Context(), []string{"session"})
 			if err != nil || batch != "batches/b-1" || count != 1 {
 				t.Fatalf("the batch submit = %q, %d sessions, %v; want batches/b-1 holding the session", batch, count, err)
 			}

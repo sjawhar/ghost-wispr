@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -96,17 +97,16 @@ func TestRefinementUsesTheModelOfDeletedText(t *testing.T) {
 
 // TestRefinementRefusesAModelItCannotUse fails if a refinement whose
 // transcriber cannot use the model a "Delete text" was recorded under
-// publishes its transcription, or refuses without a warning that names the
-// session and the reason.
+// publishes its transcription, or refuses without recording on the session's
+// row (refinement_error, which the page's warning reads) the reason, naming
+// both models.
 func TestRefinementRefusesAModelItCannotUse(t *testing.T) {
 	store, recording, started := deletedTextSession(t, "20261112100000", "audio")
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(fixedModelTranscriber{result: crossModelWords("nova-2")})
-	var warnings []string
-	manager.SetRefinementWarningHook(func(sessionID, warning string) {
-		warnings = append(warnings, sessionID+": "+warning)
-	})
-	_ = manager.RefineSession(context.Background(), "20261112100000", recording, started)
+	if err := manager.RefineSession(context.Background(), "20261112100000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v, want ErrRefinementFailed", err)
+	}
 	sess, err := store.GetSession("20261112100000")
 	if err != nil {
 		t.Fatal(err)
@@ -117,8 +117,8 @@ func TestRefinementRefusesAModelItCannotUse(t *testing.T) {
 	if sess.RefinementStatus == storage.RefinementCompleted {
 		t.Fatalf("refinement with another model completed, want it refused")
 	}
-	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "20261112100000: ") || !strings.Contains(warnings[0], "nova-3") || !strings.Contains(warnings[0], "nova-2") {
-		t.Fatalf("refusal warnings = %q, want one naming the session and both models", warnings)
+	if !strings.HasPrefix(sess.RefinementError, "refinement refused") || !strings.Contains(sess.RefinementError, "nova-3") || !strings.Contains(sess.RefinementError, "nova-2") {
+		t.Fatalf("the refusal's recorded reason = %q, want a refusal naming both models", sess.RefinementError)
 	}
 }
 
@@ -134,11 +134,9 @@ func TestRefinementRefusesASpanWithNoModel(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(fixedModelTranscriber{result: crossModelWords("nova-2")})
-	var warnings []string
-	manager.SetRefinementWarningHook(func(sessionID, warning string) {
-		warnings = append(warnings, sessionID+": "+warning)
-	})
-	_ = manager.RefineSession(context.Background(), "20261112100000", recording, started)
+	if err := manager.RefineSession(context.Background(), "20261112100000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v, want ErrRefinementFailed", err)
+	}
 	sess, err := store.GetSession("20261112100000")
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +147,7 @@ func TestRefinementRefusesASpanWithNoModel(t *testing.T) {
 	if sess.RefinementStatus == storage.RefinementCompleted {
 		t.Fatal("a refinement over a span with no model completed, want it refused")
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "unknown") {
-		t.Fatalf("refusal warnings = %q, want one saying the span's model is unknown", warnings)
+	if !strings.HasPrefix(sess.RefinementError, "refinement refused") || !strings.Contains(sess.RefinementError, "unknown") {
+		t.Fatalf("the refusal's recorded reason = %q, want a refusal saying the span's model is unknown", sess.RefinementError)
 	}
 }

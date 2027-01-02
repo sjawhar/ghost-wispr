@@ -112,7 +112,7 @@ func TestABackfillDuringTheStartsBacklogSummarizesEachSessionOnce(t *testing.T) 
 		}
 	}
 	// The first session's summary was running when the last run stopped.
-	if _, err := store.StartSummary("s-alphaword"); err != nil {
+	if _, err := store.StartSummary("s-alphaword", nil); err != nil {
 		t.Fatal(err)
 	}
 

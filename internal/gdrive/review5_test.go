@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // Two sessions synced to Drive are merged (POST /api/sessions/merge or
@@ -33,7 +34,7 @@ func TestReview5DeletionInAMergedSessionLeavesTheSourceFolder(t *testing.T) {
 	if _, _, err := store.Canonicalize(merged); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(merged, "Merged", "merged summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, merged, storage.SummaryFields{Title: "Merged", Summary: "merged summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	mergedFolder := syncedSession(t, store, o, merged)
@@ -106,7 +107,7 @@ func mergedDeletion(t *testing.T, store *storage.SQLiteStore, o *Orchestrator, s
 	if _, _, err := store.Canonicalize(merged); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(merged, "Merged", "merged summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, merged, storage.SummaryFields{Title: "Merged", Summary: "merged summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if syncMerged {

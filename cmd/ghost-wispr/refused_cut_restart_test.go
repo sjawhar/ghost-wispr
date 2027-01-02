@@ -23,6 +23,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -271,11 +272,7 @@ func TestRefusedCutWarningFollowsAMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	generation, err := store.DeletionGeneration("m")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mergedRevision, err := store.PublishRefinementAtGeneration("m", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), generation)
+	mergedRevision, _, err := storagetest.PublishRefinement(store, "m", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatalf("publish the merged refinement: %v", err)
 	}

@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
+
 	"google.golang.org/api/drive/v3"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -60,7 +62,7 @@ func TestResyncOfAMainEraFolderUpdatesTheDocumentsInPlace(t *testing.T) {
 	if err := store.EndSession(id, started.Add(time.Minute), recording, ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Merged", "The current summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Merged", Summary: "The current summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	// As the re-sync migration leaves it: pending, its folder kept.
@@ -684,7 +686,7 @@ func TestAStaleSyncNeverLeavesAnOldSummarySynced(t *testing.T) {
 	if err := store.EndSession(id, started.Add(time.Minute), recording, ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "", "The first summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "The first summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	drive := newFakeDrive()
@@ -705,7 +707,7 @@ func TestAStaleSyncNeverLeavesAnOldSummarySynced(t *testing.T) {
 		if !fired.CompareAndSwap(false, true) {
 			return
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "", "The summary, made again.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+		if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "The summary, made again.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Errorf("summarize again: %v", err)
 		}
 		if err := o.SyncSession(ctx, id); err != nil {

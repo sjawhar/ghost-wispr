@@ -15,8 +15,8 @@ func TestAnEmptySummaryKeepsTheModelOfTheKeptSummary(t *testing.T) {
 		name  string
 		start bool
 	}{
-		{"after StartSummary", true},
-		{"with no summary running", false},
+		{"after an earlier start the write overtakes", true},
+		{"with only the write's own start", false},
 	} {
 		t.Run(run.name, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
@@ -24,20 +24,20 @@ func TestAnEmptySummaryKeepsTheModelOfTheKeptSummary(t *testing.T) {
 			if err := store.CreateSession(id, time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)); err != nil {
 				t.Fatalf("CreateSession: %v", err)
 			}
-			if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The kept summary.", SummaryCompleted, "default", "{}", "model-a", 0); err != nil {
+			if err := storeSummaryForTest(store, id, SummaryFields{Title: "Launch planning", Summary: "The kept summary.", Preset: "default", SpeakerNames: "{}", Model: "model-a"}); err != nil {
 				t.Fatalf("store the summary: %v", err)
 			}
 			if err := setEnvoyPublishStatus(store, id, EnvoyPublishPublished); err != nil {
 				t.Fatalf("publish to Envoy: %v", err)
 			}
 			if run.start {
-				if _, err := store.StartSummary(id); err != nil {
+				if _, err := store.StartSummary(id, nil); err != nil {
 					t.Fatalf("StartSummary: %v", err)
 				}
 			}
 			before := storeSession(t, store, id)
 
-			if err := store.UpdateSummaryAtGeneration(id, "", "", SummaryCompleted, "", "{}", "model-b", 0); err != nil {
+			if err := storeSummaryForTest(store, id, SummaryFields{Title: "", Summary: "", Preset: "", SpeakerNames: "{}", Model: "model-b"}); err != nil {
 				t.Fatalf("store an empty summary: %v", err)
 			}
 

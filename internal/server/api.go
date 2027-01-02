@@ -44,6 +44,11 @@ func isRecordingRestoreInProgress(err error) bool {
 type SessionStore interface {
 	GetSessionsByDate(date string, includeDiscarded bool) ([]storage.Session, error)
 	GetSession(id string) (storage.Session, error)
+	// RefinementMarks returns the refinement mark of each of ids that
+	// carries one (storage.RefinementMarkHolds): a response reads a pending
+	// refinement on a unit that does not refine recordings from it
+	// (readRefinements).
+	RefinementMarks(ids []string) (map[string]string, error)
 	GetAllEmbeddings() ([]storage.StoredEmbedding, error)
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	GetSegmentsInTimeRange(sessionID string, startTime, endTime float64) ([]transcribe.Segment, error)
@@ -73,7 +78,7 @@ type SessionStore interface {
 	// DeleteSession deletes the session and those merged into it, and
 	// writes the SESSION-DELETED journal line of each row it removed.
 	DeleteSession(id, audioDir string) (string, error)
-	MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time) error
+	MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time, opts ...storage.EndOption) error
 	Search(query string, opts storage.SearchOptions) ([]storage.SearchResult, error)
 	AggregateSessions(opts storage.AggregateOptions) (storage.AggregateResult, error)
 	GetEventsSince(cursor int64, limit int) ([]storage.StoredEvent, error)
@@ -590,6 +595,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list sessions: %v", err))
 			return
 		}
+		if sessions, err = readRefinements(store, controls, sessions); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list sessions: %v", err))
+			return
+		}
 
 		writeJSON(w, http.StatusOK, sessions)
 	})
@@ -635,6 +644,11 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				status = http.StatusNotFound
 			}
 			writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
+			return
+		}
+
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
 			return
 		}
 
@@ -688,6 +702,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		segments, err := store.GetSegments(sessionID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session segments: %v", err))
+			return
+		}
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
 			return
 		}
 
@@ -899,6 +917,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
 			return
 		}
+		if err := readRefinement(store, controls, &sessionData); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get session: %v", err))
+			return
+		}
 
 		writeJSON(w, http.StatusOK, sessionData)
 	})
@@ -944,7 +966,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("choose merged session id: %v", err))
 			return
 		}
-		if err := store.MergeSessions(newID, body.SessionIDs, earliest, latest); err != nil {
+		if err := store.MergeSessions(newID, body.SessionIDs, earliest, latest, refinementOwed(controls)...); err != nil {
 			if errors.Is(err, storage.ErrMergeReplacementPending) || errors.Is(err, storage.ErrMergeSessionActive) || errors.Is(err, storage.ErrMergeSourceUnavailable) || errors.Is(err, storage.ErrMergeSessionExists) || errors.Is(err, storage.ErrSessionAudioPending) {
 				writeJSONError(w, http.StatusConflict, err.Error())
 				return
@@ -962,6 +984,10 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 
 		merged, err := store.GetSession(newID)
 		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get merged session: %v", err))
+			return
+		}
+		if err := readRefinement(store, controls, &merged); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get merged session: %v", err))
 			return
 		}
@@ -1070,7 +1096,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				slog.Error("choose auto-merge session id", "group", group, "error", err)
 				continue
 			}
-			if err := store.MergeSessions(newID, group, earliest, latest); err != nil {
+			if err := store.MergeSessions(newID, group, earliest, latest, refinementOwed(controls)...); err != nil {
 				slog.Error("auto-merge failed", "group", group, "error", err)
 				continue
 			}
@@ -1523,10 +1549,9 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		go func() {
-			_ = controls.Resummarize(context.Background(), sessionID, body.Preset)
-		}()
-
+		if !startSummary(w, r, controls, sessionID, body.Preset) {
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 	})
 
@@ -1542,10 +1567,9 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		go func() {
-			_ = controls.Resummarize(context.Background(), sessionID, "")
-		}()
-
+		if !startSummary(w, r, controls, sessionID, "") {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"triggered": true})
 	})
 
@@ -1585,7 +1609,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		if controls.RetryRefinement == nil {
+		if controls.StartRetryRefinement == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "refinement not configured")
 			return
 		}
@@ -1596,9 +1620,29 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				return
 			}
 		}
-		go func() {
-			_ = controls.RetryRefinement(context.Background(), sessionID)
-		}()
+		// The start runs now (decision D2), so a press the store refuses is
+		// told at once; the restore and the refinement run in the background.
+		retry, err := controls.StartRetryRefinement(r.Context(), sessionID)
+		if err != nil {
+			status, text := http.StatusInternalServerError, err.Error()
+			switch {
+			case errors.Is(err, storage.ErrRefinementRunning):
+				status, text = http.StatusConflict, fmt.Sprintf("Session %s's refinement is running. Retry refinement is offered again when it ends.", sessionID)
+			case errors.Is(err, storage.ErrSplicePending):
+				status, text = http.StatusConflict, fmt.Sprintf("Session %s's recording is being cut for a deletion. Try Retry refinement again when the cut is done.", sessionID)
+			case errors.Is(err, stopping.ErrStopped):
+				status = http.StatusServiceUnavailable
+			case errors.Is(err, sql.ErrNoRows):
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, text)
+			return
+		}
+		if controls.GoStoreWork != nil {
+			controls.GoStoreWork(retry)
+		} else {
+			go retry(context.Background())
+		}
 
 		writeJSON(w, http.StatusAccepted, map[string]bool{"triggered": true})
 	})
@@ -1739,6 +1783,18 @@ func cosineSimilarity(a, b []float32) float32 {
 	}
 
 	return float32(dot / (math.Sqrt(normA) * math.Sqrt(normB)))
+}
+
+// refinementOwed is what a write that leaves a session's refinement pending
+// records about it: with a recording, on a unit that refines one
+// (ControlHooks.RefinesRecordings), the refinement is owed to the next
+// start, and the write marks it in its own statement
+// (storage.OwesRefinement), so a process exit or a stop before the app
+// claims it leaves it the next start's automatic retry. An app that refines
+// no recording, or says nothing, owes none: the refinement stays pending
+// with no retry, as every refinement does on such a unit.
+func refinementOwed(controls *ControlHooks) []storage.EndOption {
+	return storage.RefinementOwed(controls.RefinesRecordings != nil && controls.RefinesRecordings())
 }
 
 func nextMergedSessionID(store SessionStore, earliest time.Time) (string, error) {
@@ -2445,4 +2501,32 @@ func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *Control
 		controls.OnStatusChanged(false)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// startSummary starts session sessionID's summary with preset through
+// controls.Resummarize before the route answers (decision D5): a start that
+// failed is answered with its error, and nothing is written or summarized;
+// 503 when summaries are off or the app is stopping, 404 when the session is
+// merged or gone (sql.ErrNoRows), and 500 for any other error. A summary
+// that started is made after the answer, as work the app's stop waits for
+// (GoStoreWork), and startSummary reports true.
+func startSummary(w http.ResponseWriter, r *http.Request, controls *ControlHooks, sessionID, preset string) bool {
+	summarize, err := controls.Resummarize(r.Context(), sessionID, preset)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, ErrSummariesOff), errors.Is(err, stopping.ErrStopped):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, sql.ErrNoRows):
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return false
+	}
+	if controls.GoStoreWork != nil {
+		controls.GoStoreWork(summarize)
+	} else {
+		go summarize(context.Background())
+	}
+	return true
 }

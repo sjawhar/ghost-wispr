@@ -170,14 +170,16 @@ func (m *measurement) measureOnScratch(index int) string {
 	return m.measureOne(store, index)
 }
 
-// scratchStore is what measureOne asks of a store: the calls that publish a
-// session's refinement and delete a segment's text, and the reads that check
-// the deletion. *storage.SQLiteStore is one.
+// scratchStore is what measureOne asks of a store: the calls that start,
+// claim and publish a session's refinement, as a refinement attempt does,
+// and delete a segment's text, and the reads that check the deletion.
+// *storage.SQLiteStore is one.
 type scratchStore interface {
-	CreateSession(id string, startedAt time.Time) error
-	EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error
-	ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error)
-	PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error)
+	CreateSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
+	EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error
+	StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error)
+	ClaimRefinement(claim storage.RefinementClaim, audioPath string) (storage.RefinementClaim, bool, error)
+	PublishRefinement(claim storage.RefinementClaim, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment) (int, storage.SummaryClaim, error)
 	StoredSegments(sessionID string) ([]storage.StoredSegment, error)
 	RefinedWords(sessionID string, revision int) ([]storage.RefinedWord, error)
 	DeleteRefinedSegmentText(sessionID string, segmentID int64, revision int) error
@@ -185,9 +187,10 @@ type scratchStore interface {
 }
 
 // measureOne publishes the refinement on store, which holds no session yet,
-// as the recorder publishes a session's; deletes the text of segment index;
-// and returns why the deletion was refused or went wrong, or "" when exactly
-// that segment's words went.
+// as a refinement attempt publishes a session's (a start, its claim of the
+// recording, then the publication under the claim); deletes the text of
+// segment index; and returns why the deletion was refused or went wrong, or
+// "" when exactly that segment's words went.
 func (m *measurement) measureOne(store scratchStore, index int) string {
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("measurement", started); err != nil {
@@ -196,11 +199,15 @@ func (m *measurement) measureOne(store scratchStore, index int) string {
 	if err := store.EndSession("measurement", started.Add(time.Hour), m.recording, ""); err != nil {
 		return "end session"
 	}
-	generation, claimed, err := store.ClaimRefinement("measurement", m.recording)
+	attempt, err := store.StartRefinement("measurement", storage.OwesRefinement)
+	if err != nil {
+		return "start refinement"
+	}
+	claim, claimed, err := store.ClaimRefinement(attempt, m.recording)
 	if err != nil || !claimed {
 		return "claim refinement"
 	}
-	revision, err := store.PublishRefinementAtGeneration("measurement", storage.RefinedTranscript(m.words), m.model, m.words, m.segments, generation)
+	revision, _, err := store.PublishRefinement(claim, storage.RefinedTranscript(m.words), m.model, m.words, m.segments)
 	if err != nil {
 		return "publish refinement"
 	}

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // closeRefusingStore refuses the first RecordSessionClose, as a store that
@@ -30,11 +32,11 @@ func (s *closeRefusingStore) RecordSessionClose(_ string, closedAt time.Time) er
 	return nil
 }
 
-func (s *closeRefusingStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+func (s *closeRefusingStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
 	s.mu.Lock()
 	s.endedAt = append(s.endedAt, endedAt)
 	s.mu.Unlock()
-	return s.storeMock.EndSession(id, endedAt, audioPath, queueEvent)
+	return s.storeMock.EndSession(id, endedAt, audioPath, queueEvent, opts...)
 }
 
 // TestAnEndWhoseCloseTimeWasRefusedLeavesTheRetryItsOwnTime fails if an end

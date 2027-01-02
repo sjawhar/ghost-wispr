@@ -50,7 +50,7 @@ func TestSol195MultipleCuts(t *testing.T) {
 			} {
 				words = append(words, RefinedWord{RecordingPath: "recording.mp3", RecordingSHA256: "hash0", Ordinal: i, Speaker: i, Text: w.text, Start: w.start, End: w.end})
 			}
-			if _, err := s.PublishRefinementAtGeneration("s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+			if _, _, err := publishRefinementForTest(s, "s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 				t.Fatal(err)
 			}
 			hearWords(t, s, "s", "target", at.Add(30200*time.Millisecond), at.Add(30700*time.Millisecond))

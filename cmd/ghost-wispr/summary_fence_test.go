@@ -55,14 +55,16 @@ func (r *racingSummarizer) SummarizeWithPresetReported(_ context.Context, _, tra
 // deleteAndStartNewerSummary deletes segment segmentID from session id, as
 // the API does, and starts the summary the deletion then makes of the new
 // text (StartSummary): the newer run that an older one must leave alone.
-func deleteAndStartNewerSummary(t *testing.T, store *storage.SQLiteStore, id string, segmentID int64) {
+func deleteAndStartNewerSummary(t *testing.T, store *storage.SQLiteStore, id string, segmentID int64) storage.SummaryClaim {
 	t.Helper()
 	if err := deleteRefinedAudioForTest(t, store, id, segmentID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "before", SHA256After: "after"}); err != nil {
 		t.Fatalf("delete refined segment: %v", err)
 	}
-	if _, err := store.StartSummary(id); err != nil {
+	claim, err := store.StartSummary(id, nil)
+	if err != nil {
 		t.Fatalf("start the newer summary: %v", err)
 	}
+	return claim
 }
 
 // writeHookStore runs beforeWrite (once) when a summary write reaches it,
@@ -80,9 +82,9 @@ func (w *writeHookStore) hook() {
 	}
 }
 
-func (w *writeHookStore) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
+func (w *writeHookStore) RepairStructuredSummary(id, readSummary, readTitle string, generation int, title, text, speakerNames string) (bool, error) {
 	w.hook()
-	return w.SQLiteStore.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, generation)
+	return w.SQLiteStore.RepairStructuredSummary(id, readSummary, readTitle, generation, title, text, speakerNames)
 }
 
 // A summary made from the text a session had before a segment deletion, which
@@ -115,7 +117,11 @@ func TestASummaryOfTheTextBeforeADeletionIsNotStored(t *testing.T) {
 		}},
 		{"repair", func(t *testing.T, store *storage.SQLiteStore, segmentID int64, publish func(string)) {
 			raw := `{"title":"About ` + deletedWords + `","summary":"They said: ` + deletedWords + `"}`
-			if err := store.UpdateSummaryAtGeneration(id, "", raw, storage.SummaryCompleted, "default", "{}", "model-old-run", 0); err != nil {
+			claim, err := store.StartSummary(id, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpdateSummary(claim, storage.SummaryReadAt(0), storage.SummaryFields{Summary: raw, Preset: "default", SpeakerNames: "{}", Model: "model-old-run"}); err != nil {
 				t.Fatalf("store a structured summary: %v", err)
 			}
 			hooked := &writeHookStore{SQLiteStore: store, beforeWrite: func() { deleteAndStartNewerSummary(t, store, id, segmentID) }}
@@ -226,12 +232,12 @@ func TestAnEmptyBatchSummaryLeavesARunStartedSinceRunning(t *testing.T) {
 		t.Fatalf("get segments: %v", err)
 	}
 
-	sessions, _, empty, err := readBatchSummarySessions(store, []string{id})
-	if err != nil || len(sessions) != 0 || len(empty) != 1 {
-		t.Fatalf("batch input: sessions %+v, empty %v, %v; want one empty transcript", sessions, empty, err)
+	batch, err := startBatchSummaries(store, []string{id})
+	if err != nil || len(batch.sessions) != 0 || len(batch.empty) != 1 {
+		t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 	}
 	deleteAndStartNewerSummary(t, store, id, segments[1].ID)
-	completeEmptySummaries(store, empty)
+	completeEmptySummaries(store, nil, nil, batch.empty)
 
 	sess, err := store.GetSession(id)
 	if err != nil {
@@ -285,11 +291,11 @@ func TestEmptySummaryWritesStartAtTheDeletionGeneration(t *testing.T) {
 			summarizeBackfillSession(context.Background(), store, &racingSummarizer{}, &recordingBroadcaster{}, func(string) {}, id)
 		}},
 		{"batch", func(store *storage.SQLiteStore) {
-			sessions, _, empty, err := readBatchSummarySessions(store, []string{id})
-			if err != nil || len(sessions) != 0 || len(empty) != 1 {
-				t.Fatalf("batch input: sessions %+v, empty %v, %v; want one empty transcript", sessions, empty, err)
+			batch, err := startBatchSummaries(store, []string{id})
+			if err != nil || len(batch.sessions) != 0 || len(batch.empty) != 1 {
+				t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 			}
-			completeEmptySummaries(store, empty)
+			completeEmptySummaries(store, nil, nil, batch.empty)
 		}},
 	} {
 		t.Run(writer.name, func(t *testing.T) {
@@ -329,23 +335,23 @@ func TestAStaleEmptyCompletionLeavesANewerCompletedSummary(t *testing.T) {
 	if err := store.EndSession(id, started.Add(2*time.Second), "recording.mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	_, _, empty, err := readBatchSummarySessions(store, []string{id})
-	if err != nil || len(empty) != 1 {
-		t.Fatalf("read empty batch summary = %v, %v; want one session", empty, err)
+	batch, err := startBatchSummaries(store, []string{id})
+	if err != nil || len(batch.empty) != 1 {
+		t.Fatalf("read empty batch summary = %+v, %v; want one session", batch, err)
 	}
 	segments, err := store.GetSegments(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deleteAndStartNewerSummary(t, store, id, segments[1].ID)
+	newer := deleteAndStartNewerSummary(t, store, id, segments[1].ID)
 	generation, err := store.DeletionGeneration(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "", "", storage.SummaryCompleted, "", "{}", "", generation); err != nil {
+	if err := store.UpdateSummary(newer, storage.SummaryReadAt(generation), storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
 		t.Fatalf("complete newer empty summary: %v", err)
 	}
-	completeEmptySummaries(store, empty)
+	completeEmptySummaries(store, nil, nil, batch.empty)
 	session, err := store.GetSession(id)
 	if err != nil {
 		t.Fatal(err)
@@ -357,6 +363,9 @@ func TestAStaleEmptyCompletionLeavesANewerCompletedSummary(t *testing.T) {
 
 // TestStartupBackfillCompletesAnEmptySummaryLeftRunning fails if a stop left
 // an empty summary running and startup refuses to finish that same generation.
+// The start makes the summary a stop left running pending again
+// (RecoverInterruptedSummaries, main.go), then its backfill starts it
+// (StartBackfillSummary) and completes it empty.
 func TestStartupBackfillCompletesAnEmptySummaryLeftRunning(t *testing.T) {
 	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "running-empty.db"))
@@ -373,6 +382,9 @@ func TestStartupBackfillCompletesAnEmptySummaryLeftRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET summary_status = ?, summary_generation = 0 WHERE id = ?`, storage.SummaryRunning, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecoverInterruptedSummaries(); err != nil {
 		t.Fatal(err)
 	}
 	summarizeBackfillSession(context.Background(), store, &racingSummarizer{}, &recordingBroadcaster{}, func(string) {}, id)

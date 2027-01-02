@@ -56,13 +56,14 @@ func publishRefinedSegmentTestSession(t *testing.T, store *SQLiteStore, id, reco
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
-		t.Fatalf("read deletion generation: %v", err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(id, RefinedTranscript(words), "test", words, refined, generation)
+	revision, summary, err := publishRefinementForTest(store, id, RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		t.Fatalf("publish refinement: %v", err)
+	}
+	// The publish started the summary of the refined text; a test that
+	// wants one makes it, so the summary is put back to pending.
+	if _, err := store.ReleaseSummary(summary); err != nil {
+		t.Fatalf("release the summary the publish started: %v", err)
 	}
 	segments, err := store.GetSegments(id)
 	if err != nil {
@@ -90,6 +91,20 @@ func deleteRefinedAudioTestSegment(t *testing.T, store *SQLiteStore, id string, 
 	}
 	if index < 0 {
 		return ErrSegmentNotFound
+	}
+	pending, err := store.HasPendingSplice(id)
+	if err != nil {
+		return err
+	}
+	if pending {
+		// An earlier deletion's cut is pending, and no refinement runs
+		// until it is done (ErrSplicePending): this deletion is of the
+		// refined text that deletion left, as the app's next one is.
+		session, err := store.GetSession(id)
+		if err != nil {
+			return err
+		}
+		return store.DeleteRefinedSegmentAudio(id, liveSegmentID, session.RefinedRevision, &span)
 	}
 	revision, refined := publishRefinedSegmentTestSession(t, store, id, span.AudioPath, span.SHA256Before)
 	return store.DeleteRefinedSegmentAudio(id, refined[index].ID, revision, &span)
@@ -152,7 +167,7 @@ func TestDeleteRefinedSegmentRemovesTextEverywhere(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "delete-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "delete-everywhere", "recording.mp3", "before")
-	if err := store.UpdateSummaryAtGeneration("delete-everywhere", "private deletion token title", "summary names private deletion token", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "delete-everywhere", SummaryFields{Title: "private deletion token title", Summary: "summary names private deletion token", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("set summary: %v", err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET envoy_publish_status = ?, sync_status = ?, sync_state = ? WHERE id = ?`,
@@ -467,6 +482,18 @@ func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "generation-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "generation-fence", "recording.mp3", "before")
+	// Started before the deletion; a running refinement would refuse it.
+	// Never claimed, so its publish is refused by refinement_status =
+	// 'running', not by the deletion's generation: the generation fence of a
+	// claimed attempt is TestAnAttemptRunningAtAnUntimedDeletionWritesNothing's.
+	staleRefinement, err := store.StartRefinement("generation-fence", OwesRefinement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleSummary, err := store.StartSummary("generation-fence", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, summaryReadAt, err := store.Canonicalize("generation-fence")
 	if err != nil {
 		t.Fatalf("canonicalize: %v", err)
@@ -475,10 +502,11 @@ func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T
 	if err := store.DeleteRefinedSegmentAudio("generation-fence", segments[1].ID, revision, &span); err != nil {
 		t.Fatalf("DeleteRefinedSegmentAudio: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("generation-fence", "stale private deletion token", RefinementCompleted, "", 0); err == nil {
+	staleWords := []RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "before", Text: "stale private deletion token", End: 1}}
+	if _, _, err := store.PublishRefinement(staleRefinement, "stale private deletion token", "", staleWords, nil); err == nil {
 		t.Fatal("stale refinement write succeeded after deletion")
 	}
-	if err := store.UpdateSummaryAtGeneration("generation-fence", "stale private deletion token", "stale private deletion token", SummaryCompleted, "default", "{}", "", summaryReadAt); err == nil {
+	if err := store.UpdateSummary(staleSummary, SummaryReadAt(summaryReadAt), SummaryFields{Title: "stale private deletion token", Summary: "stale private deletion token", Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Fatal("stale summary write succeeded after deletion")
 	}
 	session := storeSession(t, store, "generation-fence")

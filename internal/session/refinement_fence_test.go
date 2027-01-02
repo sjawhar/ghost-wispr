@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -28,9 +29,9 @@ func (g *gateTranscriber) Transcribe(context.Context, string) (transcribe.BatchR
 // A refinement that read the recording before a segment deletion, and
 // finishes after the deletion's own refinement claimed the session, would
 // bring the deleted words back (a completed one) or mark the newer
-// refinement failed (a failed one). The refinement stores its result only at
-// the transcript generation it claimed, so the newer refinement keeps the
-// session.
+// refinement failed (a failed one). The older attempt's commit names its
+// start's number, which the newer start took, and the generation it claimed
+// at, which the deletion moved, so the newer refinement keeps the session.
 func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 	for _, old := range []struct {
 		name   string
@@ -42,19 +43,34 @@ func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 	} {
 		t.Run(old.name, func(t *testing.T) {
 			store, segmentID := r3SessionStore(t)
+			deleteSegment := r3Deletion(t, store, segmentID)
 			transcriber := &gateTranscriber{entered: make(chan struct{}), release: make(chan struct{}), result: old.result, err: old.err}
 			manager := NewManager(store, nil, nil, nil, nil, 0)
 			manager.SetBatchTranscriber(transcriber)
 
-			done := make(chan struct{})
-			go func() { manager.runBatchRefinement(context.Background(), "r3", "recording.mp3"); close(done) }()
+			done := make(chan error, 1)
+			go func() {
+				done <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{})
+			}()
 			waitR3(t, transcriber.entered, "the refinement did not read the recording")
-			deleteR3Session(t, store, segmentID)
-			if _, claimed, err := store.ClaimRefinement("r3", "recording.mp3"); err != nil || !claimed {
+			deleteSegment()
+			newer, err := store.StartRefinement("r3", storage.OwesRefinement)
+			if err != nil {
+				t.Fatalf("the deletion's refinement did not start: %v", err)
+			}
+			if _, claimed, err := store.ClaimRefinement(newer, "recording.mp3"); err != nil || !claimed {
 				t.Fatalf("the deletion's refinement did not claim the session: %v, %v", claimed, err)
 			}
 			close(transcriber.release)
-			waitR3(t, done, "the refinement did not finish")
+			var older error
+			select {
+			case older = <-done:
+			case <-time.After(owedWait):
+				t.Fatal("the refinement did not finish")
+			}
+			if !errors.Is(older, ErrRefinementSuperseded) {
+				t.Errorf("the older attempt returned %v, want ErrRefinementSuperseded", older)
+			}
 
 			sess, err := store.GetSession("r3")
 			if err != nil {

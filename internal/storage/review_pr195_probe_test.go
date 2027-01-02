@@ -44,7 +44,7 @@ func TestReview195DeleteAfterEarlierSplice(t *testing.T) {
 				{RecordingPath: "recording.mp3", RecordingSHA256: "before", Ordinal: 1, Text: "Target.", Start: 20, End: 21},
 				{RecordingPath: "recording.mp3", RecordingSHA256: "before", Ordinal: 2, Text: "Kept.", Start: 50, End: 51},
 			}
-			revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+			revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -56,7 +56,7 @@ func TestAnUnsubmittedBatchClaimWhoseFailureWasNotStoredIsTakenAgainInThisRun(t 
 			if fault {
 				remove = failSummaryEnds(t, store)
 			}
-			submit := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held)
+			submit := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held, nil)
 			if batch, _, err := submit(t.Context(), []string{"session"}); err == nil {
 				t.Fatalf("control: the refusing provider took batch job %q", batch)
 			}
@@ -80,7 +80,7 @@ func TestABatchJobThatWasNotRecordedIsTakenAgainInThisRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	remove := failSummaryEnds(t, u.store)
-	if batch, _, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held)(t.Context(), []string{"session"}); err == nil {
+	if batch, _, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held, nil)(t.Context(), []string{"session"}); err == nil {
 		t.Fatalf("control: batch job %q was recorded despite the refusal", batch)
 	}
 	remove()

@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/storeguard"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // watchedBackground admits work as the session manager does, with no stop,
@@ -199,7 +204,7 @@ func TestTheStopWaitsForAMergedSessionsSummary(t *testing.T) {
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	summarizer := &heldSummarizer{entered: make(chan struct{}), stall: 100 * time.Millisecond}
 	hook := mergedSessionHook(manager, store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {},
-		func(context.Context, string) error { return errors.New("no retry") }, newMergedRefinementFailureRecorder(store))
+		func(context.Context, string) error { return errors.New("no retry") })
 	go hook(context.Background(), id) // as the API runs it
 	stopDuringSummary(t, store, manager, summarizer, id, nil)
 }
@@ -236,6 +241,8 @@ func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
 			cutOffRefinement(t, store, "running-control", path)
 			guard := storeguard.New(t, store)
 			manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+			// The unit refines recordings, so the merge owes the refinement.
+			manager.SetBatchTranscriber(oneLineTranscriber("refined words"))
 			appCtx, stopApp := newAppContext()
 			defer stopApp()
 			restoring := make(chan struct{}, 1)
@@ -248,7 +255,7 @@ func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
 				return deletionRecordingSet{}, errors.New("drive refused the restore")
 			}, manager.RefineSession, newWarningsRegistry())
 			runner.background = manager
-			hook := mergedSessionHook(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(store))
+			hook := mergedSessionHook(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -315,6 +322,114 @@ func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
 			})
 			if !slices.Contains(retried, "merged") {
 				t.Fatalf("the start retried %v, want the merge's refinement among them", retried)
+			}
+		})
+	}
+}
+
+// TestAMergeTheStopCutOffMakesNoSummary fails if a merge whose restore of a
+// removed recording the stop cut off goes on to the merge's summary, or logs
+// the cut-off retry as failed (review finding M). The restore's failure is
+// stopping.ErrStopped once the stop cut it off (FailRefinementAttempt): the
+// refinement stays owed, and the next start's retry of it makes the summary
+// with its commit. The control: a restore that failed with no stop is
+// recorded failed, and its commit made the summary, so the merge makes none.
+func TestAMergeTheStopCutOffMakesNoSummary(t *testing.T) {
+	keepDefaultLogger(t)
+	for _, stopped := range []bool{false, true} {
+		t.Run(map[bool]string{true: "cut off by the stop", false: "control: the restore failed"}[stopped], func(t *testing.T) {
+			logged := &cliOutput{}
+			log.SetOutput(logged)
+			slog.SetDefault(slog.New(slog.NewTextHandler(logged, nil)))
+			const merged = "merged-stop-check"
+			dir := t.TempDir()
+			store := openResumeStore(t, filepath.Join(dir, "merge-stop.db"))
+			at := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+			local := filepath.Join(dir, "local.mp3")
+			if err := os.WriteFile(local, []byte("synthetic fixture; no room audio"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateSession("local", at); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendSegment("local", transcribe.Segment{Text: "the local words", StartTime: 0, EndTime: 1, Timestamp: at}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.EndSession("local", at.Add(21*time.Second), local, ""); err != nil {
+				t.Fatal(err)
+			}
+			endedResumeSession(t, store, dir, "removed")
+			if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '', audio_removed_at = ?, gdrive_folder_id = 'source-folder' WHERE id = 'removed'`, at.Format(time.RFC3339Nano)); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MergeSessions(merged, []string{"local", "removed"}, at, at.Add(2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+			manager.SetBatchTranscriber(oneLineTranscriber("refined words"))
+			appCtx, stopApp := newAppContext()
+			defer stopApp()
+			restoring := make(chan struct{}, 1)
+			runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
+				restoring <- struct{}{}
+				if stopped {
+					<-ctx.Done()
+					return deletionRecordingSet{}, ctx.Err()
+				}
+				return deletionRecordingSet{}, errors.New("drive refused the restore")
+			}, manager.RefineSession, newWarningsRegistry())
+			runner.background = manager
+			summarizer := &countingSummarizer{}
+			before := refinementOf(t, store, merged)
+			hook := mergedSessionHook(manager, store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				hook(appCtx, merged) // as the API runs it
+			}()
+			select {
+			case <-restoring:
+			case <-time.After(5 * time.Second):
+				t.Fatal("control: the merge hook did not restore the removed recording")
+			}
+			if stopped {
+				stopApp()
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the merge hook did not end")
+			}
+			joinCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := manager.StopBackground(joinCtx); err != nil {
+				t.Fatal(err)
+			}
+			after := refinementOf(t, store, merged)
+			var mine []string
+			for _, line := range strings.Split(logged.String(), "\n") {
+				if strings.Contains(line, "session_id="+merged) {
+					mine = append(mine, line)
+				}
+			}
+			t.Logf("refinement %q -> %q (%q); summary %q -> %q; the merge's summarizer calls %d; its log lines %q",
+				before.RefinementStatus, after.RefinementStatus, after.RefinementError, before.SummaryStatus, after.SummaryStatus, summarizer.calls.Load(), mine)
+			if len(mine) == 0 {
+				t.Fatal("control: no log line names the merged session; the log is not read")
+			}
+			if !stopped {
+				if after.RefinementStatus != storage.RefinementFailed || summarizer.calls.Load() != 0 {
+					t.Errorf("control: refinement %q and %d calls of the merge's summarizer; want failed and none", after.RefinementStatus, summarizer.calls.Load())
+				}
+				return
+			}
+			if summarizer.calls.Load() != 0 || after.SummaryStatus != before.SummaryStatus {
+				t.Errorf("FAULT: after the stop cut off the merge's restore, the merge went on to its summary: %d summarizer calls, summary %q -> %q", summarizer.calls.Load(), before.SummaryStatus, after.SummaryStatus)
+			}
+			for _, line := range mine {
+				if strings.Contains(line, "level=WARN") {
+					t.Errorf("FAULT: the stop's cut-off retry is logged as a warning: %s", line)
+				}
 			}
 		})
 	}

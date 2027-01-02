@@ -16,6 +16,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // Reviews of #36, rounds 1 to 4: GC never touches the recording under way.
@@ -162,7 +163,7 @@ func TestGCStaysDriveGatedWhenSyncIsNotRunning(t *testing.T) {
 		if err := store.EndSession(id, started.Add(time.Minute), recording, ""); err != nil {
 			t.Fatalf("end %s: %v", id, err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "", "A summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+		if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("summarize %s: %v", id, err)
 		}
 	}

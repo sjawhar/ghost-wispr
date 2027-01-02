@@ -105,7 +105,7 @@ func postBatchBackfill(t *testing.T, held *heldConfig, summaries *summarizers, s
 	t.Helper()
 	hub := &recordingBroadcaster{}
 	backfill := newBatchBackfill(store, summaries.summarizer, held,
-		newSummaryBatchSubmitter(store, hub, summaries, held),
+		newSummaryBatchSubmitter(store, hub, summaries, held, nil),
 		backlogUntilStop(stopTestManager(t, store), newOnlineSummaries(store, summaries.summarizer, hub, func(string) {})))
 	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store,
 		&server.ControlHooks{BatchBackfill: backfill}, "", nil)
@@ -138,7 +138,7 @@ func postBatchBackfill(t *testing.T, held *heldConfig, summaries *summarizers, s
 // nothing ends: the page would show them summarizing for ever.
 func TestARefusedSummaryBatchLeavesNoSessionRunning(t *testing.T) {
 	provider, held, summaries, store := batchUnit(t, config.APIGemini)
-	submit := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held)
+	submit := newSummaryBatchSubmitter(store, &recordingBroadcaster{}, summaries, held, nil)
 	if name, _, err := submit(t.Context(), []string{"session"}); err == nil {
 		t.Fatalf("a batch job the provider refused was taken as %q", name)
 	}

@@ -36,7 +36,7 @@ func TestAStartWithNoSessionDeletedDoesNoExtraWork(t *testing.T) {
 	started := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
 	indexedSummarySession(t, store, "first", started, "The team met about the yard.")
 	indexedSummarySession(t, store, "second", started.Add(time.Hour), "The team met about the fence.")
-	if err := store.UpdateSummaryAtGeneration("first", "Title", "The team met about the yard and the fence.", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "first", SummaryFields{Title: "Title", Summary: "The team met about the yard and the fence.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 

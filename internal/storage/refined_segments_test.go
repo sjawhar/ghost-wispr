@@ -38,9 +38,9 @@ func TestPublishRefinementReplacesLiveSegmentsWithTimedWords(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", RecordingOrdinal: 0, FirstWordOrdinal: 2, LastWordOrdinal: 2, Speaker: 3, Text: "Goodbye.", Start: 1, End: 1.5},
 	}
 
-	revision, err := store.PublishRefinementAtGeneration("s1", "Um hello. Goodbye.", "nova-3", words, segments, 0)
+	revision, _, err := publishRefinementForTest(store, "s1", "Um hello. Goodbye.", "nova-3", words, segments)
 	if err != nil {
-		t.Fatalf("PublishRefinementAtGeneration: %v", err)
+		t.Fatalf("PublishRefinement: %v", err)
 	}
 	if revision != 1 {
 		t.Fatalf("revision = %d, want 1", revision)
@@ -91,7 +91,7 @@ func TestDeleteRefinedSegmentTextDeletesOnlyTheSelectedRepeatedWords(t *testing.
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 3, Text: "stays.", Start: 1.2, End: 1.5},
 	}
 	segments := BuildRefinedSegments(words)
-	revision, err := store.PublishRefinementAtGeneration("s1", RefinedTranscript(words), "nova-3", words, segments, 0)
+	revision, _, err := publishRefinementForTest(store, "s1", RefinedTranscript(words), "nova-3", words, segments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestAudioCutShiftsLaterRefinedWords(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "before", Ordinal: 0, Text: "Cut.", Start: 0, End: 0.5},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "before", Ordinal: 1, Text: "Later.", Start: 1, End: 1.5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s1", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s1", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestDeleteRefinedSegmentRefusesStaleRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 0, Text: "Keep.", Start: 0, End: 0.5}}
-	revision, err := store.PublishRefinementAtGeneration("s1", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s1", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

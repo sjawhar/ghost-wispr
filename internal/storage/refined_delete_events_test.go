@@ -31,7 +31,7 @@ func TestDeleteRefinedSegmentDropsLiveTranscriptEvents(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 3, Text: "words.", Start: 3, End: 4},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 4, Text: "After.", Start: 5, End: 6},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 // TestR13MergeRouteRefinesBeforeDeletion fails if a normal merge route leaves
@@ -48,7 +49,7 @@ func TestR13MergeRouteRefinesBeforeDeletion(t *testing.T) {
 			for i, path := range paths {
 				words = append(words, storage.RefinedWord{RecordingPath: path, RecordingSHA256: path, RecordingOrdinal: i, Ordinal: 0, Text: "merged words", Start: 0, End: 1})
 			}
-			if _, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), 0); err != nil {
+			if _, _, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words)); err != nil {
 				t.Errorf("publish merged refinement: %v", err)
 				return
 			}
@@ -66,9 +67,13 @@ func TestR13MergeRouteRefinesBeforeDeletion(t *testing.T) {
 	if merge.Code != http.StatusOK {
 		t.Fatalf("merge = %d %s", merge.Code, merge.Body.String())
 	}
+	// The hook runs in its own goroutine and writes the store. On a loaded
+	// machine under -race its work took up to 4.7 s after the response, so a
+	// 1 s wait failed a route that did refine. A route that never calls the
+	// hook still fails here.
 	select {
 	case <-refined:
-	case <-time.After(time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("merge route did not refine the merged session")
 	}
 	mergedID := started.UTC().Format("20060102150405") + "-merged"

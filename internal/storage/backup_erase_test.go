@@ -31,7 +31,7 @@ func openWithSecret(t *testing.T, path string) {
 	if _, _, err := store.Canonicalize("backed-up"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("backed-up", "Title", "The summary of "+backupSecret+".", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "backed-up", SummaryFields{Title: "Title", Summary: "The summary of " + backupSecret + ".", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.StoreEvent(t.Context(), "live_transcript", `{"type":"live_transcript","session_id":"backed-up","text":"`+backupSecret+`","start_time":2,"end_time":4}`); err != nil {
@@ -221,7 +221,7 @@ func TestARefinedFillerDeletionErasesAnOlderSchemaBackup(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 2, Text: backupSecret + ".", Start: 2.2, End: 3},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 3, Text: "after bridge.", Start: 4, End: 5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("backed-up", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "backed-up", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestOlderSchemaBackupScrubsRefinedWords(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 0, Text: "after bridge.", Start: 0, End: 1},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 1, Text: backupSecret + ".", Start: 2, End: 3},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s1", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s1", RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

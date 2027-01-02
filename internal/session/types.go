@@ -11,62 +11,83 @@ import (
 )
 
 type Store interface {
-	CreateSession(id string, startedAt time.Time) error
+	// CreateSession creates the session; with storage.RecordingToStart, as
+	// one whose recording is still to start, which RecordingStarted
+	// confirms (storage.SQLiteStore.CreateSession).
+	CreateSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
 	// CreateTestSession is CreateSession for a test session, whose words never
 	// leave the unit (storage.SQLiteStore.CreateTestSession).
-	CreateTestSession(id string, startedAt time.Time) error
+	CreateTestSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
+	// RecordingStarted records that the recording of a session created with
+	// storage.RecordingToStart has started.
+	RecordingStarted(id string) error
 	// TestSession reports whether session id is a test session; sql.ErrNoRows
 	// for an unknown one.
 	TestSession(id string) (bool, error)
 	// EndSession ends the session, and queues the lifecycle event queueEvent,
-	// unless "", in the same write (storage.SQLiteStore.EndSession).
-	EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error
+	// unless "", in the same write (storage.SQLiteStore.EndSession). With
+	// storage.OwesRefinement, the same write marks the refinement the end owes
+	// and has not started, for the next start if none claims it.
+	EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error
 	// RecordSessionClose records when an end of the active session closed its
 	// recording, so a start after an end that did not finish ends it then.
 	RecordSessionClose(id string, closedAt time.Time) error
+	// DiscardSession retires the session; the same write clears the mark of
+	// a refinement owed and not yet claimed.
 	DiscardSession(id string) error
 	AppendSegment(sessionID string, seg transcribe.Segment) error
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	CountSegments(sessionID string) (int, error)
-	// UpdateSummaryAtRead stores the summary and the model its provider
-	// reported only while read's generation is still the session's
-	// transcript generation, and records read's revision as the one
-	// summarized (storage.SQLiteStore.UpdateSummaryAtRead).
-	UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error
-	// StartSummary marks the summary running; the session keeps its title
-	// and its last good summary until a new one is stored. It returns the
-	// summary attempt it started.
-	StartSummary(sessionID string) (attempt int, err error)
-	// StartEmptySummary marks the summary running, with no summarizer to make
-	// one: the summary version and Envoy delivery state stay as they are. It
-	// returns the summary attempt it started.
-	StartEmptySummary(sessionID string) (attempt int, err error)
-	// CompleteWithoutSummarizerAtGeneration completes that summary with no
-	// text while generation is still the session's transcript generation:
-	// the session keeps its summary, and still owes one, which the first
-	// backlog with a summarizer makes.
-	CompleteWithoutSummarizerAtGeneration(sessionID string, generation int) error
-	// ReleaseSummary puts the summary back to pending while attempt is still
+	// StartRefinement starts an attempt at the session's refinement: one
+	// write raises the session's refinement and summary attempt numbers,
+	// marks the refinement owed, and returns the claim every write of the
+	// attempt's outcome names (storage.SQLiteStore.StartRefinement). It is
+	// refused with storage.ErrRefinementRunning while the refinement runs.
+	StartRefinement(sessionID string, opts ...storage.EndOption) (storage.RefinementClaim, error)
+	// RefinementHeld reports whether claim's attempt still holds the
+	// session's refinement: no newer start took it.
+	RefinementHeld(claim storage.RefinementClaim) (bool, error)
+	// ClaimRefinement marks the refinement running under claim while the
+	// session still names audioPath, the recording it will read, and returns
+	// the claim at the transcript generation it claimed at. A claim a newer
+	// start overtook is storage.ErrSuperseded; one still held whose recording
+	// is gone claims nothing.
+	ClaimRefinement(claim storage.RefinementClaim, audioPath string) (storage.RefinementClaim, bool, error)
+	// PublishRefinement publishes the completed refinement under claim, and
+	// starts the summary in the same write, whose claim it returns.
+	PublishRefinement(claim storage.RefinementClaim, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment) (int, storage.SummaryClaim, error)
+	// FailRefinement records the refinement failed under claim, and why, and
+	// starts the summary in the same write when it is owed one, whose claim
+	// it returns with whether it started it.
+	FailRefinement(claim storage.RefinementClaim, reason string) (storage.SummaryClaim, bool, error)
+	// StartSummary starts the session's summary: the session keeps its title
+	// and its last good summary until a new one is stored. Under a
+	// refinement claim, only while that attempt holds the refinement and it
+	// is pending or running.
+	StartSummary(sessionID string, under *storage.RefinementClaim) (storage.SummaryClaim, error)
+	// StartUnownedSummary starts the session's summary as StartSummary
+	// does, in the same write only while no attempt at the session's
+	// refinement owns that summary (storage.SQLiteStore.StartUnownedSummary);
+	// otherwise it starts none and returns sql.ErrNoRows.
+	StartUnownedSummary(sessionID string, refinementMayBePending bool) (storage.SummaryClaim, error)
+	// UpdateSummary stores the summary under claim, as the summary of read's
+	// transcript revision, only while read's generation is still the
+	// session's transcript generation.
+	UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error
+	// FailSummary records under claim that the summary failed, and why,
+	// keeping the session's title and last good summary, and returns the
+	// session.
+	FailSummary(claim storage.SummaryClaim, errMsg string) (storage.Session, error)
+	// ReleaseSummary puts the summary back to pending while claim is still
 	// its own and running, for a run that ended with nothing stored, and
 	// reports whether it did.
-	ReleaseSummary(sessionID string, attempt int) (bool, error)
-	// FailSummaryAtGeneration records that the summary failed, and why,
-	// keeping the session's title and last good summary, and returns the
-	// session, only while generation is still the session's transcript
-	// generation.
-	FailSummaryAtGeneration(sessionID, errMsg string, generation int) (storage.Session, error)
+	ReleaseSummary(claim storage.SummaryClaim) (bool, error)
+	// ReleaseRefinementSummary puts back to pending a summary that was
+	// running when claim's refinement start took its number, while no start
+	// has taken it since, and reports whether it did.
+	ReleaseRefinementSummary(claim storage.RefinementClaim) (bool, error)
 	// DeletionGeneration returns the session's transcript generation.
 	DeletionGeneration(sessionID string) (int, error)
-	// UpdateRefinementAtGeneration records a failed refinement while its
-	// claimed transcript generation is still current.
-	UpdateRefinementAtGeneration(sessionID, transcript, status, model string, generation int) error
-	// PublishRefinementAtGeneration atomically publishes the completed
-	// refinement's words, rebuilt segments and both transcript views.
-	PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error)
-	// ClaimRefinement marks the refinement running while the session still
-	// names audioPath, the recording it will read, reports whether it did,
-	// and returns the transcript generation it claimed at.
-	ClaimRefinement(sessionID, audioPath string) (generation int, claimed bool, err error)
 	GetRefinement(sessionID string) (transcript, status string, err error)
 	// TextDeletionSpans returns the spans "Delete text" recorded in
 	// recording, whose words a refinement of it leaves out.

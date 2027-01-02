@@ -17,10 +17,17 @@ type partialRestoreStore struct {
 
 func (s *partialRestoreStore) GetSession(string) (storage.Session, error) { return s.session, nil }
 
-func (s *partialRestoreStore) RestoreAudioForRefinement(_, _, _ string) (bool, error) {
+func (s *partialRestoreStore) RestoreAudioUnrefined(_, _, _ string) (bool, error) {
 	s.called = true
 	return true, nil
 }
+
+func (s *partialRestoreStore) RestoreAudioForRefinement(storage.RefinementClaim, string, string) (bool, error) {
+	s.called = true
+	return true, nil
+}
+
+func (*partialRestoreStore) RefinementHeld(storage.RefinementClaim) (bool, error) { return true, nil }
 
 func (*partialRestoreStore) DriveRestoreAllowed(string) (bool, error) { return true, nil }
 

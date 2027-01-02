@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +36,7 @@ type Manager struct {
 	batchLogger        *slog.Logger
 	batchTranscriber   transcribe.BatchTranscriber
 	refinementWait     time.Duration
-	refinementWarning  func(sessionID, warning string)
+	sessionSealed      func(sessionID string) error // SetSessionSealedHook; called concurrently, also for one session
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
 
@@ -55,6 +56,7 @@ type Manager struct {
 	flushesRunning                 int                     // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
 	sealedSession                  string                  // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd              // how far an end of the current session that failed got
+	phaseOverride                  *Phase                  // set only by tests: the phase phaseLocked reports in place of the meeting's own, to reach a phase no state gives
 	finalizeWaiter                 chan struct{}           // closed by Deepgram's next Finalize reply; see AwaitFinalize
 	lastIDTime                     time.Time               // the start second the latest session ID names
 	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
@@ -70,6 +72,14 @@ type Manager struct {
 	testArmed   bool
 	testCapture bool
 	currentTest bool
+
+	// pendingAppends are the times flushBuffer has stamped on segments it has
+	// not stored yet, oldest first (EarliestPendingAppend). pendingMu alone
+	// holds them: a stamp is taken and entered under it in one step, so no
+	// reader sees a stamp that is neither pending nor stored, and the stamp
+	// never waits on the work mu holds.
+	pendingMu      sync.Mutex
+	pendingAppends []time.Time
 
 	// background is the context of the work StopBackground cancels, with
 	// stopping.ErrStopped, and waits for, so the store closes under none of
@@ -336,7 +346,7 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && !m.capturePaused
+	idle := m.noSessionTakesWordsLocked() && !m.capturePaused
 	m.mu.Unlock()
 	if !idle {
 		return
@@ -346,6 +356,22 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		ago = stream.CapturedSince(at)
 	}
 	m.recorder.HoldPreroll(ago)
+}
+
+// noSessionTakesWordsLocked reports whether no session takes the words heard
+// now, so the recorder holds them for the next one (holdPreroll,
+// releasePreroll): none is current, the current one is ending, or a failed
+// end keeps it sealed. It is a switch over every phase, with no default: a
+// phase added later must be decided here (phase.go). m.mu is held.
+func (m *Manager) noSessionTakesWordsLocked() bool {
+	phase := m.phaseLocked()
+	switch phase {
+	case PhaseNone, PhaseEnding, PhaseEndFailedSealed:
+		return true
+	case PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
+		return false
+	}
+	panic(fmt.Sprintf("session: no rule for the words heard in %s", phase))
 }
 
 // lateResultMargin is how much more audio than the live stream can fall
@@ -386,7 +412,7 @@ func (m *Manager) releasePreroll() {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && m.buffer.Len() == 0
+	idle := m.noSessionTakesWordsLocked() && m.buffer.Len() == 0
 	m.mu.Unlock()
 	if idle {
 		m.recorder.ReleasePreroll()
@@ -407,20 +433,48 @@ func (m *Manager) flushBuffer() error {
 	// to the session they were spoken in, or are dropped while paused, and can
 	// never open a session after the resume.
 	m.mu.Lock()
-	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
-		// The session's end is writing it: words stored now would land in an
-		// ended session. They stay in the buffer, and the end sorts them as
-		// it sorts the words that come after it (raiseFloorToCloseLocked,
-		// openWaitingSession).
+	phase := m.phaseLocked()
+	// What this phase does with the words heard now: a switch over every
+	// phase, with no default, so a phase added later is decided here
+	// (phase.go). Each case says whether the session takes the words: a
+	// phase no case names takes none, and panics below.
+	takesWords, splitAtClose := false, false
+	switch phase {
+	case PhaseNone, PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
+		// The words are the current session's, or they open one.
+		takesWords = true
+	case PhaseEnding:
+		// Once the end has sealed the session, words stored now would land
+		// in an ended session. They stay in the buffer, and the end sorts
+		// them as it sorts the words that come after it
+		// (raiseFloorToCloseLocked, openWaitingSession). Before the seal,
+		// the session's recording may be closed already: the words captured
+		// after it wait for the next session, which this end opens
+		// (endCurrentSession), and whose recording holds them (holdPreroll).
+		if m.sealedSession == m.currentSessionID {
+			m.mu.Unlock()
+			return nil
+		}
+		takesWords, splitAtClose = true, !m.capturePaused
+	case PhaseEndFailedSealed:
+		// A failed end keeps the session sealed (ResumeCapture, pull
+		// request #347): the words heard since are the next session's, and
+		// wait in the buffer for an end of this one.
 		m.mu.Unlock()
 		return nil
 	}
+	if !takesWords {
+		// No case named this phase. It is a phase added without deciding
+		// what the words heard in it are, which
+		// TestEveryPhaseSwitchNamesEveryPhase fails on: this panics, as the
+		// other readers of the phase do (MeetingPhase,
+		// noSessionTakesWordsLocked), rather than store a meeting's words
+		// in whichever session is current, which is the mistake the phase
+		// type was made to stop.
+		panic(fmt.Sprintf("session: no rule for the words heard in %s", phase))
+	}
 	words := m.buffer.Flush()
-	if m.endingSession && !m.capturePaused {
-		// The current session is ending, and its recording may be closed
-		// already: the words spoken after it closed wait for the next
-		// session, which its end opens (endCurrentSession), and whose
-		// recording holds them (holdPreroll).
+	if splitAtClose {
 		var later []transcribe.Word
 		words, later = m.splitAtCloseLocked(words)
 		m.buffer.PutBack(later)
@@ -452,8 +506,14 @@ func (m *Manager) flushBuffer() error {
 	}
 
 	for i := range segments {
-		segments[i].Timestamp = time.Now().UTC()
-		if err := m.store.AppendSegment(sessionID, segments[i]); err != nil {
+		// The stamp counts as pending from the moment it is taken until the
+		// store has it: a reader that caps its range below the oldest pending
+		// stamp cannot leave this line behind, however long the insert takes
+		// (EarliestPendingAppend).
+		segments[i].Timestamp = m.beginAppend()
+		err := m.store.AppendSegment(sessionID, segments[i])
+		m.endAppend(segments[i].Timestamp)
+		if err != nil {
 			return fmt.Errorf("append segment: %w", err)
 		}
 
@@ -462,6 +522,43 @@ func (m *Manager) flushBuffer() error {
 		}
 	}
 	return nil
+}
+
+// beginAppend stamps a segment flushBuffer is about to store and counts the
+// stamp as pending until endAppend. The stamp is taken under pendingMu, with
+// the entry, so EarliestPendingAppend never runs between the two.
+func (m *Manager) beginAppend() time.Time {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	at := time.Now().UTC()
+	i, _ := slices.BinarySearchFunc(m.pendingAppends, at, time.Time.Compare)
+	m.pendingAppends = slices.Insert(m.pendingAppends, i, at)
+	return at
+}
+
+// endAppend drops the pending stamp at: the store has the segment, or
+// refused it, and a segment it never stored names no line. Two segments can
+// carry one stamp, and either entry stands for either of them.
+func (m *Manager) endAppend(at time.Time) {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if i, found := slices.BinarySearchFunc(m.pendingAppends, at, time.Time.Compare); found {
+		m.pendingAppends = slices.Delete(m.pendingAppends, i, i+1)
+	}
+}
+
+// EarliestPendingAppend is the timestamp of the oldest segment this manager
+// has stamped but not yet committed, or the zero time when it has none.
+// flushBuffer stamps a segment before AppendSegment returns, so a segment
+// with an older stamp can commit after a newer one; a reader that caps its
+// range below this cannot issue a cursor a later commit would fall under.
+func (m *Manager) EarliestPendingAppend() time.Time {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if len(m.pendingAppends) == 0 {
+		return time.Time{}
+	}
+	return m.pendingAppends[0]
 }
 
 // splitAtCloseLocked splits words, in the order Deepgram heard them, into
@@ -576,14 +673,18 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 // recorder): a clock set back, as a Pi's is before its clock is synchronized,
 // can name a new session as an earlier one. It takes the next id instead
 // (nextSessionID), up to maxSessionIDAttempts in a row. Any other failure
-// starts no session.
+// starts no session. It creates the session as one whose recording is still
+// to start (storage.RecordingToStart), and records that it started once it
+// has (RecordingStarted): a failed start whose discard the store refused
+// leaves a row the next start discards whatever files are on disk
+// (storage.SQLiteStore.RecoverStaleSessions), so no join is bound to it.
 func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool) (string, error) {
 	create := m.store.CreateSession
 	if test {
 		create = m.store.CreateTestSession
 	}
 	for attempt := 1; ; attempt++ {
-		err := create(sessionID, startedAt)
+		err := create(sessionID, startedAt, storage.RecordingToStart)
 		if err != nil && !errors.Is(err, storage.ErrSessionExists) {
 			return "", fmt.Errorf("create session: %w", err)
 		}
@@ -594,8 +695,11 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			}
 			if err = start(sessionID); err != nil && !errors.Is(err, os.ErrExist) {
 				// It never started: no session_started went out, so no
-				// session_ended is queued.
-				_ = m.store.EndSession(sessionID, time.Now().UTC(), "", "")
+				// session_ended is queued. A session whose recording never
+				// started is no meeting: it is discarded, not ended.
+				if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+					m.logger.Warn("could not retire a session whose recording never started", "operation", "start_session", "session_id", sessionID, "error", discardErr)
+				}
 				return "", fmt.Errorf("start audio recorder session: %w", err)
 			}
 			if err != nil {
@@ -607,6 +711,9 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			}
 		}
 		if err == nil {
+			if markErr := m.store.RecordingStarted(sessionID); markErr != nil {
+				m.logger.Warn("could not record that the session's recording started; its end records it", "operation", "start_session", "session_id", sessionID, "error", markErr)
+			}
 			return sessionID, nil
 		}
 		if attempt == maxSessionIDAttempts {
@@ -754,8 +861,15 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	if m.publisher != nil && !test {
 		queue = sessionEndedEvent
 	}
+	// Whether this end owes the session a refinement: a recording to refine,
+	// batch transcription on, and no test session (ArmTestSessions). The
+	// end's own write then marks it (storage.OwesRefinement), so no exit and
+	// no stop between that write and the refinement's claim, which alone
+	// clears the mark while the session is still refined, leaves it pending
+	// with nothing to run it.
+	owesRefinement := m.batchTranscriber != nil && !test && strings.TrimSpace(end.audioPath) != ""
 	m.mu.Unlock()
-	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue); err != nil {
+	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue, storage.RefinementOwed(owesRefinement)...); err != nil {
 		return fmt.Errorf("end session: %w", err)
 	}
 
@@ -772,47 +886,98 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
+	// The session's lines are final here: its end is in the store, and the
+	// flushes that took words for it stored them before that write (the
+	// sealed wait above). The end then runs in this order: it reads the
+	// segment count (for the minimum-segments check) and tells the page the
+	// session ended, neither of which replaces a line; then the sealed hook
+	// runs; then the end decides on that count whether the session is too
+	// short; then it runs the session-ended hook and the Envoy publish
+	// (publishSessionEnded); then the discard, or the refinement and the
+	// summary. The hook must see the final lines before anything counts them
+	// for the decision, drops results it holds, or replaces them: the
+	// refinement this end starts waits for the hook to report the lines
+	// sealed (awaitSessionSealed). The roster of joined agents fixes each
+	// join's last range in it, over the lines the unit stored.
+	var count int
+	var countErr error
+	if minSegs > 0 {
+		count, countErr = m.store.CountSegments(sessionID)
+	}
+	if m.hub != nil {
+		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
+	}
+	sealErr := m.runSessionSealedHook(sessionID)
+	// warnUnsealed logs, when the hook reported the lines unsealed, what
+	// follows on this end's path: only a refinement that waits calls the
+	// hook again (awaitSessionSealed).
+	warnUnsealed := func(follows string) {
+		if sealErr != nil {
+			m.logger.Warn("the session's lines are not sealed for everything that counts them; "+follows, "operation", "end_session", "session_id", sessionID, "error", sealErr)
+		}
+	}
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession()
 
-	// Check if session meets minimum segment threshold.
-	if minSegs > 0 {
-		count, err := m.store.CountSegments(sessionID)
-		if err == nil && count < minSegs {
-			if m.hub != nil {
-				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-			}
-			m.publishSessionEnded(sessionID, test)
-			if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
-				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
-			} else {
-				m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
-			}
-			return nil
+	// Check if session meets minimum segment threshold, on the count read
+	// before the hook.
+	if minSegs > 0 && countErr == nil && count < minSegs {
+		warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
+		m.publishSessionEnded(sessionID, test)
+		if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+			m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
+		} else {
+			m.logger.Info("discarded short session", "operation", "discard_short_session", "session_id", sessionID, "segments", count, "minimum_segments", minSegs)
 		}
+		return nil
 	}
 
-	if m.hub != nil {
-		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
-	}
 	m.publishSessionEnded(sessionID, test)
 	if test {
 		// A test session's words never leave the unit (ArmTestSessions): no
 		// refinement, and no summary, which would also sync it to Drive and
 		// announce it.
+		warnUnsealed("a test session is not refined, and the end does not call the hook again")
 		return nil
 	}
 
-	m.mu.Lock()
-	batchTranscriber := m.batchTranscriber
-	m.mu.Unlock()
-
-	if batchTranscriber != nil && strings.TrimSpace(end.audioPath) != "" {
-		m.Go(func(ctx context.Context) { m.runBatchRefinement(ctx, sessionID, end.audioPath) })
+	// The end's refinement is an attempt at the session's refinement, which
+	// owns its outcome through the number its start takes on the session's
+	// row (storage's StartRefinement), taken here, before its goroutine and
+	// the summary's: the refinement's commit makes the summary, and the
+	// end's summary is a fallback for a refinement that outlasts the wait
+	// for it (endSummary). A newer attempt (a person's Retry) holds the
+	// refinement from its own start on, and this one then writes nothing.
+	var endClaim *storage.RefinementClaim
+	if owesRefinement {
+		claim, err := m.store.StartRefinement(sessionID, storage.OwesRefinement)
+		if err != nil {
+			// The end's write marked the refinement owed, so the next
+			// start's recovery owes it one automatic retry.
+			warnUnsealed("the end could not start its refinement, which the next start owes, and does not call the hook again")
+			m.batchLogger.Error("batch refinement not started: the end could not start it; the next start runs it", "operation", "end_session", "session_id", sessionID, "error", err)
+		} else {
+			endClaim = &claim
+			warnUnsealed("its refinement waits until they are")
+			started := m.goUnlessStopped(func(ctx context.Context) {
+				_ = m.commitRefinement(ctx, sessionID, "end_session", startedAt, claim, m.attemptRefinement(ctx, sessionID, end.audioPath, "end_session", claim, sealErr == nil))
+			})
+			if !started {
+				// The stop has run and refused the refinement, which never
+				// starts: its start marked it, so the next start owes it
+				// one automatic retry, as a stop during the wait for the
+				// sealed lines leaves it.
+				m.batchLogger.Info("batch refinement not started: the stop came before the end started it; the next start runs it", "operation", "end_session", "session_id", sessionID)
+			}
+		}
+	} else {
+		warnUnsealed("the end starts no refinement (no batch transcription, or no recording) and does not call the hook again; a later refinement calls it first")
 	}
 
-	m.Go(func(ctx context.Context) { m.generateSummary(ctx, sessionID, startedAt) })
+	m.Go(func(ctx context.Context) {
+		m.endSummary(ctx, sessionID, startedAt, endClaim)
+	})
 	return nil
 }
 
@@ -821,13 +986,20 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 // it starts then is left to the next start. Every goroutine that writes the
 // store, and that no caller waits for, starts through Go or runs inside Run.
 func (m *Manager) Go(f func(ctx context.Context)) {
+	m.goUnlessStopped(f)
+}
+
+// goUnlessStopped is Go, and reports whether it started f: once
+// StopBackground has run it starts nothing and reports false.
+func (m *Manager) goUnlessStopped(f func(ctx context.Context)) bool {
 	if !m.beginBackground() {
-		return
+		return false
 	}
 	go func() {
 		defer m.endBackground()
 		f(m.background)
 	}()
+	return true
 }
 
 // Run runs f now, as work StopBackground waits for: f's context ends when ctx
@@ -893,75 +1065,251 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	}
 }
 
-func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string) {
+// attemptOutcome is how an attempt at a session's refinement ended
+// (attemptRefinement), which its one commit writes (commitRefinement).
+type attemptOutcome int
+
+const (
+	// refinementPublished: the attempt transcribed the recording; the commit
+	// publishes the result (storage's PublishRefinement).
+	refinementPublished attemptOutcome = iota
+	// refinementFailed: the attempt held the refinement and could not refine
+	// it; the commit records the failure and its reason (FailRefinement).
+	refinementFailed
+	// refinementSuperseded: a newer attempt holds the refinement, or a
+	// segment deletion changed the text, or a deletion's cut of the
+	// recording is not finished (err, storage.ErrSplicePending): the commit
+	// writes nothing.
+	refinementSuperseded
+	// refinementWaitEnded: the stop, or the caller's context, ended the wait
+	// for the session's sealed lines: the commit writes nothing, and the
+	// refinement stays owed (its mark).
+	refinementWaitEnded
+	// refinementCutOff: the stop cut the transcription off: the commit
+	// writes nothing; the refinement stays running, and the next start owes
+	// it one automatic retry.
+	refinementCutOff
+)
+
+// attemptResult is an attempt's outcome, with what its commit writes.
+type attemptResult struct {
+	outcome attemptOutcome
+	result  batchRefinementResult // refinementPublished
+	reason  string                // refinementFailed: why, for the session's row
+	err     error                 // the error behind reason, for the log
+	// running is the claim once the attempt claimed the refinement
+	// (storage's ClaimRefinement), at the transcript generation it claimed
+	// at; the commit writes under it.
+	running *storage.RefinementClaim
+}
+
+// attemptRefinement runs the attempt at session sessionID's refinement that
+// claim holds (storage's StartRefinement, or the claim its caller started and
+// passed in ctx, WithRefinementClaim): it waits for the session's sealed lines
+// unless sealed, claims the refinement while the session still names
+// audioPath, transcribes it, and returns the outcome. It writes no outcome
+// itself; commitRefinement does. operation names the path, in its logs.
+func (m *Manager) attemptRefinement(ctx context.Context, sessionID, audioPath, operation string, claim storage.RefinementClaim, sealed bool) attemptResult {
 	m.mu.Lock()
 	batchTranscriber := m.batchTranscriber
 	m.mu.Unlock()
 	if batchTranscriber == nil {
-		return
+		return attemptResult{outcome: refinementFailed, reason: "batch transcription is not configured", err: errors.New("batch transcription not configured")}
+	}
+	if !sealed {
+		switch m.awaitSessionSealed(ctx, sessionID, operation, claim) {
+		case linesSealed:
+		case sealWaitEnded:
+			return attemptResult{outcome: refinementWaitEnded, err: context.Cause(ctx)}
+		case sealWaitGaveWay:
+			return attemptResult{outcome: refinementSuperseded}
+		}
 	}
 
 	// Claim the refinement only while the session still names the recording:
-	// disk pressure may have removed it since the session ended, and it
-	// removes nothing while the refinement runs. The result is stored only at
-	// the transcript generation claimed here, so a refinement of the
-	// recording from before a segment deletion cannot be stored.
-	generation, claimed, err := m.store.ClaimRefinement(sessionID, audioPath)
-	if err != nil {
-		m.batchLogger.Error("failed to mark refinement running", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
-	}
-	if !claimed {
-		m.batchLogger.Info("batch refinement not started: the session no longer has this recording (removed to free space)", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
-		return
+	// disk pressure may have removed it since the session ended. A refusal
+	// while this attempt still holds the row, or a store error, is a failure
+	// the commit records; a refusal because a newer attempt holds the row is
+	// that attempt's.
+	running, claimed, err := m.store.ClaimRefinement(claim, audioPath)
+	switch {
+	case errors.Is(err, storage.ErrSuperseded):
+		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement holds it, or a segment deletion changed its text", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		return attemptResult{outcome: refinementSuperseded}
+	case errors.Is(err, storage.ErrSplicePending):
+		// The recording still holds words a deletion took out: this
+		// attempt gives way, and the store cleared its mark with the
+		// refusal. The text the deletion left stands, and the deletion
+		// makes the summary.
+		m.batchLogger.Info("batch refinement dropped: a deletion's cut of the recording is not finished; the text the deletion left stands, and the deletion makes the summary", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		return attemptResult{outcome: refinementSuperseded, err: err}
+	case err != nil:
+		return attemptResult{outcome: refinementFailed, reason: "its refinement could not be started: " + err.Error(), err: fmt.Errorf("mark refinement running: %w", err)}
+	case !claimed:
+		m.batchLogger.Info("batch refinement not started: the session no longer has this recording (removed to free space)", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		return attemptResult{outcome: refinementFailed, reason: "its recording was removed before it could be refined", err: errors.New("the session no longer names the recording")}
 	}
 
-	m.batchLogger.Info("starting batch refinement", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
+	m.batchLogger.Info("starting batch refinement", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
 	result, err := m.transcribeRecordings(ctx, batchTranscriber, audioPath)
-	m.mu.Lock()
-	warn := m.refinementWarning
-	m.mu.Unlock()
 	if err != nil && stopping.CutOff(ctx) {
 		// The stop cut it off: it stays running, as a process that exits
 		// inside it leaves it, and the next start runs it again once.
-		m.batchLogger.Info("batch refinement cut off by the stop; the next start runs it again", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
-		return
+		m.batchLogger.Info("batch refinement cut off by the stop; the next start runs it again", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		return attemptResult{outcome: refinementCutOff}
 	}
 	if err != nil {
-		if updateErr := m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation); updateErr != nil {
-			m.batchLogger.Error("failed to mark refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", updateErr)
-		}
-		m.batchLogger.Error("batch refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		if warn != nil && errors.Is(err, ErrRefinementModel) {
-			warn(sessionID, err.Error())
-		}
-		if m.hub != nil {
-			m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
-		}
-		return
+		return attemptResult{outcome: refinementFailed, reason: err.Error(), err: err, running: &running}
 	}
-	if warn != nil {
-		warn(sessionID, "")
+	return attemptResult{outcome: refinementPublished, result: result, running: &running}
+}
+
+// commitRefinement writes the outcome of the attempt claim holds, as its one
+// write: the published result (storage's PublishRefinement) or the failure
+// and its reason (FailRefinement). Each write starts the summary in its own
+// transaction, and the commit then makes that summary (summarizeUnder). A
+// superseded attempt, one whose wait for the sealed lines ended, and one the
+// stop cut off write nothing; the first two put back to pending a summary
+// their start took from a run that can no longer store it
+// (ReleaseRefinementSummary), and the stop's leaves it to the next start.
+// It returns RefineSession's error: nil for a published result,
+// ErrRefinementFailed for a recorded failure, ErrRefinementSuperseded,
+// ErrRefinementWaitEnded, or stopping.ErrStopped.
+func (m *Manager) commitRefinement(ctx context.Context, sessionID, operation string, startedAt time.Time, claim storage.RefinementClaim, r attemptResult) error { //nolint:gocritic // hugeParam: the commit takes the attempt's result as a value it may replace (a publication the store refuses becomes a failure)
+	if r.running != nil {
+		claim = *r.running
+	}
+	switch r.outcome {
+	case refinementCutOff:
+		return fmt.Errorf("refine session %s: %w", sessionID, stopping.ErrStopped)
+	case refinementWaitEnded:
+		// A stop's end of the wait releases nothing: the next start makes a
+		// running summary pending again (RecoverInterruptedSummaries).
+		if !stopping.CutOff(ctx) {
+			m.releaseRefinementSummary(sessionID, claim)
+		}
+		return fmt.Errorf("refine session %s: %w: %w", sessionID, ErrRefinementWaitEnded, r.err)
+	case refinementSuperseded:
+		m.releaseRefinementSummary(sessionID, claim)
+		if r.err != nil {
+			return fmt.Errorf("refine session %s: %w: %w", sessionID, ErrRefinementSuperseded, r.err)
+		}
+		return fmt.Errorf("refine session %s: %w", sessionID, ErrRefinementSuperseded)
+	case refinementPublished:
+		_, summaryClaim, err := m.store.PublishRefinement(claim, r.result.Transcript, r.result.Model, r.result.Words, r.result.Segments)
+		switch {
+		case errors.Is(err, storage.ErrSuperseded):
+			m.batchLogger.Warn("batch refinement finished after a newer attempt at the session's refinement began, or a segment deletion changed its text; that outcome stands, and this transcript is neither published nor announced", "operation", operation, "session_id", sessionID)
+			m.releaseRefinementSummary(sessionID, claim)
+			return fmt.Errorf("refine session %s: %w", sessionID, ErrRefinementSuperseded)
+		case err != nil:
+			m.batchLogger.Error("failed to publish refined words and segments", "operation", operation, "session_id", sessionID, "error", err)
+			r = attemptResult{outcome: refinementFailed, reason: "its refined transcript could not be stored: " + err.Error(), err: err}
+		default:
+			if m.hub != nil {
+				m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusConnected, fmt.Sprintf("Batch refinement completed for session %s", sessionID))
+			}
+			m.batchLogger.Info("batch refinement completed", "operation", operation, "session_id", sessionID, "model", r.result.Model)
+			m.summarizeUnder(ctx, sessionID, startedAt, summaryClaim)
+			return nil
+		}
 	}
 
-	if _, err := m.store.PublishRefinementAtGeneration(sessionID, result.Transcript, result.Model, result.Words, result.Segments, generation); err != nil {
-		m.batchLogger.Error("failed to publish refined words and segments", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
+	// refinementFailed.
+	summaryClaim, summarize, err := m.store.FailRefinement(claim, r.reason)
+	switch {
+	case errors.Is(err, storage.ErrSuperseded):
+		m.batchLogger.Warn("batch refinement failed after a newer attempt at the session's refinement began, or a segment deletion changed its text; that outcome stands, and this failure is neither recorded nor announced", "operation", operation, "session_id", sessionID, "error", r.err)
+		m.releaseRefinementSummary(sessionID, claim)
+		return fmt.Errorf("refine session %s: %w", sessionID, ErrRefinementSuperseded)
+	case err != nil:
+		m.batchLogger.Error("batch refinement failed, and the store refused to record it; the next start's recovery fails it", "operation", operation, "session_id", sessionID, "reason", r.reason, "error", errors.Join(r.err, err))
+		return fmt.Errorf("refine session %s: %w: %w", sessionID, ErrRefinementFailed, errors.Join(r.err, err))
 	}
-
-	m.batchLogger.Info("batch refinement completed", "operation", "batch_refinement", "session_id", sessionID, "model", result.Model)
+	m.batchLogger.Error("batch refinement failed", "operation", operation, "session_id", sessionID, "reason", r.reason, "error", r.err)
 	if m.hub != nil {
-		m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusConnected, fmt.Sprintf("Batch refinement completed for session %s", sessionID))
+		m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
+	}
+	if summarize {
+		m.summarizeUnder(ctx, sessionID, startedAt, summaryClaim)
+	}
+	return &refinementFailure{sessionID: sessionID, reason: r.reason, cause: r.err}
+}
+
+// refinementFailure is RefineSession's error for a failure its commit
+// recorded: its text holds the reason the session's row stores
+// (refinement_error), and it wraps ErrRefinementFailed and the failure's
+// cause.
+type refinementFailure struct {
+	sessionID, reason string
+	cause             error
+}
+
+func (e *refinementFailure) Error() string {
+	return fmt.Sprintf("refine session %s: %s: %s", e.sessionID, ErrRefinementFailed, e.reason)
+}
+
+func (e *refinementFailure) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrRefinementFailed}
+	}
+	return []error{ErrRefinementFailed, e.cause}
+}
+
+// releaseSummary puts session sessionID's summary back to pending while claim
+// is still its own and running (storage's ReleaseSummary): a summary an
+// attempt took and does not make, for a backlog of this run.
+func (m *Manager) releaseSummary(sessionID string, claim storage.SummaryClaim) {
+	released, err := m.store.ReleaseSummary(claim)
+	m.logRelease(sessionID, released, err)
+}
+
+// releaseRefinementSummary puts back to pending a summary that was running
+// when claim's refinement start took its number, for an attempt that ends
+// with no commit (storage's ReleaseRefinementSummary).
+func (m *Manager) releaseRefinementSummary(sessionID string, claim storage.RefinementClaim) {
+	released, err := m.store.ReleaseRefinementSummary(claim)
+	m.logRelease(sessionID, released, err)
+}
+
+func (m *Manager) logRelease(sessionID string, released bool, err error) {
+	switch {
+	case err != nil:
+		m.logger.Error("a summary ended with nothing stored, and could not be put back to pending; the next start takes it", "operation", "generate_summary", "session_id", sessionID, "error", err)
+	case released:
+		m.logger.Warn("a summary ended with nothing stored; it is pending again, for a backlog", "operation", "generate_summary", "session_id", sessionID)
 	}
 }
 
 // RefineSession re-runs batch refinement for an already-ended session using its
-// recorded audio, then regenerates the summary from the refined transcript. It
+// recorded audio, then makes the summary from the refined transcript. It
 // recovers sessions that ended without a usable live transcript (e.g. when live
 // transcription was unavailable at capture time). Intended to run off the
 // request path. It runs as work StopBackground waits for (Run), whoever calls
 // it, and returns stopping.ErrStopped once the stop has run. A test session
 // is refused with storage.ErrTestSession: its recording never leaves the unit.
+//
+// Each call is one attempt at the session's refinement, which owns its
+// outcome through the number its start took on the session's row: the
+// claim ctx carries (WithRefinementClaim), which its caller started, or else
+// the start this call makes (storage's StartRefinement). The start is refused
+// while the refinement runs (storage.ErrRefinementRunning, in the error
+// returned): that attempt's outcome stands. The start marks the refinement
+// owed, so a stop, a process exit, or a failed write before the attempt's
+// commit leaves it the next start's automatic retry. A ctx that carries the
+// claim of another session's refinement is refused (ErrClaimForAnotherSession).
+//
+// The refinement replaces the session's lines, so it first calls the sealed
+// hook, and waits while the hook reports an error, as an end's refinement
+// does (sealedForRefinement). The attempt then returns one outcome, which one
+// commit writes (commitRefinement): the published result, or the failure and
+// its reason, each of which starts the summary in the same write, which the
+// commit then makes. RefineSession returns nil for a published result, and
+// an error that wraps ErrRefinementFailed for a recorded failure,
+// ErrRefinementSuperseded when a newer attempt holds the refinement (or a
+// segment deletion changed the text), ErrRefinementWaitEnded when the stop or
+// ctx ended the wait for the sealed lines, or stopping.ErrStopped when the
+// stop cut it off; for none of the last three does it write an outcome.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -970,128 +1318,162 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 		return fmt.Errorf("refine session %s: %w", sessionID, storage.ErrTestSession)
 	}
 
-	m.mu.Lock()
-	batchTranscriber := m.batchTranscriber
-	m.mu.Unlock()
-	if batchTranscriber == nil {
+	if !m.RefinesRecordings() {
 		return fmt.Errorf("batch transcription not configured")
 	}
 
 	return m.Run(ctx, func(ctx context.Context) error {
-		m.runBatchRefinement(ctx, sessionID, audioPath)
-		m.generateSummary(ctx, sessionID, startedAt)
-		return nil
+		claim, carried, err := RefinementClaimOf(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if !carried {
+			if claim, err = m.store.StartRefinement(sessionID, storage.OwesRefinement); err != nil {
+				return fmt.Errorf("refine session %s: start its refinement: %w", sessionID, err)
+			}
+		}
+		sealed := m.sealedForRefinement(sessionID)
+		return m.commitRefinement(ctx, sessionID, "refine_session", startedAt, claim, m.attemptRefinement(ctx, sessionID, audioPath, "refine_session", claim, sealed))
 	})
+}
+
+// sealedForRefinement calls the sealed hook for sessionID and reports whether
+// it reported the session's lines sealed. When not, the attempt waits for
+// them (awaitSessionSealed). The attempt's start marked the refinement owed
+// before, so the wait leaves no mark to clear: only the refinement's claim
+// clears it while the session is still refined, and the next start's
+// recovery replaces it with the automatic retry it then owes
+// (storage.SQLiteStore.RecoverStaleRefinements).
+func (m *Manager) sealedForRefinement(sessionID string) bool {
+	err := m.runSessionSealedHook(sessionID)
+	if err == nil {
+		return true
+	}
+	m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "refine_session", "session_id", sessionID, "error", err)
+	return false
 }
 
 // SummarizeSession makes session sessionID's summary again from its
 // transcript as it is, without refining it, then indexes and syncs it as a
 // refinement's summary is: "Delete text" of a session whose audio is gone,
-// so there is nothing to refine. It runs as work StopBackground waits for
-// (Run), and returns stopping.ErrStopped once the stop has run.
+// so there is nothing to refine, or a merge whose refinement could not run.
+// It runs as work StopBackground waits for (Run), and returns
+// stopping.ErrStopped once the stop has run. It starts the summary before it
+// reads the text (storage's StartSummary) and returns the error of a start
+// the store refused, with no summarizer call (D5).
 func (m *Manager) SummarizeSession(ctx context.Context, sessionID string, startedAt time.Time) error {
 	return m.Run(ctx, func(ctx context.Context) error {
-		m.generateSummary(ctx, sessionID, startedAt)
-		return nil
+		return m.generateSummary(ctx, sessionID, startedAt)
 	})
 }
 
-func (m *Manager) generateSummary(ctx context.Context, sessionID string, startedAt time.Time) {
-	// A test session is never summarized, and so never indexed, synced to
-	// Drive or announced (ArmTestSessions). When the store cannot say whether
-	// it is one, nothing of it is sent anywhere either.
+// generateSummary starts session sessionID's summary (storage's StartSummary)
+// and makes it (summarizeUnder). A test session is never summarized. It
+// returns the error of a start the store refused, and makes no summary then.
+// When ctx asks for a summary no refinement attempt owns
+// (WithUnownedSummary), the start checks that in its write (storage's
+// StartUnownedSummary), and a start it refuses makes no summary and is no
+// error: the attempt that owns the summary makes it.
+func (m *Manager) generateSummary(ctx context.Context, sessionID string, startedAt time.Time) error {
+	if m.testSessionNotSummarized(sessionID) {
+		return nil
+	}
+	var claim storage.SummaryClaim
+	var err error
+	if refinementMayBePending, unowned := ctx.Value(unownedSummaryKey{}).(bool); unowned {
+		claim, err = m.store.StartUnownedSummary(sessionID, refinementMayBePending)
+		if errors.Is(err, sql.ErrNoRows) {
+			m.logger.Info("no summary started: an attempt at the session's refinement makes it, or the session was merged", "operation", "generate_summary", "session_id", sessionID)
+			return nil
+		}
+	} else {
+		claim, err = m.store.StartSummary(sessionID, nil)
+	}
+	if err != nil {
+		m.logger.Error("failed to start the summary; no summary is made", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		return fmt.Errorf("summarize session %s: start its summary: %w", sessionID, err)
+	}
+	m.summarizeUnder(ctx, sessionID, startedAt, claim)
+	return nil
+}
+
+// testSessionNotSummarized reports whether session sessionID is a test session,
+// which is never summarized, and so never indexed, synced to Drive or
+// announced (ArmTestSessions), or one the store cannot say it is not: nothing
+// of it is sent anywhere then either.
+func (m *Manager) testSessionNotSummarized(sessionID string) bool {
 	switch test, err := m.store.TestSession(sessionID); {
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		m.logger.Error("failed to read whether the session is a test session; it is not summarized", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		return
+		return true
 	case test:
 		m.logger.Info("a test session is not summarized", "operation", "generate_summary", "session_id", sessionID)
-		return
+		return true
 	}
+	return false
+}
 
+// summarizeUnder makes session sessionID's summary under claim, a summary its
+// caller started (storage's StartSummary, or the start a refinement's commit
+// made in its own write): it reads the canonical transcript after the start,
+// summarizes it, and stores, announces, indexes, syncs and publishes the
+// summary. A transcript with no words gets an empty completed summary and no
+// summarizer call (completeEmptySummary), as a backlog gives it.
+// Every write names claim (UpdateSummary, FailSummary), so once a
+// newer start took the summary, or a segment deletion changed the text, it
+// writes nothing. A run that stored neither its summary nor its failure puts
+// the summary back to pending (ReleaseSummary), except one the stop cut off,
+// which the next start recovers. The search index is updated only after a
+// write the store took (D8).
+func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedAt time.Time, claim storage.SummaryClaim) {
 	m.mu.Lock()
 	summarizer := m.summarizer
 	syncer := m.syncer
 	publisher := m.publisher
 	m.mu.Unlock()
 
-	// The transcript generation before the run starts. A failure before the
-	// run has read its text is recorded only at it, so once a segment
-	// deletion has changed the text, and its own run has started, this run
-	// records nothing over that one. It is read before the run starts, so a
-	// deletion between the two also makes such a failure refused.
-	startGeneration, err := m.store.DeletionGeneration(sessionID)
-	if err != nil {
-		m.logger.Error("failed to read the transcript generation", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		return
-	}
-
-	// stored is set once the run's summary is stored: endSummaryAttempt then
-	// has nothing to release, and runs no statement.
+	// stored is set once the run's summary or failure is stored: the release
+	// then has nothing to do, and runs no statement.
 	stored := false
-	if summarizer == nil {
-		// Without a summarizer the summary completes empty, which keeps the
-		// session's summary as it is and leaves it owed, so the first backlog
-		// with a summarizer makes it. StartEmptySummary binds it to the
-		// current deletion generation, so that completion passes the
-		// generation fence after a segment deletion, and leaves the summary
-		// version and Envoy delivery state alone, so a summary Envoy already
-		// has is not sent again.
-		if attempt, err := m.store.StartEmptySummary(sessionID); err != nil {
-			m.logger.Error("failed to start empty summary", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		} else {
-			defer func() {
-				if !stored {
-					m.endSummaryAttempt(ctx, sessionID, attempt)
-				}
-			}()
+	defer func() {
+		if !stored && !stopping.CutOff(ctx) {
+			m.releaseSummary(sessionID, claim)
 		}
-		transcript, generation, err := m.store.Canonicalize(sessionID)
-		if err != nil {
-			// Terminal, so a Drive replacement waiting for this session's
-			// summary stops waiting; the sync still runs, with the canonical
-			// transcript the session already has.
-			m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
-			m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
-			m.triggerDriveSync(syncer, sessionID)
-			return
-		}
-		if err := m.store.CompleteWithoutSummarizerAtGeneration(sessionID, generation); err != nil {
-			m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		} else {
-			stored = true
-		}
-		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, generation)
-		m.triggerDriveSync(syncer, sessionID)
-		return
-	}
-
-	if attempt, err := m.store.StartSummary(sessionID); err == nil {
-		defer func() {
-			if !stored {
-				m.endSummaryAttempt(ctx, sessionID, attempt)
-			}
-		}()
-	}
-
-	// Wait for batch refinement if configured, then canonicalize.
-	m.mu.Lock()
-	batchConfigured := m.batchTranscriber != nil
-	m.mu.Unlock()
-	if batchConfigured {
-		_ = m.waitForRefinedTranscript(ctx, sessionID)
-	}
+	}()
 
 	// Canonicalize the transcript (picks refined if available, else assembles
 	// streaming). The summarizer reads it with each segment's speaker label;
 	// the title fallback and search read it without.
 	transcript, labeled, read, err := m.store.CanonicalizeForSummaryAt(sessionID)
 	if err != nil {
-		m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
 		m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		// Terminal, so a Drive replacement waiting for this session's
+		// summary stops waiting; the sync still runs, with the canonical
+		// transcript the session already has.
+		if m.failSummary(sessionID, claim, fmt.Sprintf("failed to canonicalize transcript: %v", err)) {
+			stored = true
+			m.triggerDriveSync(syncer, sessionID)
+		}
 		return
 	}
-	generation := read.Generation
+
+	switch {
+	case summarizer == nil:
+		// Without a summarizer the summary completes empty, which keeps the
+		// session's summary as it is and leaves it owed, so the first backlog
+		// with a summarizer makes it: it is stored as a read of no transcript
+		// revision (storage.SummaryReadAt), which owedEmptySummary takes.
+		stored = m.completeEmptySummary(sessionID, claim, storage.SummaryReadAt(read.Generation), transcript, syncer, publisher)
+		return
+	case strings.TrimSpace(transcript) == "":
+		// A session with no words gets an empty completed summary, as a
+		// backlog gives it: no model is sent an empty transcript, and no
+		// summary is made up for it. It is the summary of the revision read,
+		// so it is owed again (owedEmptySummary) only once a refinement
+		// replaces that text.
+		stored = m.completeEmptySummary(sessionID, claim, read, transcript, syncer, publisher)
+		return
+	}
 
 	// For title fallback, still need segments.
 	segments, err := m.store.GetSegments(sessionID)
@@ -1118,37 +1500,40 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	}
 	if err != nil {
 		m.logger.Error("summarization failed", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		m.failSummary(sessionID, fmt.Sprintf("summarization failed: %v", err), generation)
-		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, generation)
-		if m.hub != nil {
-			m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Summarization failed for session %s", sessionID))
+		if m.failSummary(sessionID, claim, fmt.Sprintf("summarization failed: %v", err)) {
+			stored = true
+			if m.hub != nil {
+				m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Summarization failed for session %s", sessionID))
+			}
+			m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
 		}
 		return
 	}
 
-	storeErr := m.store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, read)
-	if errors.Is(storeErr, sql.ErrNoRows) {
-		// The text changed since it was read (a segment deletion): this run
-		// records no failure. A newer attempt owns the summary, or, with
-		// none, endSummaryAttempt puts it back to pending.
-		m.logger.Warn("discarded a stale summary: the session's transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
+	storeErr := m.store.UpdateSummary(claim, read, storage.SummaryFields{
+		Title: title, Summary: summaryText, Preset: preset, SpeakerNames: speakerNames, Model: summaryModel,
+	})
+	switch {
+	case errors.Is(storeErr, sql.ErrNoRows):
+		// A newer start took the summary, or the text changed since it was
+		// read (a segment deletion): this run records nothing. The release
+		// is refused once a newer start took it.
+		m.logger.Warn("discarded a summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
 		return
-	}
-	if storeErr != nil {
+	case storeErr != nil:
 		m.logger.Error("failed to store summary", "operation", "generate_summary", "session_id", sessionID, "error", storeErr)
-		m.failSummary(sessionID, fmt.Sprintf("failed to store summary: %v", storeErr), generation)
-		if m.hub != nil {
-			m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Failed to store summary for session %s", sessionID))
+		if m.failSummary(sessionID, claim, fmt.Sprintf("failed to store summary: %v", storeErr)) {
+			stored = true
+			if m.hub != nil {
+				m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Failed to store summary for session %s", sessionID))
+			}
 		}
 		return
 	}
 	stored = true
-
 	m.broadcastSummaryStatus(sessionID, title, summaryText, storage.SummaryCompleted, preset)
-	m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, generation)
-
+	m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
 	m.triggerDriveSync(syncer, sessionID)
-
 	if publisher != nil {
 		m.Go(func(ctx context.Context) {
 			if err := publisher.PublishSummaryReady(ctx, sessionID); err != nil {
@@ -1158,25 +1543,150 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	}
 }
 
-// endSummaryAttempt ends summary attempt attempt, which generateSummary
-// started on session sessionID, when it returns or panics. A running summary
-// is one a worker makes now, which no backfill takes, so a run that stored
-// neither its summary nor its failure (the store refused the write, or it
-// panicked) puts it back to pending (SessionStore.ReleaseSummary), and a
-// backlog of this run makes it. One the stop cut off stays running, for the
-// next start. A summary or failure stored, or a newer attempt, is left as it
-// is.
-func (m *Manager) endSummaryAttempt(ctx context.Context, sessionID string, attempt int) {
-	if stopping.CutOff(ctx) {
+// completeEmptySummary completes, empty, the summary claim started, as the
+// summary of the text read with read (storage's UpdateSummary), announces it
+// as a completed summary is announced, with publisher (announceEmptySummary),
+// then indexes and syncs the session, and reports whether the store took it.
+// An empty write leaves the summary version and Envoy delivery state alone,
+// so a summary Envoy already has is not sent again. Once a newer start took the
+// summary, or the text changed since it was read, it stores nothing: that
+// run completes and syncs it. A write the store refused otherwise still runs
+// the Drive sync this path owes, with what the session has; nothing was
+// stored, so nothing is indexed (D8).
+func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryClaim, read storage.SummaryRead, transcript string, syncer SessionSyncer, publisher EventPublisher) bool {
+	if err := m.store.UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			m.logger.Warn("discarded an empty summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
+			return false
+		}
+		m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		m.triggerDriveSync(syncer, sessionID)
+		return false
+	}
+	m.announceEmptySummary(sessionID, publisher)
+	m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
+	m.triggerDriveSync(syncer, sessionID)
+	return true
+}
+
+// sessionReader is a store that reads a session's row
+// (storage.SQLiteStore.GetSession).
+type sessionReader interface {
+	GetSession(id string) (storage.Session, error)
+}
+
+// announceEmptySummary announces session sessionID's summary, which an
+// empty write just completed, as a completed summary is announced: with the
+// title, summary and preset the session keeps, which an empty write does not
+// change, so an open page shows it completed with no reload. Then it hands
+// it to publisher (PublishSummaryReady, which sends only a summary Envoy does
+// not have). A store that reads no row announces no title.
+func (m *Manager) announceEmptySummary(sessionID string, publisher EventPublisher) {
+	var title, summaryText, preset string
+	if reader, ok := m.store.(sessionReader); ok {
+		if sess, err := reader.GetSession(sessionID); err == nil {
+			title, summaryText, preset = sess.Title, sess.Summary, sess.SummaryPreset
+		} else {
+			m.logger.Warn("failed to read the session to announce its empty summary; it is announced with no title", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		}
+	}
+	m.broadcastSummaryStatus(sessionID, title, summaryText, storage.SummaryCompleted, preset)
+	if publisher != nil {
+		m.Go(func(ctx context.Context) {
+			if err := publisher.PublishSummaryReady(ctx, sessionID); err != nil {
+				m.logger.Error("envoy publish failed", "operation", "publish_summary_ready", "session_id", sessionID, "error", err)
+			}
+		})
+	}
+}
+
+// failSummary records, under claim, that making session sessionID's summary
+// failed, and why (reason), and announces the title and summary the session
+// keeps, its last good ones if it has them, with the reason. Then it sends
+// the kept summary to Envoy (PublishSummaryReady, which sends only a summary
+// Envoy does not have): a repair that rewrote it while this summary ran
+// queued it, and a running summary is not sent. It reports whether the store
+// took it: once a newer start took the summary, or the text changed since
+// (a segment deletion), it records nothing.
+func (m *Manager) failSummary(sessionID string, claim storage.SummaryClaim, reason string) bool {
+	kept, err := m.store.FailSummary(claim, reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		m.logger.Warn("discarded a stale failed summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID, "reason", reason)
+		return false
+	}
+	if err != nil {
+		m.logger.Error("failed to record the failed summary", "operation", "generate_summary", "session_id", sessionID, "reason", reason, "error", err)
+		return false
+	}
+	if m.hub != nil {
+		m.hub.BroadcastSummaryFailed(sessionID, kept.Title, kept.Summary, kept.SummaryPreset, kept.SummaryError)
+	}
+	m.mu.Lock()
+	publisher := m.publisher
+	m.mu.Unlock()
+	if publisher != nil {
+		m.Go(func(ctx context.Context) {
+			if err := publisher.PublishSummaryReady(ctx, sessionID); err != nil {
+				m.logger.Error("envoy publish failed", "operation", "publish_summary_ready", "session_id", sessionID, "error", err)
+			}
+		})
+	}
+	return true
+}
+
+// endSummary makes the summary of session sessionID, which an end just ended.
+// When the end started the session's refinement (claim), that refinement's
+// commit makes the summary (D4): this waits up to refinementWait for the
+// commit and, if the refinement is still pending or running then and claim's
+// attempt still holds it, starts a summary of the text as it is under that
+// attempt (storage's StartSummary with the claim) and makes it, so a seal or
+// a transcription that outlasts the wait does not leave the session without
+// one; the commit's summary replaces it later. With no refinement started,
+// it starts the summary at once.
+func (m *Manager) endSummary(ctx context.Context, sessionID string, startedAt time.Time, claim *storage.RefinementClaim) {
+	if claim == nil {
+		_ = m.generateSummary(ctx, sessionID, startedAt)
 		return
 	}
-	released, err := m.store.ReleaseSummary(sessionID, attempt)
-	switch {
-	case err != nil:
-		m.logger.Error("a summary ended with nothing stored, and could not be put back to pending; the next start takes it", "operation", "generate_summary", "session_id", sessionID, "error", err)
-	case released:
-		m.logger.Warn("a summary ended with nothing stored; it is pending again, for a backlog", "operation", "generate_summary", "session_id", sessionID)
+	if m.testSessionNotSummarized(sessionID) {
+		return
 	}
+	m.mu.Lock()
+	wait := m.refinementWait
+	m.mu.Unlock()
+	if wait <= 0 {
+		wait = 30 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		_, status, err := m.store.GetRefinement(sessionID)
+		if err != nil {
+			m.batchLogger.Warn("failed to read refinement state", "operation", "wait_refinement", "session_id", sessionID, "error", err)
+			break
+		}
+		if status != storage.RefinementPending && status != storage.RefinementRunning {
+			// The refinement's commit made the summary, or a newer
+			// attempt's will.
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	summaryClaim, err := m.store.StartSummary(sessionID, claim)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The attempt committed, or a newer one holds the refinement: that
+		// commit makes the summary.
+		return
+	}
+	if err != nil {
+		m.logger.Error("failed to start the summary of the session's live text while its refinement runs", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		return
+	}
+	m.logger.Info("the session's refinement outlasted the wait for it; summarizing its live text, which its refinement's summary replaces", "operation", "generate_summary", "session_id", sessionID)
+	m.summarizeUnder(ctx, sessionID, startedAt, summaryClaim)
 }
 
 func (m *Manager) triggerDriveSync(syncer SessionSyncer, sessionID string) {
@@ -1198,26 +1708,6 @@ func (m *Manager) triggerDriveSync(syncer SessionSyncer, sessionID string) {
 func (m *Manager) broadcastSummaryStatus(sessionID, title, summary, status, preset string) {
 	if m.hub != nil {
 		m.hub.BroadcastSummaryReady(sessionID, title, summary, status, preset)
-	}
-}
-
-// failSummary records that making session sessionID's summary from the text
-// of transcript generation generation failed, and why (reason), and announces
-// the title and summary the session keeps, its last good ones if it has
-// them, with the reason. Once the text has changed since (a segment
-// deletion), it records nothing: the newer run's status stays.
-func (m *Manager) failSummary(sessionID, reason string, generation int) {
-	kept, err := m.store.FailSummaryAtGeneration(sessionID, reason, generation)
-	if errors.Is(err, sql.ErrNoRows) {
-		m.logger.Warn("discarded a stale failed summary: the session's transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID, "reason", reason)
-		return
-	}
-	if err != nil {
-		m.logger.Error("failed to record the failed summary", "operation", "generate_summary", "session_id", sessionID, "reason", reason, "error", err)
-		return
-	}
-	if m.hub != nil {
-		m.hub.BroadcastSummaryFailed(sessionID, kept.Title, kept.Summary, kept.SummaryPreset, kept.SummaryError)
 	}
 }
 
@@ -1257,6 +1747,14 @@ func (m *Manager) SetSummarizer(s Summarizer) {
 	m.summarizer = s
 }
 
+// Summarizes reports whether the manager has a summarizer now: summaries
+// are on (SetSummarizer).
+func (m *Manager) Summarizes() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.summarizer != nil
+}
+
 func (m *Manager) SetSyncer(s SessionSyncer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1284,13 +1782,128 @@ func (m *Manager) SetMinSessionSegments(n int) {
 	m.minSessionSegments = n
 }
 
-// SetRefinementWarningHook sets what a refinement reports for /api/status: a
-// warning when it refused to publish because the deleted text's model cannot
-// be used, and an empty warning once a refinement of the session completes.
-func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string)) {
+// SetSessionSealedHook runs f on the manager's own end path, after the
+// session's last flush has committed and BEFORE anything that replaces its
+// lines can start. f must not touch the network.
+//
+// The end calls f itself, with no lock of the manager held, and waits for it,
+// as does a stop that waits for the ends under way
+// (WaitForLifecyclePublishes): f must write the store and nothing else. A
+// send in it holds the meeting's end for as long as the far side takes, with
+// the recording already closed and the next session's words waiting in the
+// buffer, so what f learns is sent by the work that follows it.
+//
+// f reports whether what it must do with the session's lines before they
+// are replaced is done. The end calls f once. While f reports an error, a
+// refinement the end owes does not start: it waits, and calls f again until
+// f reports nil or the stop comes (awaitSessionSealed). An end that owes
+// none (no batch transcription, no recording, a test session, or a short
+// session it discards) calls f once and not again, whatever f reports, and
+// its warning says so. A refinement the stop finds waiting does not start;
+// it was marked owed before the wait began (the end's own write,
+// storage.OwesRefinement, and the attempt's start, storage's
+// StartRefinement), and only its claim
+// clears that mark while the session is still refined, so the next start
+// owes that refinement one automatic retry, which calls f first again. A
+// later refinement of the session (RefineSession) calls f first, and waits
+// the same way.
+//
+// f runs for a test session's end as well, which the meeting voice drops
+// itself. The roster of joined agents fixes each join's last range in f,
+// which the refinement of the meeting would otherwise move.
+//
+// f must be safe for concurrent calls, for one session as for two. Two
+// attempts at one session's refinement can call f at the same time: the
+// end's own call and an attempt's first call (sealedForRefinement) do not
+// look for a newer attempt, and an attempt that waits looks only before each
+// call, not during it (awaitSessionSealed). An attempt that a newer one
+// overtook makes no call after it sees the newer one.
+func (m *Manager) SetSessionSealedHook(f func(sessionID string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.refinementWarning = hook
+	m.sessionSealed = f
+}
+
+func (m *Manager) runSessionSealedHook(sessionID string) error {
+	m.mu.Lock()
+	hook := m.sessionSealed
+	m.mu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	return hook(sessionID)
+}
+
+// sealRetryFirst and sealRetryMost are how long a refinement that waits for
+// the sealed hook waits before it calls the hook again: the first wait, which
+// doubles each time up to the most.
+const (
+	sealRetryFirst = 250 * time.Millisecond
+	sealRetryMost  = 30 * time.Second
+)
+
+// sealWait is how a wait for a session's sealed lines ended
+// (awaitSessionSealed, sealedForRefinement).
+type sealWait int
+
+const (
+	// linesSealed: the sealed hook reported the session's lines sealed, so
+	// the refinement may start.
+	linesSealed sealWait = iota
+	// sealWaitEnded: ctx ended first, with the stop or with the caller's
+	// context. The refinement stays owed (RefineSession).
+	sealWaitEnded
+	// sealWaitGaveWay: a newer attempt at the session's refinement began,
+	// and waits and refines in this one's place.
+	sealWaitGaveWay
+)
+
+// awaitSessionSealed calls the sealed hook again until it reports
+// sessionID's lines sealed (linesSealed), and reports sealWaitEnded when ctx
+// ended first: a refinement started before then would replace lines the
+// hook still counts. It reports sealWaitGaveWay once claim's attempt no
+// longer holds the session's refinement (storage's RefinementHeld: a newer
+// start took the number on the session's row): the newer one waits for the
+// hook itself and refines the session, so this one gives way before its next
+// call. The check reads the row before each call and does not hold during
+// it, and the newer attempt's
+// first call checks nothing, so the two can still call the hook at the same
+// time, which the hook must allow (SetSessionSealedHook).
+// operation names the path that waits, an end or RefineSession, in its log.
+func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string, claim storage.RefinementClaim) sealWait {
+	wait := sealRetryFirst
+	for {
+		select {
+		case <-ctx.Done():
+			// An end's wait runs on the background context, which only the
+			// stop ends; RefineSession's also ends with its caller's (Run).
+			if stopping.CutOff(ctx) {
+				m.batchLogger.Info("batch refinement not started: the stop came while it waited for the session's lines to be sealed", "operation", operation, "session_id", sessionID)
+			} else {
+				m.batchLogger.Info("batch refinement not started: its caller's context ended while it waited for the session's lines to be sealed", "operation", operation, "session_id", sessionID, "error", context.Cause(ctx))
+			}
+			return sealWaitEnded
+		case <-time.After(wait):
+		}
+		held, err := m.store.RefinementHeld(claim)
+		if err != nil {
+			// Not known to hold the refinement: no call of the hook on this
+			// step, and the next step reads the row again.
+			m.logger.Warn("could not read whether this attempt still holds the session's refinement; its wait asks again later", "operation", operation, "session_id", sessionID, "error", err)
+			wait = min(2*wait, sealRetryMost)
+			continue
+		}
+		if !held {
+			m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement began while this one waited for the session's lines to be sealed, and waits in its place", "operation", operation, "session_id", sessionID)
+			return sealWaitGaveWay
+		}
+		err = m.runSessionSealedHook(sessionID)
+		if err == nil {
+			return linesSealed
+		}
+		m.logger.Warn("the session's lines are still not sealed; its refinement waits", "operation", operation, "session_id", sessionID, "error", err)
+		wait = min(2*wait, sealRetryMost)
+	}
 }
 
 // SetSessionEndedHook sets what runs, in its own goroutine and as work
@@ -1359,6 +1972,18 @@ func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
 	m.batchTranscriber = t
 }
 
+// RefinesRecordings reports whether this unit refines a recording it keeps:
+// whether a batch transcriber is configured, which a reload of the config
+// turns on and off while the app runs. A write that leaves a session's
+// refinement pending reads it to say whether that refinement is owed to the
+// next start (storage.OwesRefinement): where nothing refines the recording,
+// nothing is owed, and the refinement reads pending with no retry.
+func (m *Manager) RefinesRecordings() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.batchTranscriber != nil
+}
+
 func (m *Manager) SetRefinementWaitTimeout(timeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1367,43 +1992,6 @@ func (m *Manager) SetRefinementWaitTimeout(timeout time.Duration) {
 		return
 	}
 	m.refinementWait = timeout
-}
-
-func (m *Manager) waitForRefinedTranscript(ctx context.Context, sessionID string) string {
-	m.mu.Lock()
-	waitTimeout := m.refinementWait
-	m.mu.Unlock()
-
-	if waitTimeout <= 0 {
-		waitTimeout = 30 * time.Second
-	}
-
-	deadline := time.Now().Add(waitTimeout)
-	for {
-		transcript, status, err := m.store.GetRefinement(sessionID)
-		if err != nil {
-			m.batchLogger.Warn("failed to read refinement state", "operation", "wait_refinement", "session_id", sessionID, "error", err)
-			return ""
-		}
-
-		switch status {
-		case storage.RefinementCompleted:
-			return strings.TrimSpace(transcript)
-		case storage.RefinementFailed:
-			return ""
-		case storage.RefinementPending, storage.RefinementRunning:
-			if time.Now().After(deadline) {
-				return ""
-			}
-			select {
-			case <-ctx.Done():
-				return ""
-			case <-time.After(100 * time.Millisecond):
-			}
-		default:
-			return ""
-		}
-	}
 }
 
 func (m *Manager) triggerEmbeddingIndexAtGeneration(sessionID, transcript string, generation int) {

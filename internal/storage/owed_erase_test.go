@@ -432,7 +432,10 @@ func TestALaterDeletionFinishesAnEarlierOwedErase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := deleteRefinedAudioTestSegment(t, store, "backed-up", segments[0].ID, DeletedSpan{AudioPath: "recording.mp3", Start: 0, End: 2, SHA256Before: "c", SHA256After: "d"}); err != nil {
+	// The earlier deletion's cut is still pending, so no refinement runs
+	// (ErrSplicePending): the later deletion is of the refined text the
+	// earlier one left, whose words name the recording's bytes before the cut.
+	if err := deleteRefinedAudioTestSegment(t, store, "backed-up", segments[0].ID, DeletedSpan{AudioPath: "recording.mp3", Start: 0, End: 2, SHA256Before: "b", SHA256After: "d"}); err != nil {
 		t.Fatalf("DeleteSegment: %v", err)
 	}
 	if owed := owedErasures(t, store); owed != 0 {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 func mergedGCFolderStore(t *testing.T) (*storage.SQLiteStore, string, time.Time) {
@@ -25,7 +26,7 @@ func mergedGCFolderStore(t *testing.T) (*storage.SQLiteStore, string, time.Time)
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	return store, dir, started
@@ -57,11 +58,7 @@ func deleteRefinedTextForGCTest(t *testing.T, store *storage.SQLiteStore, sessio
 	if index < 0 {
 		return storage.ErrSegmentNotFound
 	}
-	generation, err := store.DeletionGeneration(sessionID)
-	if err != nil {
-		return err
-	}
-	revision, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "test", words, refined, generation)
+	revision, _, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		return err
 	}
@@ -203,7 +200,7 @@ func TestGCRefusesAFolderlessRefiningSource(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"source-a", "source-b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("merged", "", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "merged", storage.SummaryFields{Title: "", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if deleted := runGC(t, store, Config{MaxAgeDays: 30, AudioDir: dir}, 1); len(deleted) != 0 {
