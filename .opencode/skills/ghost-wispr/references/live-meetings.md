@@ -8,7 +8,7 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
 
 1. **Join** when a person asks you to, or when Ghost Wispr asks you in its own text. Find Ghost Wispr's Envoy session, titled `Ghost Wispr` (`envoy_sessions`), and send it a message whose whole text is `JOIN`, in capitals. It can be a reply to a message from Ghost Wispr. Any other text is a message to the room.
    - You need no address of the recorder to join: `JOIN` goes through Envoy.
-   - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again. But if `envoy_sessions` lists no session titled `Ghost Wispr`, or the send fails, you have not joined: tell the person you work for, and do not send `JOIN` to another session.
+   - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again. But if `envoy_sessions` lists no session titled `Ghost Wispr`, or the send fails, you may not have joined: tell the person you work for, and do not send `JOIN` to another session.
    - You can join while nothing records: you then listen to the next meeting.
    - End your turn. The next message from the meeting is a pointer. If the meeting already has lines, it can come at once; otherwise none comes until the recorder stores a line or the meeting ends. The first pointer starts at 0, so it also names what people said before you joined.
    - Do not read the meeting's lines before the first pointer comes, also when the person wants an answer soon: that pointer names them, and you would read them twice.

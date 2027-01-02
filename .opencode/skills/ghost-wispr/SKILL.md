@@ -66,6 +66,6 @@ Why: the recorder cannot identify who speaks. Anyone whose voice reaches its mic
 
 The recorder's authorization table runs in observe mode: it logs a request that it would refuse, and serves it. You read without a token. A refusal says why:
 
-- 401 with `WWW-Authenticate: Basic`: the server sets `GHOST_WISPR_AUTH_TOKEN`. Add `-u "ghost-wispr:$GHOST_WISPR_AUTH_TOKEN"` to requests.
+- 401 with the body `Unauthorized` (`WWW-Authenticate: Basic`): the server sets `GHOST_WISPR_AUTH_TOKEN`. Add `-u "ghost-wispr:$GHOST_WISPR_AUTH_TOKEN"` to requests.
 - 401 with the error `no identity this unit admits`, or 403 with `this caller may not use this route`: the table refuses you. Do not guess a token: tell the person you work for.
 - 403 with `invalid session id`: the session id in the address is not one the recorder writes. Check the id.
