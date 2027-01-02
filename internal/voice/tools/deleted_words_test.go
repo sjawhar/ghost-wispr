@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -67,9 +68,10 @@ func withMark(qs []*ProjectQuestion, mark string) (n int) {
 
 // Words deleted while a call is judged go to no model after that: the reading
 // with the other project of an open question, and the judgment again after an
-// undo, read the meeting as it is then. What the room says after the delete is
-// judged and files. The controls: with no delete, those checks do go out, with
-// the words.
+// undo, read the meeting as it is then. The call files nothing after the delete,
+// since its title can hold the words. The controls: with no delete, those
+// checks do go out, with the words, and the call files with one judgment after
+// the undo.
 func TestNoLaterCheckCarriesDeletedWords(t *testing.T) {
 	const mark = "KESTREL"
 	for _, deleted := range []bool{false, true} {
@@ -134,17 +136,32 @@ func TestNoLaterCheckCarriesDeletedWords(t *testing.T) {
 				if deleted {
 					g.m.erase()
 					g.m.room("Wispr, file it in garden: the squeaky gate.")
+				} else {
+					g.m.room("It is loud.")
 				}
 				h.open()
 				r := <-done
-				if want := []string{"The gate squeaks", "Squeaky gate"}; r.Status != StatusOK || !slices.Equal(g.writer.titles(), want) {
-					t.Errorf("%+v, filed %q; want %q", r, g.writer.titles(), want)
+				want := []string{"The gate squeaks", "Squeaky gate"}
+				if deleted {
+					want = want[:1]
+				}
+				if (r.Status == StatusOK) == deleted || !slices.Equal(g.writer.titles(), want) || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted {
+					t.Errorf("%+v, filed %q; want %q, and the delete named %v", r, g.writer.titles(), want, deleted)
 				}
 				if withMark(h.first, mark) == 0 {
 					t.Errorf("control: no check held the words before the delete")
 				}
-				if later := withMark(h.later, mark); (later == 0) != deleted || len(h.later) == 0 {
+				if later := withMark(h.later, mark); (later == 0) != deleted {
 					t.Errorf("%d of %d later checks hold the words; deleted %v", later, len(h.later), deleted)
+				}
+				whole := 0 // the later reviews of every line
+				for _, q := range h.later {
+					if len(q.Conversation) > 0 && q.Conversation[len(q.Conversation)-1].Words == "It is loud." && !slices.ContainsFunc(q.Conversation, func(s Said) bool { return s.Words == checkingTheRequest }) {
+						whole++
+					}
+				}
+				if !deleted && whole != 1 {
+					t.Errorf("%d reviews of the whole meeting after the undo; want one", whole)
 				}
 			})
 		})
@@ -235,6 +252,45 @@ func TestNeitherRequestGoesOutAfterADelete(t *testing.T) {
 		if errors.Is(err, errErased) != deleted || (checks.Load() == 0) != deleted {
 			t.Errorf("deleted %v: %d request checks went out, %v", deleted, checks.Load(), err)
 		}
+	}
+}
+
+// A call that waits for another call for its issue while words are deleted
+// files nothing, though the room asks for an issue after that: its title can
+// hold the deleted words. The control: with no delete it files, once the other
+// call was refused.
+func TestACallThatWaitsWhileWordsAreDeletedFilesNothing(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			const title = "The KESTREL gate"
+			g := newFiledRig(yesToAll, standsToAll)
+			g.m.room("Wispr, file an issue in garden: the KESTREL gate.")
+			refuse, writes := make(chan struct{}), 0
+			g.writer.hooks[title] = func(context.Context) error {
+				if writes++; writes == 1 {
+					<-refuse
+					return &dispatch.Refusal{Status: http.StatusBadRequest}
+				}
+				return nil
+			}
+			first, second := make(chan Result, 1), make(chan Result, 1)
+			go func() { first <- g.set.Run(context.Background(), g.m.call("call-1", "GARDEN", title)) }()
+			synctest.Wait() // the first write is at Dispatch
+			go func() { second <- g.set.Run(context.Background(), g.m.call("call-2", "GARDEN", title)) }()
+			synctest.Wait() // the second call waits for the first
+			if deleted {
+				g.m.erase()
+				g.m.room("Wispr, file it in garden.")
+			}
+			close(refuse)
+			if r := <-first; r.Status == StatusOK {
+				t.Fatalf("control: the first call: %+v; want it refused", r)
+			}
+			r := <-second
+			if filed := writes == 2; filed == deleted || (r.Status == StatusOK) == deleted || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted {
+				t.Errorf("deleted %v: %+v after %d writes", deleted, r, writes)
+			}
+		})
 	}
 }
 

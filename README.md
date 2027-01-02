@@ -1213,7 +1213,9 @@ What the voice hears, and where the room's words go:
   room and Wispr said from the exchange before the call's on (or from the exchange of the first call for
   the same title, when that is earlier), Dispatch's project keys, the project and the title go to
   OpenAI, or to the provider that `voice.gptlive.model` names, for the review of the project. Words that
-  were deleted from the recording do not go.
+  were deleted from the recording do not go, except in a title: the titles of the issues that were filed
+  in that project in the meeting go too, and a voice whose conversation was open when the words were
+  deleted can still put them into the title and the text of a new issue.
 - On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
   token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
   words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text

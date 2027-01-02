@@ -336,6 +336,7 @@ type review struct {
 	judged, yesOn             Talk
 	filed                     []string // the titles of the issues filed from what r reads when judged was judged (filedInLocked)
 	took                      []int    // the questions in projectState.asks whose answer r took
+	erased                    int      // how often words of the meeting were deleted before the call came (Talk.Erased)
 	// yes is the first review's yes on the reading of the whole meeting: every
 	// line, the voice's own words and the lines that can be them heard back
 	// among them. held is what then held the call's write back
@@ -432,6 +433,10 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	}
 	r := &review{session: c.SessionID, call: c.ID, key: key, title: title, issue: issueOf(c.SessionID, key, title), keys: c.keys, exchange: c.Exchange, talk: c.Talk, heard: c.Heard}
 	c.reviewed = r
+	// The title and the text of the call can hold words that are deleted while
+	// it waits, so judge stops it after a delete.
+	begun, _ := r.read()
+	r.erased = begun.Erased
 	if told, filed := s.filedAlready(ctx, c, r.issue, false); filed {
 		_, r.heardAtFirst = r.read()
 		return told
@@ -488,6 +493,11 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 	s.mu.Lock()
 	st := s.stateLocked(r.session)
 	seeLocked(st, t)
+	if t.Erased != r.erased {
+		s.mu.Unlock()
+		f.decided, f.deleted = true, true
+		return erasedResult(r.key), false
+	}
 	if q := st.question; q != nil && !q.holdsIn(r.exchange) {
 		st.question = nil
 	}
