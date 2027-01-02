@@ -3665,12 +3665,16 @@ func (s *SQLiteStore) StoreEmbedding(sessionID string, chunkIndex int, vector []
 // read with it (GetCanonicalTranscriptWithGeneration, Canonicalize,
 // CanonicalizeForSummaryAt). The run writes and removes chunks only while
 // both are still the session's (StoreEmbeddingAtText,
-// DeleteEmbeddingChunksAtOrAfterText). So once the text changes (a
-// refinement published, a segment deletion) or a deletion moves the
-// generation, the run leaves no chunk, however late it ends, and the chunks
-// are the ones the run of the session's text as it now is writes. A run of
-// text the session still has writes on, whatever summary started since: a
-// summary of the same text, a Resummarize, changes nothing it indexes.
+// DeleteEmbeddingChunksAtOrAfterText), so a run of text the session no
+// longer has writes nothing more, however late it ends; the chunks it wrote
+// before the change stay. When the text changed at the same generation (a
+// refinement published, or a Resummarize's read that rebuilds it from the
+// segments while a refinement runs), the indexer reads it again and indexes
+// it, which replaces them (embedding's IndexSessionAtGeneration). When the
+// generation moved (a segment deletion, a merge), the run stops there, and
+// what moved it makes what comes next. A run of text the session still has
+// writes on, whatever summary started since: a summary of the same text
+// changes nothing it indexes.
 type IndexedText struct {
 	Transcript string
 	Generation int

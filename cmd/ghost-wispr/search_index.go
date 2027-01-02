@@ -27,7 +27,10 @@ const searchQuestionWarningKey = "search-question"
 // embedding.model signs in with (followSignIn), so the sessions the provider
 // refused are indexed with no restart. A question semantic search answers
 // leaves it (searchQueries has a warning of its own). An index that fails
-// another way (a timeout, a deletion under way) leaves it as it is.
+// another way leaves it as it is: a timeout, a deletion under way, or a
+// write refused because the session's text changed that the index could not
+// follow (the generation moved, the text read again is the one refused, or
+// that read failed).
 type searchIndexer struct {
 	*embedding.Indexer
 	ref      string // embedding.model, as the warning names it

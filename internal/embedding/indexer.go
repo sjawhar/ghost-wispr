@@ -97,8 +97,16 @@ func SplitIntoChunks(text string, chunkSize int) []string {
 // IndexSessionAtGeneration indexes transcript, the session's canonical
 // transcript as the caller read it with transcript generation generation. It
 // writes only while the session still has that text at that generation
-// (storage.IndexedText): a run of text the session no longer has leaves no
-// chunk, even one that ends after the run of its newer text.
+// (storage.IndexedText). When the store refuses a write (sql.ErrNoRows: the
+// session no longer has that text at that generation), the chunks written
+// before it stay, and it reads the session's text again: while the
+// generation is still generation and the text is another, it indexes that
+// text, which replaces them, and again after each such refusal. So a writer
+// that changes the text at the same generation and indexes nothing, as a
+// Resummarize's read of it can, leaves the chunks of the text as it now is.
+// It returns the refusal once the generation moved (a segment deletion or a
+// merge, whose route makes what comes next) or the text read is the one
+// refused; a read that fails ends it with both errors.
 func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, transcript string, generation int) error {
 	for {
 		err := i.indexSession(ctx, sessionID, transcript, generation)
