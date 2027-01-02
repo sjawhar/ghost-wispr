@@ -169,7 +169,7 @@ func (s *SQLiteStore) StartSummary(id string, under *RefinementClaim) (SummaryCl
 // starts its attempt after the retry read the session is seen by the
 // summary's start itself.
 func (s *SQLiteStore) StartUnownedSummary(id string, refinementMayBePending bool) (SummaryClaim, error) {
-	extra := ` AND refinement_resume NOT IN (?, ?) AND NOT ` + splicePending
+	extra := ` AND refinement_resume NOT IN (?, ?) AND NOT ` + r10UnownedSplice()
 	args := []any{refinementResumeSealWait, refinementResumeRestoring}
 	if !refinementMayBePending {
 		extra += ` AND refinement_status NOT IN (?, ?)`
@@ -460,9 +460,9 @@ func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementC
 	}
 	claim, err := scanRefinementStart(s.db.QueryRow(`UPDATE sessions
 		SET refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1,
-		    refinement_resume = CASE WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
+		    refinement_resume = `+r11StartMark()+`
 		WHERE id = ? AND status = 'ended' AND test_session = 0 AND (audio_path != '' OR audio_removed_at != '')
-		  AND refinement_status != 'running' AND NOT `+splicePending+refinementStartReturning, id), id)
+		  AND refinement_status != 'running' AND NOT `+r10Guard()+refinementStartReturning, id), id)
 	if err == nil {
 		return claim, nil
 	}
@@ -528,7 +528,7 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 		SET refined_transcript = '', refinement_status = 'running', refinement_model = '', refinement_generation = deletion_generation,
 		    refinement_resume = CASE WHEN refinement_resume = 'attempted' THEN refinement_resume ELSE '' END
 		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND refinement_status != 'running'
-		  AND audio_path = ? AND audio_path != '' AND status != 'merged' AND test_session = 0 AND NOT `+splicePending+`
+		  AND audio_path = ? AND audio_path != '' AND status != 'merged' AND test_session = 0 AND NOT `+r10Guard()+`
 		RETURNING refinement_generation`,
 		claim.sessionID, claim.attempt, audioPath).Scan(&generation)
 	if err == nil {
@@ -543,7 +543,7 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 	var refused int
 	err = s.db.QueryRow(`UPDATE sessions SET refinement_resume = ''
 		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0
-		  AND refinement_resume IN ('seal_wait', 'restoring') AND `+splicePending+`
+		  AND refinement_resume IN ('seal_wait', 'restoring') AND `+splicePending+` AND `+r11ClearMark()+`
 		RETURNING 1`,
 		claim.sessionID, claim.attempt).Scan(&refused)
 	if err == nil {
@@ -834,7 +834,7 @@ func (s *SQLiteStore) RefinementWarnings() ([]RefinementWarning, error) {
 		        AND (refinement_status = 'failed' OR refinement_error != '' OR refinement_resume = 'exhausted'))
 		       OR (refinement_status = 'completed' AND refinement_error != ''))
 		  AND refinement_resume IN ('', 'exhausted')
-		  AND status NOT IN ('merged', 'discarded') AND test_session = 0
+		  AND status NOT IN (`+r11WarnStatuses()+`) AND test_session = 0
 		ORDER BY started_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list refinement warnings: %w", err)
