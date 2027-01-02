@@ -349,7 +349,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse, carr
 
 // placedWords returns words, placed by placement, as the buffer holds them,
 // each with the carry of the result it came in.
-func placedWords(words []transcribe.Word, placement meeting.Placement, carry any) []heldWord {
+func placedWords(words []transcribe.Word, placement meeting.Placement, carry any) []heldWord { //nolint:gocritic // hugeParam: the buffer's words keep the placement by value, fixed when their hold took them
 	held := make([]heldWord, len(words))
 	for i, word := range words {
 		owner := placement.After
@@ -1195,7 +1195,7 @@ func (m *Manager) endSessionFrom(ctx context.Context, want string, duringStart b
 		m.endingSession = false
 		m.sealedSession = ""
 		m.splitSet = false
-		words := append(m.pausedWords, m.buffer.Flush()...)
+		words := slices.Concat(m.pausedWords, m.buffer.Flush())
 		m.pausedWords = nil
 		m.decideEpochLocked(meeting.Settled{Session: sessionID, Why: meeting.SettleFailed})
 		m.endsDone.Broadcast()

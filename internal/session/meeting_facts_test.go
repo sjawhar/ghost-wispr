@@ -154,15 +154,15 @@ func TestTheFactPumpWaitsAtAResultNotYetKept(t *testing.T) {
 	p.Append(meeting.Ended{Session: "A"})
 	done := runPump(p, ctx)
 
-	got := log.waitFor(t, 1)
+	log.waitFor(t, 1)
 	// Give the pump time to hand on what it would wrongly hand on.
 	time.Sleep(50 * time.Millisecond)
-	if got = log.got(); len(got) != 1 {
+	if got := log.got(); len(got) != 1 {
 		t.Fatalf("before the result was kept the pump handed on %v; want only the start", describeFacts(got))
 	}
 	kept := spoken("hello")
 	slot.settle(kept)
-	got = log.waitFor(t, 3)
+	got := log.waitFor(t, 3)
 	if !sameFacts(got, []Fact{meeting.Started{Session: "A", Seq: 1}, slot, meeting.Ended{Session: "A"}}) {
 		t.Fatalf("the pump handed on %v; want the start, the result, then the end", describeFacts(got))
 	}
@@ -187,9 +187,9 @@ func TestTheFactPumpSkipsAWithdrawnResult(t *testing.T) {
 	p.Append(meeting.Ended{Session: "A"})
 	done := runPump(p, ctx)
 	slot.settle(nil)
-	got := log.waitFor(t, 1)
+	log.waitFor(t, 1)
 	time.Sleep(50 * time.Millisecond)
-	if got = log.got(); len(got) != 1 || got[0] != (meeting.Ended{Session: "A"}) {
+	if got := log.got(); len(got) != 1 || got[0] != (meeting.Ended{Session: "A"}) {
 		t.Fatalf("the pump handed on %v; want only the end: the withdrawn result reaches no one", describeFacts(got))
 	}
 	if kept, _, _, ready := slot.Result(); kept != nil || !ready {
