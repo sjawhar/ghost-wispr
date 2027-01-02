@@ -2294,9 +2294,10 @@ must show `"voice":{"enabled":true,"engine":"gptlive"}`.
 
 `deploy/pi/accept-voice.sh` checks the meeting voice, GPT-Live and Deepgram's Voice Agent, on the
 Pi. Most of its steps run on the loopback, so nothing plays in the room and nothing of the room is
-recorded; measurement 1 (point 8) is the one step of the driver that records the room, and the
-takes of point 9 record it through the unit. For both, tell the people in the room that a test
-recording is running; nobody has to agree to it. The Pi's release does not hold the driver, so copy it
+recorded; measurement 1 (point 8) is the one step of the driver that records the room, with no
+person at the Pi and the light red while it records, and the takes of point 9 record it through the
+unit. For the takes, tell the people in the room that a test recording is running; nobody has to
+agree to it. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
@@ -2694,22 +2695,49 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    most 15 % and every speaker keeping one label across both; a word with no speaker keeps none.
    `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
    trusted, or a speaker's labels could not be compared.
-8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is the one
-   step of the driver that records the room. It needs a person at the Pi, a second reader and a
-   laptop with a loudspeaker, and the person tells the people in the room that a test recording is
-   running; it does not need the loopback. It runs on the unit as it is: it neither writes `.env`
-   nor restarts the unit, so the microphone and the speaker stay the Jabra. `--played-text` is the
-   known speech, one
-   paragraph a line, each short enough for the unit to synthesize within its 30 s limit, and none
-   saying "Wispr"; make a recording of it for the laptop with any speech synthesizer.
-   `--read-text` is the text the two readers read. It must hold at least 20 words that the known
-   speech does not hold, in lower case and without punctuation: the readers are scored on those
-   words alone, so that the Jabra's own words, which the transcript holds too, never count as
-   theirs. Before it changes anything, the step refuses a reading text with fewer, and so one that
-   is the known speech, which has none. Keep the texts and the recording on the Pi and the laptop,
-   out of the repository. The unit must run a release that has test sessions: before it changes
-   anything, the step refuses unless `GET /api/openapi.json` lists `test_session` on
-   `POST /api/resume`. The step has four parts. Each resumes capture as a test span
+8. Measurement 1, `--step measure-echo`, is the one step of the driver that records the room, and
+   it needs no person at the Pi: the rig speaker plays recorded speech of consenting corpus readers
+   in place of people ("The rig speaker and the clips", at the end of this section, says how to
+   place it and make its clips). So each reading of its sound is a loudspeaker result, not a
+   result with live speakers, and its lines name the rig speaker. The light reads red while the
+   step records. The step does not need the loopback, and it reads nothing on its standard input.
+   It runs on the unit as it is: it neither writes `.env` nor restarts the unit, so the microphone
+   and the speaker stay the Jabra. Run it with the rig speaker's PCM, the rig microphone's PCM, and
+   the two texts and the two clips on the Pi:
+
+   ```bash
+   bash accept-voice.sh --step measure-echo --rig-speaker "$RIG_SPEAKER" --rig-mic "$RIG_MIC" --played-text "$PLAYED_TEXT" --played-clip "$PLAYED_CLIP" --reading-clip "$READING_CLIP" --read-text "$READ_TEXT"
+   ```
+
+   Once the rig speaker's volume is set at its placement, add `--speech-level DBFS`, the level the
+   step printed then ("The rig speaker and the clips"); it needs `--rig-mic`.
+   `--played-text` is the known speech, one paragraph a line, each short enough for the unit to
+   synthesize within its 30 s limit, and none saying "Wispr"; `--played-clip` is a WAV of it that
+   `ghost-wispr tts-clip` makes in the voice the Jabra speaks it in. `--reading-clip` is two
+   corpus readers reading in turns, and `--read-text` its text, both from
+   `ghost-wispr measure reading-clip`. The reading text must hold at least 20 words that the known
+   speech does not hold: the reading clip is scored on those words alone, so that the Jabra's own
+   words, which the transcript holds too, never count as the clip's. Keep the texts and the clips
+   on the Pi, out of the repository. The unit must run a release that has test sessions.
+
+   Before it changes anything or plays a sound, the step refuses (`REFUSED`) unless
+   `GET /api/openapi.json` lists `test_session` on `POST /api/resume`, each text has words, the
+   reading text holds at least 20 words that the known speech does not hold (so a reading text that
+   is the known speech has none), and each clip is a WAV it can read. It prints `UNKNOWN`, and
+   plays nothing, when `--rig-speaker` is not given, names no card (give it as
+   `plughw:CARD=ID,DEV=N`), names a card that `/proc/asound/cards` does not list, or names the ALSA
+   loopback or the Jabra: the card of the unit's `mic_device` or `speaker_device`. The Jabra's echo
+   canceller removes the Jabra's own playback, so its speaker cannot stand in for a voice in the
+   room. With `--rig-mic`, the rig microphone's card must be listed too.
+
+   With `--rig-mic`, the step first checks the rig speaker's place: it reads the room at the rig
+   microphone for 5 s, then plays a tone that it makes (2 s of 1 kHz, its peak 12 dB under full
+   scale) through the rig speaker while the rig microphone records it. The tone must reach the rig
+   microphone at least 20 dB above the room, else `UNKNOWN`: the rig speaker is not in place, is off
+   or plays too quietly, and the step plays no clip. Both levels are printed, RMS in dBFS over the
+   recording. Without `--rig-mic`, a `NOTE` says that the rig speaker's place was not checked.
+
+   The step then has five parts. Each resumes capture as a test span
    (`POST /api/resume?test_session=true`, which only a process on the Pi may send), so that the
    unit opens a test session at the first words Deepgram hears. A test session's words never leave
    the unit: it gets no summary, refinement, Drive upload, embedding or Envoy event, and no merge
@@ -2724,26 +2752,47 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    without punctuation, and prints each share with the count of words it is a share of.
    - muted: while the unit records from the Jabra, the Jabra's USB capture stream must read
      `Running` (the `Status:` line of the `Capture:` section of `/proc/asound/cardN/stream0`, for
-     the card that `mic_device` names), the control of this read. Then you press the Jabra's mute
-     button and say whether its ring shows Muted, and the step reports whether the Jabra still
-     sends audio over USB.
-   - control: you play the recording of the known speech once from the laptop's loudspeaker beside
-     the Jabra. The transcript must hold at least one of its words; if it holds none, the transcript
-     is blind to echo, the step prints UNKNOWN, and the Jabra plays nothing.
+     the card that `mic_device` names), the control of this read. Then the step runs
+     `ghost-wispr press jabra`, which presses the Jabra's mute button at the kernel's input layer
+     (the key the button sends, not a press inside the Jabra), waits for `/api/status` to read
+     `capture_state` `paused`, and reads the ring from the kernel with `ghost-wispr jabra-ring`
+     until it reads `muted`, each for at most `--event-timeout`. It then reports whether the Jabra
+     still sends audio over USB while Ghost Wispr shows its ring as Muted. A build without the two
+     subcommands, a ring that still reads `unmuted` at the deadline, or a read that fails makes this
+     part `UNKNOWN`, and the step goes on.
+   - control: the rig speaker plays `--played-clip` once, with the Jabra silent. With `--rig-mic`,
+     the rig microphone records it, and the step prints its active speech level in dBFS: the RMS of
+     the 20 ms frames that are speech, a frame being speech as `measure cut-phrases` decides it (a
+     third of the way, in dB, from the recording's quiet level to its loud level; point 9). With
+     `--speech-level`, a level more than 3 dB from it is `UNKNOWN`: the rig speaker's volume is not
+     the one set at its placement, and the step plays nothing more. Without it, the line says
+     `uncalibrated`. Without `--rig-mic`, a `NOTE` says that the speech level was not measured. The
+     transcript must hold at least one of the known speech's words; if it holds none, the
+     transcript is blind to echo, the step prints `UNKNOWN`, and the Jabra plays nothing.
+   - baseline: the rig speaker plays `--reading-clip` once, with the Jabra silent, and the step
+     reports the share of the reading text's scored words that the transcript loses. A `NOTE` line
+     states the rule: only the reading text's words that the known speech does not hold are
+     scored. Above 10 % lost, the transcript does not hear the clip well enough at its level and
+     place: `UNKNOWN`, and the Jabra plays nothing. Then, with `--rig-mic`, the step reads the room
+     at the rig microphone for 5 s: a room less than 20 dB under the reading clip's level there is
+     `UNKNOWN`, with both levels, and the Jabra plays nothing. Without `--rig-mic`, a `NOTE` says
+     that the room's quiet was not read.
    - echo: the Jabra speaks the known speech through `POST /api/tts/speak`, a line at a time and
-     again from the first, for `--played-seconds` (300 by default), with the room quiet. The step
-     reports the share of its words in the transcript.
-   - readers: the Jabra speaks it again while the two readers read `--read-text` aloud in turns.
-     The step reports the share of the reading text's words that the known speech does not hold
-     that the transcript loses, with their count. Above 20 % lost, the Jabra cuts people off while
-     it plays, and the stop phrase and the buttons are the only sure stops: a finding that the step
-     prints, not a FAIL.
+     again from the first, for `--played-seconds` (300 by default). The step reports the share of
+     its words in the transcript.
+   - readers: the Jabra speaks it again while the rig speaker plays `--reading-clip` once. The step
+     reports the share of the scored words that the transcript loses, with their count. More than
+     20 % lost means that the Jabra cuts people off while it plays, and the stop phrase and the
+     buttons are the only sure stops; at most 20 %, that it does not. That finding's line gives
+     both numbers, the loss over the Jabra's speech and the baseline's with the Jabra silent. It is
+     a finding that the step prints, not a FAIL.
 
    The step prints its readings as `MEASURED` lines. A part in which `/ws` gave Deepgram a status
-   other than connected reads UNKNOWN. On every exit, Ctrl-C included, the step pauses capture,
-   deletes each test session that is left, lists the sessions again to show that none of its own
-   remains, puts capture back as it found it (closed or listening; a return to listening resumes
-   as a test span too), and checks that `.env` and the unit's process are as it found them.
+   other than connected reads UNKNOWN. An `aplay` of the rig speaker that fails is a `FAIL`. On
+   every exit, Ctrl-C included, the step pauses capture, deletes each test session that is left,
+   lists the sessions again to show that none of its own remains, puts capture back as it found it
+   (closed or listening; a return to listening resumes as a test span too), and checks that `.env`
+   and the unit's process are as it found them.
 9. The takes record the room on the Jabra through the unit itself, as test sessions: takes of
    people saying the start phrase, for the paused listener's measurement
    (`ghost-wispr measure wake -mode listener -phrases DIR`; README, "The three states of the
@@ -3024,6 +3073,88 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     replaces. Copy the driver from a checkout of the branch that has the step, in the block at the
     start of this section, in place of a checkout of the commit the Pi runs, and run the same
     command before and after the Pi updates.
+
+### The rig speaker and the clips
+
+Measurement 1 (point 8) plays recorded speech through the rig speaker in place of people in the
+room: the reading clip is two readers of a public corpus, who agreed to publish their speech, and
+the played clip is the unit's own text-to-speech. Neither is of people in the room, and no audio of
+either goes into the repository.
+
+The rig speaker is a USB loudspeaker that the Pi drives, placed one time about 1 m in front of the
+Jabra, where a person at the table would sit. It is the partner of the rig microphone, the USB
+microphone about 30 cm from the Jabra that `--rig-mic` names (point 5): through the rig microphone,
+the step checks the rig speaker's place, its speech level and the room. Connect the rig speaker to
+the Pi and find its PCM with `aplay -l`, which lists each playback card as
+`card N: ID [NAME], device M: ...`; the PCM is `plughw:CARD=ID,DEV=M`. Never give the Jabra's card or
+the loopback: the step reads `UNKNOWN` for either and plays nothing.
+
+Set the rig speaker's volume one time, at its placement. Play the played clip through it
+(`aplay -D "$RIG_SPEAKER" "$PLAYED_CLIP"`) with a sound level meter 1 m in front of it, and set the
+volume (`alsamixer -c ID`) so that the speech reads about 62 dB SPL, a normal voice. Then run point
+8's command, with `--rig-mic` and without `--speech-level`. Its control part prints the clip's
+active speech level at the rig microphone, as
+`MEASURED: measure-echo: speech level: the rig speaker's control reaches the rig microphone at X dBFS active speech level, uncalibrated`.
+Record X with the placement, and from then on give it as `--speech-level X`. A run whose level
+lies more than 3 dB from it reads `UNKNOWN` and plays nothing more: the rig speaker's volume, or the
+place of the rig speaker or the rig microphone, has changed. Set the volume again, and record the new
+value.
+
+The reading clip comes from LibriSpeech ([openslr.org/12](https://www.openslr.org/12)), read English
+speech from LibriVox audiobooks, under CC BY 4.0. Make it on any device with `ffmpeg`, in a checkout
+set up as README's "Requirements" and "Setup" say (`make build` writes `./ghost-wispr`), outside the
+checkout's tree. Download the test set, `test-clean`, from a mirror that the page lists, and check it
+against the page's checksums:
+
+```bash
+curl -fLO https://openslr.trmal.net/resources/12/test-clean.tar.gz &&
+curl -fLO https://openslr.trmal.net/resources/12/md5sum.txt &&
+grep ' test-clean.tar.gz$' md5sum.txt | md5sum -c - &&
+tar -xzf test-clean.tar.gz
+```
+
+Choose two speakers' directories under `LibriSpeech/test-clean/`, of different voices
+(`LibriSpeech/SPEAKERS.TXT` gives each speaker's sex). The corpus's audio is FLAC; convert each file
+of the two speakers to a 16 kHz mono 16-bit WAV beside it, which is what the builder reads:
+
+```bash
+a=LibriSpeech/test-clean/SPEAKER_A b=LibriSpeech/test-clean/SPEAKER_B &&
+for f in "$a"/*/*.flac "$b"/*/*.flac; do
+  ffmpeg -nostdin -loglevel error -n -i "$f" -ar 16000 -ac 1 -sample_fmt s16 "${f%.flac}.wav" || break
+done
+```
+
+Then build the clip with `ghost-wispr measure reading-clip`:
+
+```bash
+/path/to/checkout/ghost-wispr measure reading-clip -out reading "$a" "$b"
+```
+
+It takes paragraphs from the two speakers in turns, A, B, A, B, for `-paragraphs` paragraphs (8),
+each the shortest run of one speaker's consecutive utterances, in one chapter, that lasts
+`-paragraph-seconds` (20), with `-gap` (800 ms) of silence between two. It refuses two directories
+of one speaker, a speaker with too little speech, and a FLAC file with no WAV beside it. It writes
+`reading/reading.wav`, the clip; `reading/reading.txt`, its text, one paragraph a line, in lower case
+and without punctuation but apostrophes, the form `--read-text` takes; and `reading/manifest.json`,
+each paragraph's speaker, utterances and place in the clip, the sources' SHA-256, and the corpus's
+name, URL and licence. Keep the manifest with the clip: it is the clip's attribution. Copy the clip
+and its text to the Pi, as `ghost-wispr`, into a directory of your choice, such as `~/echo`.
+
+The played clip is the known speech, `--played-text`, spoken by the unit's own text-to-speech in
+the voice in which the Jabra speaks it in the echo part. Make it on the Pi, as `ghost-wispr`, with
+`ghost-wispr tts-clip`, in the directory and with the environment that the unit has, as point 7
+runs `measure labels`:
+
+```bash
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --wait --pipe --quiet \
+  --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
+  /opt/ghost-wispr/ghost-wispr tts-clip -out "$HOME/echo/played.wav" "$HOME/echo/played.txt"
+```
+
+It speaks each line of the text in order with the unit's text-to-speech model, in `-voice`
+(`tts.voice` by default, the voice of `POST /api/tts/speak`), joins the lines with `-gap` (600 ms)
+of silence, writes a 16 kHz mono WAV, and prints the file, the lines, the seconds, the model and the
+voice. It refuses a file that exists.
 
 ## Accept slice 1
 

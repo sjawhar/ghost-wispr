@@ -11,9 +11,11 @@
 # rig on the terminal. Every step that changes the unit refuses to start unless it is paused with no
 # session active, and afterwards puts back the .env byte for byte and the saved capture state it
 # read first.
-# One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
-# that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
-# deletes each test recording session it opens and puts capture back as it found it.
+# One step records the room: measure-echo, measurement 1, with no person at the Pi, on the unit as
+# it runs, its .env and its microphone untouched. The rig speaker, a loudspeaker the Pi drives about
+# 1 m from the Jabra, plays recorded speech of consenting corpus readers in place of people, with the
+# light red while the step records; it deletes each test recording session it opens and puts capture
+# back as it found it.
 # With --unit NAME the run is on that user unit as it runs, such as ghost-wispr-branch.service, the
 # pull request's build that branch-run.sh runs in the release's place: the driver never starts,
 # stops or restarts a unit and never writes the .env. Each setting a step would write into the .env
@@ -133,6 +135,10 @@ threads=1
 played_text=
 read_text=
 played_seconds=300
+rig_speaker=
+played_clip=
+reading_clip=
+speech_level=
 # --control: empty for the check; not-live for agent-send-state's negative control.
 control=
 
@@ -200,16 +206,24 @@ Steps:
   listener-cpu        the whole process's CPU in listening against closed, --cpu-seconds each,
                       quiet and with --speech played; the difference at most 25 % of one core.
                       --threads N runs the spotter on N threads: the check's control.
-  measure-echo        measurement 1 (c-m1-echo), with a person at the Pi, on the unit as it runs:
-                      its own microphone and speaker, the Jabra, its .env untouched and no
-                      restart. Whether the Jabra sends audio over USB while its ring shows Muted;
-                      the share of --played-text's words a laptop loudspeaker beside the Jabra puts
-                      in Deepgram's transcript (the control), then the share the Jabra itself puts
-                      there, speaking it through POST /api/tts/speak for --played-seconds; and the
-                      share of --read-text's words that --played-text does not hold, read by two
-                      people over the Jabra's speech, that the transcript loses. It records the room
-                      in test sessions, which it deletes, and leaves any ordinary session that
-                      starts meanwhile, whose part it reports UNKNOWN. Needs a person.
+  measure-echo        measurement 1 (c-m1-echo), with no person, on the unit as it runs: its own
+                      microphone and speaker, the Jabra, its .env untouched and no restart. The rig
+                      speaker (--rig-speaker) plays recorded speech in place of people, and each
+                      reading of it is a loudspeaker result: --played-clip once as the control, then
+                      --reading-clip, two consenting corpus readers, once with the Jabra silent (the
+                      baseline) and once over the Jabra's speech. Whether the Jabra sends audio over
+                      USB while its ring shows Muted (ghost-wispr press jabra presses its button at
+                      the kernel's input layer, and ghost-wispr jabra-ring reads the ring from the
+                      kernel); the share of --played-text's words the rig speaker puts in Deepgram's
+                      transcript (the control, UNKNOWN when none), then the share the Jabra itself
+                      puts there, speaking it through POST /api/tts/speak for --played-seconds; and
+                      the share of --read-text's words that --played-text does not hold that the
+                      transcript loses, with the Jabra silent (UNKNOWN above 10 %) and over the
+                      Jabra's speech (above 20 %, the Jabra cuts people off). With --rig-mic it
+                      first checks the rig speaker's place with a tone, then reads the control's
+                      speech level (--speech-level) and the room's quiet. It records the room in test
+                      sessions, with the light red, which it deletes, and leaves any ordinary session
+                      that starts meanwhile, whose part it reports UNKNOWN.
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
 
@@ -223,6 +237,9 @@ Options:
                       gptlive and dgagent for pause-closes-vendors); write-acts: one voice (default
                       gptlive)
   --rig-mic PCM       the USB microphone about 30 cm from the Jabra, such as plughw:CARD=Mic,DEV=0
+  --rig-speaker PCM   the loudspeaker about 1 m from the Jabra that plays recorded speech, the rig
+                      microphone's partner, such as plughw:CARD=Speaker,DEV=0 (its card's id from
+                      aplay -l); never the Jabra's card or the loopback
   --keep              keep the recordings and captures, and print where
   --event-timeout S   the longest wait for each event (default $event_timeout)
   --answer-timeout S  the longest wait for an agent's answer (default $answer_timeout)
@@ -238,10 +255,18 @@ Options:
   --threads N         states, listener-cpu: the spotter's threads, 1 to 8 (default $threads)
   --played-text FILE  measure-echo: the known speech, one paragraph a line, each short enough for the
                       unit to synthesize within its 30 s limit, none saying "Wispr": the Jabra speaks
-                      it a line at a time, and a person plays it once from a laptop's loudspeaker
-  --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech;
-                      at least 20 of its words must be words --played-text does not hold
-  --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
+                      it a line at a time
+  --played-clip WAV   measure-echo: --played-text spoken in the unit's voice (ghost-wispr tts-clip),
+                      which the rig speaker plays once as the control
+  --reading-clip WAV  measure-echo: two consenting corpus readers reading --read-text in turns
+                      (ghost-wispr measure reading-clip), which the rig speaker plays
+  --read-text FILE    measure-echo: the text of --reading-clip; at least 20 of its words must be
+                      words --played-text does not hold
+  --played-seconds S  measure-echo: the Jabra's speech with no clip playing (default $played_seconds)
+  --speech-level DBFS measure-echo: the active speech level, in dB of full scale, the rig microphone
+                      read from the rig speaker's control clip when the rig speaker's volume was set
+                      at its placement; a level more than 3 dB from it is UNKNOWN, and the step plays
+                      nothing more. Needs --rig-mic
   --control not-live  agent-send-state: the check's negative control, on the release. The step makes
                       the check's reads, reads the unit again, then stops ghost-wispr.service, so
                       that no process of the voice holds its Envoy session, and sends the same
@@ -372,7 +397,7 @@ while (($#)); do
     --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --calls | --stops | --engine | --rig-mic | \
       --event-timeout | --answer-timeout | --chime-ms | --speech-ms | --playback-seconds | --phrase | \
       --speech | --cpu-seconds | --hub-seconds | --threads | --script | --project | --played-text | \
-      --read-text | --played-seconds | --unit | --control)
+      --read-text | --played-seconds | --unit | --control | --rig-speaker | --played-clip | --reading-clip | --speech-level)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -398,6 +423,10 @@ while (($#)); do
         --played-text) played_text=$2 ;;
         --read-text) read_text=$2 ;;
         --played-seconds) played_seconds=$2 ;;
+        --rig-speaker) rig_speaker=$2 ;;
+        --played-clip) played_clip=$2 ;;
+        --reading-clip) reading_clip=$2 ;;
+        --speech-level) speech_level=$2 ;;
         --unit) unit=$2 attached=true ;;
         --project) project=$2 ;;
         --script) script=$2 ;;
@@ -420,6 +449,10 @@ for value in "$calls" "$stops" "$event_timeout" "$answer_timeout" "$chime_ms" "$
   "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds"; do
   whole_number "$value" || usage_error "not a whole number: $value"
 done
+if [[ -n $speech_level ]]; then
+  [[ $speech_level =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || usage_error "--speech-level takes a level in dB of full scale, such as -30, not $speech_level"
+  [[ -n $rig_mic ]] || usage_error '--speech-level needs --rig-mic: the rig microphone reads the speech level it is compared with'
+fi
 if [[ $attached == true && ! $unit =~ ^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service$ ]]; then
   usage_error "--unit takes the name of a user unit, such as ghost-wispr-branch.service, not $unit"
 fi
@@ -527,8 +560,11 @@ case $step in
     ((cpu_seconds >= 1)) || usage_error '--cpu-seconds takes at least 1'
     ;;
   measure-echo)
-    need --played-text "$played_text" 'the known speech the Jabra and a laptop play, one paragraph a line'
-    need --read-text "$read_text" 'the known text two readers read over the Jabra'"'"'s speech'
+    need --rig-speaker "$rig_speaker" 'the loudspeaker about 1 m from the Jabra that plays the clips'
+    need --played-text "$played_text" 'the known speech the Jabra speaks and the rig speaker plays, one paragraph a line'
+    need --played-clip "$played_clip" 'the known speech as a WAV, which the rig speaker plays as the control'
+    need --reading-clip "$reading_clip" 'two consenting corpus readers reading the reading text, a WAV the rig speaker plays'
+    need --read-text "$read_text" 'the text of the reading clip'
     ((played_seconds >= 1)) || usage_error '--played-seconds takes at least 1'
     ;;
 esac
@@ -1021,6 +1057,63 @@ def peak(path, rate):
     print("%.1f" % (20 * math.log10(loudest / 32768) if loudest else -91.0))
 
 
+def level(path, rate):
+    """The level of the recording at PATH, mono PCM16 at RATE as arecord wrote it: the RMS of all its
+    samples, in dB of full scale (a square wave at full scale reads 0.0), to 0.1 dB; -91.0 for a file
+    of silence, as peak prints it. A file with no sample is an error, never a level."""
+    samples = samples_of(path, rate)
+    if not samples:
+        raise ValueError("%s holds no samples" % path)
+    power = sum(s * s for s in samples) / len(samples)
+    print("%.1f" % (10 * math.log10(power / 32768 ** 2) if power else -91.0))
+
+
+def tone(path, rate, ms, hz, dbfs):
+    """Write the driver's tone to PATH: a sine of HZ whose peak is DBFS of full scale, MS long, as a
+    WAV of mono PCM16 at RATE, faded in and out over 10 ms so that it starts and ends without a
+    click. It holds no speech: the rig microphone's check of the rig speaker's place plays it."""
+    count = rate * ms // 1000
+    amplitude = 32767 * 10 ** (dbfs / 20)
+    fade = max(1, rate // 100)
+    samples = array.array("h", (round(amplitude * min(1, i / fade, (count - 1 - i) / fade)
+                                      * math.sin(2 * math.pi * hz * i / rate)) for i in range(count)))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(samples.tobytes())
+
+
+def speech_level(path, rate):
+    """The active speech level of the recording at PATH, mono PCM16 at RATE, with speech found as
+    measure cut-phrases finds it (cmd/ghost-wispr/measure_cut.go, phraseRegions and frameLevel):
+    20 ms frames, each at its mean energy in dB of full scale, -100 at the least; the recording's
+    quiet and loud levels are the levels of its frames at 10 % and 99 % of them from the quietest;
+    and a frame is speech when its level is at least a third of the way, in dB, from the quiet level
+    to the loud one. It prints the RMS over the speech frames' samples, in dB of full scale, to 0.1
+    dB, and fails when the loud level stands less than 10 dB above the quiet one: no speech stands
+    out of the recording."""
+    samples = samples_of(path, rate)
+    if not samples:
+        raise ValueError("%s holds no samples" % path)
+    size = rate * 20 // 1000
+    frames = []
+    for start in range(0, len(samples), size):
+        part = samples[start:start + size]
+        energy = sum(s * s for s in part)
+        frames.append((energy, len(part), max(10 * math.log10(energy / len(part) / 32768 ** 2), -100.0) if energy else -100.0))
+    ordered = sorted(level for _, _, level in frames)
+    quiet, loud = ordered[int(0.10 * (len(ordered) - 1))], ordered[int(0.99 * (len(ordered) - 1))]
+    if loud - quiet < 10:
+        raise ValueError("no speech stands out of %s: its loud level is %.1f dB above its quiet level, less than 10 dB" % (path, loud - quiet))
+    threshold = quiet + (loud - quiet) / 3
+    energy = sum(e for e, _, level in frames if level >= threshold)
+    count = sum(n for _, n, level in frames if level >= threshold)
+    print("%.1f" % (10 * math.log10(energy / count / 32768 ** 2) if energy else -100.0))
+
+
 def words(path):
     """The words of the text at PATH as measure-echo counts them: in lower case, each run of letters
     and digits one word, held together across an apostrophe inside it (don't), so that capitals,
@@ -1068,6 +1161,12 @@ elif mode == "watch-onset":
     sys.exit(watch_onset(sys.argv[2], int(sys.argv[3]), *sys.argv[4:7], int(sys.argv[7]), sys.argv[8]))
 elif mode == "peak":
     peak(sys.argv[2], int(sys.argv[3]))
+elif mode == "level":
+    level(sys.argv[2], int(sys.argv[3]))
+elif mode == "tone":
+    tone(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6]))
+elif mode == "speech-level":
+    speech_level(sys.argv[2], int(sys.argv[3]))
 elif mode == "matched":
     matched(*sys.argv[2:5])
 EOF
@@ -1404,10 +1503,15 @@ unit_command() {
   )
 }
 
-# subcommand_missing RC ERRORS: the binary answered as a build without the subcommand does: the
-# light command's usage, exit 2 (cmd/ghost-wispr/hardware.go, runLightCommand).
+# subcommand_missing RC ERRORS: the binary answered as a build without the subcommand does: exit 2,
+# with an older build's light command usage on stderr (ERRORS), "usage: ghost-wispr
+# <light-off|light-state>", or today's subcommand list, whose first line is "usage: ghost-wispr
+# [SUBCOMMAND]" (cmd/ghost-wispr/hardware.go, runLightCommand and commandsUsage). Today's build puts
+# 'unknown subcommand "NAME"' before the list for one word, such as jabra-ring, and prints the list
+# alone for more, such as press jabra.
 subcommand_missing() {
-  [[ $1 == 2 ]] && grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2"
+  [[ $1 == 2 ]] || return 1
+  grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2" || grep -Fqx 'usage: ghost-wispr [SUBCOMMAND]' "$2"
 }
 
 # http_get URL [TOKEN]: GET URL, with TOKEN as a bearer token kept off the command line. It sets
@@ -1970,7 +2074,8 @@ on_exit() {
 }
 
 # stop_background: end the speaker recording, the playback poller, the /ws subscription, the test
-# agent, and measure-echo's speech while the readers read.
+# agent, measure-echo's speech while the rig speaker plays the reading clip, and a recording of the
+# rig microphone (rig_record).
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 stop_background() {
   if [[ -n $watcher_pid ]]; then
@@ -1983,6 +2088,7 @@ stop_background() {
   stop_ws
   stop_speaking
   stop_probe
+  stop_rig_record
 }
 
 # stop_probe: end the test agent of a step that left one running (agent-send-state's, which waits
@@ -2558,16 +2664,23 @@ cancel_heard() {
 
 # ---- the rig microphone ----
 
-# confirm_rig: a person confirms the rig microphone and a quiet room on the terminal, before any
-# change. The rig records the room beside the Jabra for the run; its recording is deleted at the
-# end unless --keep.
-confirm_rig() {
-  local card answer
+# rig_mic_listed: the rig microphone's card, when --rig-mic names one (CARD=), is connected: arecord
+# -l lists it. Else UNKNOWN, before any change.
+rig_mic_listed() {
+  local card
   if [[ $rig_mic =~ CARD=([^,]+) ]]; then
     card=${BASH_REMATCH[1]}
     grep -Eq "^card [0-9]+: $card " <<<"$(arecord -l 2>/dev/null)" \
       || unknown "$step: the rig microphone $rig_mic is not connected: arecord -l lists no card $card"
   fi
+}
+
+# confirm_rig: a person confirms the rig microphone and a quiet room on the terminal, before any
+# change. The rig records the room beside the Jabra for the run; its recording is deleted at the
+# end unless --keep.
+confirm_rig() {
+  local answer
+  rig_mic_listed
   printf 'PERSON: %s records the room beside the Jabra while this step runs, and the recording is deleted at the end. Check that it stands about 30 cm from the Jabra and that nobody in the room speaks during the run. Type yes to go on: ' "$rig_mic"
   if ! read -r -t 600 answer || [[ $answer != yes ]]; then
     printf '\n'
@@ -2611,6 +2724,216 @@ analyse_rig() {
   analyse_recording "$rig_threshold_db"
   ((${#sound_on[@]} > 0)) \
     || unknown "rig microphone: no sound above $rig_threshold_db dB in the whole run: it could not hear the Jabra"
+}
+
+# ---- the rig speaker ----
+
+# The rig speaker (--rig-speaker) is a loudspeaker the Pi drives as an ALSA playback PCM other than
+# the Jabra, such as a USB speaker, placed once about 1 m from the Jabra, the rig microphone's
+# partner. It plays recorded speech of consenting people from public corpora, and the driver's tone,
+# in place of people in the room: every reading of its sound is a loudspeaker result, and its lines
+# name the rig speaker.
+
+# listed_card CARD: whether $asound_root/cards lists the card whose id is CARD, whole and exact, as
+# ALSA takes CARD=ID, or whose index is CARD; listed_index and listed_name are then that card's index
+# and its name there.
+listed_index=
+listed_name=
+listed_card() {
+  local line
+  listed_index=
+  listed_name=
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*([0-9]+)\ \[([^[:space:]]+)[[:space:]]*\]:\ (.*)$ ]] || continue
+    if [[ ${BASH_REMATCH[2]} == "$1" || ${BASH_REMATCH[1]} == "$1" ]]; then
+      listed_index=${BASH_REMATCH[1]}
+      listed_name=${BASH_REMATCH[3]}
+      return 0
+    fi
+  done <"$asound_root/cards"
+  return 1
+}
+
+# rig_speaker_rules PCM OPTION: the rig speaker rules, before any change, for the loudspeaker PCM that
+# OPTION gives (--rig-speaker, or another option that names one). PCM must be given, must name its
+# card (CARD=ID, or the card's id alone: device_card), which $asound_root/cards must list
+# (listed_card), and the card must be neither the ALSA loopback nor the Jabra: the card of the unit's
+# microphone or speaker (mic_device, speaker_device, found as the unit finds each: card_index). The
+# Jabra's echo canceller removes the Jabra's own playback, so its speaker cannot stand in for a voice
+# in the room. Otherwise UNKNOWN: the step plays nothing, and has changed nothing.
+rig_speaker_rules() {
+  local pcm=$1 option=$2 card index key device jabra_card jabra_index named=0
+  [[ -n $pcm ]] \
+    || unknown "$step: no rig speaker: $option PCM names the loudspeaker about 1 m from the Jabra that plays the clips; the step plays nothing without it"
+  card=$(device_card "$pcm") \
+    || unknown "$step: the rig speaker $pcm names no sound card: give it as plughw:CARD=ID,DEV=N, ID the card's id that aplay -l lists ($option); the step plays nothing"
+  listed_card "$card" \
+    || unknown "$step: the rig speaker $pcm is not connected: $asound_root/cards lists no card $card ($option); the step plays nothing"
+  index=$listed_index
+  [[ ${card,,} != loopback && ${listed_name,,} != loopback* ]] \
+    || unknown "$step: the rig speaker $pcm is the ALSA loopback (card $index), not a loudspeaker in the room ($option); the step plays nothing"
+  for key in mic speaker; do
+    device=$(setting "GHOST_WISPR_${key^^}_DEVICE" '' "${key}_device") || device=
+    jabra_card=$(device_card "$device") || continue
+    jabra_index=$(card_index "$jabra_card") || continue
+    named=$((named + 1))
+    ((index != jabra_index)) \
+      || unknown "$step: the rig speaker $pcm is card $index, the card of the unit's ${key}_device ($device), the Jabra: its echo canceller removes its own playback, so it cannot stand in for a voice in the room ($option); the step plays nothing"
+  done
+  ((named > 0)) \
+    || unknown "$step: neither the unit's mic_device nor its speaker_device names a card $asound_root/cards lists, so the step cannot tell that the rig speaker $pcm is not the Jabra ($option); it plays nothing"
+}
+
+# play_rig_clip NAME FILE [PCM]: play FILE through the rig speaker, or through the loudspeaker PCM,
+# with aplay, on the pattern of play_clip, and return once it has played. It sets clip_started,
+# clip_ended, clip_ms, clip_start_late and clip_end_early on the driver's clock as play_clip does. A
+# FILE that is no readable WAV is UNKNOWN; an aplay that fails FAILs the step, whose exit then puts
+# the unit back.
+play_rig_clip() {
+  local pcm=${3:-$rig_speaker} what='the rig speaker'
+  [[ $pcm == "$rig_speaker" ]] || what='the loudspeaker'
+  clip_ms=$(python3 -c "$mono_py" duration "$2" 2>"$work_dir/duration.err") \
+    || unknown "$step: $1: cannot read the length of $2 as a WAV file: $(tail -n 3 "$work_dir/duration.err" | tr '\n' ' ')"
+  whole_number "$clip_ms" || unknown "$step: $1: read no length from $2: $clip_ms"
+  clip_started=$(now_ms)
+  aplay -q -D "$pcm" "$2" 2>"$work_dir/rig-aplay.err" \
+    || fail "$step: $1: aplay could not play $2 through $what $pcm: $(tr '\n' ' ' <"$work_dir/rig-aplay.err")"
+  clip_ended=$(now_ms)
+  clip_end_early=$((clip_started + clip_ms))
+  clip_start_late=$((clip_ended - clip_ms))
+  note "$step: $1: $what ($pcm) played $2 in $((clip_ended - clip_started)) ms, a $clip_ms ms clip"
+}
+
+# rig_record FILE SECONDS: record the rig microphone into FILE for SECONDS s (arecord -d), mono PCM16
+# at sample_rate, in the background, so that a clip can play meanwhile; rig_record_wait waits for
+# it. FILE is in the step's work directory, which the exit removes unless --keep.
+rig_arecord_pid=
+rig_record() {
+  arecord -q -D "$rig_mic" -f S16_LE -r "$sample_rate" -c 1 -t wav -d "$2" "$1" 2>"$work_dir/rig-arecord.err" &
+  rig_arecord_pid=$!
+}
+
+# rig_record_wait: wait for rig_record's arecord to end; one that failed is UNKNOWN.
+rig_record_wait() {
+  local rc
+  wait "$rig_arecord_pid"
+  rc=$?
+  rig_arecord_pid=
+  ((rc == 0)) \
+    || unknown "$step: rig microphone: arecord could not record from $rig_mic (exit $rc): $(tr '\n' ' ' <"$work_dir/rig-arecord.err")"
+}
+
+# stop_rig_record: end rig_record's arecord, if one runs (the EXIT trap).
+# shellcheck disable=SC2329 # The EXIT trap calls it, through stop_background.
+stop_rig_record() {
+  if [[ -n $rig_arecord_pid ]]; then
+    kill "$rig_arecord_pid" 2>/dev/null
+    wait "$rig_arecord_pid" 2>/dev/null
+    rig_arecord_pid=
+  fi
+}
+
+# rig_level FILE: set rig_db to the level of the rig microphone's recording FILE, RMS over the whole
+# recording in dB of full scale, to 0.1 dB (mono_py level).
+rig_db=
+rig_level() {
+  rig_db=$(python3 -c "$mono_py" level "$1" "$sample_rate" 2>"$work_dir/level.err") \
+    || unknown "$step: rig microphone: cannot read the level of $1: $(tail -n 3 "$work_dir/level.err" | tr '\n' ' ')"
+  [[ $rig_db =~ ^-?[0-9]+\.[0-9]$ ]] || unknown "$step: rig microphone: read no level from $1: $rig_db"
+}
+
+# rig_room NAME: record the room at the rig microphone for rig_room_seconds with nothing playing
+# through a rig loudspeaker, into the work directory's rig-room-NAME.wav, and set room_db to its
+# level (rig_level).
+readonly rig_room_seconds=5
+room_db=
+rig_room() {
+  rig_record "$work_dir/rig-room-$1.wav" "$rig_room_seconds"
+  rig_record_wait
+  rig_level "$work_dir/rig-room-$1.wav"
+  room_db=$rig_db
+}
+
+# rig_heard NAME FILE [PCM]: play FILE through the rig speaker (or PCM) with play_rig_clip while the
+# rig microphone records it, from just before the clip to 2 s after its length, into the work
+# directory's rig-NAME.wav, and set rig_db to that recording's level (rig_level). The 2 s cover the
+# clip's start, which comes after arecord's by the time aplay takes to start.
+rig_heard() {
+  local ms
+  ms=$(python3 -c "$mono_py" duration "$2" 2>"$work_dir/duration.err") \
+    || unknown "$step: $1: cannot read the length of $2 as a WAV file: $(tail -n 3 "$work_dir/duration.err" | tr '\n' ' ')"
+  whole_number "$ms" || unknown "$step: $1: read no length from $2: $ms"
+  rig_record "$work_dir/rig-$1.wav" $(((ms + 999) / 1000 + 2))
+  play_rig_clip "$1" "$2" "${3:-}"
+  rig_record_wait
+  rig_level "$work_dir/rig-$1.wav"
+}
+
+# db_above A B: A less B, in dB, to 0.1 dB; at_least A B: A is B or more. Both take decimals.
+db_above() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", a - b }'; }
+at_least() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }
+
+# The rig microphone's checks of the rig speaker and the room: the tone must reach it at least this
+# far above the room, and the room must be at least this far below a clip's level there.
+readonly rig_margin_db=20
+# The driver's tone: 2 s of 1 kHz, its peak 12 dB under full scale.
+readonly rig_tone_ms=2000 rig_tone_hz=1000 rig_tone_dbfs=-12
+
+# rig_place_check [PCM [LABEL]]: before the first clip, the place of the rig speaker (or of the
+# loudspeaker PCM, which LABEL names in the lines, "the rig speaker" by default). With --rig-mic: the
+# room at the rig microphone for rig_room_seconds (rig_room), then the driver's tone (mono_py tone)
+# through the loudspeaker while the rig microphone records it (rig_heard); the tone must reach the rig
+# microphone at least rig_margin_db above the room, else UNKNOWN: the loudspeaker is not in place, is
+# off or plays too quietly, and the step plays no clip. Both levels are printed. Without --rig-mic a
+# NOTE says the place was not checked.
+rig_place_check() {
+  local pcm=${1:-$rig_speaker} label=${2:-the rig speaker} tone="$work_dir/rig-tone.wav" above
+  if [[ -z $rig_mic ]]; then
+    note "$step: place: ${label}'s place was not checked: no --rig-mic hears it"
+    return 0
+  fi
+  [[ -s $tone ]] || python3 -c "$mono_py" tone "$tone" "$sample_rate" "$rig_tone_ms" "$rig_tone_hz" "$rig_tone_dbfs" 2>"$work_dir/tone.err" \
+    || unknown "$step: place: cannot make the driver's tone: $(tail -n 3 "$work_dir/tone.err" | tr '\n' ' ')"
+  rig_room place
+  rig_heard tone "$tone" "$pcm"
+  above=$(db_above "$rig_db" "$room_db")
+  at_least "$above" "$rig_margin_db" \
+    || unknown "$step: place: ${label}'s tone reaches the rig microphone at $rig_db dBFS, $above dB above the room's $room_db dBFS, and needs $rig_margin_db dB: ${label} is not in place beside the Jabra, is off, or plays too quietly, so the step plays no clip"
+  pass "$step: place: ${label}'s tone reaches the rig microphone at $rig_db dBFS, $above dB above the room's $room_db dBFS (at least $rig_margin_db dB): ${label} plays where the rig microphone hears it"
+}
+
+# A speech level more than this far from --speech-level is not the rig speaker's volume at its
+# placement.
+readonly speech_level_tolerance_db=3
+
+# rig_speech_check NAME FILE [PCM [LABEL [DBFS]]]: play FILE, the first speech the step plays through
+# the rig speaker (or the loudspeaker PCM, which LABEL names in the lines), with play_rig_clip. With
+# --rig-mic the rig microphone records it (rig_heard), and the step reads its active speech level
+# there (mono_py speech-level) into speech_db and prints it: with DBFS (--speech-level by default),
+# UNKNOWN when the two differ by more than speech_level_tolerance_db, as the loudspeaker's volume is
+# then not the one set at its placement, and the step plays nothing more; with none, the level and
+# the word uncalibrated. Without --rig-mic a NOTE says the speech level was not measured.
+speech_db=
+rig_speech_check() {
+  local name=$1 file=$2 pcm=${3:-$rig_speaker} label=${4:-the rig speaker} want=${5-$speech_level} off
+  if [[ -z $rig_mic ]]; then
+    play_rig_clip "$name" "$file" "$pcm"
+    note "$step: speech level: ${label}'s speech level was not measured: no --rig-mic hears it"
+    return 0
+  fi
+  rig_heard "$name" "$file" "$pcm"
+  speech_db=$(python3 -c "$mono_py" speech-level "$work_dir/rig-$name.wav" "$sample_rate" 2>"$work_dir/speech-level.err") \
+    || unknown "$step: speech level: cannot read the active speech level of ${label}'s $name at the rig microphone: $(tail -n 3 "$work_dir/speech-level.err" | tr '\n' ' ')"
+  [[ $speech_db =~ ^-?[0-9]+\.[0-9]$ ]] || unknown "$step: speech level: read no level from $work_dir/rig-$name.wav: $speech_db"
+  if [[ -z $want ]]; then
+    measured "$step: speech level: ${label}'s $name reaches the rig microphone at $speech_db dBFS active speech level, uncalibrated: no --speech-level to hold it to"
+    return 0
+  fi
+  off=$(db_above "$speech_db" "$want")
+  off=${off#-}
+  at_least "$speech_level_tolerance_db" "$off" \
+    || unknown "$step: speech level: ${label}'s $name reaches the rig microphone at $speech_db dBFS active speech level, $off dB from --speech-level $want dBFS, more than $speech_level_tolerance_db dB: ${label}'s volume is not the one set at its placement, so the step plays nothing more"
+  pass "$step: speech level: ${label}'s $name reaches the rig microphone at $speech_db dBFS active speech level, $off dB from --speech-level $want dBFS (within $speech_level_tolerance_db dB)"
 }
 
 # undecided WHAT LOW HIGH LIMIT: UNKNOWN, as WHAT lies between LOW and HIGH ms (HIGH never_ms when
@@ -6003,11 +6326,13 @@ new_sessions() {
 # unit's API offers test sessions (test_session on POST /api/resume in GET /api/openapi.json), for a
 # build without them answers the flag as a plain resume, whose sessions leave the unit; the two
 # texts, the reading text with at least reader_words_min words the known speech does not hold; the
-# card of the unit's microphone (mic_device), the Jabra, whose USB stream the muted read reads; the
-# capture state and the process the step found; the .env's checksum; and every session the unit
-# holds already, which the step must leave.
+# two clips, each a WAV whose length mono_py reads; the card of the unit's microphone (mic_device),
+# the Jabra, whose USB stream the muted read reads; the rig speaker rules (rig_speaker_rules) and,
+# with --rig-mic, the rig microphone's card (rig_mic_listed), each UNKNOWN when it fails; the capture
+# state and the process the step found; the .env's checksum; and every session the unit holds
+# already, which the step must leave.
 echo_precondition() {
-  local text device id spec counts
+  local text clip device id spec counts
   spec=$(api_get /api/openapi.json) || refuse "cannot read the unit's API description (GET /api/openapi.json)"
   jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
     || refuse "this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume): its recordings would leave the unit; install a release that has them"
@@ -6021,12 +6346,19 @@ echo_precondition() {
   whole_number "$counts" || refuse "cannot count the words of $read_text (read \"$counts\")"
   ((counts >= reader_words_min)) \
     || refuse "the reading text holds $counts words that the known speech does not hold, and needs at least $reader_words_min: the readers are scored on those words alone, so that the Jabra's own words never count as theirs, and a reading text that is the known speech has none ($read_text, $played_text)"
+  for clip in "$played_clip" "$reading_clip"; do
+    [[ -r $clip ]] || refuse "cannot read $clip"
+    python3 -c "$mono_py" duration "$clip" >/dev/null 2>"$work_dir/duration.err" \
+      || refuse "cannot read $clip as a WAV file: $(tail -n 3 "$work_dir/duration.err" | tr '\n' ' ')"
+  done
   mapfile -t played_lines < <(awk 'NF' "$played_text")
   device=$(setting GHOST_WISPR_MIC_DEVICE '' mic_device) || device=
   mic_card=$(device_card "$device") \
     || refuse "the unit's microphone, \"${device:-default}\", names no sound card: the step reads the Jabra's USB stream on its card"
   [[ ${mic_card,,} != *loopback* ]] || refuse "the unit's microphone is $mic_card: this step needs the Jabra"
   jabra_index=$(card_index "$mic_card") || refuse "$asound_root/cards lists no card $mic_card, the unit's microphone"
+  rig_speaker_rules "$rig_speaker" --rig-speaker
+  [[ -z $rig_mic ]] || rig_mic_listed
   found_capture=$(jq -r '.capture_state // empty' <<<"$status_json")
   [[ $found_capture == paused || $found_capture == listening ]] \
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
@@ -6191,45 +6523,83 @@ usb_says() {
   fi
 }
 
-# muted_read: whether the Jabra still sends audio over USB while Ghost Wispr shows its ring as Muted.
-# Its control comes first: while the unit records from the Jabra, its USB capture must read Running,
-# or a read of Stop later shows nothing. Then the person presses the Jabra's mute button and says
-# whether the ring shows Muted, and the step reads the USB capture again. A read it cannot judge is
-# UNKNOWN, and the step goes on to its other parts.
+# muted_unknown WHY: the muted part is UNKNOWN, for WHY; the step goes on to its other parts.
+muted_unknown() {
+  printf 'UNKNOWN: %s: muted: %s\n' "$step" "$1"
+  step_unknown=true
+}
+
+# muted_read: whether the Jabra still sends audio over USB while Ghost Wispr shows its ring as Muted,
+# with no person. Its control comes first: while the unit records from the Jabra, its USB capture
+# must read Running, or a read of Stop later shows nothing. Then the step presses the Jabra's mute
+# button with ghost-wispr press jabra, which sends the button's key at the kernel's input layer, not
+# in the Jabra's firmware, and waits for the unit to pause (/api/status capture_state paused) and for
+# the ring, read from the kernel with ghost-wispr jabra-ring, to read muted, each within
+# event_timeout s; both run through unit_command. Then it reads the USB capture again. A read it
+# cannot judge, or a build without the two subcommands, is UNKNOWN for the part (muted_unknown), and
+# the step goes on to its other parts.
 muted_read() {
-  local before after capture
+  local before after capture rc ring deadline
   before=$(usb_capture)
   if [[ $before != Running ]]; then
-    printf 'UNKNOWN: %s: muted: %s while the unit records from it, so the step cannot read whether it sends audio while its ring shows Muted\n' \
-      "$step" "$(usb_says "$before")"
-    step_unknown=true
+    muted_unknown "$(usb_says "$before") while the unit records from it, so the step cannot read whether it sends audio while its ring shows Muted"
     return
   fi
   pass "$step: muted: the Jabra (card $jabra_index, $mic_card) sends audio over USB while the unit records from it: its capture stream reads Running"
-  press 'Jabra mute button'
-  ask_person "Does the Jabra's ring show Muted now? Type yes or no."
-  case ${person_answer,,} in
-    yes) ;;
-    no)
-      printf "UNKNOWN: %s: muted: the person sees the Jabra's ring not Muted after the press, so the step cannot read the Jabra while its ring shows Muted\n" "$step"
-      step_unknown=true
+  unit_command press jabra >"$work_dir/press.out" 2>"$work_dir/press.err"
+  rc=$?
+  if subcommand_missing "$rc" "$work_dir/press.err"; then
+    muted_unknown "this build has no ghost-wispr press, which presses the Jabra's mute button for the step, so the step cannot read the Jabra while its ring shows Muted"
+    return
+  fi
+  if ((rc != 0)); then
+    muted_unknown "ghost-wispr press jabra exited $rc, so the Jabra's mute button was not pressed: $(head -c 300 "$work_dir/press.err" | tr '\n' ' ')"
+    return
+  fi
+  note "$step: muted: ghost-wispr press jabra: $(head -n 1 "$work_dir/press.out" | head -c 300)"
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    capture=$(api_status 2>/dev/null | jq -r '.capture_state // empty' 2>/dev/null)
+    [[ $capture != paused ]] || break
+    if (($(now_ms) >= deadline)); then
+      muted_unknown "/api/status reads capture_state ${capture:-nothing}, not paused, $event_timeout s after ghost-wispr press jabra: the press did not pause the unit as the Jabra's mute button does"
       return
-      ;;
-    *)
-      printf 'UNKNOWN: %s: muted: the person answered "%s", not yes or no\n' "$step" "$person_answer"
-      step_unknown=true
+    fi
+    sleep 0.2
+  done
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    unit_command jabra-ring >"$work_dir/ring.out" 2>"$work_dir/ring.err"
+    rc=$?
+    if subcommand_missing "$rc" "$work_dir/ring.err"; then
+      muted_unknown "this build has no ghost-wispr jabra-ring, which reads the Jabra's ring from the kernel, so the step cannot read the Jabra while its ring shows Muted"
       return
-      ;;
-  esac
+    fi
+    if ((rc != 0)); then
+      muted_unknown "ghost-wispr jabra-ring exited $rc, so the step cannot read the Jabra's ring: $(head -c 300 "$work_dir/ring.err" | tr '\n' ' ')"
+      return
+    fi
+    ring=$(head -c 100 "$work_dir/ring.out" | tr -d '[:space:]')
+    case $ring in
+      muted) break ;;
+      unmuted) ;;
+      *)
+        muted_unknown "ghost-wispr jabra-ring printed \"$(head -c 100 "$work_dir/ring.out" | tr '\n' ' ')\", not muted or unmuted"
+        return
+        ;;
+    esac
+    if (($(now_ms) >= deadline)); then
+      muted_unknown "the ring read from the kernel (ghost-wispr jabra-ring) reads unmuted $event_timeout s after the unit paused, so the step cannot read the Jabra while its ring shows Muted"
+      return
+    fi
+    sleep 0.2
+  done
   after=$(usb_capture)
   capture=$(api_status 2>/dev/null | jq -r '.capture_state // "nothing"' 2>/dev/null)
   case $after in
-    Running) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: yes (its capture stream reads Running; /api/status reads capture_state ${capture:-nothing})" ;;
-    Stop) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: no (its capture stream reads Stop; /api/status reads capture_state ${capture:-nothing})" ;;
-    *)
-      printf 'UNKNOWN: %s: muted: while its ring shows Muted, %s\n' "$step" "$(usb_says "$after")"
-      step_unknown=true
-      ;;
+    Running) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: yes (its capture stream reads Running; the ring read from the kernel, ghost-wispr jabra-ring: muted; /api/status reads capture_state ${capture:-nothing})" ;;
+    Stop) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: no (its capture stream reads Stop; the ring read from the kernel, ghost-wispr jabra-ring: muted; /api/status reads capture_state ${capture:-nothing})" ;;
+    *) muted_unknown "while its ring shows Muted (the ring read from the kernel, ghost-wispr jabra-ring: muted), $(usb_says "$after")" ;;
   esac
 }
 
@@ -6300,19 +6670,27 @@ stop_speaking() {
   fi
 }
 
-# step_measure_echo: measurement 1, check c-m1-echo, in four parts, each its own test sessions:
-# muted, the Jabra's USB capture while its ring shows Muted; control, the known speech from a laptop's
-# loudspeaker beside the Jabra, which the transcript must hold some of, else UNKNOWN, and the Jabra
-# plays nothing; echo, the same speech from the Jabra for --played-seconds with the room quiet: the
-# share of its words the transcript holds; and readers, two people reading --read-text over the
-# Jabra's speech: the share of their words the transcript loses, counted on the words of the reading
-# text that the known speech does not hold, a finding above 20 % (the Jabra cuts people off while it
-# plays), never a FAIL. A part during which Deepgram's stream dropped, or an ordinary session started,
-# is UNKNOWN.
+# step_measure_echo: measurement 1, check c-m1-echo, with no person: the rig speaker plays recorded
+# speech in place of people, so each reading of its sound is a loudspeaker result, and its lines name
+# it. With --rig-mic, first the rig speaker's place (rig_place_check). Then five parts, each its own
+# test sessions: muted, the Jabra's USB capture while its ring shows Muted (muted_read); control, the
+# rig speaker plays --played-clip with the Jabra silent, whose speech level the rig microphone reads
+# (rig_speech_check), and the transcript must hold some of --played-text's words, else UNKNOWN and
+# the Jabra plays nothing; baseline, the rig speaker plays --reading-clip with the Jabra silent: the
+# share of the reading text's scored words the transcript loses, UNKNOWN above 10 %, and the Jabra
+# plays nothing; then, with --rig-mic, the room's quiet, which must lie rig_margin_db under the
+# reading clip's level at the rig microphone; echo, the known speech from the Jabra for
+# --played-seconds: the share of its words the transcript holds; and readers, the rig speaker plays
+# --reading-clip once over the Jabra's speech: the share of the scored words the transcript loses, a
+# finding above 20 % (the Jabra cuts people off while it plays), never a FAIL. The scored words are
+# those of the reading text that the known speech does not hold, so that the Jabra's own words never
+# count as the reading clip's. A part during which Deepgram's stream dropped, or an ordinary session
+# started, is UNKNOWN.
 step_measure_echo() {
-  local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
-  ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi. Tell the people in the room that a test recording is running. Type yes to go on."
-  [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  local played_ms lines lost rc deadline clip_db='' above base_lost base_share
+  local begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
+  note "$step: this step records the room through the Jabra into test recording sessions, with the light red while it records, and deletes each at the end; the rig speaker ($rig_speaker) plays recorded speech of corpus readers in place of people, so no person is needed at the Pi"
+  rig_place_check
   echo_started=true
   subscribe_ws
 
@@ -6322,17 +6700,49 @@ step_measure_echo() {
   ordinary_unknown muted || :
 
   begin_part control
-  ask_person "Play the known speech, $played_text once through, from a laptop's loudspeaker beside the Jabra now, with the room quiet. Type done when it has ended."
+  rig_speech_check control "$played_clip"
   end_part control "$work_dir/control.transcript"
   if [[ -n $part_ordinary ]]; then
     unknown "$step: control: an ordinary session started during this part ($part_ordinary), outside a test span: the room's words of this part are partly in it, and the step reads none of them, so the step plays nothing through the Jabra"
   fi
   words_held "$played_text" "$work_dir/control.transcript"
   ((held > 0)) \
-    || unknown "$step: control: the transcript holds none of the $text_words words the laptop loudspeaker played: it is blind to echo, so the step plays nothing through the Jabra"
-  pass "$step: control: the transcript holds $held of the $text_words words the laptop loudspeaker played ($(share "$held" "$text_words") %), so it hears speech played beside the Jabra"
+    || unknown "$step: control: the transcript holds none of the $text_words words the rig speaker played: it is blind to echo, so the step plays nothing through the Jabra"
+  pass "$step: control: the transcript holds $held of the $text_words words the rig speaker played ($(share "$held" "$text_words") %, a loudspeaker result), so it hears speech played beside the Jabra"
 
-  ask_person "Keep the room quiet while the Jabra speaks the known speech for $played_seconds s. Type go when it is quiet."
+  begin_part baseline
+  if [[ -n $rig_mic ]]; then
+    rig_heard baseline "$reading_clip"
+    clip_db=$rig_db
+  else
+    play_rig_clip baseline "$reading_clip"
+  fi
+  end_part baseline "$work_dir/baseline.transcript"
+  if [[ $part_dropped == true ]]; then
+    unknown "$step: baseline: Deepgram's stream was not connected throughout the rig speaker's reading clip (/ws gave Deepgram another status), so the step cannot read how much of the clip the transcript loses with the Jabra silent, and plays nothing through the Jabra"
+  fi
+  if [[ -n $part_ordinary ]]; then
+    unknown "$step: baseline: an ordinary session started during this part ($part_ordinary), outside a test span: the room's words of this part are partly in it, and the step reads none of them, so the step plays nothing through the Jabra"
+  fi
+  words_held "$read_text" "$work_dir/baseline.transcript" "$played_text"
+  base_lost=$((text_words - held))
+  base_share=$(share "$base_lost" "$text_words")
+  note "$step: scoring: the baseline and readers parts score only the $text_words words of the reading text ($read_text) that the played text ($played_text) does not hold, so that the Jabra's own words never count as the reading clip's"
+  measured "$step: baseline: the transcript lost $base_lost of the $text_words scored words of the rig speaker's reading clip, played with the Jabra silent ($base_share %, a loudspeaker result)"
+  ((base_lost * 10 <= text_words)) \
+    || unknown "$step: baseline: the transcript lost $base_share % of the scored words of the rig speaker's reading clip with the Jabra silent, above 10 %: the transcript does not hear the clip well enough at its level and place, so the step plays nothing through the Jabra"
+  pass "$step: baseline: at most 10 % of the scored words lost with the Jabra silent ($base_share %): the transcript hears the rig speaker's reading clip well enough to score it over the Jabra's speech"
+
+  if [[ -n $rig_mic ]]; then
+    rig_room quiet
+    above=$(db_above "$clip_db" "$room_db")
+    at_least "$above" "$rig_margin_db" \
+      || unknown "$step: quiet room: the room reads $room_db dBFS at the rig microphone, $above dB under the rig speaker's reading clip at $clip_db dBFS, and needs $rig_margin_db dB: the room is too loud for the clip's words to be the ones the transcript hears, so the step plays nothing through the Jabra"
+    pass "$step: quiet room: the room reads $room_db dBFS at the rig microphone, $above dB under the rig speaker's reading clip at $clip_db dBFS (at least $rig_margin_db dB)"
+  else
+    note "$step: quiet room: the room's quiet was not read: no --rig-mic hears it"
+  fi
+
   begin_part echo
   speak_lines echo $((played_seconds * 1000))
   end_part echo "$work_dir/echo.transcript"
@@ -6360,7 +6770,7 @@ step_measure_echo() {
     speak_pid=
     exit "$((rc == 0 ? 1 : rc))"
   fi
-  ask_person "Read the reading text, $read_text, aloud now, over the Jabra's speech: two readers at their seats take turns, a paragraph each, in order and in a normal voice. Type done when both have read all of it."
+  play_rig_clip readers "$reading_clip"
   : >"$stop"
   wait "$speak_pid"
   rc=$?
@@ -6375,11 +6785,11 @@ step_measure_echo() {
   ordinary_unknown readers && return
   words_held "$read_text" "$work_dir/readers.transcript" "$played_text"
   lost=$((text_words - held))
-  measured "$step: readers: the transcript lost $lost of the $text_words words of the reading text that the known speech does not hold, read by the two readers over the Jabra's speech ($(share "$lost" "$text_words") %)"
+  measured "$step: readers: the transcript lost $lost of the $text_words scored words of the rig speaker's reading clip, played over the Jabra's speech ($(share "$lost" "$text_words") %, a loudspeaker result)"
   if ((lost * 5 > text_words)); then
-    measured "$step: above 20 % lost: the Jabra cuts people off while it plays, so the stop phrase and the buttons are the only sure stops"
+    measured "$step: above 20 % lost: the Jabra cuts people off while it plays, so the stop phrase and the buttons are the only sure stops (a loudspeaker result, the rig speaker's reading clip: $(share "$lost" "$text_words") % lost over the Jabra's speech, $base_share % with the Jabra silent)"
   else
-    measured "$step: at most 20 % lost: the Jabra does not cut people off while it plays"
+    measured "$step: at most 20 % lost: the Jabra does not cut people off while it plays (a loudspeaker result, the rig speaker's reading clip: $(share "$lost" "$text_words") % lost over the Jabra's speech, $base_share % with the Jabra silent)"
   fi
 }
 
@@ -6475,11 +6885,15 @@ fi
 
 # Before any change: refuse unless what the step's exit puts back is the unit as a person left it,
 # and, for every step that restarts the unit on the loopback, unless the Pi can run it without
-# recording the room. measure-echo records the room, with a person at the Pi, on the unit as it is.
+# recording the room. measure-echo records the room, with no person at the Pi, on the unit as it is:
+# the rig speaker plays through aplay, and the rig microphone records through arecord.
 if [[ $restarts_unit == true ]]; then
   for command in aplay arecord cmp; do
     command -v "$command" >/dev/null || refuse "missing required command: $command"
   done
+elif [[ $step == measure-echo ]]; then
+  command -v aplay >/dev/null || refuse 'missing required command: aplay'
+  [[ -z $rig_mic ]] || command -v arecord >/dev/null || refuse 'missing required command: arecord'
 fi
 grep -Eq '^Protocols:.* ws( |$)' <<<"$(curl --version)" || refuse 'this curl cannot subscribe to /ws: its Protocols line has no ws'
 for clip in "$question" "$follow_up" "$go_ahead" "$second_question" "$phrase" "$speech"; do
