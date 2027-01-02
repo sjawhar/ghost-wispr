@@ -152,6 +152,34 @@ func TestJoinedAgentsRefuseAnIdThatNamesNoSession(t *testing.T) {
 	}
 }
 
+// TestJoinedAgentsGiveADiscardedSessionNoPage fails if a discarded recorder
+// session's agents are served, or if its read asks the roster at all: a
+// discarded session has no page (R2), so the leave of its agents shows only
+// in their last pointer, and a read of the roster would ask Envoy about its
+// agents for a page nobody can open. The control is an ended session of the
+// same store, whose agents are served.
+func TestJoinedAgentsGiveADiscardedSessionNoPage(t *testing.T) {
+	const discarded = "20261219150000"
+	store := joinedStore()
+	store.sessions[discarded] = storage.Session{ID: discarded, Status: storage.SessionDiscarded}
+	var read []string
+	hooks := &ControlHooks{JoinedAgents: func(_ context.Context, sessionID string) ([]JoinedAgent, error) {
+		read = append(read, sessionID)
+		return []JoinedAgent{{Agent: "envoy-one", Title: "The agent that listened", JoinedAt: joinedAt}}, nil
+	}}
+	if rows := joinedRows(t, serveJoinedAgents(t, store, hooks, joinedElsewhere)); len(rows) != 1 {
+		t.Fatalf("control: the ended session lists %v, want the hook's one agent", rows)
+	}
+	read = nil
+	rr := serveJoinedAgents(t, store, hooks, discarded)
+	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "discarded") {
+		t.Errorf("the discarded session answered %d %s, want 404 saying it was discarded", rr.Code, rr.Body)
+	}
+	if len(read) != 0 {
+		t.Errorf("the read of the discarded session asked the roster for %v, want nothing", read)
+	}
+}
+
 // TestJoinedAgentsSayAReadTheUnitCouldNotMake fails if a list the unit could
 // not read is served as a page with no agent: a reader would then take a
 // meeting whose agents the unit cannot read for one nobody listened to. A
