@@ -50,7 +50,7 @@ describe('JoinedAgents', () => {
   })
 
   // The title is empty until the unit's lookup reads one, and a row that
-  // names nobody tells the room nothing.
+  // names nobody tells the reader nothing.
   it('names an agent with no title by its Envoy session', () => {
     show('s1', [{ ...listening, title: '' }])
     render(JoinedAgents, { sessionId: 's1' })

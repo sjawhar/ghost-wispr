@@ -32,7 +32,7 @@
       {#each joined.agents as agent (`${agent.agent}/${agent.joined_at}`)}
         <li class="joined-agent">
           <!-- The title is empty until the unit has read one, and a row that
-          names nobody tells the room nothing. -->
+          names nobody tells the reader nothing. -->
           <span class="joined-agent-title">{agent.title || agent.agent}</span>
           <span class="joined-agent-time">
             joined <time datetime={agent.joined_at}>{clock(agent.joined_at)}</time>
