@@ -1115,6 +1115,103 @@ func TestAnExchangeWhoseWordsAreAllUndecidedRecordsThemOnlyInTheirMeeting(t *tes
 	}
 }
 
+// TestAnExchangeEndedOnAnInterimRecordsWhatItsFinalDecides fails if the heard
+// row of an exchange that its meeting's end cut short while it held an
+// interim is written before that interim's final decides its words, holds the
+// interim's words once the final took them to another meeting or to none, or
+// once no word can go to the meeting any more with no final come, or lacks the
+// final's words when it took them to the exchange's meeting; if it holds the
+// words before the wake word of the exchange's own wake, or the words of a
+// later final that are not the interim's; or if a final with no timed words
+// breaks the loop or decides the interim. The interim either opened the
+// exchange (the wake's own) or joined it (the room's, after a wake).
+func TestAnExchangeEndedOnAnInterimRecordsWhatItsFinalDecides(t *testing.T) {
+	runParallel(t)
+	const room = "what is happening"
+	for _, c := range []struct {
+		name  string
+		wake  string // the wake said before the interim, "" when the interim is the wake's own
+		text  string // the interim's
+		then  func(r *loopRig, final func(meeting.Owner))
+		heard string // "" for no heard row
+	}{
+		{"the wake's own, its final of no meeting after the close", "", "Wispr, what is happening", func(r *loopRig, final func(meeting.Owner)) {
+			r.closed("sess-1")
+			final(decided(""))
+		}, ""},
+		{"the wake's own, no final by the close", "", "Wispr, what is happening", func(r *loopRig, _ func(meeting.Owner)) { r.closed("sess-1") }, ""},
+		{"the wake's own after other words, its final of the meeting", "", "So Wispr, what is happening", func(r *loopRig, final func(meeting.Owner)) {
+			final(decided("sess-1"))
+		}, "Wispr, what is happening"},
+		{"the room's, its final of the meeting", "Wispr,", room, func(r *loopRig, final func(meeting.Owner)) {
+			final(decided("sess-1"))
+		}, "Wispr, what is happening"},
+		{"the room's, its final of the next meeting", "Wispr,", room, func(r *loopRig, final func(meeting.Owner)) {
+			r.started("sess-2")
+			final(decided("sess-2"))
+		}, "Wispr,"},
+		{"the room's, no final by the close", "Wispr,", room, func(r *loopRig, _ func(meeting.Owner)) { r.closed("sess-1") }, "Wispr,"},
+		{"the room's, a later final of the meeting that is not its, then the close", "Wispr,", room, func(r *loopRig, _ func(meeting.Owner)) {
+			r.clock.Advance(2 * time.Second)
+			r.heard(r.result("and it ships", true), placed(decided("sess-1")))
+			drainRecord(r.t, r)
+			if rows := r.rec.rows("heard"); len(rows) != 0 {
+				r.t.Errorf("heard rows %+v were written when a final of other words came", rows)
+			}
+			r.closed("sess-1")
+		}, "Wispr,"},
+		{"the room's, a final with no timed words, then the close", "Wispr,", room, func(r *loopRig, _ func(meeting.Owner)) {
+			untimed := r.result(room, true)
+			untimed.Words, untimed.From, untimed.FromExact = nil, time.Time{}, false
+			r.heard(untimed, placed(decided("sess-1")))
+			drainRecord(r.t, r)
+			if rows := r.rec.rows("heard"); len(rows) != 0 {
+				r.t.Errorf("heard rows %+v were written when a final with no timed words came", rows)
+			}
+			r.closed("sess-1")
+		}, "Wispr,"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newLoopRig(t, false, nil)
+			if c.wake != "" {
+				r.hear(c.wake, true)
+			}
+			interim := r.result(c.text, false)
+			r.heard(interim, placed(decided("sess-1")))
+			r.waitOpen()
+			r.ended("sess-1")
+			if r.exchangeOpen() {
+				t.Fatal("control: the exchange is still open after its meeting's end")
+			}
+			drainRecord(t, r)
+			if rows := r.rec.rows("heard"); len(rows) != 0 {
+				t.Fatalf("heard rows %+v were written before the interim's final decided its words", rows)
+			}
+			c.then(r, func(o meeting.Owner) {
+				// The interim's final: the same words, captured when the
+				// interim's were, as Deepgram's are.
+				final := r.result(c.text, true)
+				for i := range final.Words {
+					final.Words[i].At = interim.Words[i].At
+				}
+				final.From = interim.From
+				r.heard(final, placed(o))
+			})
+			drainRecord(t, r)
+			rows := r.rec.rows("heard")
+			if c.heard == "" {
+				if len(rows) != 0 {
+					t.Errorf("heard rows %+v, want none", rows)
+				}
+				return
+			}
+			if len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Text != c.heard {
+				t.Errorf("heard rows %+v, want one of sess-1 holding %q", rows, c.heard)
+			}
+		})
+	}
+}
+
 // TestAnEndCutsOnlyItsOwnMeetingsSounds fails if the end of a meeting cuts an
 // answer sound of another meeting, or leaves its own playing.
 func TestAnEndCutsOnlyItsOwnMeetingsSounds(t *testing.T) {

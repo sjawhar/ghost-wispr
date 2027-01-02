@@ -1157,6 +1157,7 @@ func (l *Loop) Heard(t *Transcript) {
 	own := l.ownLocked(t.Words, t.saidBy())
 	if t.IsFinal && !own {
 		l.keepRecentLocked(t, now)
+		l.finalOfInterimLocked(t)
 	}
 	if !own {
 		m, wake := l.wakeOf(t)
