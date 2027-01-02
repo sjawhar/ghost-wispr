@@ -350,10 +350,12 @@ func completeEmptySummaries(store *storage.SQLiteStore, hub summaryBroadcaster, 
 
 // applySummaryBatchResults stores each terminal response only under its
 // claim: while the job's summary attempt is still the session's, at the
-// generation its start bound it to (storage's UpdateSummary). Missing
-// responses are failures; already-handled sessions are skipped so a
-// repeated poll cannot publish a result twice. A result or failure whose
-// claim is stale is dropped with a log line (dropStaleBatchResult).
+// generation its start bound it to (storage's UpdateSummary), and publishes
+// each one stored (publish, which in the unit also indexes the session's
+// text: searchIndexer.indexAfter). Missing responses are failures;
+// already-handled sessions are skipped so a repeated poll cannot publish a
+// result twice. A result or failure whose claim is stale is dropped with a
+// log line (dropStaleBatchResult).
 func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster, publish func(string), batchName string, results []summary.BatchResult) (succeeded, failed int, err error) {
 	sessions, err := store.SummaryBatchSessions(batchName)
 	if err != nil {

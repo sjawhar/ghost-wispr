@@ -72,7 +72,7 @@ func TestR4RealIndexerRefusesWriteAfterDelete(t *testing.T) {
 	entered := client.entered
 	errc := make(chan error, 1)
 	go func() {
-		errc <- idx.IndexSessionAtGeneration(context.Background(), "s", "before bridge private deletion token after bridge "+transcript, generation)
+		errc <- idx.IndexSessionAtGeneration(context.Background(), "s", transcript, generation)
 	}()
 	<-entered
 	span := storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "b", SHA256After: "a"}
@@ -88,16 +88,40 @@ func TestR4RealIndexerRefusesWriteAfterDelete(t *testing.T) {
 	}
 }
 
+// publishR4Text publishes a refinement of session s whose words are text, as
+// a refinement attempt does (storagetest.Refine), and returns the canonical
+// transcript it leaves: the session's text changes, and its generation does
+// not. The summary the publication started, which a refinement's commit
+// makes next and which indexes the refined text, is not made: this package
+// has no session manager, and the test runs that index itself, of the text
+// returned.
+func publishR4Text(t *testing.T, store *storage.SQLiteStore, text string) string {
+	t.Helper()
+	fields := strings.Fields(text)
+	words := make([]storage.RefinedWord, 0, len(fields))
+	for i, word := range fields {
+		words = append(words, storage.RefinedWord{RecordingPath: "recording.mp3", RecordingSHA256: "b", Ordinal: i, Text: word, Start: float64(i), End: float64(i + 1)})
+	}
+	refined := []storage.RefinedSegment{{RecordingPath: "recording.mp3", RecordingSHA256: "b", FirstWordOrdinal: 0, LastWordOrdinal: len(words) - 1, Text: text, Start: 0, End: float64(len(words))}}
+	storagetest.Refine(t, store, "s", storage.RefinedTranscript(words), "test", words, refined)
+	transcript, _, _, err := store.GetCanonicalTranscriptWithGeneration("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transcript
+}
+
 func TestR4RealIndexerPrunesTrailingChunks(t *testing.T) {
 	store, _, _ := r4Store(t)
 	_, _, generation, _ := store.GetCanonicalTranscriptWithGeneration("s")
 	idx := NewIndexer(&gateClient{}, store, 5)
-	long := strings.Repeat("alpha beta gamma delta epsilon ", 6)
+	long := publishR4Text(t, store, strings.Repeat("alpha beta gamma delta epsilon ", 6))
 	if err := idx.IndexSessionAtGeneration(context.Background(), "s", long, generation); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := store.GetEmbeddings("s")
-	if err := idx.IndexSessionAtGeneration(context.Background(), "s", "alpha beta gamma", generation); err != nil {
+	short := publishR4Text(t, store, "alpha beta gamma")
+	if err := idx.IndexSessionAtGeneration(context.Background(), "s", short, generation); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := store.GetEmbeddings("s")

@@ -126,10 +126,8 @@ func TestARateLimitLongerThanMaxRetriesIsWaitedOut(t *testing.T) {
 	chunks := SplitIntoChunks(transcript, 500)
 	g := &limitedGateway{refuse: func(input string, call int) bool { return input == chunks[1] && call <= 6 }}
 	store := newTestStore(t)
-	if err := store.CreateSession("s", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	generation, err := store.DeletionGeneration("s")
+	endedSession(t, store, "s", transcript)
+	transcript, _, generation, err := store.GetCanonicalTranscriptWithGeneration("s")
 	if err != nil {
 		t.Fatal(err)
 	}

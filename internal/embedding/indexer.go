@@ -3,7 +3,9 @@ package embedding
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -25,8 +27,8 @@ const (
 type StoredEmbedding = storage.StoredEmbedding
 
 type EmbeddingStore interface {
-	StoreEmbeddingAtGeneration(sessionID string, chunkIndex int, vector []float32, textHash, model string, generation int) error
-	DeleteEmbeddingChunksAtOrAfterGeneration(sessionID string, chunkIndex, generation int) error
+	StoreEmbeddingAtText(sessionID string, chunkIndex int, vector []float32, textHash, model string, text storage.IndexedText) error
+	DeleteEmbeddingChunksAtOrAfterText(sessionID string, chunkIndex int, text storage.IndexedText) error
 	// GetEmbeddings reads one session's stored chunks, for each index of it;
 	// GetAllEmbeddings reads every session's, once a backfill (unfinished).
 	GetEmbeddings(sessionID string) ([]StoredEmbedding, error)
@@ -92,21 +94,55 @@ func SplitIntoChunks(text string, chunkSize int) []string {
 	return chunks
 }
 
-// IndexSessionAtGeneration indexes only while generation still names the
-// transcript the caller read.
+// IndexSessionAtGeneration indexes transcript, the session's canonical
+// transcript as the caller read it with transcript generation generation. It
+// writes and removes chunks only while the session still has that text at
+// that generation (storage.IndexedText). When the store refuses a write, or
+// the removal of the chunks past the text's end (sql.ErrNoRows: the session
+// no longer has that text at that generation), the chunks written before it
+// stay, and it reads the session's text again: while the generation is still
+// generation and the text is another, it indexes that text, which replaces
+// them, and again after each such refusal. So a writer that changes the text
+// at the same generation and indexes nothing, as a Resummarize's read of it
+// can, leaves the chunks of the text as it now is, also when every chunk of
+// the text read was already stored. It returns the refusal once the text
+// read is the one refused, or once the generation moved (a segment deletion,
+// a merge): a moved generation stops the run, and the route that moved it
+// owes the session's next summary, whose store starts an index of the text
+// the session then has. A read that fails ends it with both errors.
 func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, transcript string, generation int) error {
-	return i.indexSession(ctx, sessionID, transcript, generation)
+	for {
+		err := i.indexSession(ctx, sessionID, transcript, generation)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// The store refused a write or a removal: the session no longer has
+		// transcript at generation. Its text as it now is is indexed while
+		// the generation is the same. A moved generation stops the run: the
+		// route that moved it owes the session's next summary, whose store
+		// starts an index. The same text read again has no change to follow.
+		now, _, nowGeneration, readErr := i.store.GetCanonicalTranscriptWithGeneration(sessionID)
+		if readErr != nil {
+			return errors.Join(err, fmt.Errorf("read the session's text again after the refused write: %w", readErr))
+		}
+		if nowGeneration != generation || now == transcript {
+			return err
+		}
+		transcript = now
+	}
 }
 
 // indexSession embeds each chunk of transcript whose stored vector is
 // missing, of other text or of another model, one chunk a call, and stores
 // each vector as it comes: a call refused past the retry policy fails the
 // index with the chunks embedded before it kept, and the next index of the
-// session (BackfillMissing finds it) sends only the rest.
+// session (BackfillMissing finds it) sends only the rest. A transcript with
+// no words has no chunks: its index removes the session's chunks.
 func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string, generation int) error {
+	text := storage.IndexedText{Transcript: transcript, Generation: generation}
 	chunks := SplitIntoChunks(transcript, i.chunkSize)
 	if len(chunks) == 0 {
-		return nil
+		return i.store.DeleteEmbeddingChunksAtOrAfterText(sessionID, 0, text)
 	}
 
 	// The session's own chunks only: a backfill indexes many sessions, and a
@@ -122,7 +158,7 @@ func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string
 	}
 
 	// Chunks past the transcript's end go first, so none outlives a failure.
-	if err := i.store.DeleteEmbeddingChunksAtOrAfterGeneration(sessionID, len(chunks), generation); err != nil {
+	if err := i.store.DeleteEmbeddingChunksAtOrAfterText(sessionID, len(chunks), text); err != nil {
 		return err
 	}
 	for idx, chunk := range chunks {
@@ -141,7 +177,7 @@ func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string
 		if len(vectors) != 1 {
 			return fmt.Errorf("embed returned %d vectors for chunk %d", len(vectors), idx)
 		}
-		if err := i.store.StoreEmbeddingAtGeneration(sessionID, idx, vectors[0], h, i.model, generation); err != nil {
+		if err := i.store.StoreEmbeddingAtText(sessionID, idx, vectors[0], h, i.model, text); err != nil {
 			return fmt.Errorf("store embedding chunk %d: %w", idx, err)
 		}
 	}
@@ -207,10 +243,11 @@ func (i *Indexer) BackfillMissing(ctx context.Context) error {
 }
 
 // unfinished are the sessions with stored chunks that do not cover their
-// transcript: a chunk missing or of other text, or one past its end. An
-// index a refused call stopped part way leaves one, as does a re-index that
-// failed. The model is not compared: a session whose chunks a former model
-// embedded is embedded again when it is next indexed, as before.
+// transcript: a chunk missing or of other text, or one past its end, as the
+// chunks of a session whose text now has no words are. An index a refused
+// call stopped part way leaves one, as does a re-index that failed. The
+// model is not compared: a session whose chunks a former model embedded is
+// embedded again when it is next indexed, as before.
 func (i *Indexer) unfinished() ([]string, error) {
 	all, err := i.store.GetAllEmbeddings()
 	if err != nil {
@@ -238,11 +275,9 @@ func (i *Indexer) unfinished() ([]string, error) {
 }
 
 // covers says whether stored, chunk index → text hash, holds chunks and no
-// more. An empty transcript has nothing to index.
+// more. A transcript with no words has no chunks, so any stored chunk is
+// past its end.
 func covers(stored map[int]string, chunks []string) bool {
-	if len(chunks) == 0 {
-		return true
-	}
 	if len(stored) != len(chunks) {
 		return false
 	}

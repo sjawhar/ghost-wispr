@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
@@ -18,24 +19,39 @@ const searchIndexWarningKey = "search-index"
 // the embedding provider refused the last one.
 const searchQuestionWarningKey = "search-question"
 
+// searchIndexChunkWords is the size, in words, of each chunk of a session's
+// text that search's index embeds.
+const searchIndexChunkWords = 500
+
+// summaryIndexTimeout bounds the index a stored summary starts
+// (searchIndexer.indexSessionNow), as the session manager bounds the index
+// of a summary it stores.
+const summaryIndexTimeout = 45 * time.Second
+
 // searchIndexer is the embedding indexer as the unit runs it. An index the
-// provider refuses, at a session's end or in a backfill, puts the index
-// warning on /api/status, naming embedding.model and the provider's status
-// and code. Only a backfill of the sessions with missing embeddings that
-// works clears it: a session's index that works while it is up asks for that
-// backfill (requestBackfill), as does a settings save that changes what
-// embedding.model signs in with (followSignIn), so the sessions the provider
-// refused are indexed with no restart. A question semantic search answers
-// leaves it (searchQueries has a warning of its own). An index that fails
-// another way (a timeout, a deletion under way) leaves it as it is.
+// provider refuses, at a session's end, after a summary or in a backfill,
+// puts the index warning on /api/status, naming embedding.model and the
+// provider's status and code. Only a backfill of the sessions with missing
+// embeddings that works clears it: a session's index that works while it is
+// up asks for that backfill (requestBackfill), as does a settings save that
+// changes what embedding.model signs in with (followSignIn), so the sessions
+// the provider refused are indexed with no restart. A question semantic
+// search answers leaves it (searchQueries has a warning of its own). An
+// index that fails another way leaves it as it is: a timeout, a deletion
+// under way, or a write refused because the session's text changed that the
+// index could not follow (the generation moved, the text read again is the
+// one refused, or that read failed).
 type searchIndexer struct {
 	*embedding.Indexer
 	ref      string // embedding.model, as the warning names it
 	warnings *warningsRegistry
 	ctx      context.Context // the unit's: a background backfill ends with it
-	// background admits each background backfill as work the stop cuts off
-	// and waits for (the session manager's); nil runs it under ctx alone.
+	// background admits each background backfill, and each index a stored
+	// summary starts, as work the stop cuts off and waits for (the session
+	// manager's); nil runs it under ctx alone.
 	background backgroundWork
+	// store is what indexSessionNow reads a session's text from.
+	store embedding.EmbeddingStore
 
 	mu      sync.Mutex
 	refused bool // the index warning is up
@@ -48,9 +64,9 @@ type searchIndexer struct {
 // backfills run as work background admits, until ctx ends or the stop cuts
 // them off.
 func newSearchIndexer(ctx context.Context, background backgroundWork, client embedding.Client, model, ref string, store embedding.EmbeddingStore, warnings *warningsRegistry) *searchIndexer {
-	indexer := embedding.NewIndexer(client, store, 500)
+	indexer := embedding.NewIndexer(client, store, searchIndexChunkWords)
 	indexer.SetModel(model)
-	return &searchIndexer{Indexer: indexer, ref: ref, warnings: warnings, ctx: ctx, background: background}
+	return &searchIndexer{Indexer: indexer, ref: ref, warnings: warnings, ctx: ctx, background: background, store: store}
 }
 
 // IndexSessionAtGeneration indexes a session. A refusal puts up the index
@@ -69,6 +85,51 @@ func (s *searchIndexer) IndexSessionAtGeneration(ctx context.Context, sessionID,
 		s.requestBackfill()
 	}
 	return nil
+}
+
+// indexAfter returns publish as the unit's summary writers are handed it
+// (resummarizeUnder, summarizeClaimed, the batch job's results and
+// failures, the empty summaries, the repair of stored summaries): each
+// calls it once it stored a session's summary, or the summary's failure, and
+// it starts an index of the session's text as it now is (indexSessionNow),
+// then publishes. These writers index nothing else, and the session
+// manager's summary indexes only a summary it stored itself: a refinement's
+// commit whose summary a Resummarize took stores and indexes nothing, so
+// without this index the session could end with a completed summary and
+// none of its text's chunks. An index of text the session no longer has
+// writes nothing (storage.IndexedText), and an index of a text already
+// indexed embeds nothing, so an index more than needed costs only reads.
+func (s *searchIndexer) indexAfter(publish func(sessionID string)) func(sessionID string) {
+	return func(sessionID string) {
+		s.indexSessionNow(sessionID)
+		publish(sessionID)
+	}
+}
+
+// indexSessionNow indexes session sessionID's text as it is when the index
+// runs, at the transcript generation read with it
+// (GetCanonicalTranscriptWithGeneration), in the background, as work the
+// stop cuts off and waits for (backgroundWork.Go), for at most
+// summaryIndexTimeout. A failure is logged; a refusal puts up the index
+// warning (IndexSessionAtGeneration).
+func (s *searchIndexer) indexSessionNow(sessionID string) {
+	index := func(ctx context.Context) {
+		transcript, _, generation, err := s.store.GetCanonicalTranscriptWithGeneration(sessionID)
+		if err != nil {
+			slog.Warn("the session's text could not be read to index it after its summary", "session_id", sessionID, "error", err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(ctx, summaryIndexTimeout)
+		defer cancel()
+		if err := s.IndexSessionAtGeneration(ctx, sessionID, transcript, generation); err != nil {
+			slog.Warn("embedding index after a summary failed", "session_id", sessionID, "error", err)
+		}
+	}
+	if s.background == nil {
+		go index(s.ctx)
+		return
+	}
+	s.background.Go(index)
 }
 
 // BackfillMissing indexes every session with no embeddings or with
