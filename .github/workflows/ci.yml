@@ -8,6 +8,15 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the CI run of its older commit, queued or running: that run
+# only holds runners that other runs wait for. Every other run (a push to main) has a group of its
+# own, so it is never cancelled and never waits for another run. One group for those runs would
+# not do even without cancel-in-progress: GitHub cancels a run that waits in a group when a third
+# run arrives in it. The groups begin with ci-, so no other workflow's run is in them.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   go:
     name: Go
