@@ -595,3 +595,85 @@ func TestTheDeletionRecoveryReadsWhetherTheStartRanTheBackfillNotTheSettingNow(t
 		})
 	}
 }
+
+// TestTheStartsRetryMakesNoSummaryAnotherMakerOwns fails if the start's
+// automatic retry, after an end that makes no summary, makes one another
+// maker owns (summarizeOwedAfterRetry). Another attempt's refinement is
+// pending when the retry's entry check refuses it: that attempt's commit
+// makes the summary, and the retry makes none. The retry's refinement
+// fails and the summary its failure's write started fails at the model
+// (storage's FailRefinement): that was the summary's attempt, and the
+// retry makes no second call.
+func TestTheStartsRetryMakesNoSummaryAnotherMakerOwns(t *testing.T) {
+	runParallel(t)
+	const id = "20261120080131"
+	failing := batchFunc(func(context.Context, string) (transcribe.BatchResult, error) {
+		return transcribe.BatchResult{}, errors.New("the transcription service refused the recording")
+	})
+	for _, tc := range []struct {
+		name        string
+		transcriber transcribe.BatchTranscriber
+		pending     bool   // another attempt's refinement is pending after the start's recovery
+		refused     bool   // the entry check refuses the retry
+		want        string // the summary's status after the retry
+		calls       int    // the summarizer calls the retry makes
+	}{
+		{"another attempt's refinement is pending when the entry check refuses the retry", &transcriptions{}, true, true, storage.SummaryPending, 0},
+		{"its refinement failed and the summary the failure started failed at the model", failing, false, false, storage.SummaryFailed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := openResumeStore(t, filepath.Join(t.TempDir(), "retry-other-maker.db"))
+			cutOffRefinement(t, store, id, endedWithALine(t, store, dir, id, time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)))
+			recovery := recoverAtStart(store)
+			if _, err := store.RecoverInterruptedSummaries(); err != nil {
+				t.Fatal(err)
+			}
+			if !store.StartRetryOwns(id) {
+				t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", store.StartRetries())
+			}
+			if tc.pending {
+				// Another attempt, such as a person's Retry whose restore
+				// left the refinement pending, owns the outcome now.
+				if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementPending, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summaries := phaseFailing{sessionSummaries: &sessionSummaries{}, fail: "retry"}
+			if tc.pending {
+				summaries.fail = "" // every call answers
+			}
+			manager := session.NewManager(store, nil, summaries, nil, session.NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			manager.SetBatchTranscriber(tc.transcriber)
+			runner := deletionRunnerOf(t, store, manager, dir)
+			recovery.retryRefused = runner.automaticRetryRefused
+			if tc.refused {
+				recovery.retryRefused = func(context.Context, string) error {
+					return errors.New("no recording is available on this unit or Drive")
+				}
+			}
+			recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+			summaries.setPhase("retry")
+			recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+			recovery.retries.Wait()
+			joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := manager.StopBackground(joinCtx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := summaries.count("retry", id)
+			t.Logf("refinement %q %q, resume %q; summary %q; summarizer calls %d", got.RefinementStatus, got.RefinementError, resumeOf(t, store, id), got.SummaryStatus, calls)
+			if !tc.pending && got.RefinementStatus != storage.RefinementFailed {
+				t.Fatalf("UNKNOWN: the retry left the refinement %q; the case needs its failure recorded", got.RefinementStatus)
+			}
+			if got.SummaryStatus != tc.want || calls != tc.calls {
+				t.Errorf("FAULT: the retry left the summary %q after %d summarizer calls; want %q after %d", got.SummaryStatus, calls, tc.want, tc.calls)
+			}
+		})
+	}
+}
