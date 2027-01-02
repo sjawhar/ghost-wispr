@@ -472,9 +472,11 @@ func TestAnAnswerWhoseReplyRouteEndedGoesToTheDeliverysOwnRoute(t *testing.T) {
 	}{
 		{"the route ended (410 API_ROUTE_ENDED)", "session:pi-session", http.StatusGone, "API_ROUTE_ENDED", "/api/v2/deliveries/" + id + ":session:pi-session/replies"},
 		{"the route is gone (404 NO_ROUTE)", "session:pi-session", http.StatusNotFound, "NO_ROUTE", "/api/v2/deliveries/" + id + ":session:pi-session/replies"},
+		{"the v1 address is gone (410 API_V1_ENDED)", "session:pi-session", http.StatusGone, "API_V1_ENDED", "/api/v2/deliveries/" + id + ":session:pi-session/replies"},
 		{"a role's mention, after the route ended", "role:notes", http.StatusGone, "API_ROUTE_ENDED", "/api/v2/deliveries/" + id + ":role:notes/replies"},
 		{"an address stored with no target, after the route ended", "", http.StatusGone, "API_ROUTE_ENDED", "/api/v2/deliveries/" + id + ":session:pi-session/replies"},
 		{"control: the comment is unknown (404 COMMENT_NOT_FOUND)", "session:pi-session", http.StatusNotFound, "COMMENT_NOT_FOUND", ""},
+		{"control: a 410 that is not of the route (410 COMMENT_DELETED)", "session:pi-session", http.StatusGone, "COMMENT_DELETED", ""},
 		{"control: Dispatch is busy (503)", "session:pi-session", http.StatusServiceUnavailable, "OVERLOADED", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
