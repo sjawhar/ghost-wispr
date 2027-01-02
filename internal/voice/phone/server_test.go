@@ -3,10 +3,13 @@ package phone
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -20,7 +23,7 @@ const (
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	s, err := NewServer(ServerConfig{PathToken: testToken, Logins: []string{testLogin}, Engine: "test",
+	s, err := NewServer(ServerConfig{PathToken: testToken, Login: testLogin, Engine: "test",
 		NewCall: func(context.Context, func(bool, []byte) error, voice.Seed) (*Call, error) {
 			return nil, errors.New("no voice in this test")
 		}})
@@ -41,7 +44,9 @@ func TestTheServerServesOnlyTheTokenPathToAnAllowedLogin(t *testing.T) {
 		want              int
 	}{
 		{"control: the token path and an allowed login", "/" + testToken + "/", testLogin, http.StatusOK},
-		{"control: the login in another case", "/" + testToken + "/app.js", "PERSON@example.com", http.StatusOK},
+		{"control: the allowed login on a page file", "/" + testToken + "/app.js", testLogin, http.StatusOK},
+		{"the login in another case", "/" + testToken + "/", "PERSON@example.com", http.StatusNotFound},
+		{"the login with surrounding space", "/" + testToken + "/", " " + testLogin + " ", http.StatusNotFound},
 		{"no token", "/", testLogin, http.StatusNotFound},
 		{"part of the token", "/" + testToken[:16] + "/", testLogin, http.StatusNotFound},
 		{"the token without its slash", "/" + testToken, testLogin, http.StatusNotFound},
@@ -74,6 +79,34 @@ func TestTheServerServesOnlyTheTokenPathToAnAllowedLogin(t *testing.T) {
 				t.Errorf("Content-Security-Policy = %q, want default-src 'self'", csp)
 			}
 		})
+	}
+}
+
+// TestTheServerComparesTheLoginExactly fails if a login that differs from
+// the allowed one in any byte gets in: another case, or a character that
+// Unicode case mapping turns into an ASCII letter (the Kelvin sign into "k",
+// "İ" into "i"). The control is the allowed login itself, which gets in.
+func TestTheServerComparesTheLoginExactly(t *testing.T) {
+	s, err := NewServer(ServerConfig{PathToken: testToken, Login: "kim@example.com", Engine: "test",
+		NewCall: func(context.Context, func(bool, []byte) error, voice.Seed) (*Call, error) { return nil, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for login, want := range map[string]int{
+		"kim@example.com":       http.StatusOK,
+		"KIM@EXAMPLE.COM":       http.StatusNotFound,
+		"Kim@example.com":       http.StatusNotFound,
+		"\u212Aim@example.com":  http.StatusNotFound,
+		"k\u0130m@example.com":  http.StatusNotFound,
+		"kim@example.com" + " ": http.StatusNotFound,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/"+testToken+"/", nil)
+		r.Header.Set(LoginHeader, login)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("login %q: status %d, want %d", login, w.Code, want)
+		}
 	}
 }
 
@@ -113,17 +146,145 @@ func TestTheSocketRefusesAnotherOrigin(t *testing.T) {
 	}
 }
 
+func TestTheUnixProxyPreservesThePublicOrigin(t *testing.T) {
+	const publicHost = "voice.example:8443"
+	s := testServer(t)
+	proxyRequest := func(r *http.Request) {
+		// Tailscale Serve's Unix proxy sends the public host and scheme in
+		// these headers, and uses localhost as the upstream HTTP Host.
+		r.Host = "localhost"
+		r.Header.Set("X-Forwarded-Host", publicHost)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set(LoginHeader, testLogin)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyRequest(r)
+		s.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/" + testToken + "/ws"
+	for _, tc := range []struct {
+		origin string
+		want   int
+	}{
+		{"https://" + publicHost, http.StatusSwitchingProtocols},
+		{"http://" + publicHost, http.StatusForbidden},
+		{"https://localhost", http.StatusForbidden},
+		{"https://other.example:8443", http.StatusForbidden},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			conn, resp, err := websocket.DefaultDialer.Dial(url, http.Header{"Origin": {tc.origin}})
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if resp == nil || resp.StatusCode != tc.want {
+				t.Fatalf("WebSocket handshake: %v, %v; want status %d", resp, err, tc.want)
+			}
+			_ = resp.Body.Close()
+		})
+	}
+	req := httptest.NewRequest(http.MethodGet, "/"+testToken+"/", nil)
+	proxyRequest(req)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "wss://"+publicHost+" ") {
+		t.Errorf("the page does not allow a WebSocket at its public address: %s", csp)
+	}
+}
+
+func TestTheWebSocketRequiresTheOwnerLoginBeforeStartingACall(t *testing.T) {
+	var starts atomic.Int32
+	s, err := NewServer(ServerConfig{PathToken: testToken, Login: testLogin,
+		NewCall: func(context.Context, func(bool, []byte) error, voice.Seed) (*Call, error) {
+			starts.Add(1)
+			return nil, errors.New("no voice in this test")
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/" + testToken + "/ws"
+	for _, login := range []string{"", "other@example.com"} {
+		t.Run(login, func(t *testing.T) {
+			h := http.Header{"Origin": {srv.URL}}
+			if login != "" {
+				h.Set(LoginHeader, login)
+			}
+			conn, resp, err := websocket.DefaultDialer.Dial(url, h)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			if resp == nil || resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("WebSocket handshake for %q: %v, %v; want 404", login, resp, err)
+			}
+			if got := starts.Load(); got != 0 {
+				t.Errorf("started %d calls with a refused login", got)
+			}
+		})
+	}
+}
+
+func TestStoppingTheHTTPServerCancelsAnOpeningCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opening, finished, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(release)
+	s, err := NewServer(ServerConfig{PathToken: testToken, Login: testLogin,
+		NewCall: func(ctx context.Context, _ func(bool, []byte) error, _ voice.Seed) (*Call, error) {
+			close(opening)
+			defer close(finished)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return nil, errors.New("test released a call after detecting stuck shutdown")
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(s)
+	srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
+	srv.Start()
+	defer srv.Close()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/" + testToken + "/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(url, http.Header{"Origin": {srv.URL}, LoginHeader: {testLogin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	select {
+	case <-opening:
+	case <-time.After(time.Second):
+		t.Fatal("the call did not start")
+	}
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("stopping the HTTP server did not cancel the opening WebSocket call")
+	}
+}
+
 // TestNewServerRefusesAWeakGate fails if a server starts with a short path
-// token or with no allowed login.
+// token, with no allowed login, or with a login that has surrounding space
+// (no header tailscale serve sends could equal it).
 func TestNewServerRefusesAWeakGate(t *testing.T) {
 	newCall := func(context.Context, func(bool, []byte) error, voice.Seed) (*Call, error) { return nil, nil }
-	if _, err := NewServer(ServerConfig{PathToken: "short", Logins: []string{testLogin}, NewCall: newCall}); err == nil {
+	if _, err := NewServer(ServerConfig{PathToken: "short", Login: testLogin, NewCall: newCall}); err == nil {
 		t.Error("a short path token was taken")
 	}
-	if _, err := NewServer(ServerConfig{PathToken: testToken, Logins: []string{" "}, NewCall: newCall}); err == nil {
-		t.Error("a server with no login was made")
+	for _, login := range []string{"", " ", " " + testLogin} {
+		if _, err := NewServer(ServerConfig{PathToken: testToken, Login: login, NewCall: newCall}); err == nil {
+			t.Errorf("a server with the login %q was made", login)
+		}
 	}
-	if _, err := NewServer(ServerConfig{PathToken: testToken, Logins: []string{testLogin}, NewCall: newCall}); err != nil {
+	if _, err := NewServer(ServerConfig{PathToken: testToken, Login: testLogin, NewCall: newCall}); err != nil {
 		t.Errorf("control: a sound gate was refused: %v", err)
 	}
 }

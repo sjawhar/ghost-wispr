@@ -603,6 +603,36 @@ func (d *Dispatch) People(ctx context.Context) ([]Person, error) {
 	return people, err
 }
 
+// Me is the person the client's token acts for: the person of Dispatch's
+// GET /api/v2/me, exactly as Dispatch writes it (a lower-case email), since
+// the page compares logins byte for byte. An agent session's token names
+// its person there too. A token that names no person is an error, and so is
+// an answer that puts the token where the person goes: the answer is
+// redacted before it is read (redact skips a token shorter than minRedact,
+// so the person is also checked against the token itself), and that person
+// would be no login anyone has. A person with surrounding space is an error
+// too: no Tailscale login header has it (the header's value is read without
+// it), so NewServer refuses it.
+func (d *Dispatch) Me(ctx context.Context) (string, error) {
+	var me struct {
+		Person string `json:"person"`
+	}
+	if err := d.call(ctx, http.MethodGet, "me", "/api/v2/me", nil, &me); err != nil {
+		return "", err
+	}
+	person := me.Person
+	if strings.TrimSpace(person) == "" {
+		return "", errors.New("GET me: Dispatch says the token acts for no person")
+	}
+	if strings.Contains(person, redacted) || (d.token != "" && strings.Contains(person, d.token)) {
+		return "", errors.New("GET me: Dispatch put the token where the person goes")
+	}
+	if strings.TrimSpace(person) != person {
+		return "", fmt.Errorf("GET me: Dispatch names the person %q with surrounding space, which no login has", person)
+	}
+	return person, nil
+}
+
 // Agent is an agent session Dispatch lists.
 type Agent struct {
 	SessionID    string `json:"session_id"`
