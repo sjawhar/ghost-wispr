@@ -37,7 +37,11 @@ type Call struct {
 	HeardTo   time.Time
 	// Talk is what was said in the call's meeting from exchange from on, up to
 	// now, later exchanges than the call's included. nil: Heard alone.
-	Talk           func(from int) Talk
+	Talk func(from int) Talk
+	// Deleted reports whether words of the call's meeting were deleted since the
+	// call was made: its arguments can hold them. It takes the lock that a delete
+	// takes, so a delete comes before its answer or after it. nil: none was.
+	Deleted        func() bool
 	act            string
 	resolvedPerson string
 	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct

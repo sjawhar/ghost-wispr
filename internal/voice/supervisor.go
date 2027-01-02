@@ -3321,7 +3321,7 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
-	c.call.Talk = l.talkOf(ex.meeting)
+	c.call.Talk, c.call.Deleted = l.talkOf(ex.meeting), l.deletedSinceLocked(ex.meeting)
 	if l.cfg.Recorder != nil {
 		c.call.Record = l.recordOfCall(c, ex.sessionID)
 	}
@@ -4133,6 +4133,17 @@ func (l *Loop) talkOf(m *loopMeeting) func(int) tools.Talk {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		return m.talk(from)
+	}
+}
+
+// deletedSinceLocked is a call's Deleted: whether words of m were deleted after
+// now. As talkOf, it holds m alone.
+func (l *Loop) deletedSinceLocked(m *loopMeeting) func() bool {
+	before := m.erased
+	return func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return m.erased != before
 	}
 }
 

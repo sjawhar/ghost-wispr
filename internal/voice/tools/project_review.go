@@ -332,11 +332,11 @@ type review struct {
 	keys                      []string
 	exchange, from            int
 	talk                      func(from int) Talk
+	deleted                   func() bool // Call.Deleted
 	heard                     string
 	judged, yesOn             Talk
 	filed                     []string // the titles of the issues filed from what r reads when judged was judged (filedInLocked)
 	took                      []int    // the questions in projectState.asks whose answer r took
-	erased                    int      // how often words of the meeting were deleted before the call came (Talk.Erased)
 	// yes is the first review's yes on the reading of the whole meeting: every
 	// line, the voice's own words and the lines that can be them heard back
 	// among them. held is what then held the call's write back
@@ -370,6 +370,11 @@ func (r *review) read() (t Talk, heard int) {
 	t.Lines = lines
 	return t, heard
 }
+
+// stale reports whether words of the meeting were deleted since the call was
+// made: its title and its text can hold them, so it files nothing. It takes the
+// loop's lock, so never with s.mu held.
+func (r *review) stale() bool { return r.deleted != nil && r.deleted() }
 
 // kept is nil while the words of t, read before, are all still in the meeting,
 // and errErased once any was deleted. Each request to a model asks it right
@@ -431,12 +436,8 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	if s.actConfig.NamesProject == nil {
 		return errorResult(errors.New("nothing was filed: no model is set to check that the room named this project"))
 	}
-	r := &review{session: c.SessionID, call: c.ID, key: key, title: title, issue: issueOf(c.SessionID, key, title), keys: c.keys, exchange: c.Exchange, talk: c.Talk, heard: c.Heard}
+	r := &review{session: c.SessionID, call: c.ID, key: key, title: title, issue: issueOf(c.SessionID, key, title), keys: c.keys, exchange: c.Exchange, talk: c.Talk, deleted: c.Deleted, heard: c.Heard}
 	c.reviewed = r
-	// The title and the text of the call can hold words that are deleted while
-	// it waits, so judge stops it after a delete.
-	begun, _ := r.read()
-	r.erased = begun.Erased
 	if told, filed := s.filedAlready(ctx, c, r.issue, false); filed {
 		_, r.heardAtFirst = r.read()
 		return told
@@ -490,10 +491,11 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 	if !last {
 		said = s.saidTalk(r, t)
 	}
+	stale := r.stale()
 	s.mu.Lock()
 	st := s.stateLocked(r.session)
 	seeLocked(st, t)
-	if t.Erased != r.erased {
+	if stale {
 		s.mu.Unlock()
 		f.decided, f.deleted = true, true
 		return erasedResult(r.key), false
@@ -1425,18 +1427,14 @@ func (s *Set) saidTalk(r *review, t Talk) Talk {
 // recheck judges a's filing once more right before its write, when the room's
 // words are not those that were judged, or the issues filed from them are not
 // those the request check was told of; nil lets it write. It stops a write
-// whose words were deleted meanwhile, or whose project the room has since to
-// name by its key.
+// whose project the room has since to name by its key. Last of all, as the
+// write starts, it stops one whose words were deleted since its call was made.
 func (s *Set) recheck(ctx context.Context, a *Act) error {
 	r := a.review
 	if r == nil {
 		return &writeStopped{errorResult(errors.New("nothing was filed: the project of this issue was not checked"))}
 	}
 	now, _ := r.read()
-	if now.Erased != r.judged.Erased {
-		r.held = "words deleted"
-		return &writeStopped{erasedResult(r.key)}
-	}
 	s.mu.Lock()
 	refusal, stop := keyNotSaid(s.stateLocked(r.session), r.issue.project, r.key, now)
 	filed := titlesOf(s.filedInLocked(r))
@@ -1448,14 +1446,17 @@ func (s *Set) recheck(ctx context.Context, a *Act) error {
 	// The same words from the room, unless a line it said is now more than
 	// one (the recorder can end an interim as two lines), and the same issues
 	// filed in the project.
-	if sameWords(now, r.judged) && (roomLines(now) <= 1 || roomLines(r.judged) > 1) && slices.Equal(filed, r.filed) {
-		return nil
+	if !sameWords(now, r.judged) || roomLines(now) > 1 && roomLines(r.judged) <= 1 || !slices.Equal(filed, r.filed) {
+		told, yes := s.judge(ctx, r, now, true)
+		if !yes {
+			return &writeStopped{told}
+		}
+		r.judged = r.yesOn
 	}
-	told, yes := s.judge(ctx, r, now, true)
-	if !yes {
-		return &writeStopped{told}
+	if r.stale() {
+		r.held = "words deleted"
+		return &writeStopped{erasedResult(r.key)}
 	}
-	r.judged = r.yesOn
 	return nil
 }
 

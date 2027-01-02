@@ -136,10 +136,15 @@ func (m *meeting) call(id, project, title string) Call {
 			heard = append(heard, l.Words)
 		}
 	}
-	exchange := m.exchange
+	exchange, erased := m.exchange, m.erased
 	m.mu.Unlock()
 	c := fileIssueCall(id, project, title, exchange, strings.Join(heard, " "))
 	c.Talk = m.talk
+	c.Deleted = func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.erased != erased
+	}
 	return c
 }
 

@@ -150,6 +150,66 @@ func TestNoDeletedWordReachesTheNextExchangesReview(t *testing.T) {
 	}
 }
 
+// deletesFirst is the function set, which a delete of words comes just before:
+// del runs once the loop has started a call and before the set gets it.
+type deletesFirst struct {
+	*tools.Set
+	del func(*tools.Call)
+}
+
+//nolint:gocritic // hugeParam: Tools.Run's contract passes the call by value.
+func (d deletesFirst) Run(ctx context.Context, call tools.Call) tools.Result {
+	d.del(&call)
+	return d.Set.Run(ctx, call)
+}
+
+// TestADeleteRightAfterTheVoicesCallFilesNothing fails if a call that the loop
+// started before a segment delete files an issue, though the set reads the
+// meeting only after the delete and the room asks for an issue again: its title
+// can hold the deleted words. The controls: it files with no delete, and so
+// does a call that the voice made after the delete.
+func TestADeleteRightAfterTheVoicesCallFilesNothing(t *testing.T) {
+	runParallel(t)
+	const again = "Wispr, file it in garden."
+	for _, tc := range []struct {
+		name          string
+		before, after bool // the delete comes before the call, or after it
+	}{{"control: no delete", false, false}, {"control: a delete before the call", true, false}, {"a delete after the call", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := filingWriter{filed: make(chan dispatch.NewIssue, 4)}
+			namesIt := func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+				return tools.ProjectNamed, nil
+			}
+			r := newLoopRig(t, true, func(cfg *LoopConfig, rig *loopRig) {
+				cfg.Tools = deletesFirst{Set: tools.New(&tools.Config{Writer: writer, Store: filingStore{}, RequestStands: standsToAll, NamesProject: namesIt,
+					ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }}), del: func(call *tools.Call) {
+					if !tc.after {
+						return
+					}
+					rig.l.SegmentsDeleted("sess-1")
+					rig.hear(again, true)
+					if got := talkLines(call.Talk(0)); len(got) != 1 || !strings.HasSuffix(got[0], again) {
+						t.Errorf("control: after the delete the call reads %q; want the room's new request alone", got)
+					}
+				}}
+			})
+			c := r.wake("file an issue in garden: the KESTREL-MARK gate sticks.")
+			if tc.before {
+				r.l.SegmentsDeleted("sess-1")
+				r.hear(again, true)
+			}
+			if !c.send(fileIssueIn(r, "c1", "GARDEN", "The KESTREL-MARK gate sticks")) {
+				t.Fatal("the loop did not take the call")
+			}
+			eventually(t, "the voice's answer", func() bool { return len(c.answersNow()) == 1 })
+			a := c.answersNow()[0].result
+			if filed := len(writer.filed) == 1; filed == tc.after || (a.Status == tools.StatusOK) == tc.after || strings.Contains(a.Output, "were deleted while the issue was checked") != tc.after {
+				t.Errorf("%d issues filed, and the voice hears %+v", len(writer.filed), a)
+			}
+		})
+	}
+}
+
 // TestNoFilingAfterTheRoomsNoOverWispr fails if an issue is filed after the
 // room said no while Wispr spoke or within 1.5 s after (the red team's E1, E2
 // and F cases on #356), or if that no does not reach the review: over Wispr's

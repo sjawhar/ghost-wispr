@@ -294,6 +294,105 @@ func TestACallThatWaitsWhileWordsAreDeletedFilesNothing(t *testing.T) {
 	}
 }
 
+// A call that the voice made before a delete files nothing, also when the set
+// first reads the meeting after it and the room asks for an issue again: its
+// title and text can hold the deleted words. The controls: with no delete it
+// files, and so does a call made after the delete.
+func TestACallMadeBeforeADeleteFilesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after bool // the delete comes before the call, or after it
+	}{{"no delete", false, false}, {"a delete before the call", true, false}, {"a delete after the call", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newFiledRig(yesToAll, standsToAll)
+			erase := func() {
+				g.m.erase()
+				g.m.room("Wispr, file it in garden.")
+			}
+			g.m.room("Wispr, file an issue in garden: the KESTREL gate.")
+			if tc.before {
+				erase()
+			}
+			c := g.m.call("call-1", "GARDEN", "The KESTREL gate")
+			if tc.after {
+				erase()
+			}
+			r := g.set.Run(context.Background(), c)
+			if filed := len(g.writer.titles()) == 1; filed == tc.after || (r.Status == StatusOK) == tc.after || strings.Contains(r.Output, "were deleted while the issue was checked") != tc.after {
+				t.Errorf("%+v, filed %q", r, g.writer.titles())
+			}
+		})
+	}
+}
+
+// A delete after any of a call's reads of the meeting, the last one before the
+// write among them, files nothing, though the room asks for an issue again. The
+// control: with no delete it files, and counts the reads before the write.
+func TestADeleteBeforeTheWriteStartsFilesNothing(t *testing.T) {
+	const title = "The KESTREL gate"
+	play := func(after int) (r Result, filed, reads int) {
+		g := newFiledRig(yesToAll, standsToAll)
+		g.m.room("Wispr, file an issue in garden: the KESTREL gate.")
+		c := g.m.call("call-1", "GARDEN", title)
+		talk, n := c.Talk, atomic.Int32{} // a call's readings are made side by side
+		c.Talk = func(from int) Talk {
+			said := talk(from)
+			if int(n.Add(1)) == after {
+				g.m.erase()
+				g.m.room("Wispr, file it in garden.")
+			}
+			return said
+		}
+		g.writer.hooks[title] = func(context.Context) error {
+			reads = int(n.Load())
+			return nil
+		}
+		r = g.set.Run(context.Background(), c)
+		return r, len(g.writer.titles()), reads
+	}
+	r, filed, reads := play(0)
+	if r.Status != StatusOK || filed != 1 || reads == 0 {
+		t.Fatalf("control: %+v, %d filed after %d reads; want one", r, filed, reads)
+	}
+	for after := 1; after <= reads; after++ {
+		if r, filed, _ := play(after); r.Status == StatusOK || filed != 0 || !strings.Contains(r.Output, "words of this meeting were deleted") {
+			t.Errorf("deleted after read %d of %d: %+v, %d filed", after, reads, r, filed)
+		}
+	}
+}
+
+// A call that waits while the room has an issue undone and words are deleted
+// files nothing, and the next call, which the voice makes after both, files once:
+// the room's request is late, not lost.
+func TestTheNextCallAfterAnUndoAndADeleteFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, _ := newUndoRig(sameThing)
+		ctx := context.Background()
+		g.m.room("Wispr, file an issue in garden: the hinge.")
+		first := g.set.Run(ctx, g.m.call("call-1", "GARDEN", "The hinge"))
+		act := actRe.FindStringSubmatch(first.Output)
+		if first.Status != StatusOK || act == nil {
+			t.Fatalf("control: the first call: %+v; want it filed", first)
+		}
+		g.m.room("Undo that, and file a new garden issue for the hinge.")
+		h, waiting := holdChecks(g, yesToAll, sameThing), make(chan Result, 1)
+		go func() { waiting <- g.set.Run(ctx, g.m.call("call-2", "GARDEN", "The new hinge")) }()
+		synctest.Wait()
+		if r := g.set.Run(ctx, undoCall("call-3", act[1])); r.Status != StatusOK {
+			t.Fatalf("control: the undo: %+v", r)
+		}
+		g.m.erase()
+		g.m.room("Wispr, file the hinge in garden.")
+		h.open()
+		if r := <-waiting; r.Status == StatusOK || len(g.writer.titles()) != 1 {
+			t.Errorf("the call that waited: %+v, filed %q; want nothing more filed", r, g.writer.titles())
+		}
+		if r := g.set.Run(ctx, g.m.call("call-4", "GARDEN", "The new hinge")); r.Status != StatusOK || len(g.writer.titles()) != 2 {
+			t.Errorf("the next call: %+v, filed %q; want it filed once", r, g.writer.titles())
+		}
+	})
+}
+
 // A call that read the meeting before a delete does not take back that another
 // call saw it.
 func TestAnOlderReadDoesNotTakeADeleteBack(t *testing.T) {
