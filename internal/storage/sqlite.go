@@ -529,6 +529,12 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create app_state table: %w", err)
 	}
 
+	// The unit's record of its Envoy session mail on the native path
+	// (envoy_native.go).
+	if err := createEnvoyNativeTables(s.db); err != nil {
+		return err
+	}
+
 	// deleted_session_files records each session a person's delete or GC's
 	// age delete took, with the files of it to erase (absolute paths, as a
 	// JSON array), in the transaction that deletes the rows

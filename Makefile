@@ -1,6 +1,9 @@
 COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-LDFLAGS    := -X main.Commit=$(COMMIT) -X main.BuildTime=$(BUILD_TIME)
+# The commit of Envoy's Go library that third_party/envoy copies: its build
+# stamp names it in the name of each connection on Envoy's native path.
+ENVOY_COMMIT := $(shell cat third_party/envoy/COMMIT)
+LDFLAGS    := -X main.Commit=$(COMMIT) -X main.BuildTime=$(BUILD_TIME) -X github.com/sjawhar/envoy/internal/buildversion.commit=$(ENVOY_COMMIT)
 
 .PHONY: build frontend-build embed-assets backend-build clean run
 

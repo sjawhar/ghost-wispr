@@ -122,12 +122,18 @@ func (r Reply) fields() (any, string) {
 
 // Publish sends a message to a live role holder without retaining it for a later holder.
 func (s *Session) Publish(ctx context.Context, request *PublishRequest) (PublishResult, error) {
+	return s.Listener.publish(ctx, s.cfg.SessionID, request)
+}
+
+// publish sends a message from session from to a live role holder without
+// retaining it for a later holder.
+func (l *Listener) publish(ctx context.Context, from string, request *PublishRequest) (PublishResult, error) {
 	if err := ValidRole(request.Role); err != nil {
 		return PublishResult{}, err
 	}
 	expectsReply, urgency := request.Reply.fields()
 	body := map[string]any{
-		"source": "agent", "source_session": s.cfg.SessionID,
+		"source": "agent", "source_session": from,
 		"topic": "notifications.role." + request.Role, "message": request.Message,
 		"idempotency_key": request.IdempotencyKey, "expects_reply": expectsReply,
 		"urgency": urgency, "keep": false,
@@ -142,7 +148,7 @@ func (s *Session) Publish(ctx context.Context, request *PublishRequest) (Publish
 		Recipient   string `json:"recipient"`
 		Duplicate   bool   `json:"duplicate"`
 	}
-	if err := s.do(ctx, http.MethodPost, "/v1/messages/publish", nil, body, &answer); err != nil {
+	if err := l.do(ctx, http.MethodPost, "/v1/messages/publish", nil, body, &answer); err != nil {
 		return PublishResult{}, err
 	}
 	if answer.EventID == "" {
@@ -150,3 +156,38 @@ func (s *Session) Publish(ctx context.Context, request *PublishRequest) (Publish
 	}
 	return PublishResult{EventID: answer.EventID, Holder: cmp.Or(answer.Holder, answer.Recipient), HolderState: SessionState(answer.HolderState), Duplicate: answer.Duplicate}, nil
 }
+
+// Caller is the unit's session on the listener's HTTP API alone: it looks
+// up, sends and publishes as the session, as a Session does, and registers
+// nothing, so it holds no delivery and Close has nothing to remove. It is
+// the session while the unit takes its mail on Envoy's native path, where a
+// program does not register at the listener (internal/envoynative).
+type Caller struct {
+	*Listener
+	id string
+}
+
+// Caller is the session id on l's HTTP API alone (Caller).
+func (l *Listener) Caller(id string) (*Caller, error) {
+	if err := ValidSessionID(id); err != nil {
+		return nil, err
+	}
+	return &Caller{Listener: l, id: id}, nil
+}
+
+// ID is the session's id.
+func (c *Caller) ID() string { return c.id }
+
+// Send sends a message from the session, as Session.Send does.
+func (c *Caller) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
+	return c.send(ctx, c.id, request)
+}
+
+// Publish sends a message from the session to a live role holder, as
+// Session.Publish does.
+func (c *Caller) Publish(ctx context.Context, request *PublishRequest) (PublishResult, error) {
+	return c.publish(ctx, c.id, request)
+}
+
+// Close does nothing: a Caller registered nothing.
+func (c *Caller) Close(context.Context) error { return nil }

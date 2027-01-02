@@ -19,6 +19,9 @@ type envoyLifetime struct {
 	deliver func(context.Context, *envoy.Message) error
 	// opener opens the session; its zero value opens it on Envoy.
 	opener envoyOpener
+	// native, when set, has the session follow the path its tokens name
+	// (startEnvoyFollower); nil runs the legacy session alone.
+	native *envoyNativeSetup
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -35,6 +38,10 @@ type envoyRun struct {
 	cancel  context.CancelFunc
 	ready   chan func(context.Context)
 	session envoySession // guarded by envoyLifetime.mu
+	// generation counts the sessions installed in the run, so a legacy
+	// session that opens after the follower moved on installs nothing
+	// (envoyLifetime.install). Guarded by envoyLifetime.mu.
+	generation uint64
 }
 
 type lifetimeState struct {
@@ -150,15 +157,21 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 		}
 		wait = nextEnvoyRetry(wait)
 	}
-	stop, err := startEnvoySession(ctx, l.url, state, l.logger, l.opener, l.deliver, func(session envoySession) {
-		l.mu.Lock()
-		if l.run != run || !l.enabled || l.closed {
+	var stop func(context.Context)
+	var err error
+	if l.native != nil {
+		stop, err = l.startEnvoyFollower(ctx, run, state)
+	} else {
+		stop, err = startEnvoySession(ctx, l.url, state, l.logger, l.opener, l.deliver, func(session envoySession) {
+			l.mu.Lock()
+			if l.run != run || !l.enabled || l.closed {
+				l.mu.Unlock()
+				return
+			}
+			run.session = session
 			l.mu.Unlock()
-			return
-		}
-		run.session = session
-		l.mu.Unlock()
-	})
+		})
+	}
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)
 	}

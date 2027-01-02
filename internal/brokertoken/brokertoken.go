@@ -13,8 +13,10 @@
 // the broker's POST /v1/oauth/token of a Google identity token
 // (urn:envoy:params:oauth:token-type:google-identity) that carries the unit's
 // service account in its email claim, under the session name, declining the
-// launcher credential, which only a caller that enrols a session key reads.
-// The broker accepts the account only while its BROKER_VM_SERVICES lists it.
+// launcher credential, which only a caller that enrols a session key reads,
+// and, where the unit can run Envoy's native path, naming the mail paths it
+// can run (Config.Paths). The broker accepts the account only while its
+// BROKER_VM_SERVICES lists it.
 // The ID token's audience is the one the broker's public GET /v1/settings
 // answers (google_exchange_audience), as a machine's agent-secrets reads it,
 // so the unit needs the broker's URL and nothing else.
@@ -37,6 +39,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +72,11 @@ const (
 	// oauthwire.ConnectionProofMethod and ConnectionProofTarget).
 	connectionProofMethod = "CONNECT"
 	connectionProofTarget = "nats:connect"
+	// formPaths and formMember are the form fields a trade names the mail
+	// paths the unit's program can run in, and asks for the word Member in the
+	// token's authority with (legion oauthwire.FormPaths and FormMember).
+	formPaths  = "envoy_paths"
+	formMember = "envoy_member"
 )
 
 // tokenRenewBefore is how long before its expiry a token is traded again. A
@@ -107,6 +115,13 @@ type Config struct {
 	// service account's email claim, as googleauth.IDToken does with the
 	// unit's credential file.
 	Subject func(ctx context.Context, audience string) (string, error)
+	// Paths are the Envoy mail paths the unit's program can run, such as
+	// {"legacy", "native"}. When there are any, each trade names them in
+	// envoy_paths, joined by one space, and asks for envoy_member=true, as legion's
+	// own client does (cipherclient's Config.Paths): Envoy's move tool moves
+	// only a session whose last sign-in named the native path. Empty, a trade
+	// names neither.
+	Paths []string
 	// Client asks the broker; nil means one with exchangeTimeout. It follows
 	// no redirect: a trade carries the ID token.
 	Client *http.Client
@@ -182,6 +197,18 @@ func loopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// brokerClient is a copy of client, or one with exchangeTimeout when it is
+// nil, that follows no redirect: a trade carries the ID token, and a settings
+// read chooses the audience it is minted for.
+func brokerClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = &http.Client{Timeout: exchangeTimeout}
+	}
+	copied := *client
+	copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &copied
+}
+
 // NewSource makes a Source with a fresh P-256 key. It asks the broker nothing
 // until the first Token.
 func NewSource(config *Config) (*Source, error) {
@@ -196,12 +223,8 @@ func NewSource(config *Config) (*Source, error) {
 	if cfg.Subject == nil {
 		return nil, errors.New("broker token: no subject token source")
 	}
-	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: exchangeTimeout}
-	}
-	client := *cfg.Client
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	cfg.Client = &client
+	cfg.Client = brokerClient(cfg.Client)
+	cfg.Paths = slices.Clone(cfg.Paths)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -496,6 +519,10 @@ func (s *Source) trade(ctx context.Context, issued string) (token string, lifeti
 		"session":             {session},
 		"launcher_credential": {"false"},
 	}
+	if len(s.cfg.Paths) > 0 {
+		form.Set(formPaths, strings.Join(s.cfg.Paths, " "))
+		form.Set(formMember, "true")
+	}
 	endpoint := s.broker.JoinPath(tokenPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(form.Encode()))
 	if err != nil {
@@ -550,35 +577,102 @@ func (s *Source) exchangeAudience(ctx context.Context) (string, error) {
 	if s.audience != "" {
 		return s.audience, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.broker.JoinPath(settingsPath).String(), http.NoBody)
+	audience, err := readExchangeAudience(ctx, s.cfg.Client, s.broker)
+	if err != nil {
+		return "", err
+	}
+	s.audience = audience
+	return s.audience, nil
+}
+
+// readExchangeAudience reads the audience the broker at broker takes a
+// machine's Google identity token for (google_exchange_audience), from its
+// public settings, with client.
+func readExchangeAudience(ctx context.Context, client *http.Client, broker *url.URL) (string, error) {
+	shown := broker.Redacted()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, broker.JoinPath(settingsPath).String(), http.NoBody)
 	if err != nil {
 		return "", fmt.Errorf("broker token: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := s.cfg.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("broker token: read the settings of %s: %w", s.shown(), urlError(err))
+		return "", fmt.Errorf("broker token: read the settings of %s: %w", shown, urlError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
 	if err != nil {
-		return "", fmt.Errorf("broker token: read the settings of %s: %w", s.shown(), urlError(err))
+		return "", fmt.Errorf("broker token: read the settings of %s: %w", shown, urlError(err))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("broker token: %s answered its settings HTTP %d", s.shown(), resp.StatusCode)
+		return "", fmt.Errorf("broker token: %s answered its settings HTTP %d", shown, resp.StatusCode)
 	}
 	var settings struct {
 		Audience string `json:"google_exchange_audience"`
 	}
 	if err := json.Unmarshal(data, &settings); err != nil {
-		return "", fmt.Errorf("broker token: the settings of %s are not JSON", s.shown())
+		return "", fmt.Errorf("broker token: the settings of %s are not JSON", shown)
 	}
 	if strings.TrimSpace(settings.Audience) == "" {
-		return "", fmt.Errorf("broker token: %s names no google_exchange_audience, so it trades no machine's Google identity", s.shown())
+		return "", fmt.Errorf("broker token: %s names no google_exchange_audience, so it trades no machine's Google identity", shown)
 	}
-	s.audience = settings.Audience
-	return s.audience, nil
+	return settings.Audience, nil
 }
+
+// GoogleSubject is the unit's Google identity as the subject of a trade at
+// the broker, minted as each trade of a Source mints it: an ID token for the
+// audience the broker's public settings name, with the unit's service
+// account in its email claim, of the type a machine's Google identity is
+// traded under. Its Token and Describe are those of legion's cipherclient
+// Source, so that client's trades present the same identity as a Source's.
+// The audience is read once.
+type GoogleSubject struct {
+	broker *url.URL
+	client *http.Client
+	mint   func(ctx context.Context, audience string) (string, error)
+
+	mu       sync.Mutex
+	audience string
+}
+
+// NewGoogleSubject is the unit's Google identity for trades at the broker at
+// brokerURL (CheckBrokerURL): mint mints its ID token for an audience, as
+// Config.Subject does. client nil is one with exchangeTimeout; it follows no
+// redirect.
+func NewGoogleSubject(brokerURL string, mint func(ctx context.Context, audience string) (string, error), client *http.Client) (*GoogleSubject, error) {
+	broker, err := CheckBrokerURL(brokerURL)
+	if err != nil {
+		return nil, fmt.Errorf("broker token: the broker URL is refused: %w", err)
+	}
+	if mint == nil {
+		return nil, errors.New("broker token: no subject token source")
+	}
+	return &GoogleSubject{broker: broker, client: brokerClient(client), mint: mint}, nil
+}
+
+// Token is a fresh Google ID token for the broker's exchange audience, and
+// the subject token type it is traded under.
+func (g *GoogleSubject) Token(ctx context.Context) (token, tokenType string, err error) {
+	g.mu.Lock()
+	audience := g.audience
+	g.mu.Unlock()
+	if audience == "" {
+		if audience, err = readExchangeAudience(ctx, g.client, g.broker); err != nil {
+			return "", "", err
+		}
+		g.mu.Lock()
+		g.audience = audience
+		g.mu.Unlock()
+	}
+	token, err = g.mint(ctx, audience)
+	if err != nil {
+		return "", "", fmt.Errorf("broker token: mint the Google ID token: %w", err)
+	}
+	return token, subjectTokenTypeGoogle, nil
+}
+
+// Describe names the identity, for a trade's error: never a token.
+func (g *GoogleSubject) Describe() string { return "the unit's Google identity" }
 
 // oauthCodes are the OAuth error codes a refusal prints: those RFC 6749, RFC
 // 8693 and RFC 9449 define, and the broker's own. Any other code is the

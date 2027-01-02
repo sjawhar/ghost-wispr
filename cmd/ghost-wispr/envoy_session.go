@@ -25,11 +25,13 @@ type envoySession interface {
 // each wait doubled up to envoyRetryMax. Tests give a fake open and a shorter
 // first wait. hub is the broker token the session's listener calls and its
 // NATS connection present (newEnvoyCredential), traded under the session's own
-// id; nil presents none.
+// id; nil presents none. disconnected, when set, is the session's
+// envoy.SessionConfig.Disconnected: the path follower's (startEnvoyFollower).
 type envoyOpener struct {
-	open       func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error)
-	retryFirst time.Duration
-	hub        *brokertoken.Source
+	open         func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error)
+	retryFirst   time.Duration
+	hub          *brokertoken.Source
+	disconnected func()
 }
 
 // natsCredential is hub as the session's NATS credential: the same token and
@@ -81,13 +83,9 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 		for {
 			session, err := opener.openSession(sessionCtx, listener, &envoy.SessionConfig{
 				SessionID: state.SessionID, Resume: state.Resume, SaveResume: state.SaveResume,
-				Title: "Ghost Wispr", Dir: "ghost-wispr", Host: "ghost-wispr", Plugin: "ghost-wispr", PluginVersion: Version,
-				// steer is Dispatch's default delivery mode. Envoy answers a
-				// send to a session that advertises none with the state
-				// no_receiver, which tells the sender that the voice takes no
-				// message, although the message does reach the room.
-				Capabilities: []string{"steer"},
-				Deliver:      deliver, Logger: logger, Credential: opener.natsCredential(),
+				Title: envoyTitle, Dir: envoyDir, Host: envoyHost, Plugin: envoyPlugin, PluginVersion: Version,
+				Capabilities: envoyCapabilities(),
+				Deliver:      deliver, Logger: logger, Credential: opener.natsCredential(), Disconnected: opener.disconnected,
 			})
 			if err == nil {
 				opened(session)

@@ -1096,6 +1096,7 @@ What the voice hears, and where the room's words go:
 | `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
 | `voice.dispatch_token_env` | `GHOST_WISPR_DISPATCH_TOKEN` | The variable that holds the Dispatch token, and so whom the voice acts as |
 | `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
+| `voice.envoy_native_url` (`GHOST_WISPR_VOICE_ENVOY_NATIVE_URL`) | — | The address of Envoy's native message servers, such as `wss://envoy-native.example.test:443/` (`nats://` and `tls://` also). Set, the voice's Envoy session runs on the mail path the broker names for it and changes over without a restart ([Envoy's native path](#envoys-native-path)); it needs `GHOST_WISPR_ENVOY_BROKER_URL`. Empty, the session stays on the listener's path as before. A value that is no such URL, or holds user info, is ignored with a warning |
 
 ### Agents that speak up
 
@@ -1374,6 +1375,35 @@ Pi, `update.sh` writes the variable's `.env` line when `.env` has no such entry,
 update and each start of the recorder, from `pi.env`'s `PI_HOST` and `PI_ENVOY_BROKER_SERVICE`
 (docs/pi-setup.md, "Give the recorder its broker"). The CLI's probe (`agent-probe`) and its other
 Envoy reads present no token, on HTTP or on NATS.
+
+### Envoy's native path
+
+Envoy moves each session from the listener's path ("legacy": the session registers at the
+listener and takes relay frames over NATS) to its native path ("native": the session takes its own
+mail from Envoy's read service, through Envoy's Go library in `third_party/envoy`), and can move it
+back. With `voice.envoy_native_url` set, every token the unit trades names both paths
+(`envoy_paths=legacy native` and `envoy_member=true`), so the session can be moved, and the voice's session
+follows the path each broker token names:
+
+- `native`: the session runs on the native path, and registers nothing at the listener. The log says
+  `envoy: the broker names the native path for the unit's session`, then `envoy: the unit's session
+  runs on the native path`.
+- `legacy`, or an answer that names neither a path nor a problem (an older broker): the session runs
+  on the listener's path as it does without the setting (`envoy: the broker names the legacy path
+  for the unit's session`, `envoy: the unit's session runs on the legacy path`).
+- A problem and no path: what runs keeps running, and the unit asks again. Nothing runs before the
+  broker's first answer; a first trade that fails starts the legacy session.
+
+One path runs at a time. When a move ends the session's connections, the unit trades a new token at
+once and changes over without a restart. Sending, lookups and publishing stay on the listener's HTTP
+API on both paths. On the native path each message goes to the voice as a relay frame's does, and
+the unit records it in its SQLite database before it tells Envoy it is handled, so a message given
+again after a restart is not delivered twice; the record of a handled message lasts 96 hours. At a
+stop the session says goodbye and its mail waits for the next start. Without
+`GHOST_WISPR_ENVOY_BROKER_URL` the start warns `voice.envoy_native_url is set, but no
+GHOST_WISPR_ENVOY_BROKER_URL ...` and the session stays on the listener's path. The release build
+stamps each binary with the library's commit (`third_party/envoy/COMMIT`), which names it in each
+native connection's name.
 
 ## Development
 
