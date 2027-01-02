@@ -9572,10 +9572,10 @@ check_agent_join_cases() {
 # active at the start (UNKNOWN before any change). seal-killed kills the driver while its first stop
 # of the unit holds, with its hold in the database and the .env on the loopback: the next run
 # refuses that .env, changing nothing; once the .env is put back by hand, as that refusal asks, the
-# run after it finds the hold the killed one left, drops it with the unit stopped, and passes.
-# seal-sigpipe closes the driver's output once its hold is in, as a Ctrl-C that ends the tee the
-# output goes through does: the driver's next write finds no reader, and its exit still drops the
-# hold and puts the unit back. The
+# run after it finds the hold the killed one left, drops it with the unit stopped, names the killed
+# run's meetings and deletes them with its own, and passes. seal-sigpipe closes the driver's output
+# once its hold is in, as a Ctrl-C that ends the tee the output goes through does: the driver's next
+# write finds no reader, and its exit still drops the hold and puts the unit back. The
 # step's waits for the fake are the driver's 60 s, as in agent-join, and real, as these cases run at
 # the Pi's pace (pi_pace); a case whose step waits for a wait line or a recovery line that never
 # comes waits all of them.
@@ -9831,6 +9831,12 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_line seal-killed 'holds the hold accept_voice_seal_retry_hold, which an earlier run of this step left when it was killed before its exit dropped it; the step stops ghost-wispr.service, drops it, and starts ghost-wispr.service again'
   expect_line seal-killed 'PASS: seal-retry: the hold an earlier run left: stopped ghost-wispr.service, dropped the hold ('
   expect_exact_line seal-killed "$proven_one"
+  # The killed run's meetings, the ordinary end and its run, are named and deleted with this run's.
+  expect_exact_line seal-killed 'NOTE: seal-retry: the earlier run left the recorder sessions echo-1 echo-2, which its test agent joined; this run deletes each, on the unit and on Drive'
+  [[ $(sort "$root/seal-killed/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2 echo-3 echo-4' ]] \
+    || check_failed "seal-killed: the step deleted $(tr '\n' ' ' <"$root/seal-killed/state/deleted.log" 2>/dev/null), want the killed run's echo-1 and echo-2 and its own echo-3 and echo-4"
+  [[ $(sort "$root/seal-killed/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2 folder-echo-3 folder-echo-4' ]] \
+    || check_failed "seal-killed: the step deleted the Drive folders $(tr '\n' ' ' <"$root/seal-killed/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 to folder-echo-4"
   # A write to an output with no reader: the driver exits through its cleanup, which drops the hold
   # and puts the unit back (the checks below), and ends with SIGPIPE's status.
   expect_rc seal-sigpipe 141

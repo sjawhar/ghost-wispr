@@ -7568,8 +7568,10 @@ seal_summary_count=0 seal_summary_owed=none
 # seal_db DB ACTION [AGENT]: on the unit's database DB, through Python's sqlite3 (the Pi has no
 # sqlite3 command), print: for table, 1 when DB has a joined_agents table and 0 when it has none;
 # for count, how many triggers named as the hold it holds; for on, that count after the hold for
-# AGENT is put in; for off, that count after the hold is dropped. It fails, saying why on stderr,
-# when DB cannot be read or written, or AGENT holds a character the hold's quoted id cannot take.
+# AGENT is put in; for off, that count after the hold is dropped; for left, the recorder sessions
+# that the agent the hold names joined (joined_agents), in the order of its joins, one a line: the
+# meetings of the run that put the hold in. It fails, saying why on stderr, when DB cannot be read
+# or written, AGENT holds a character the hold's quoted id cannot take, or the hold names no agent.
 seal_db() {
   python3 - "$1" "$2" "${3:-}" "$seal_hold_file" "$seal_hold_name" <<'EOF'
 import re
@@ -7588,6 +7590,16 @@ if action == "on":
         connection.executescript(f.read().replace("@AGENT@", agent))
 elif action == "off":
     connection.execute('DROP TRIGGER IF EXISTS "%s"' % name)
+elif action == "left":
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()
+    found = re.search(r"OLD\.agent = '([A-Za-z0-9._:-]+)'", row[0] if row else "")
+    if not found:
+        sys.exit("the hold %s names no test agent" % name)
+    for (session_id,) in connection.execute(
+            "SELECT session_id FROM joined_agents WHERE agent = ? AND session_id != '' GROUP BY session_id ORDER BY min(id)",
+            (found.group(1),)):
+        print(session_id)
+    sys.exit(0)
 print(connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()[0])
 EOF
 }
@@ -7790,7 +7802,7 @@ seal_pause() {
 # leaves its hold in the unit's database, where it would refuse that agent's join end in every later
 # meeting, so the step drops it here, with the unit stopped, starts the unit again, and says so.
 seal_precondition() {
-  local holds table before
+  local holds table before left left_ids=()
   if [[ ! -r $seal_hold_file ]] || ! grep -qx "CREATE TRIGGER $seal_hold_name" "$seal_hold_file"; then
     refuse "cannot read $seal_hold_file beside the driver, or it creates no trigger named $seal_hold_name"
   fi
@@ -7807,6 +7819,18 @@ seal_precondition() {
   fi
   note "$step: $database holds the hold $seal_hold_name, which an earlier run of this step left when it was killed before its exit dropped it; the step stops $unit, drops it, and starts $unit again"
   seal_hold_placed=true
+  # That run's meetings are the step's too: the roster names each one its test agent joined, and
+  # this run's cleanup deletes them, on the unit and on Drive, with its own (join_cleanup).
+  left=$(seal_db "$database" left 2>"$work_dir/seal-db.err") \
+    || unknown "$step: cannot read which meetings the test agent of the earlier run's hold joined in $database: $(seal_db_says)"
+  if [[ -n $left ]]; then
+    mapfile -t left_ids <<<"$left"
+    join_sessions+=("${left_ids[@]}")
+    join_started=true
+    note "$step: the earlier run left the recorder sessions ${left_ids[*]}, which its test agent joined; this run deletes each, on the unit and on Drive"
+  else
+    note "$step: the roster names no recorder session that the earlier run's test agent joined"
+  fi
   seal_readings ''
   before=$seal_summary_count
   seal_restart 'the hold an earlier run left'
