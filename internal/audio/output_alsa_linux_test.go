@@ -788,9 +788,10 @@ func TestALSAStreamLogsTheWayEachCancelTookBack(t *testing.T) {
 // (/proc/self/task/*/schedstat). Since then the mixer has been late by the
 // buffer's slack and by the time the device ran dry; when the threads waited
 // at least that long, the host can have made the underrun, which is UNKNOWN.
-// The mixer thread's own waits are not enough: on a host held to few processors and shared with
-// ten busy loops, 11 of 104 underruns came with it waiting less than a period
-// and the other threads far longer than the device ran dry (INFRA-1027).
+// The mixer thread's own waits are not enough: on a host held to few
+// processors and shared with ten busy loops, 11 of 104 underruns came with it
+// waiting less than a period and the other threads far longer than the device
+// ran dry (INFRA-1027).
 //
 // The waits are evidence, not proof: they miss a thread begun and gone
 // between the two reads, and any delay that is no wait for a processor. So

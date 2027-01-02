@@ -21,13 +21,13 @@ func TestQuotesReadsWordsNotLetters(t *testing.T) {
 		{"", spokenText, false},
 		// One word of the text is a quote when it is a name (a capitalised
 		// word that does not start a sentence) or a number: those are what a
-		// meeting's words reveal alone (ReviewPR89's round 2).
+		// meeting's words reveal alone (the review of #89, round 2).
 		{`unknown word "Priya"`, "Ask Priya about the budget review.", true},
 		{"cannot pronounce 4592", "The issue 4592 is in review.", true},
 		{"invalid voice Ask", "Ask Priya about the budget review.", false},
 		{"permission denied", "Ask Priya about the permission notes.", false},
 		// A name that starts the text is a name too, unless it is a word
-		// that often starts a sentence (ReviewPR89's round 3).
+		// that often starts a sentence (the review of #89, round 3).
 		{`unknown word "Priya"`, "Priya asked about the budget review.", true},
 		{"the request was invalid", "The issue is in review.", false},
 	} {

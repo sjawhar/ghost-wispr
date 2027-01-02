@@ -76,7 +76,7 @@ func neverAnsweringServer(t *testing.T) string {
 // start holds red until it returns, and it returned only once
 // newLiveTranscription's first dial had: against a Deepgram path that accepts
 // and never answers, a tap left the light red for the 15 s handshake limit
-// (ReviewPR77 on #77, finding 3).
+// (the review of #77, finding 3).
 func TestAPauseDuringTheDeepgramDialLetsTheLightGoOff(t *testing.T) {
 	r := startLightRig(t, false)
 	host := neverAnsweringServer(t)
@@ -138,7 +138,7 @@ func (w *blockedWrite) Write(p []byte) (int, error) {
 // TestAPauseDuringAWriteAfterAStallLetsTheLightGoOff fails if a pause leaves
 // the light red while the first audio write after a stall waits on the
 // recording file. The gate's writer confirmed the light red for that write and
-// held it red until the file write returned, which can be never (ReviewPR77 on
+// held it red until the file write returned, which can be never (the review of
 // #77, finding 3).
 func TestAPauseDuringAWriteAfterAStallLetsTheLightGoOff(t *testing.T) {
 	r := startLightRig(t, false)

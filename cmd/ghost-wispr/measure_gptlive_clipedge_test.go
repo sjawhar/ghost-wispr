@@ -56,9 +56,9 @@ func (tc clipEdgeCase) relisten(t *testing.T) (timelineScored, [2]int64) {
 	return s[0], clip
 }
 
-// soldEngine is the region's words with "engine" ending at engineEnd s from the region's start,
+// retainedEngineWords is the region's words with "engine" ending at engineEnd s from the region's start,
 // the retained match the wide clip's start stops at, and "together" at 2.105 to 2.300 s.
-func soldEngine(engineEnd float64) []deepgramWord {
+func retainedEngineWords(engineEnd float64) []deepgramWord {
 	return []deepgramWord{{Word: "lead", End: 0.5}, {Word: "engine", Start: 1, End: engineEnd}, {Word: "together", Start: 2.105, End: 2.3}, {Word: "padding", Start: 3, End: 3.5}}
 }
 
@@ -69,7 +69,7 @@ func soldEngine(engineEnd float64) []deepgramWord {
 // times it first had, 15 ms before its window, read as re-heard inside it (5a79e5e2). Now the part
 // of a frame inside the clip keeps its sound at sample precision, and a word re-timed within one
 // frame of the clip's start or end stays outside, as the clip cannot show its audio past the
-// edge. His control, the clip starting on a frame, FAILs as it did; a word heard well inside its
+// edge. Its control, the clip starting on a frame, FAILs as it did; a word heard well inside its
 // window and the clip's edges is unknown.
 func TestAClipEdgeNeverTakesAWordOut(t *testing.T) {
 	for _, tc := range []struct {
@@ -79,20 +79,20 @@ func TestAClipEdgeNeverTakesAWordOut(t *testing.T) {
 		retimed [2]int64
 		unknown bool
 	}{
-		{"a reviewer's case: the clip starts 5 ms into a sounding frame", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
+		{"a reviewer's case: the clip starts 5 ms into a sounding frame", clipEdgeCase{words: retainedEngineWords(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
 			[2]int64{290520, 312000}, [2]int64{290520, 295200}, false},
-		{"a reviewer's control: the clip starts on a frame", clipEdgeCase{words: soldEngine(2.1), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
+		{"a reviewer's control: the clip starts on a frame", clipEdgeCase{words: retainedEngineWords(2.1), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
 			[2]int64{290400, 312000}, [2]int64{290520, 295200}, false},
-		{"a silent frame after the cut one", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, silent: [2]float64{12120, 12140}, heard: [2]float64{12105, 12300}},
+		{"a silent frame after the cut one", clipEdgeCase{words: retainedEngineWords(2.105), window: [2]float64{12120, 12400}, silent: [2]float64{12120, 12140}, heard: [2]float64{12105, 12300}},
 			[2]int64{290520, 312000}, [2]int64{290520, 295200}, false},
-		{"re-heard inside its window, 15 ms after the clip's start", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12120, 12300}},
+		{"re-heard inside its window, 15 ms after the clip's start", clipEdgeCase{words: retainedEngineWords(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12120, 12300}},
 			[2]int64{290520, 312000}, [2]int64{290880, 295200}, false},
 		{"re-heard inside its window, 15 ms before the clip's end", clipEdgeCase{
 			words:  []deepgramWord{{Word: "lead", End: 0.5}, {Word: "engine", Start: 1, End: 1.5}, {Word: "together", Start: 2.05, End: 2.43}, {Word: "padding", Start: 2.43, End: 3}},
 			window: [2]float64{12000, 12420}, heard: [2]float64{12100, 12415},
 		}, [2]int64{276000, 298320}, [2]int64{290400, 297960}, false},
 		// 0.275 s from the clip's start is 6600.000000000001 samples as a float, rounded up to 6601.
-		{"control: re-heard well inside its window and the clip", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12200, 12380}},
+		{"control: re-heard well inside its window and the clip", clipEdgeCase{words: retainedEngineWords(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12200, 12380}},
 			[2]int64{290520, 312000}, [2]int64{292800, 297121}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

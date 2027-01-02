@@ -11,7 +11,7 @@ import (
 )
 
 // The rule: the microphone is never open while the blink(1) is off. These
-// tests cover the states ReviewPR77 found on #77 (and on main) where it was:
+// tests cover the states the review of #77 found (on #77 and on main) where it was:
 // the wait after a stream error, no_audio, the order of a pause's close and
 // the light, and a light turned off from outside Ghost Wispr.
 

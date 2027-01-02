@@ -81,7 +81,7 @@ func TestAuraWithholdsAWarningThatQuotesTheText(t *testing.T) {
 
 // TestAuraWithholdsACloseReasonThatQuotesTheText fails if the reason with
 // which Deepgram closes the socket, when it quotes the text to speak, reaches
-// the Stream's error (ReviewPR89's round 3).
+// the Stream's error (the review of #89, round 3).
 func TestAuraWithholdsACloseReasonThatQuotesTheText(t *testing.T) {
 	f := startSpeak(t, func(c *speakConn, typ, _ string) {
 		if typ == "Flush" {

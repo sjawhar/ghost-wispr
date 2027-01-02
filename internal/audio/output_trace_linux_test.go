@@ -82,7 +82,7 @@ func spin(d time.Duration) {
 //
 // Go has at most crowdProcs processors where a crowd runs: the subtest that
 // uses it runs in a process of its own (inProcs). With all of a large
-// machine's, the crowd was a thread a processor computing at once, and with a CPU hog
+// machine's, the crowd was one computing thread for each processor, and with a CPU hog
 // on every core most of the test process's threads slept in the kernel for up
 // to 0.8 s at a time, waiting on the lock that guards the process's memory
 // map to map memory or to take a page fault, many of them until the crowd

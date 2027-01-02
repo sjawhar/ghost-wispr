@@ -198,8 +198,8 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 // recording, more than once for one opening, or not at all (R10: the note
 // says "recording"). On the Jabra a sound that plays before the microphone
 // opens holds the light (prepareLightForOpen), so the microphone opened only
-// once the sound and the speaker's idle close had passed (ReviewPR89's round
-// 4).
+// once the sound and the speaker's idle close had passed (the review of #89,
+// round 4).
 func TestTheStartSoundPlaysAtTheFirstAudioRecorded(t *testing.T) {
 	var link voiceLink
 	heard := &soundsHeard{}

@@ -23,7 +23,7 @@ func readmeText(t *testing.T) string {
 // resume with the light missing is refused: while no capture device is
 // present, a resume is accepted and lights nothing (captureGate.RequestResume
 // takes no light check then), and the light is checked once a microphone
-// can open (ReviewPR77 on #77, round 3).
+// can open (the review of #77, round 3).
 func TestTheReadmeSaysAResumeWithNoMicrophoneLightsNothing(t *testing.T) {
 	readme := readmeText(t)
 	for _, words := range []string{
@@ -40,7 +40,7 @@ func TestTheReadmeSaysAResumeWithNoMicrophoneLightsNothing(t *testing.T) {
 // the runbook does not say that, with a microphone that delivers no audio,
 // the light shows red for about 2 s at each retry while nothing is recorded:
 // the mic loop opens the microphone again under red after each no-audio wait
-// (ReviewPR77 on #77, round 2).
+// (the review of #77, round 2).
 func TestTheDocsSayADeadMicrophoneLightsRedAtEachRetry(t *testing.T) {
 	const words = "the light shows red for about 2 s at each retry while nothing is recorded"
 	if !strings.Contains(readmeText(t), words) {

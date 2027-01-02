@@ -4372,7 +4372,7 @@ fake_overran() {
 # (analyse_recording), so where the fake truly overran (fake_overran: its log and the driver's NOTE
 # agree) none of the NOTEs is wanted; otherwise a line must hold one. Either way the caller checks
 # the verdict: UNKNOWN, never PASS. Every case that wants a discontinuity NOTE goes through here, so
-# that a load that brings an overrun cannot fail one of them (k5 of #162 at 41b33cd7, and the
+# that a load that brings an overrun cannot fail one of them (a self-test run of #162 at 41b33cd7, and the
 # review of #162 at 15c3a91f, each found one case).
 expect_discontinuity() {
   local name=$1 note

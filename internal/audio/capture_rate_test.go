@@ -219,8 +219,8 @@ func TestARelabelThatCannotBeRecordedStillSavesAtTheNewRate(t *testing.T) {
 // TestARawWithNoRateRecordedEncodesAtTheMicsRate fails if a raw kept by a
 // build that recorded no rate (its row reads 0) is encoded at a fixed 16000 Hz
 // rather than the rate this run's microphone opened at, as main encoded it:
-// those builds had the same fallback to 48000, 44100 and 32000 Hz (ReviewPR78
-// on #78, finding 2).
+// those builds had the same fallback to 48000, 44100 and 32000 Hz (the review
+// of #78, finding 2).
 func TestARawWithNoRateRecordedEncodesAtTheMicsRate(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {

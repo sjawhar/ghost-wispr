@@ -298,7 +298,7 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	// Close returns once each goroutine of its loop has counted itself out
 	// (loopGoroutines.exit), and wg.Wait once each of wg's has called Done, a
 	// few instructions before it returns. A busy machine can stop it there: 6 ms
-	// was the longest stay in 1600 runs, 8 at a time on a busy machine. So one still
+	// was the longest stay in 1600 runs, 8 at a time. So one still
 	// there after wayOut was left too; one that computes and returns in that
 	// time passes. The test looks once more after it, since a stop of the whole
 	// process can use it up before the goroutine runs. One that the held write

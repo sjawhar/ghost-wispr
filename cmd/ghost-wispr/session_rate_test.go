@@ -45,7 +45,7 @@ func setRate(t *testing.T, recorder interface{ SetSampleRate(int) error }, rate 
 // microphone is open: during the start-up retry, while the light is not
 // confirmed red, or on a unit that booted paused before its first open. The
 // raw file holds no audio until the microphone opens, so all its audio is at
-// that rate (ReviewPR78 on #78, finding 1). It runs the real Manager,
+// that rate (the review of #78, finding 1). It runs the real Manager,
 // Recorder and SQLiteStore, as the reviewer's probe did, both ways: the
 // default 16000 Hz, then an open at 48000 Hz; and an open at 48000 Hz that
 // the light refused, then a retry that opened at 16000 Hz. The control sets
