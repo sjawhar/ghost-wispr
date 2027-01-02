@@ -511,7 +511,7 @@ func TestOtherWordsDoNotTellAReply(t *testing.T) {
 		f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: "The build is stopped."})
 		waitFor(t, "the reply's prompt", func() bool { return conv.prompted("The build is stopped.") == 1 })
 		conv.speak(1, said)
-		waitFor(t, "the words' delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return !c.speaking && len(c.recent) == 1 })
+		waitFor(t, "the words' delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return !c.speaking && c.speech == 1 })
 		c.Close()
 		f.mu.Lock()
 		untold := len(f.untold)
