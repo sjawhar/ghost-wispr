@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -47,17 +49,18 @@ func TestAListIsWholeOrAnError(t *testing.T) {
 		name, path string
 		answer     map[string]any
 		rows       int
+		byKey      bool // the last page is the one that is not full
 		read       func(*Dispatch) (int, error)
 	}{
-		{"agents", "/api/v2/agents", answerOf(t, "agents.json"), 2, func(d *Dispatch) (int, error) {
+		{"agents", "/api/v2/agents", answerOf(t, "agents.json"), 2, true, func(d *Dispatch) (int, error) {
 			rows, err := d.Agents(t.Context())
 			return len(rows), err
 		}},
-		{"inbox", "/api/v2/me/inbox", answerOf(t, "inbox.json"), 6, func(d *Dispatch) (int, error) {
+		{"inbox", "/api/v2/me/inbox", answerOf(t, "inbox.json"), 6, false, func(d *Dispatch) (int, error) {
 			rows, err := d.Inbox(t.Context())
 			return len(rows), err
 		}},
-		{"routes", "/api/v2", answerOf(t, "routes.json"), 1, func(d *Dispatch) (int, error) {
+		{"routes", "/api/v2", answerOf(t, "routes.json"), 1, false, func(d *Dispatch) (int, error) {
 			f := NewFunctions(&FunctionsConfig{Dispatch: d, Logf: t.Logf})
 			defer f.Close()
 			r := f.dispatchRoutes(t.Context(), &tools.Call{Args: json.RawMessage(`{"query":"everyone who has signed in"}`)})
@@ -74,7 +77,7 @@ func TestAListIsWholeOrAnError(t *testing.T) {
 					refuse(w, http.StatusNotFound, "NO_ROUTE")
 					return
 				}
-				if r.URL.Query().Get("offset") != "" {
+				if r.URL.Query().Has("offset") {
 					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": answer["total"]})
 					return
 				}
@@ -85,7 +88,7 @@ func TestAListIsWholeOrAnError(t *testing.T) {
 			}
 			items := answer["items"].([]any)
 			answer["total"] = len(items) + 1
-			if rows, err := tc.read(d); err == nil {
+			if rows, err := tc.read(d); err == nil && !tc.byKey {
 				t.Errorf("a list that ends before its total gave %d rows and no error", rows)
 			}
 			answer["total"] = len(items)
@@ -97,26 +100,37 @@ func TestAListIsWholeOrAnError(t *testing.T) {
 	}
 }
 
-// TestEveryAgentIsRead fails if an agent on a later page is left out, or if
-// the agents do not come in the order of when they were last seen.
+// TestEveryAgentIsRead fails if an agent on a later page is left out, also
+// when agents of an earlier page leave and others take their places before the
+// later one is read, or if the agents do not come in the order of when they
+// were last seen.
 func TestEveryAgentIsRead(t *testing.T) {
-	agents := []Agent{{SessionID: "a", LastSeen: 1}, {SessionID: "b", LastSeen: 3}, {SessionID: "c", LastSeen: 2}, {SessionID: "d", LastSeen: 3}}
+	const limit = 200
+	var agents []Agent
+	for i := range 2*limit + limit/2 {
+		agents = append(agents, Agent{SessionID: fmt.Sprintf("session %03d", i), LastSeen: int64(i / 2)})
+	}
+	want := slices.Clone(agents)
+	slices.SortStableFunc(want, func(a, b Agent) int { return cmp.Compare(b.LastSeen, a.LastSeen) })
 	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
 		offset := 0
-		_, _ = fmt.Sscan(r.URL.Query().Get("offset"), &offset)
-		if r.URL.Path != "/api/v2/agents" || r.URL.Query().Get("limit") != "200" {
+		_, _ = fmt.Sscan(q.Get("offset"), &offset)
+		if r.URL.Path != "/api/v2/agents" || q.Get("limit") != strconv.Itoa(limit) {
 			refuse(w, http.StatusNotFound, "NO_ROUTE")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": agents[offset:min(offset+2, len(agents))], "total": len(agents)})
+		rest := slices.DeleteFunc(slices.Clone(agents), func(a Agent) bool { return a.SessionID <= q.Get("after") })[offset:]
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": rest[:min(limit, len(rest))], "total": len(agents)})
+		// After each page two leave, and after the second more come than left,
+		// each at the front of the list.
+		if agents = agents[2:]; q.Has("after") {
+			agents = slices.Concat(make([]Agent, 5), agents)
+		}
 	})
 	got, err := d.Agents(t.Context())
-	var order []string
-	for _, a := range got {
-		order = append(order, a.SessionID)
-	}
-	if err != nil || !slices.Equal(order, []string{"b", "d", "c", "a"}) {
-		t.Errorf("agents = %q, %v, want b, d, c and a", order, err)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("read %d agents and %v, want all %d, the last seen first", len(got), err, len(want))
 	}
 }
 
@@ -331,23 +345,29 @@ func TestARefusalIsToldOnce(t *testing.T) {
 	}
 }
 
+type transport func(*http.Request) (*http.Response, error)
+
+func (send transport) RoundTrip(r *http.Request) (*http.Response, error) { return send(r) }
+
 // TestDispatchAPIKeepsToTheServedAddresses fails if the voice can call an
-// address that Dispatch no longer serves, or is not told where to find the
-// right one. The control: an address under /api/v2 is called.
+// address that Dispatch no longer serves, or sends the token to another host, or
+// is not told where to find the right one. The control: an address under
+// /api/v2 is called.
 func TestDispatchAPIKeepsToTheServedAddresses(t *testing.T) {
 	var asked []string
-	f := NewFunctions(&FunctionsConfig{Logf: t.Logf, Dispatch: dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.URL.Path)
-		_, _ = io.WriteString(w, `{}`)
-	})})
+	client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r.URL.String())
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	f := NewFunctions(&FunctionsConfig{Logf: t.Logf, Dispatch: NewDispatch("https://dispatch.example.test", "token", client)})
 	defer f.Close()
-	for _, path := range []string{"/api/v1/issues/WORK-7", "/api/v2/../v1/issues/WORK-7", "/api/v20/issues", "/healthz"} {
+	for _, path := range []string{"/api/v1/issues/WORK-7", "/api/v2/../v1/issues/WORK-7", "/api/v20/issues", "/healthz", "https://dispatch.example.test/api/v2/issues/WORK-7", "x.example.test:/api/v2/issues/WORK-7"} {
 		r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"` + path + `"}`)})
 		if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "dispatch_routes") || len(asked) != 0 {
 			t.Errorf("%s = %+v and asked for %q, want it refused", path, r, asked)
 		}
 	}
-	if r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"/api/v2/issues/WORK-7"}`)}); r.Status != tools.StatusOK || !slices.Equal(asked, []string{"/api/v2/issues/WORK-7"}) {
+	if r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"/api/v2/issues/WORK-7"}`)}); r.Status != tools.StatusOK || !slices.Equal(asked, []string{"https://dispatch.example.test/api/v2/issues/WORK-7"}) {
 		t.Errorf("control: %+v, asked for %q", r, asked)
 	}
 }

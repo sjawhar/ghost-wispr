@@ -237,7 +237,9 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	route := path.Clean(request.Path)
-	if route != "/api/v2" && !strings.HasPrefix(route, "/api/v2/") {
+	// The path goes after Dispatch's own address, so one that begins with a
+	// host or a scheme could send the token to another host.
+	if !strings.HasPrefix(args.Path, "/api/") || route != "/api/v2" && !strings.HasPrefix(route, "/api/v2/") {
 		return refused("The path must begin with /api/v2/. Find the route with dispatch_routes, or use file_issue to file an issue.")
 	}
 	if method == http.MethodPost && route == "/api/v2/issues" {
@@ -294,8 +296,11 @@ func (f *Functions) dispatchRoutes(ctx context.Context, call *tools.Call) tools.
 		f.routes = routes
 		f.mu.Unlock()
 	}
+	words := strings.Fields(norm(args.Query))
 	// "an" stands in "change" and "handoffs" too, and finds them all.
-	words := slices.DeleteFunc(strings.Fields(norm(args.Query)), func(w string) bool { return len(w) < 3 })
+	if long := slices.DeleteFunc(slices.Clone(words), func(w string) bool { return len(w) < 3 }); len(long) > 0 {
+		words = long
+	}
 	type hit struct {
 		route
 		score int

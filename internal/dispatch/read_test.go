@@ -230,9 +230,9 @@ func TestAProjectsDocumentIsNotAnIssues(t *testing.T) {
 	}
 }
 
-// TestACommentIsReadInBothForms: on 4 January the members resolved and
-// deliveries of a comment change their form, and its words and the status
-// that the voice reads stay as they are.
+// TestACommentIsReadInBothForms: releases of Dispatch differ in the members
+// resolved and deliveries of a comment. Its words, and the status that the
+// voice reads, are the same in both.
 func TestACommentIsReadInBothForms(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	recorded, err := os.ReadFile("testdata/v2/comment.json")

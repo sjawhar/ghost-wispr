@@ -89,7 +89,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]any{"items": rows, "total": len(rows), "limit": 200, "offset": 0})
 	}
 	if r.Method == http.MethodGet {
-		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/users": {"limit", "offset"}, "/agents": {"limit", "offset"}}[path]
+		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/users": {"limit", "offset"}, "/agents": {"limit", "after"}}[path]
 		if strings.HasPrefix(path, "/asks/") {
 			declared = []string{"include"}
 		}

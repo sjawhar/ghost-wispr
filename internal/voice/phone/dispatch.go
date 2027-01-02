@@ -674,10 +674,10 @@ type Agent struct {
 	LastSeen     int64  `json:"last_seen"` // Unix milliseconds
 }
 
-// Agents are the agent sessions that run now, the last seen first. They are
-// read in the order of their ids, which does not change between two pages.
+// Agents are the agent sessions that run now, the last seen first. Sessions
+// leave at any time, so they are read by their ids and not by offset.
 func (d *Dispatch) Agents(ctx context.Context) ([]Agent, error) {
-	agents, err := dispatch.ReadList(ctx, "/api/v2/agents?limit=200", func(a *Agent) string { return a.SessionID }, d.reader("agents"))
+	agents, err := dispatch.ReadListByKey(ctx, "/api/v2/agents", func(a *Agent) string { return a.SessionID }, d.reader("agents"))
 	slices.SortFunc(agents, func(a, b Agent) int {
 		return cmp.Or(cmp.Compare(b.LastSeen, a.LastSeen), cmp.Compare(a.SessionID, b.SessionID))
 	})

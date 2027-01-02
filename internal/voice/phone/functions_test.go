@@ -620,6 +620,9 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
 		}
 	}
+	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); !strings.Contains(r.Output, `"PATCH"`) {
+		t.Errorf("PR: dispatch_routes = %+v, want the routes that a short word alone finds", r)
+	}
 }
 
 // TestTheVoiceHasOnlyTheFunctionsNamed fails if a function that the

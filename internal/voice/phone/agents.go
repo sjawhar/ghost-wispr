@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -87,6 +88,10 @@ func (f *Functions) Names(ctx context.Context) []string {
 			names = append(names, name)
 		}
 	}
+	var all []Agent
+	var agentsErr error
+	var agents sync.WaitGroup
+	agents.Go(func() { all, agentsErr = f.directory(ctx) })
 	people, err := f.cfg.Dispatch.People(ctx)
 	if err != nil {
 		f.logf("phone: no people's names to listen for: %v", err)
@@ -98,9 +103,9 @@ func (f *Functions) Names(ctx context.Context) []string {
 		}
 		add(first)
 	}
-	all, err := f.directory(ctx)
-	if err != nil {
-		f.logf("phone: no agents' names to listen for: %v", err)
+	agents.Wait()
+	if agentsErr != nil {
+		f.logf("phone: no agents' names to listen for: %v", agentsErr)
 	}
 	named, _ := findAgents(all, "")
 	for i := range named {

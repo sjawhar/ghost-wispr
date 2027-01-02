@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -35,6 +36,19 @@ type page[T any] struct {
 // list, and a list that ends before Dispatch says it does, are errors: neither
 // is a short list.
 func ReadList[T any](ctx context.Context, path string, key func(*T) string, read func(ctx context.Context, path string, into any) error) ([]T, error) {
+	return walk(ctx, path, key, read, false)
+}
+
+// ReadListByKey is ReadList for a list in the order of its keys, whose after=
+// names the last key read. By offset, a row that leaves moves those behind it,
+// and the first of the next page is missed. By key, the page that is not full
+// is the last: the total also counts a row that came behind the walk. path has
+// no query.
+func ReadListByKey[T any](ctx context.Context, path string, key func(*T) string, read func(ctx context.Context, path string, into any) error) ([]T, error) {
+	return walk(ctx, path+"?limit="+strconv.Itoa(pageRows), key, read, true)
+}
+
+func walk[T any](ctx context.Context, path string, key func(*T) string, read func(ctx context.Context, path string, into any) error, byKey bool) ([]T, error) {
 	list, _, hasQuery := strings.Cut(path, "?")
 	join := "?"
 	if hasQuery {
@@ -76,6 +90,10 @@ func ReadList[T any](ctx context.Context, path string, key func(*T) string, read
 				return fail("the address of the next page is not under %s", apiRoot)
 			}
 			at = *next
+		case byKey && len(*got.Items) < pageRows:
+			return rows, nil
+		case byKey:
+			at = path + join + "after=" + url.QueryEscape(key(&rows[len(rows)-1]))
 		case got.Total == nil:
 			return fail("the answer does not say where the list ends")
 		case offset >= *got.Total:

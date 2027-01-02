@@ -207,8 +207,11 @@ func run() error {
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
 			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			names := functions.Names(nctx)
+			var names []string
+			var reads sync.WaitGroup
+			reads.Go(func() { names = functions.Names(nctx) })
 			keys, err := records.Projects(nctx)
+			reads.Wait()
 			cancel()
 			if err == nil {
 				projectKeys.Store(keys)
