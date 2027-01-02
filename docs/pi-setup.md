@@ -2453,8 +2453,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    nothing if the unit changed between its reads and the stop. Its exit, also on Ctrl-C, starts
    the unit again and checks that it reads paused, in the capture state and with the saved capture
    state it found, and that the voice's Envoy session is live again; each check prints a
-   `restore:` line. Exit 1 also follows a refusal or a `FAIL: restore:` line, so read the lines:
-   the control passed only with the state-naming `FAIL` line and every `restore:` line `PASS`.
+   `restore:` line. Exit 1 also follows a refusal, a usage error or a `FAIL: restore:` line, so read
+   the lines: the control passed only with the state-naming `FAIL` line and every `restore:` line
+   `PASS`.
    With `--unit` it prints `UNKNOWN` before any change, as the driver never stops a pull request's
    build.
 

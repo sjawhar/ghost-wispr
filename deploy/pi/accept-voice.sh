@@ -247,7 +247,7 @@ Options:
                       that no process of the voice holds its Envoy session, and sends the same
                       message. Envoy must answer a state other than connected and live, and the
                       step must print its FAIL line that names that state: the control passes on
-                      that line alone, exit 1, with every restore: line PASS. A PASS on Envoy's
+                      that line, exit 1, with every restore: line PASS. A PASS on Envoy's
                       answer is UNKNOWN, exit 2: this run does not show that the step reads Envoy's
                       state. It waits for no notice, as no voice runs to send one. It refuses
                       unless the unit is paused with a saved capture state of 1 or 2, and it is

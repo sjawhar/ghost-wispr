@@ -4806,7 +4806,8 @@ check_send_state_cases() {
   expect_builds send-state-control release -
   expect_control_units send-state-control
   # A voice that does not come back live at the hub after the start: the restore says so and fails,
-  # and the control's own reading still passes.
+  # so the control as a whole does not pass, while its reading of Envoy's state (control_passed,
+  # which judges that reading alone) still does.
   control_passed send-state-control-no-reregister \
     || check_failed "send-state-control-no-reregister: the control's reading did not pass; output: $(tr '\n' '|' <"$root/send-state-control-no-reregister/out")"
   expect_line send-state-control-no-reregister "FAIL: restore: the voice's Envoy session pi-session-1 is not live in /v1/registry within 10 s of the start: 404"
