@@ -3756,11 +3756,17 @@ def refinement_status(session, sessions, t):
     that long. join-refined-early: it is completed from the moment the meeting ends, with no timer
     of its own, so every read the step makes after the pause gives the same answer however the
     machine is loaded. In seal-retry a meeting's refinement is the one its end, its stops and its
-    starts left it (seal_status)."""
+    starts left it (seal_status); a discarded meeting and a test session never refine, and theirs
+    stays pending, as the unit's does. seal-retry-claimed: earlier-1's reads failed while the unit's
+    automatic retry of it is under way, and completed once that retry ended (seal_retry_claimed_ends)."""
     if session["ends_at"] is None or t < session["ends_at"]:
         return "pending"
-    if "seal-other-refining" in SCENARIO and session["id"] == "earlier-1":
+    if ("seal-other-refining" in SCENARIO or "seal-others-stuck" in SCENARIO) and session["id"] == "earlier-1":
         return "running" if t < int(read("earlier-refined-at", "0").strip() or 0) else "completed"
+    if "seal-retry-claimed" in SCENARIO and session["id"] == "earlier-1":
+        return "completed" if read("seal-retry-ended") else "failed"
+    if "seal-retry" in SCENARIO and (session.get("test") or session_status(session, t) == "discarded"):
+        return "pending"
     if "seal-retry" in SCENARIO:
         entry = seal_entry(session["id"])
         if entry is not None:
@@ -3974,7 +3980,8 @@ def seal_end(ended, t):
     the end's hook. Otherwise the meeting refines (seal_refine). seal-no-hold and seal-running-cut
     are a release whose end does not wait for the sealed lines and refines all the same, in
     seal-running-cut for 600 s for each meeting after the control; seal-twice-refined logs the
-    control's completion twice."""
+    control's completion twice; in seal-ordinary-failed the control's refinement fails, with no
+    line."""
     import sqlite3
     refused = {session_id: [] for session_id in ended}
     connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10, isolation_level=None)
@@ -4000,6 +4007,9 @@ def seal_end(ended, t):
             control = not entries
             entry = {"session": session_id}
             entries.append(entry)
+            if control and "seal-ordinary-failed" in SCENARIO:
+                entry["state"] = "failed"
+                continue
             if refused[session_id] and not SCENARIO & {"seal-no-hold", "seal-running-cut"}:
                 entry["state"] = "waiting"
                 if "seal-stop-before-hook" not in SCENARIO:
@@ -4048,9 +4058,16 @@ def seal_start():
     control of a stop after every completion. seal-no-recovery-line: a release that logs neither
     line and retries all the same. seal-out-of-order: the first retry's line comes before the
     recovery's lines. seal-retry-twice: each retry logs its line twice. seal-retry-fails: each
-    retry fails 200 ms after its line, and its refinement stays failed."""
+    retry fails 200 ms after its line, and its refinement stays failed. seal-run-reowed: the start
+    after the second run's stop also owes the first run's meeting, whose refinement completed, a
+    retry, before the second's. seal-control-uncounted: the first start once every refinement has
+    completed, the control of the restarts, logs a retry of the run's meeting with no owed line, and
+    its recovery line counts 0 owed; seal-control-status: that start leaves the run's meeting's
+    refinement failed, with no line. Each start first logs each automatic retry the database holds
+    under way, which the stop before it cut off (seal_retries_cut)."""
     t = now_ms()
     generation = int(read("starts", "0").strip() or 0)
+    seal_retries_cut()
 
     def recover(entries):
         for entry in entries:
@@ -4072,6 +4089,18 @@ def seal_start():
             write("seal-control-retried", "1\n")
             entries[0]["was"] = "owed"
             owed.insert(0, entries[0])
+        if ("seal-run-reowed" in SCENARIO and len(entries) >= 3 and not read("seal-run-reowed")
+                and entries[1] not in owed and seal_status(entries[1], t) == "completed"):
+            write("seal-run-reowed", "1\n")
+            entries[1]["was"] = "owed"
+            owed.insert(0, entries[1])
+        if (SCENARIO & {"seal-control-uncounted", "seal-control-status"} and len(entries) >= 2 and not owed
+                and not read("seal-control-started") and all(seal_status(e, t) == "completed" for e in entries)):
+            write("seal-control-started", "1\n")
+            if "seal-control-uncounted" in SCENARIO:
+                seal_log(t, "INFO", SEAL_RETRY, session_id=entries[1]["session"])
+            else:
+                entries[1]["state"] = "failed"
         at = t + 200
         recovered = at + 100 if "seal-out-of-order" in SCENARIO else t
         for entry in owed:
@@ -4096,6 +4125,22 @@ def seal_start():
             seal_log(recovered, "INFO", SEAL_SUMMARY, owed=len(owed), exhausted=0)
 
     seal_state(recover)
+
+
+def seal_retries_cut():
+    """At a start of the unit: each automatic refinement retry of an ordinary session that the unit's
+    database holds under way (sessions.refinement_resume attempted) was cut off by the stop before
+    this start, as the release's stop exhausts one; retry-cut.log names each."""
+    import sqlite3
+    connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10)
+    try:
+        rows = connection.execute("SELECT id FROM sessions WHERE refinement_resume = 'attempted' AND test_session = 0 ORDER BY id").fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        connection.close()
+    for (session_id,) in rows:
+        log_to("retry-cut.log", session_id)
 
 
 def seal_holds():
@@ -4141,18 +4186,69 @@ def seal_killed_stop():
     return 1
 
 
+def seal_person_meeting(t, active):
+    """person-1, a meeting someone records on the unit while the step runs: two lines, started at T,
+    today, and ended at T, or with ACTIVE still being recorded. Its refinement is the unit's
+    ordinary one."""
+    def add(sessions):
+        if not any(s["id"] == "person-1" for s in sessions):
+            sessions.append({"id": "person-1", "started_at": iso(t), "ends_at": None if active else t, "segments": [
+                {"speaker": 0, "text": "a meeting someone recorded", "start_time": 0, "end_time": 0, "timestamp": iso(t)},
+                {"speaker": 1, "text": "which the step must keep", "start_time": 0, "end_time": 0, "timestamp": iso(t)}]})
+
+    sessions_state(add)
+
+
+def seal_retry_claimed_ends():
+    """seal-retry-claimed: the unit's automatic retry of earlier-1's refinement ends: its database
+    row no longer holds the retry (refinement_resume), and its refinement reads completed."""
+    import sqlite3
+    connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10, isolation_level=None)
+    try:
+        connection.execute("UPDATE sessions SET refinement_resume = '', refinement_status = 'completed' WHERE id = 'earlier-1'")
+    finally:
+        connection.close()
+    write("seal-retry-ended", "1\n")
+
+
+def seal_killed_late():
+    """seal-killed-late, once the test killed the first run: someone records person-1
+    (seal_person_meeting), and the join the killed run's test agent left waiting binds to it, an
+    open row of the roster, as a join binds to the next meeting the unit records."""
+    import sqlite3
+    t = now_ms()
+    seal_person_meeting(t, False)
+    connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10, isolation_level=None)
+    try:
+        connection.execute("INSERT INTO joined_agents(agent, title, session_id, joined_at) VALUES(?, ?, ?, ?)",
+                           ("probe-session-1", "Ghost Wispr test agent", "person-1", iso(t)))
+    finally:
+        connection.close()
+
+
 def seeded():
     """The unit's sessions, the first time with a meeting someone recorded earlier the same day, before
-    the step: the step must leave it."""
+    the step: the step must leave it. seal-others-stuck: that meeting's refinement runs past every
+    wait of the step's. seal-stale-pending: the unit also holds short-1, a meeting it discarded as
+    short, and test-1, a test session, whose refinements stay pending (refinement_status)."""
     def seed(sessions):
         if not read("sessions-seeded"):
             write("sessions-seeded", "1\n")
             t = now_ms() - 1000
             if "seal-other-refining" in SCENARIO:
                 write("earlier-refined-at", "%d\n" % (t + 21000))
+            if "seal-others-stuck" in SCENARIO:
+                write("earlier-refined-at", "%d\n" % FAR)
             sessions.insert(0, {"id": "earlier-1", "started_at": iso(t), "ends_at": 0, "segments": [
                 {"speaker": 0, "text": "the meeting before the step", "start_time": 0, "end_time": 0, "timestamp": iso(t)},
                 {"speaker": 1, "text": "which it must keep", "start_time": 0, "end_time": 0, "timestamp": iso(t)}]})
+            if "seal-stale-pending" in SCENARIO:
+                sessions[1:1] = [
+                    {"id": "short-1", "started_at": iso(t), "ends_at": 0, "segments": [
+                        {"speaker": 0, "text": "one line alone", "start_time": 0, "end_time": 0, "timestamp": iso(t)}]},
+                    {"id": "test-1", "started_at": iso(t), "ends_at": 0, "test": True, "segments": [
+                        {"speaker": 0, "text": "a test session", "start_time": 0, "end_time": 0, "timestamp": iso(t)},
+                        {"speaker": 1, "text": "of two lines", "start_time": 0, "end_time": 0, "timestamp": iso(t)}]}]
         return [dict(s) for s in sessions]
 
     return sessions_state(seed)
@@ -4200,12 +4296,30 @@ def echo_api(method, path, body, answer):
         if "write-inventory-unreadable" in SCENARIO and read("foreign-start-delivered"):
             return answer(503, {"error": "session listing unavailable"})
         query = dict(part.split("=", 1) for part in path.split("?", 1)[1].split("&") if "=" in part)
+        # seal-retry: each listing is counted (seal-list-calls): the step's first is its
+        # precondition's, its second the first of its wait on the unit's other meetings.
+        # seal-other-recorded and seal-other-active: someone records person-1 by the second, a
+        # meeting that ended or one still being recorded; seal-retry-claimed: the unit's automatic
+        # retry of earlier-1 ends by the third.
+        if "seal-retry" in SCENARIO:
+            calls = int(read("seal-list-calls", "0").strip() or 0) + 1
+            write("seal-list-calls", "%d\n" % calls)
+            if calls == 2 and SCENARIO & {"seal-other-recorded", "seal-other-active"}:
+                seal_person_meeting(t, "seal-other-active" in SCENARIO)
+            if calls == 3 and "seal-retry-claimed" in SCENARIO:
+                seal_retry_claimed_ends()
         sessions = seeded()
         listed = [{"id": s["id"], "started_at": s["started_at"], "status": session_status(s, t), "test_session": s.get("test", False),
                    "refinement_status": refinement_status(s, sessions, t)}
                   for s in sessions if s["started_at"][:10] == query.get("date")]
         if query.get("include_discarded") != "true":
             listed = [s for s in listed if s["status"] != "discarded"]
+        # seal-stale-pending: each listing that gives short-1 or test-1 with its refinement pending,
+        # the meetings the step must not wait for, is logged in stale-listed.log (the case's control).
+        if "seal-stale-pending" in SCENARIO:
+            for s in listed:
+                if s["id"] in ("short-1", "test-1") and s["refinement_status"] == "pending":
+                    log_to("stale-listed.log", "%s %s" % (s["id"], s["status"]))
         if "audit-null-owned" in SCENARIO and read("write-session-kind"):
             return answer(200, "null")
         if "audit-omit-owned" in SCENARIO and read("write-session-kind"):
@@ -4895,8 +5009,10 @@ JSON
       '{cert_configs: {workload: {cert_path: $certificate, key_path: $key}}}' >"$dir/deploy/certificate_config.json"
   fi
   # seal-retry: the unit's roster of joined agents (joined_agents, with the columns
-  # internal/storage/sqlite.go makes), whose join ends the step's hold refuses; seal-no-roster is a
-  # release without it.
+  # internal/storage/sqlite.go makes), whose join ends the step's hold refuses, and its sessions
+  # table, with the columns the step reads the unit's automatic refinement retries from (seal_db
+  # retries): empty but for seal-stale-pending's rows, which owe no retry the unit's start takes,
+  # and seal-retry-claimed's retry under way. seal-no-roster is a release without either.
   local roster=
   [[ ${3:-} != *seal-retry* || ${3:-} == *seal-no-roster* ]] || roster=1
   python3 -c 'import sqlite3, sys
@@ -4907,8 +5023,16 @@ connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("capture_p
 if not sys.argv[3]:
     connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_envoy_session_id", "pi-session-1"))
 if sys.argv[4]:
-    connection.execute("CREATE TABLE joined_agents (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, title TEXT NOT NULL DEFAULT \x27\x27, session_id TEXT NOT NULL DEFAULT \x27\x27, joined_at TEXT NOT NULL, left_at TEXT, leave_reason TEXT NOT NULL DEFAULT \x27\x27)")
-connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}" "${no_envoy_session[$1]:-}" "$roster"
+    connection.execute("CREATE TABLE joined_agents (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, title TEXT NOT NULL DEFAULT \x27\x27, session_id TEXT NOT NULL DEFAULT \x27\x27, joined_at TEXT NOT NULL, left_at TEXT, leave_reason TEXT NOT NULL DEFAULT \x27\x27, flight INTEGER NOT NULL DEFAULT 0, flight_since_ms INTEGER NOT NULL DEFAULT 0, flight_to_ms INTEGER NOT NULL DEFAULT 0, flight_lines INTEGER NOT NULL DEFAULT 0, flight_ended INTEGER NOT NULL DEFAULT 0)")
+    connection.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT \x27ended\x27, test_session INTEGER NOT NULL DEFAULT 0, refinement_status TEXT NOT NULL DEFAULT \x27pending\x27, refinement_resume TEXT NOT NULL DEFAULT \x27\x27, deletion_generation INTEGER NOT NULL DEFAULT 0, refinement_resume_generation INTEGER NOT NULL DEFAULT 0)")
+    scenario = sys.argv[5].split(",")
+    rows = []
+    if "seal-stale-pending" in scenario:
+        rows += [("stale-mark", 0, "completed", "pending"), ("test-2", 1, "pending", "attempted")]
+    if "seal-retry-claimed" in scenario:
+        rows += [("earlier-1", 0, "failed", "attempted")]
+    connection.executemany("INSERT INTO sessions(id, test_session, refinement_status, refinement_resume) VALUES(?, ?, ?, ?)", rows)
+connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}" "${no_envoy_session[$1]:-}" "$roster" "${3:-}"
   if [[ -n ${branch_env[$1]+set} ]]; then
     printf '%s\n' "${branch_env[$1]}" >"$dir/state/branch.env"
     unit=ghost-wispr-branch.service scenario=${3:-}
@@ -5001,6 +5125,12 @@ pi_pace() {
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
   [[ " $* " != *" --event-timeout "[0-3]" "* ]] || case_scale[$name]=1
+  # seal-others-stuck and seal-stale-pending run at the test's time scale: the step's wait on the
+  # unit's other meetings lasts its 900 s at most, which seal-others-stuck waits whole, as does a
+  # break of seal-stale-pending's that waits for a meeting that never refines.
+  case $scenario in
+    *,seal-others-stuck,* | *,seal-stale-pending,*) unset 'case_scale[$name]' ;;
+  esac
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background, or
@@ -9609,21 +9739,36 @@ check_agent_join_cases() {
 # active at the start (UNKNOWN before any change). seal-killed kills the driver while its first stop
 # of the unit holds, with its hold in the database and the .env on the loopback: the next run
 # refuses that .env, changing nothing; once the .env is put back by hand, as that refusal asks, the
-# run after it finds the hold the killed one left, drops it with the unit stopped, names the killed
-# run's meetings and deletes them with its own, and passes. seal-sigpipe closes the driver's output
-# once its hold is in, as a Ctrl-C that ends the tee the output goes through does: the driver's next
-# write finds no reader, and its exit still drops the hold and puts the unit back. seal-term-stopped
-# sends the driver SIGTERM once its first stop with the hold in has stopped the unit: its exit drops
-# the hold, starts the unit again, deletes the step's meetings through it, and puts the .env back.
-# seal-sync-cut records each meeting's Drive folder 30 s after its refinement completed, and a stop
-# before then leaves it unrecorded past the cleanup's wait: the step waits for each folder. The
-# step's waits for the fake are the driver's 60 s, as in agent-join, and real, as these cases run at
-# the Pi's pace (pi_pace); a case whose step waits for a wait line or a recovery line that never
-# comes waits all of them.
+# run after it drops the hold the killed one left, at once, ends the open join of the killed run's
+# test agent, deletes the killed run's meetings, each still the one it recorded (its run marker),
+# with its own, and passes. seal-killed-late kills the driver once its first meeting ended; then
+# someone records person-1, to which the killed run's test agent's open join binds: the run after
+# the refused one ends that join and deletes the killed run's meeting, never person-1. seal-sigpipe
+# closes the driver's output once its hold is in, as a Ctrl-C that ends the tee the output goes
+# through does: the driver's next write finds no reader, and its exit still drops the hold and puts
+# the unit back. seal-term-stopped sends the driver SIGTERM once its first stop with the hold in has
+# stopped the unit: its exit drops the hold, starts the unit again, deletes the step's meetings
+# through it, and puts the .env back. seal-sync-cut records each meeting's Drive folder 30 s after
+# its refinement completed, and a stop before then leaves it unrecorded past the cleanup's wait: the
+# step waits for each folder. The unit's other meetings, before the step's first restart: one
+# someone records while the step waits, which its exit leaves (seal-other-recorded); one still being
+# recorded (seal-other-active, UNKNOWN before any change); one whose refinement never ends
+# (seal-others-stuck, UNKNOWN after 900 s, before any change); a meeting the unit discarded as short,
+# a test session, and database rows that owe no retry the unit's start takes, none of which the step
+# waits for (seal-stale-pending); and an automatic retry the database holds under way, which reads
+# failed through the API, and which the step waits for (seal-retry-claimed). The controls: a start
+# that owes a run's meeting a retry again once it completed (seal-run-reowed, over 2 runs); a start
+# after every completion that retries a run's meeting with no owed line (seal-control-uncounted), or
+# leaves its refinement failed (seal-control-status); and an ordinary end whose refinement fails
+# (seal-ordinary-failed): each a FAIL. The step's waits for the fake are the driver's 60 s, as in
+# agent-join, and real, as these cases run at the Pi's pace (pi_pace), but for seal-others-stuck and
+# seal-stale-pending, at the test's time scale; a case whose step waits for a wait line or a recovery
+# line that never comes waits all of them.
 readonly seal_args='--step seal-retry --speech @speech.wav --event-timeout 60 --answer-timeout 60'
 readonly seal_scenarios=(no-roster no-hold running-cut stop-before-hook out-of-order lost retry-twice retry-fails
   owes-completed twice-refined no-recovery-line env-restore-fails delete-refused other-refining busy-at-stop
-  restarted control-retried no-retry no-completion-line term-stopped sync-cut)
+  restarted control-retried no-retry no-completion-line term-stopped sync-cut other-recorded other-active
+  stale-pending others-stuck control-uncounted control-status ordinary-failed retry-claimed)
 run_seal_retry_cases() {
   local scenario
   device_certificate seal-retry
@@ -9635,6 +9780,8 @@ run_seal_retry_cases() {
   done
   # shellcheck disable=SC2086
   launch seal-session-active seal-retry,session-active '' -- $seal_args --runs 1
+  # shellcheck disable=SC2086
+  launch seal-run-reowed seal-retry,seal-run-reowed '' -- $seal_args --runs 2
   # seal-killed's driver: the driver in the background until its first stop of the unit holds (the
   # fake's seal-stop-held); then that process killed with SIGKILL, which leaves the hold in the
   # database, the meeting's refinement waiting and the .env on the loopback. Then the driver again,
@@ -9672,6 +9819,44 @@ EOF
   case_driver[seal-killed]=$root/seal-killed.sh
   # shellcheck disable=SC2086
   launch seal-killed seal-retry,seal-killed '' -- $seal_args --runs 1
+  # seal-killed-late's driver: the driver in the background until its first meeting, the ordinary
+  # end, has ended (the fake's seal.json names it), so that its run marker names its test agent and
+  # that meeting; then that process killed with SIGKILL. Then someone records person-1, to which the
+  # killed run's test agent's open join binds (the fake's seal_killed_late). Then the driver again,
+  # which must refuse the .env on the loopback; then the .env put back by hand; then the driver once
+  # more, in this process, with the same arguments.
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'driver=%q bin=%q\n' "$driver" "$root/bin"
+    cat <<'EOF'
+bash "$driver" "$@" </dev/null &
+first=$!
+deadline=$((SECONDS + 600))
+until grep -q '"session"' "$GW_FAKE_STATE/seal.json" 2>/dev/null; do
+  if ! kill -0 "$first" 2>/dev/null || ((SECONDS > deadline)); then
+    kill -KILL "$first" 2>/dev/null
+    wait "$first"
+    printf 'TEST: seal-killed-late: the first run ended (status %s) before its first meeting ended\n' "$?"
+    exit 3
+  fi
+  sleep 0.2
+done
+kill -KILL "$first"
+wait "$first"
+printf 'TEST: seal-killed-late: killed the first run (status %s) once its first meeting ended\n' "$?"
+(cd -- "$bin" && python3 -c 'import fakepi_lib; fakepi_lib.seal_killed_late()') \
+  || { printf 'TEST: seal-killed-late: could not record person-1 and the open join that binds to it\n'; exit 3; }
+bash "$driver" "$@" </dev/null
+printf 'TEST: seal-killed-late: the run after the kill ended with status %s\n' "$?"
+cp -- "$GW_FAKE_STATE/../env.original" "$GHOST_WISPR_DEPLOY_DIR/.env" && chmod 0640 "$GHOST_WISPR_DEPLOY_DIR/.env" \
+  || { printf 'TEST: seal-killed-late: could not put the .env back by hand\n'; exit 3; }
+printf 'TEST: seal-killed-late: put the original .env back by hand\n'
+exec bash "$driver" "$@" </dev/null
+EOF
+  } >"$root/seal-killed-late.sh"
+  case_driver[seal-killed-late]=$root/seal-killed-late.sh
+  # shellcheck disable=SC2086
+  launch seal-killed-late seal-retry,seal-killed-late '' -- $seal_args --runs 1
   # seal-sigpipe's driver: the driver's output through a reader that stops reading, and closes the
   # pipe, at the line that says the step's hold is in; the driver's stderr goes to a file of the case.
   # python3 sets SIGPIPE back to its default for the driver: a test started by a process that ignores
@@ -9721,7 +9906,7 @@ seal_unit_calls() {
 }
 
 check_seal_retry_cases() {
-  local name run counts refused bystanders control_db calls played
+  local name run counts refused bystanders control_db calls played joins
   local no_stop_line='no line says the stop ended its wait: the stop missed the wait, or this release writes no such line'
   local proven_one='PASS: seal-retry: 1 of 1 runs proven interrupted, 0 UNKNOWN; every refinement completed (refinement_status completed)'
   # The pass: three runs proven, each in order, the control of the runs (an ordinary end) and the
@@ -9828,6 +10013,54 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_line seal-other-refining 'PASS: seal-retry: the refinements of the unit'"'"'s other meetings (earlier-1 (running)) ended after '
   calls=$(grep -c ' earlier refining$' "$root/seal-other-refining/state/seal-unit-calls.log" 2>/dev/null)
   [[ $calls == 0 ]] || check_failed "seal-other-refining: ${calls:-an unread count of} restarts, stops or starts came while earlier-1 still refined"
+  # A meeting someone records while the step waits on the unit's other meetings: the step knows it
+  # from that listing on, so its exit leaves it, on the unit and on Drive.
+  expect_rc seal-other-recorded 0
+  expect_line seal-other-recorded 'PASS: seal-retry: the refinements of the unit'"'"'s other meetings (person-1 (running)) ended after '
+  grep -qx person-1 "$root/seal-other-recorded/state/deleted.log" 2>/dev/null \
+    && check_failed 'seal-other-recorded: the step deleted person-1, the meeting someone recorded while it waited'
+  jq -e 'any(.[]; .id == "person-1")' "$root/seal-other-recorded/state/sessions.json" >/dev/null 2>&1 \
+    || check_failed 'seal-other-recorded: the unit no longer holds person-1, the meeting someone recorded while the step waited'
+  grep -qx folder-person-1 "$root/seal-other-recorded/state/drive-deleted.log" 2>/dev/null \
+    && check_failed 'seal-other-recorded: the step deleted the Drive folder of person-1, the meeting someone recorded while it waited'
+  # A meeting still being recorded, or one whose refinement never ends: UNKNOWN, and the step changes
+  # nothing.
+  expect_rc seal-other-active 2
+  expect_exact_line seal-other-active 'UNKNOWN: seal-retry: recorder sessions person-1 are being recorded: someone uses the unit, so the step starts nothing'
+  expect_rc seal-others-stuck 2
+  expect_exact_line seal-others-stuck "UNKNOWN: seal-retry: recorder sessions earlier-1 (running) still have a refinement pending or running 900 s on, which the step's restarts would cut off; the step changed nothing"
+  for name in seal-other-active seal-others-stuck; do
+    expect_untouched "$name"
+    calls=$(seal_unit_calls "$name")
+    [[ -z $calls ]] || check_failed "$name: the fake systemctl's restarts, stops and starts were: $calls; want none"
+  done
+  # A meeting the unit discarded as short and a test session, whose refinements stay pending, and
+  # database rows that owe no retry the unit's start takes, one whose refinement completed and a
+  # test session's: the step waits for none of them, and its exit leaves the two meetings.
+  expect_rc seal-stale-pending 0
+  expect_exact_line seal-stale-pending 'PASS: seal-retry: no meeting the unit lists has a refinement pending or running'
+  [[ -s $root/seal-stale-pending/state/stale-listed.log ]] \
+    || check_failed 'seal-stale-pending: no listing gave short-1 or test-1 with its refinement pending, so the case shows nothing'
+  [[ $(sort "$root/seal-stale-pending/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2' ]] \
+    || check_failed "seal-stale-pending: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-stale-pending/state/deleted.log"), want echo-1 and echo-2 alone"
+  # An automatic retry the unit's database holds under way, which the API reads as failed: the step
+  # waits until it ended, and no start of the step's cuts it off.
+  expect_rc seal-retry-claimed 0
+  expect_line seal-retry-claimed 'PASS: seal-retry: the refinements of the unit'"'"'s other meetings (earlier-1 (retry under way)) ended after '
+  [[ ! -e $root/seal-retry-claimed/state/retry-cut.log ]] \
+    || check_failed "seal-retry-claimed: a start of the step came while the unit's automatic retry of $(tr '\n' ' ' <"$root/seal-retry-claimed/state/retry-cut.log")was under way, which the stop before it cut off"
+  # The controls of the runs and of the restarts: a start that owes a run's meeting a retry again
+  # once it completed; a start after every completion that retries a run's meeting with no owed line,
+  # or leaves its refinement failed; and an ordinary end whose refinement fails.
+  expect_rc seal-run-reowed 1
+  expect_line seal-run-reowed 'PASS: seal-retry: run 2 of 2: recorder session echo-3 is proven interrupted'
+  expect_exact_line seal-run-reowed 'FAIL: seal-retry: control: the starts of the step owed recorder session echo-2 2 retries, or retried it 2 times: wait 1 (end_session), stop 1, owed retry 2 (and 0 cut off while running), retry 2, failed retry 0, completed 2; one stop owes one'
+  expect_rc seal-control-uncounted 1
+  expect_exact_line seal-control-uncounted 'FAIL: seal-retry: control: the start after a stop that came once every refinement had completed owes recorder session echo-2 a retry or retried it: owed retry, cut off while running and retry read 1 0 2, and read 1 0 1 before that stop; a stop after completed owes none'
+  expect_rc seal-control-status 1
+  expect_exact_line seal-control-status 'FAIL: seal-retry: control: after a stop that came once every refinement had completed, recorder session echo-2 reads refinement_status failed, not completed'
+  expect_rc seal-ordinary-failed 1
+  expect_exact_line seal-ordinary-failed 'FAIL: seal-retry: control: an ordinary end: the refinement of recorder session echo-1 reads failed'
   # Before a stop of the step's, the unit is in use, or something else restarted it: UNKNOWN, the
   # step stops nothing, and its exit drops the hold it put in.
   expect_rc seal-busy-at-stop 2
@@ -9865,8 +10098,9 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   [[ $(sort "$root/seal-delete-refused/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == echo-2 ]] \
     || check_failed "seal-delete-refused: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-delete-refused/state/deleted.log"), want echo-2 alone"
   # A run killed while it stopped the unit, with its hold in and the .env on the loopback: the next
-  # run refuses that .env; once it is put back by hand, the run after drops the hold with the unit
-  # stopped, says so, and passes.
+  # run refuses that .env; once it is put back by hand, the run after drops the hold at once, says
+  # so, ends the open join of the killed run's test agent, restarts the unit onto the loopback, which
+  # recovers the meeting the hold kept waiting, and passes.
   expect_rc seal-killed 0
   [[ $(cat "$root/seal-killed/state/seal-stop-held" 2>/dev/null) == 1 ]] \
     || check_failed "seal-killed: the database held $(cat "$root/seal-killed/state/seal-stop-held" 2>/dev/null || printf 'an unread count of') holds when the first run was killed, want 1"
@@ -9875,15 +10109,43 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_line seal-killed 'already routes sound to the loopback (GHOST_WISPR_MIC_DEVICE=Loopback'
   expect_line seal-killed 'GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1): an earlier run was not restored'
   expect_exact_line seal-killed 'TEST: seal-killed: the run after the kill ended with status 1'
-  expect_line seal-killed 'holds the hold accept_voice_seal_retry_hold, which an earlier run of this step left when it was killed before its exit dropped it; the step stops ghost-wispr.service, drops it, and starts ghost-wispr.service again'
-  expect_line seal-killed 'PASS: seal-retry: the hold an earlier run left: stopped ghost-wispr.service, dropped the hold ('
+  expect_line seal-killed 'PASS: seal-retry: dropped the hold accept_voice_seal_retry_hold, which an earlier run of this step left when it was killed before its exit dropped it; '
+  expect_exact_line seal-killed 'NOTE: seal-retry: ended 1 open joins of test agent probe-session-1 of the earlier run, so that none binds to a later meeting'
+  expect_exact_line seal-killed 'PASS: seal-retry: the restart on the loopback wrote its recovery line (it counts 1 owed)'
   expect_exact_line seal-killed "$proven_one"
-  # The killed run's meetings, the ordinary end and its run, are named and deleted with this run's.
-  expect_exact_line seal-killed 'NOTE: seal-retry: the earlier run left the recorder sessions echo-1 echo-2, which its test agent joined; this run deletes each, on the unit and on Drive'
+  # The killed run's meetings, the ordinary end and its run, each still the one it recorded, are
+  # deleted with this run's, and the run marker that named them is gone.
+  for run in 1 2; do
+    expect_line seal-killed "NOTE: seal-retry: recorder session echo-$run is the one the earlier run recorded (started "
+  done
   [[ $(sort "$root/seal-killed/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2 echo-3 echo-4' ]] \
     || check_failed "seal-killed: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed/state/deleted.log"), want the killed run's echo-1 and echo-2 and its own echo-3 and echo-4"
   [[ $(sort "$root/seal-killed/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2 folder-echo-3 folder-echo-4' ]] \
     || check_failed "seal-killed: the step deleted the Drive folders $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed/state/drive-deleted.log"), want folder-echo-1 to folder-echo-4"
+  # A run killed once its first meeting ended, whose test agent's open join binds to person-1, a
+  # meeting someone recorded after the kill: the run after the refused one ends that join, deletes
+  # the killed run's meeting with its own, leaves person-1 on the unit and on Drive, and passes.
+  expect_rc seal-killed-late 0
+  expect_exact_line seal-killed-late 'TEST: seal-killed-late: killed the first run (status 137) once its first meeting ended'
+  expect_exact_line seal-killed-late 'TEST: seal-killed-late: the run after the kill ended with status 1'
+  expect_exact_line seal-killed-late "$proven_one"
+  expect_exact_line seal-killed-late 'NOTE: seal-retry: ended 1 open joins of test agent probe-session-1 of the earlier run, so that none binds to a later meeting'
+  expect_line seal-killed-late 'NOTE: seal-retry: recorder session echo-1 is the one the earlier run recorded (started '
+  joins=$(python3 -c 'import sqlite3, sys
+print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(left_at) FROM joined_agents WHERE agent = ? AND session_id = ?", ("probe-session-1", "person-1")).fetchone())' \
+    "$root/seal-killed-late/ghost-wispr.db" 2>/dev/null)
+  [[ $joins == '1 1' ]] \
+    || check_failed "seal-killed-late: the roster holds ${joins:-unreadable} (joins, of them ended) of the killed run's test agent in person-1, want 1, ended"
+  [[ $(sort "$root/seal-killed-late/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2 echo-3' ]] \
+    || check_failed "seal-killed-late: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed-late/state/deleted.log"), want the killed run's echo-1 and its own echo-2 and echo-3"
+  [[ $(sort "$root/seal-killed-late/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2 folder-echo-3' ]] \
+    || check_failed "seal-killed-late: the step deleted the Drive folders $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed-late/state/drive-deleted.log"), want folder-echo-1 to folder-echo-3"
+  jq -e 'any(.[]; .id == "person-1")' "$root/seal-killed-late/state/sessions.json" >/dev/null 2>&1 \
+    || check_failed 'seal-killed-late: the unit no longer holds person-1, the meeting someone recorded after the kill'
+  for name in seal-killed seal-killed-late; do
+    [[ ! -e $root/$name/accept-voice-seal-retry.run ]] \
+      || check_failed "$name: the run marker is still there at the end: $(tr '\n' '|' <"$root/$name/accept-voice-seal-retry.run")"
+  done
   # A write to an output with no reader: the driver exits through its cleanup, which drops the hold
   # and puts the unit back (the checks below), and ends with SIGPIPE's status.
   expect_rc seal-sigpipe 141
@@ -9932,7 +10194,7 @@ PY
   # restore could not write it), the hold or the saved capture state other than the step found them,
   # the killed run's hold included. Only the cases that end in an UNKNOWN or a pass are checked for
   # a FAIL line.
-  for name in seal "${seal_scenarios[@]/#/seal-}" seal-session-active seal-killed seal-sigpipe; do
+  for name in seal "${seal_scenarios[@]/#/seal-}" seal-session-active seal-run-reowed seal-killed seal-killed-late seal-sigpipe; do
     expect_no_line "$name" 'PERSON: '
     expect_no_words "$name"
     if [[ $name != seal-env-restore-fails ]]; then
@@ -9979,14 +10241,15 @@ PY
 # of its cases at once, more than the CPUs: each waits through the step's 90 s windows and computes
 # almost nothing. In part 3, 5 at a time beside write-acts and delivery, it made that part's job take
 # 18 minutes on CI, against about 3 without it (2027-01-02).
-# Part 6 holds the seal-retry section alone, at the Pi's pace (pi_pace), and runs voice_part_jobs[5]
-# of its cases at once, all 25 of them: each waits on the fake's refinements and restarts, six wait
-# 60 s for a line that never comes, and each computes little beside its driver's reads of the
+# Part 6 holds the seal-retry section alone, at the Pi's pace but for two cases (pi_pace), and runs
+# voice_part_jobs[5] of its cases at once, all 35 of them: each waits on the fake's refinements and
+# restarts, six wait 60 s for a line that never comes, one waits the step's 900 s at the test's time
+# scale for a refinement that never ends, and each computes little beside its driver's reads of the
 # journal.
 # GW_TEST_JOBS overrides any of them.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join seal-retry)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state' 'agent-join' 'seal-retry')
-readonly voice_part_jobs=('' 9 5 '' 10 25)
+readonly voice_part_jobs=('' 9 5 '' 10 35)
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
