@@ -14,27 +14,170 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold fails if a wake in the next
-// recording joins an exchange in which a delete held a call (HoldCalls): the hold, or
-// the answer that came late, kept that exchange open longer, and the question is
-// refused with the deleted recording, or lost as the exchange closes. The loop is not
-// told yet that the recording of the held call ended. Other words of the next recording
-// join the old exchange, as those of any open one do, and do not let the wake in.
-func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
+// TestAWakeAfterAHoldGoesWhereItWouldWithoutIt fails if a wake outside the recording of
+// a held call (HoldCalls) joins its exchange where it would open its own if no delete had
+// held the call, or the other way round. The same events run with the hold and without
+// it, with the wake at each second. The delete fails, so that only the time differs, and
+// the loop is not told that the recording ended. No hold is as long as the quiet: in one
+// that is, the answer that is still to come could have kept the exchange open. The loop
+// looks once a second whether the voice still works, so the second in which the exchange
+// ends without the hold is not compared.
+func TestAWakeAfterAHoldGoesWhereItWouldWithoutIt(t *testing.T) {
+	runParallel(t)
+	type timing struct {
+		early                   int  // when the voice says something before its call, 0 for never
+		call                    int  // when it calls its function
+		function, pause, answer int  // how long the function takes, the voice thinks and then speaks
+		silent                  bool // it says nothing after its function
+		more                    int  // how long after that it calls a function that takes 12 s, 0 for never
+		again                   int  // when it says one more thing, 0 for never
+		word                    int  // when the room says a word with no wake, 0 for never
+	}
+	// opens reports whether a wake opens its own exchange, as a delete held the call for
+	// so many seconds.
+	opens := func(t *testing.T, keeps bool, now string, held, wake int, d timing) (own bool) {
+		synctest.Test(t, func(t *testing.T) {
+			r := bubbleRig(t, keeps, func(_ *LoopConfig, r *loopRig) { r.tools.hold = true })
+			open := func() *loopExchange {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return r.l.ex
+			}
+			c := r.wake("what is happening?")
+			c.barrier(t)
+			first := open()
+			release := func() {}
+			r.setSession(now)
+			say := func(text string) {
+				speech := c.nextSpeech()
+				c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+				c.send(TalkEvent{Kind: Said, Text: text, Speech: speech})
+				c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+			}
+			answer := uint64(0)
+			released := d.call + held
+			ran := released + d.function
+			for second := 0; second <= wake; second++ {
+				if second > 0 {
+					passSeconds(r, 1)
+				}
+				if second == d.early && second > 0 {
+					say("One moment.")
+				}
+				if second == d.call {
+					release = r.l.HoldCalls([]string{"sess-1"})
+					c.call(t, "c1", time.Time{})
+				}
+				if second == released {
+					release()
+				}
+				if second == ran {
+					c.setPending(1) // the voice thinks about what to say
+					r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+				}
+				synctest.Wait()
+				if second == ran+d.pause {
+					c.setPending(0)
+				}
+				if second == ran+d.pause && !d.silent {
+					answer = c.nextSpeech()
+					c.send(TalkEvent{Kind: SpeechStarted, Speech: answer})
+					c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: answer})
+				}
+				if second == ran+d.pause+d.answer && !d.silent {
+					c.send(TalkEvent{Kind: SpeechEnded, Speech: answer})
+				}
+				if calls := ran + d.pause + d.answer + d.more; d.more > 0 && second == calls {
+					c.call(t, "c2", time.Time{})
+				} else if d.more > 0 && second == calls+12 {
+					r.tools.release("c2", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+				}
+				if second == d.word && second > 0 {
+					r.hear("and so on", true)
+				}
+				synctest.Wait()
+				if second == d.again && second > 0 && !c.isClosed() {
+					say("As I said.")
+				}
+				synctest.Wait()
+			}
+			r.hear("Wispr, what is next?", true)
+			synctest.Wait()
+			own = open() != first
+			if wake < released {
+				release()
+			}
+			if wake < ran {
+				r.tools.release("c1", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+			}
+			if wake < ran+d.pause+d.answer+d.more+12 {
+				r.tools.release("c2", tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK})
+			}
+		})
+		return own
+	}
+	for _, lc := range lifecycles {
+		for _, now := range []string{"sess-2", ""} {
+			for _, held := range []int{1, 4, 8} {
+				for _, d := range []timing{
+					{answer: 1}, {word: 3, answer: 1}, {word: 12, answer: 1}, {word: 14, answer: 1},
+					{function: 6, answer: 1}, {word: 3, function: 6, answer: 1}, {word: 12, function: 6, answer: 1},
+					{pause: 1, answer: 12}, {word: 3, pause: 1, answer: 12}, {word: 12, pause: 1, answer: 12},
+					{function: 12, pause: 3, answer: 1}, {word: 12, pause: 14, answer: 1},
+					{answer: 1, more: 1}, {word: 10, answer: 1, again: 14},
+					{silent: true}, {function: 6, silent: true}, {word: 3, function: 6, silent: true},
+					{function: 12, silent: true}, {word: 12, function: 14, silent: true}, {function: 4, pause: 3, silent: true},
+					{early: 5, call: 6, function: 6, silent: true}, {early: 5, call: 6, function: 1, answer: 5, word: 11},
+					{call: 9, silent: true}, {call: 9, answer: 1}, {call: 5, word: 8, function: 3, silent: true},
+				} {
+					t.Run(fmt.Sprintf("%s/recording %q/held for %d s/%+v", lc.name, now, held, d), func(t *testing.T) {
+						joined, owned := 0, 0
+						for wake := 1; wake <= 35; wake++ {
+							want := opens(t, lc.keeps, now, 0, wake, d)
+							ends := want && owned == 0
+							known := !d.silent || wake > d.call+held+d.function+d.pause // until then the voice could still speak
+							if got := opens(t, lc.keeps, now, held, wake, d); got != want && !ends && known {
+								t.Errorf("the wake at %d s opened its own exchange: %v, and without the hold: %v", wake, got, want)
+							}
+							if want {
+								owned++
+							} else {
+								joined++
+							}
+						}
+						if joined == 0 || owned == 0 {
+							t.Errorf("control: without the hold %d wakes joined and %d opened their own exchange, want some of each", joined, owned)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestAWakeAfterAHoldIsAnswered fails if a wake outside the recording of a held call
+// loses its question once that call's exchange is open only because of the hold: the
+// quiet ran out during it, or its answer came late, or, at once, as the recording is
+// deleted. The question gets its own exchange and runs its function for the next
+// recording, which runs by then or starts after the wake. The loop is not told yet that
+// the recording of the held calls ended, and as it hears that, the old exchange closes.
+func TestAWakeAfterAHoldIsAnswered(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
 		for _, during := range []bool{true, false} {
-			for _, words := range []bool{false, true} {
+			for _, runs := range []bool{true, false} {
 				for _, deleted := range []bool{true, false} {
-					t.Run(fmt.Sprintf("%s/during the hold %v/words before the wake %v/the delete succeeds %v", lc.name, during, words, deleted), func(t *testing.T) {
+					t.Run(fmt.Sprintf("%s/during the hold %v/the next recording runs %v/the delete succeeds %v", lc.name, during, runs, deleted), func(t *testing.T) {
 						synctest.Test(t, func(t *testing.T) {
 							r := bubbleRig(t, lc.keeps, nil)
 							c := r.wake("what is happening?")
 							c.barrier(t)
 							release := r.l.HoldCalls([]string{"sess-1"})
 							c.call(t, "c1", time.Time{})
-							r.setSession("sess-2")
-							passSeconds(r, 2)
+							r.setSession("")
+							if runs {
+								r.setSession("sess-2")
+							}
 							end := func() {
 								if deleted {
 									r.l.SessionsDeleted([]string{"sess-1"})
@@ -42,6 +185,8 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 								release()
 								synctest.Wait()
 							}
+							passSeconds(r, 3)
+							c.call(t, "c1b", time.Time{}) // the hold began with the first
 							if !during {
 								end()
 								speech := c.nextSpeech() // the answer, or the refusal
@@ -49,17 +194,18 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 								c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
 								c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
 							}
-							passSeconds(r, 7)
-							heard := "Wispr, what is happening?"
-							if words {
-								r.hear("and so on", true)
-								heard += " and so on"
+							if during || !deleted {
+								passSeconds(r, 8) // else the deletion alone keeps the wake out
 							}
-							passSeconds(r, 2)
 							if closed := !during && deleted && !lc.keeps; r.exchangeOpen() == closed { // the delete closes that voice
 								t.Fatalf("control: before the wake the exchange of the held call is open: %v", !closed)
 							}
 							r.wake("what is next?").call(t, "c2", time.Time{})
+							r.l.SessionEnded("sess-1")
+							if !runs {
+								r.setSession("sess-2")
+							}
+							r.l.SessionStarted("sess-2", 2)
 							synctest.Wait()
 							if during {
 								end()
@@ -67,7 +213,7 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 							first, second := 0, 0
 							for _, run := range r.tools.runsNow() {
 								switch {
-								case run.ID == "c1" && run.SessionID == "sess-1":
+								case (run.ID == "c1" || run.ID == "c1b") && run.SessionID == "sess-1":
 									first++
 								case run.ID == "c2" && run.SessionID == "sess-2" && run.Heard == "Wispr, what is next?":
 									second++
@@ -75,12 +221,12 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 									t.Errorf("the function %+v ran", run)
 								}
 							}
-							want := 0 // the wake closes a kept conversation, and a call that is still held with it
+							want := 0 // a kept conversation closes, and the calls that are still held with it
 							if !deleted && (!during || !lc.keeps) {
-								want = 1
+								want = 2
 							}
 							if first != want || second != 1 {
-								t.Errorf("the held call ran %d times and the next recording's %d times, want %d and once", first, second, want)
+								t.Errorf("%d of the held calls ran and the next recording's ran %d times, want %d and once", first, second, want)
 							}
 							drainRecord(t, r)
 							var got []string // what the exchange of the held call heard: it ended at the wake
@@ -89,7 +235,7 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 									got = append(got, row.Text)
 								}
 							}
-							kept := []string{heard}
+							kept := []string{"Wispr, what is happening?"}
 							if deleted && !during { // the recording was deleted before the exchange ended
 								kept = nil
 							}
@@ -104,130 +250,120 @@ func TestAWakeInTheNextRecordingGetsItsOwnExchangeAfterAHold(t *testing.T) {
 	}
 }
 
-// TestTheFinalOfAWakeJoinsItsOwnExchangeAfterAHold fails if the final result of the wake
-// that opened the exchange of a held call opens a second one, because the next recording
-// started in between.
-func TestTheFinalOfAWakeJoinsItsOwnExchangeAfterAHold(t *testing.T) {
+// TestTheFinalOfAWakeStaysWithItsDeletedRecording fails if the final result of a wake
+// opens a second exchange because its recording was deleted after its interim, while a
+// delete held the call that the interim led to. The next recording, which runs by then,
+// would get the words of the deleted one.
+func TestTheFinalOfAWakeStaysWithItsDeletedRecording(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, true, nil) // the deletion closes the voice that has a session an exchange
+		r.hear("Wispr, what is happening?", false)
+		c := r.waitOpen()
+		c.barrier(t)
+		release := r.l.HoldCalls([]string{"sess-1"})
+		c.call(t, "c1", time.Time{})
+		r.setSession("sess-2")
+		r.l.SessionsDeleted([]string{"sess-1"})
+		release()
+		r.hear("Wispr, what is happening?", true)
+		synctest.Wait()
+		c.call(t, "c2", time.Time{})
+		passSeconds(r, 30)
+		drainRecord(t, r)
+		if runs := r.tools.runsNow(); len(runs) != 0 {
+			t.Errorf("the functions %+v ran, want none", runs)
+		}
+		if rows := r.rec.rows("heard"); len(rows) != 0 {
+			t.Errorf("the record heard %+v, want nothing", rows)
+		}
+	})
+}
+
+// TestAHeldCallKeepsTheWordsOfItsRecording fails if words in the recording of a held
+// call, or words with no wake, leave its exchange because the hold outlasted the quiet
+// (outlive): the function that runs for them gets them with the words before, and one
+// row of the record has them all. They come during the hold, or after the answer.
+func TestAHeldCallKeepsTheWordsOfItsRecording(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, during := range []bool{false, true} {
+			for _, words := range []struct{ now, said string }{{"sess-1", "and tomorrow?"}, {"sess-1", "Wispr, and tomorrow?"}, {"sess-2", "and tomorrow?"}} {
+				t.Run(fmt.Sprintf("%s/during the hold %v/%q in %s", lc.name, during, words.said, words.now), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r := bubbleRig(t, lc.keeps, nil)
+						c := r.wake("what is happening?")
+						c.barrier(t)
+						release := r.l.HoldCalls([]string{"sess-1"})
+						c.call(t, "c1", time.Time{})
+						passSeconds(r, 11) // longer than the quiet
+						if !during {
+							release()
+							synctest.Wait()
+							speech := c.nextSpeech()
+							c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+							c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
+							c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+						}
+						passSeconds(r, 3)
+						if words.now != "sess-1" {
+							r.setSession(words.now)
+						}
+						r.hear(words.said, true)
+						c.call(t, "c2", time.Time{})
+						if during {
+							release()
+						}
+						synctest.Wait()
+						want := "Wispr, what is happening? " + words.said
+						runs := r.tools.runsNow() // two held calls start at once, in any order
+						second := slices.IndexFunc(runs, func(c tools.Call) bool { return c.ID == "c2" })
+						if len(runs) != 2 || second < 0 || runs[second].Heard != want {
+							t.Errorf("the functions %+v ran, want both, c2 with the words %q", runs, want)
+						}
+						passSeconds(r, 30)
+						drainRecord(t, r)
+						if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].Text != want {
+							t.Errorf("the record heard %+v, want %q", rows, want)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestAWakeAsTheQuietEndsJoinsAnExchangeThatNothingHeld fails if the rule for a held call
+// takes a wake from an exchange in which no delete held a call. The wake comes in the next
+// recording, as the quiet has run out and its timer has not run yet: it joins, as ever.
+func TestAWakeAsTheQuietEndsJoinsAnExchangeThatNothingHeld(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := bubbleRig(t, lc.keeps, nil)
-				r.hear("Wispr, what is happening?", false)
-				c := r.waitOpen()
+				c := r.wake("what is happening?")
 				c.barrier(t)
-				release := r.l.HoldCalls([]string{"sess-1"})
-				c.call(t, "c1", time.Time{})
+				passSeconds(r, 1)
+				wakes := 0
+				r.clock.AfterFunc(ExchangeQuietWait, func() { // set before the timer of the quiet, so it runs first
+					r.hear("Wispr, and tomorrow?", true)
+					wakes++
+				})
+				r.hear("And so on.", true)
 				r.setSession("sess-2")
-				r.hear("Wispr, what is happening?", true)
-				synctest.Wait()
-				if n := r.count("wake_heard"); n != 1 || !r.exchangeOpen() {
-					t.Errorf("the loop heard %d wakes, want one", n)
+				passSeconds(r, 10)
+				if wakes != 1 || !r.exchangeOpen() {
+					t.Fatalf("control: %d wakes came and an exchange is open: %v, want one and true", wakes, r.exchangeOpen())
 				}
-				release()
-				synctest.Wait()
-				if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].SessionID != "sess-1" {
-					t.Errorf("the functions %+v ran, want the held call's", runs)
+				passSeconds(r, 30)
+				drainRecord(t, r)
+				want := "Wispr, what is happening? And so on. Wispr, and tomorrow?"
+				if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].Text != want {
+					t.Errorf("the record heard %+v, want %q", rows, want)
 				}
 			})
 		})
-	}
-}
-
-// TestAFollowUpJoinsTheExchangeOfAHeldCall fails if a follow-up with no wake word, in
-// the same recording, is lost because a delete held the call before it past the quiet
-// of their exchange: the function that runs for it then gets its words, and the record
-// has them. The follow-up comes after the held call was answered, or during the hold.
-func TestAFollowUpJoinsTheExchangeOfAHeldCall(t *testing.T) {
-	runParallel(t)
-	for _, lc := range lifecycles {
-		for _, during := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/during the hold %v", lc.name, during), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					r := bubbleRig(t, lc.keeps, nil)
-					c := r.wake("what is happening?")
-					c.barrier(t)
-					passSeconds(r, 9)
-					release := r.l.HoldCalls([]string{"sess-1"})
-					c.call(t, "c1", time.Time{})
-					passSeconds(r, 2) // the quiet runs out
-					if !during {
-						release()
-						synctest.Wait()
-						speech := c.nextSpeech()
-						c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
-						c.send(TalkEvent{Kind: Said, Text: "All is well.", Speech: speech})
-						c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
-					}
-					passSeconds(r, 3)
-					r.hear("and tomorrow?", true)
-					c.call(t, "c2", time.Time{})
-					if during {
-						release()
-					}
-					synctest.Wait()
-					want := "Wispr, what is happening? and tomorrow?"
-					runs := r.tools.runsNow() // two held calls start at once, in any order
-					second := slices.IndexFunc(runs, func(c tools.Call) bool { return c.ID == "c2" })
-					if len(runs) != 2 || second < 0 || runs[second].Heard != want {
-						t.Errorf("the functions %+v ran, want both, c2 with the words %q", runs, want)
-					}
-					passSeconds(r, 30)
-					drainRecord(t, r)
-					if rows := r.rec.rows("heard"); len(rows) != 1 || rows[0].Text != want {
-						t.Errorf("the record heard %+v, want %q", rows, want)
-					}
-				})
-			})
-		}
-	}
-}
-
-// TestAWakeBetweenRecordingsAfterAHold fails if a wake before the next recording starts
-// joins an exchange in which a delete held a call: it is for the next recording. The
-// loop is not told yet that the recording of the held call ended, and as it hears that,
-// the old exchange closes.
-func TestAWakeBetweenRecordingsAfterAHold(t *testing.T) {
-	runParallel(t)
-	const (
-		held    = "during the hold"
-		deleted = "after the delete"
-		failed  = "after a delete that failed"
-	)
-	for _, lc := range lifecycles {
-		for _, when := range []string{held, deleted, failed} {
-			t.Run(lc.name+"/"+when, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					r := bubbleRig(t, lc.keeps, nil)
-					c := r.wake("what is happening?")
-					c.barrier(t)
-					release := r.l.HoldCalls([]string{"sess-1"})
-					c.call(t, "c1", time.Time{})
-					passSeconds(r, 9)
-					r.setSession("")
-					if when == deleted {
-						r.l.SessionsDeleted([]string{"sess-1"})
-					}
-					if when != held {
-						release()
-						synctest.Wait()
-					}
-					before := len(r.tools.runsNow())
-					next := r.wake("what is next?")
-					next.call(t, "c2", time.Time{})
-					r.l.SessionEnded("sess-1")
-					r.setSession("sess-2")
-					r.l.SessionStarted("sess-2", 2)
-					synctest.Wait()
-					if runs := r.tools.runsNow()[before:]; len(runs) != 1 || runs[0].SessionID != "sess-2" {
-						t.Errorf("the functions %+v ran for the wake, want one of sess-2", runs)
-					}
-					if when == held {
-						release()
-					}
-				})
-			})
-		}
 	}
 }
 
@@ -343,8 +479,8 @@ func TestTheNextRecordingKeepsItsQuestionInTheseOrders(t *testing.T) {
 						ran++
 					}
 				}
-				if len(heard) != 1 || !strings.HasSuffix(heard[0], order.heard) || ran < order.runs {
-					t.Errorf("the record of %s heard %q, and %d of its functions ran; want %q at least, and %d", order.next, heard, ran, order.heard, order.runs)
+				if !slices.Equal(heard, []string{order.heard}) || ran != order.runs {
+					t.Errorf("the record of %s heard %q, and %d of its functions ran; want %q and %d", order.next, heard, ran, order.heard, order.runs)
 				}
 			})
 		})

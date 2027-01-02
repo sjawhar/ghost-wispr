@@ -352,7 +352,6 @@ type loopExchange struct {
 	noCalls   bool // it ended before its session started, so its calls are refused
 	ended     bool
 	deleted   bool // its session was deleted
-	held      bool // a delete of its session held a call of it (HoldCalls)
 	openedAt  time.Time
 	endedAt   time.Time
 
@@ -382,6 +381,15 @@ type loopExchange struct {
 	working  bool
 	workedAt time.Time
 	timer    loopTimer
+	// heldFor is how long deletes of its session have held calls of it since the
+	// room last spoke, up to heldAt while one still holds a call (HoldCalls).
+	// Without these holds, the voice would last have spoken or worked at unheld, and
+	// the quiet would first have looked for the work that goes on at looksAt.
+	// outlived says that it is open only because of a hold (outlive).
+	heldFor         time.Duration
+	heldAt          time.Time
+	unheld, looksAt time.Time
+	outlived        bool
 	// tapDrops is the tap's count of dropped frames when its room audio
 	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
 	tapDrops uint64
@@ -810,6 +818,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 			ex.dropHeard()
 			waiting = append(waiting, ex.waiting...)
 			ex.waiting = nil // or the close of its conversation starts them (bindLocked)
+			ex.outlived = ex.outlived || !ex.heldAt.IsZero()
 		}
 	}
 	for _, tk := range l.talks {
@@ -1104,9 +1113,9 @@ func (l *Loop) cutAnswerSoundsLocked() {
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
 // result while one is open is its heard text and keeps its input open. But a wake
-// outside the recording of an exchange whose call a delete held (HoldCalls) ends that
-// exchange and opens its own: the hold kept it open longer, and the question would be
-// refused with the deleted recording, or lost as the exchange closes.
+// outside the recording of an exchange that outlived its quiet (outlive) ends it and
+// opens its own, as it would without the hold: its question would be refused with the
+// deleted recording, or lost as the old exchange closes.
 func (l *Loop) OnTranscript(t *Transcript) {
 	// A Finalize reply, or a result that arrived while the gate was closed,
 	// is about audio from before a stop.
@@ -1126,8 +1135,8 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	if !own {
 		m, wake := l.wakeOf(t)
 		ex := l.ex
-		if ex != nil && ex.held && wake && !ex.isOwnWake(t, m) && ex.sessionID != l.sessionNow() {
-			l.endExchangeLocked(ex, "a wake in another recording")
+		if ex != nil && ex.outlive(now) && wake && !ex.isOwnWake(t, m) && ex.sessionID != l.sessionNow() {
+			l.endExchangeLocked(ex, "a wake outside its recording")
 			ex = nil
 		}
 		switch {
@@ -1147,6 +1156,9 @@ func (l *Loop) OnTranscript(t *Transcript) {
 				ex.wordAfterWake = true
 			}
 			ex.lastRoom = now
+			if !ex.busy() {
+				ex.heldFor = 0 // what the voice does from now on answers these words, and no hold delays it
+			}
 			l.armQuietLocked(ex)
 		case wake:
 			l.wakeLocked(t, m, now)
@@ -1643,9 +1655,8 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		}
 		delete(tk.audible, e.Speech)
 		if inExchange {
-			if last.After(ex.voiceLast) {
-				ex.voiceLast = last
-			}
+			ex.voiceLast = later(ex.voiceLast, last)
+			ex.unheld = later(ex.unheld, last.Add(-ex.held(now)))
 			ex.voiceSpoke = true
 			l.noteLocked(ex, EventSpoken)
 			l.armQuietLocked(ex)
@@ -2662,6 +2673,40 @@ func (ex *loopExchange) lastSpeech() time.Time {
 	return ex.lastRoom
 }
 
+// outlive reports whether ex is open at now only because a delete held a call of it
+// (HoldCalls): without the hold, its voice would have worked and spoken sooner, and the
+// quiet after that would be over. Once so, it stays so. An exchange whose recording is
+// deleted under such a call counts too (SessionsDeleted).
+func (ex *loopExchange) outlive(now time.Time) bool {
+	held := ex.held(now)
+	last := later(ex.lastRoom, ex.unheld)
+	if ex.busy() {
+		last = later(last, now.Add(-held))
+	}
+	ex.outlived = ex.outlived || held > 0 && now.Sub(last) >= ExchangeQuietWait
+	return ex.outlived
+}
+
+// held is how long deletes have held calls of ex since the room last spoke.
+func (ex *loopExchange) held(now time.Time) time.Duration {
+	if ex.heldAt.IsZero() {
+		return ex.heldFor
+	}
+	return ex.heldFor + now.Sub(ex.heldAt)
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// busy reports whether the voice of ex speaks or works now, as far as the quiet saw it.
+func (ex *loopExchange) busy() bool {
+	return ex.working || ex.calling() || ex.talk != nil && ex.talk.speaking
+}
+
 // calling reports whether a call of ex has not settled: it runs (a write the
 // room asked for among them, which runs inside its call), waits for ex's
 // session or for a delete of it under way, or its answer has not reached the voice.
@@ -2722,6 +2767,9 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	working := ex.calling() || pending
 	if ex.working && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
+		if end := now.Add(-ex.held(now)); end.After(ex.looksAt) {
+			ex.unheld = later(ex.unheld, end) // work that ends sooner keeps nothing open
+		}
 	}
 	if !ex.working {
 		if d := ex.deadline().Sub(now); d > 0 {
@@ -2731,6 +2779,9 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	}
 	if working {
 		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
+			if !ex.working {
+				ex.looksAt = later(ex.lastRoom, ex.unheld).Add(ExchangeQuietWait)
+			}
 			ex.working, ex.workedAt = true, now
 			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
 			return
@@ -3225,7 +3276,7 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	if l.deleting[ex.sessionID] > 0 {
-		ex.held = true
+		ex.heldAt = l.now() // heldFor has the time before (startWaitingLocked)
 		ex.waiting = append(ex.waiting, c)
 		return
 	}
@@ -3578,6 +3629,7 @@ func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 func (l *Loop) startWaitingLocked(ex *loopExchange) {
 	waiting := ex.waiting
 	ex.waiting = nil
+	ex.heldFor, ex.heldAt = ex.held(l.now()), time.Time{}
 	for _, c := range waiting {
 		if ex.sessionID != "" {
 			l.startCallLocked(c)
