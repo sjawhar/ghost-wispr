@@ -72,6 +72,7 @@ func TestAWrongSetUpIsRefused(t *testing.T) {
 		{"misspelled key", strings.Replace(right, "tools:", "toools:", 1), "", "field toools not found"},
 		{"misspelled local key", right, "voice: {dispatch_ulr: http://dispatch.test}", "field dispatch_ulr not found"},
 		{"no tools, blank instructions", strings.NewReplacer("Hi.", "' '", "[inbox]", "[]").Replace(right), "", "does not set voice.instructions, voice.tools"},
+		{"no tools or instructions named", strings.NewReplacer("  instructions: Hi.\n", "", "  tools: [inbox]\n", "").Replace(right), "", "does not set voice.instructions, voice.tools"},
 		{"no token", strings.Replace(right, "TOKEN", "NO_TOKEN", 1), "", "NO_TOKEN is not set"},
 		{"broken local file", right, "voice: [", "inbox.local.yaml"},
 		{"local value that does not fit", right, "voice: {tools: inbox}", "inbox.local.yaml"},
