@@ -257,7 +257,7 @@ def setup(flags):
         sessions.append({"id": "20270102100000", "started_at": iso(now - 900), "test_session": False,
                          "status": "ended", "gdrive_folder_id": "folder-kept"})
     s = {"scenario": flags, "unit_commit": commit, "meeting": meeting, "voice": str(uuid.uuid4()), "nine": ids,
-         "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
+         "control": control, "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
          "requests": [], "sessions": sessions, "created": [], "deleted": [], "drive_deleted": [], "systemctl": [],
          "unit_runs": []}
     with open(STATE, "w") as f:
@@ -292,6 +292,12 @@ def end_meeting(s):
             if has(s, "drive"):
                 x["gdrive_folder_id"] = "folder-" + x["id"]
     s["meeting"] = ""
+
+
+# The seconds the fake takes to answer a read of the list or the journal (control-joins,
+# control-reads), once the control session has its request: longer than the cases' window.
+SLOW_S = 2.5
+slow = 0
 
 
 def http(method, url):
@@ -354,6 +360,7 @@ def http(method, url):
             if rest == "/joined-agents":
                 if has(s, "no-route"):
                     return 404, {"error": "not found"}
+                slow_read(s)
                 rows = []
                 s["list_reads"] = s.get("list_reads", 0) + 1
                 for j in s["joins"]:
@@ -376,6 +383,15 @@ def http(method, url):
         return 404, {"error": "not found"}
 
 
+def slow_read(s):
+    """control-joins, control-reads: once the control session has its request, each read of the list or
+    the journal answers SLOW_S later, past the window, so that a driver which reads until the window
+    ends reads once."""
+    global slow
+    if (has(s, "control-joins") or has(s, "control-reads")) and s["control"] in s.get("asked", {}):
+        slow = SLOW_S
+
+
 def journal(since):
     now = time.time()
     with state() as s:
@@ -386,6 +402,8 @@ def journal(since):
         blind = s.get("blind_from")
         lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now and not (blind and e["t"] >= blind)
                  and e.get("from_read", 0) <= s["journal_reads"]]
+        slow_read(s)
+    time.sleep(slow)
     for i in range(3):
         print('{"timestamp":"%s","level":"INFO","message":"pointer round","agents":%d}' % (iso(now), i))
     for line in lines:
@@ -618,6 +636,7 @@ def curl(args):
         return 7
     else:
         code, body = http(method, url[len(prefix):])
+        time.sleep(slow)
     if fail and code >= 400:
         sys.stderr.write("curl: (22) The requested URL returned error: %d\n" % code)
         return 22
@@ -1200,8 +1219,8 @@ for probe_error in systemctl-fails no-main-process no-database no-app-state no-v
 done
 
 # The control session joins or reads from the second read of the list or the journal after its
-# request, so a driver that reads them once misses it, and so does one whose reads took the whole
-# window before it read again.
+# request, and each of those reads answers after the window has ended (slow_read), so a driver that
+# reads until the window ends reads once and misses it; one that reads again after the window sees it.
 for scenario in control-joins control-reads; do
   setup "$scenario"
   run_driver --runs 1 --window 2
