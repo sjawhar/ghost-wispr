@@ -386,6 +386,69 @@ func TestCaptureClockGivesAJumpsReportWithinTheWaitAfterAStart(t *testing.T) {
 	}
 }
 
+// TestCaptureClockEndsACatchUpsReportAtAStart fails if a Start leaves open
+// the report on a run of late reads whose catch-up is still going on: the
+// run ends at the start, so its report is ready at once and holds nothing
+// from the stream after it. The stream before ends with a run 2 s late (8
+// periods, looks 250 ms apart, each 5 ms after its period ended) and one
+// period read as it ends, the catch-up; the Start comes before the second
+// after it. The first period after the start is read 19 ms after it ended,
+// between looks two looks apart (the reads keep up), later than any read in
+// the run. The microphone asks for the report after each buffer, so the
+// report asked after that period must still be the run's.
+func TestCaptureClockEndsACatchUpsReportAtAStart(t *testing.T) {
+	const ms = time.Millisecond
+	for _, atStart := range []bool{true, false} {
+		name := "asked after the first period after the start"
+		if atStart {
+			name = "asked at the start"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := newPeriodLooks()
+			k := 0
+			periods := func(n int, count func(int) time.Time) {
+				for range n {
+					k++
+					count(k)
+				}
+			}
+			periods(40, p.near)
+			periods(8, p.far)  // a run 2 s late
+			periods(1, p.near) // its catch-up
+			if r, ok := p.clock.CaughtUp(); ok {
+				t.Fatalf("control: a report came before the start: %+v, want none until the run ends", r)
+			}
+			start := periodEnd(k + 1)
+			p.clock.Start(start)
+			p.counted = 0
+			var r CatchUpReport
+			var ok bool
+			if atStart {
+				r, ok = p.clock.CaughtUp()
+			}
+			end := start.Add(250 * ms)
+			at := p.count(end.Add(-ms), end.Add(19*ms))
+			t.Logf("the first period after the start timed %v from its end", at.Sub(end))
+			if atStart {
+				if r2, ok2 := p.clock.CaughtUp(); ok2 {
+					t.Errorf("after the first period after the start a report came again: %+v, want each once", r2)
+				}
+			} else {
+				r, ok = p.clock.CaughtUp()
+			}
+			t.Logf("report: %+v (%v)", r, ok)
+			switch {
+			case !ok:
+				t.Errorf("no report, want the run's: a start ends the run")
+			case r.Late != 8*250*ms:
+				t.Errorf("report %+v, want the run's, late for 2s", r)
+			case r.ReadLate > 10*ms:
+				t.Errorf("report %+v read late by %v, want the run's, about 5ms: the read 19ms after its period ended came after the start", r, r.ReadLate)
+			}
+		})
+	}
+}
+
 // TestCaptureClockReportsNoShortRunThatMovedNoTime fails if a run of late
 // reads shorter than a second, whose times moved by no more than 1 ms, gives
 // a report (CaughtUp), as a look 30 ms after the look before makes while the
