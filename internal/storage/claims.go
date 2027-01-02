@@ -460,7 +460,7 @@ func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementC
 	}
 	claim, err := scanRefinementStart(s.db.QueryRow(`UPDATE sessions
 		SET refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1,
-		    refinement_resume = CASE WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
+		    refinement_resume = CASE WHEN refinement_resume = 'attempted' THEN 'attempted' /* mutant R7a */ WHEN refinement_status = 'no_audio' OR audio_path = '' OR audio_removed_at != '' THEN 'restoring' ELSE 'seal_wait' END
 		WHERE id = ? AND status = 'ended' AND test_session = 0 AND (audio_path != '' OR audio_removed_at != '')
 		  AND refinement_status != 'running' AND NOT `+splicePending+refinementStartReturning, id), id)
 	if err == nil {
@@ -534,6 +534,20 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 	if err == nil {
 		claim.generation, claim.claimed = generation, true
 		return claim, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
+	}
+	// A cut pending refuses an attempt that still holds the refinement: its
+	// own mark goes with the refusal, in this one write.
+	var refused int
+	err = s.db.QueryRow(`UPDATE sessions SET refinement_resume = ''
+		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0
+		  AND refinement_resume IN ('seal_wait', 'restoring') AND `+splicePending+`
+		RETURNING 1`,
+		claim.sessionID, claim.attempt).Scan(&refused)
+	if err == nil {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, ErrSplicePending)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)

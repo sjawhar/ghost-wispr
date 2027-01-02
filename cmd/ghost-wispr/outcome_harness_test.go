@@ -108,7 +108,12 @@ func rtStart(t *testing.T, dbPath, dir string, o *rtOptions) *rtUnit {
 	if _, err := db.RecoverInterruptedSummaries(); err != nil {
 		t.Fatal(err)
 	}
-	cfgStore := appLogConfigStore(t)
+	// config.NewStore, not appLogConfigStore: that one sets the environment
+	// (t.Setenv), which a test that runs beside others may not (runParallel).
+	cfgStore, _, err := config.NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cfgStore.Update(func(c *config.Config) { c.AudioDir = dir }); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +177,21 @@ func (u *rtUnit) retryAtStart(ctx context.Context) {
 
 // waitRetries waits for the start's automatic retries to end.
 func (u *rtUnit) waitRetries() { u.recovery.retries.Wait() }
+
+// retriesEnded reports whether the start's automatic retries ended within d.
+func (u *rtUnit) retriesEnded(d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		u.waitRetries()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
 
 // stop is the stop of the background work, then the store's close.
 func (u *rtUnit) stop() {
