@@ -488,6 +488,7 @@ func TestAWakeAfterTheCloseWaitsForTheDeleteOfTheOpenExchange(t *testing.T) {
 				release()
 				c := r.waitOpen()
 				c.call(t, "c2", time.Time{})
+				synctest.Wait() // the recorder's end is done and its session gone in one step; here they are two
 				s.done()
 				r.endSession()
 				r.startSession("sess-2")
