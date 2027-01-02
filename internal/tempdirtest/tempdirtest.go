@@ -2,7 +2,11 @@
 // file system where the machine allows: a package's TestMain wraps its
 // testing.M in InMemory, and a test of the package calls CheckTempDirs. The
 // tests keep nothing, and on a busy disk their writes made a package pass go
-// test's 10 minutes.
+// test's 10 minutes. GHOST_WISPR_TEST_TMP_ON_DISK=1 in the environment keeps
+// them where t.TempDir puts them without this package (GOTMPDIR, else TMPDIR,
+// else /tmp), and leaves the memory file system alone: on a machine where it
+// counts against a container's memory limit, and many test binaries run at
+// once, their directories there take that memory (onDiskSetting).
 package tempdirtest
 
 import (
@@ -33,6 +37,12 @@ const memoryTempPrefix = "ghost-wispr-test-"
 // memory. A running binary's directory changes with each temporary directory
 // a test makes in it.
 const memoryTempStale = 6 * time.Hour
+
+// onDiskSetting is the environment variable that, set to 1, keeps the tests'
+// temporary directories in the directory t.TempDir already uses
+// (testTempBase): chooseTempDir then neither probes the memory root nor
+// removes or makes anything in it.
+const onDiskSetting = "GHOST_WISPR_TEST_TMP_ON_DISK"
 
 // memoryFS is what a probe of a directory's file system found.
 type memoryFS struct {
@@ -112,7 +122,9 @@ func testTempBase(getenv func(string) string) string {
 // there and points both TMPDIR and GOTMPDIR at it, so t.TempDir and the
 // test's child processes use it; else the tests keep the directory they had,
 // and the choice says why. It returns what removes the directory it made,
-// and first removes the stale ones in root (removeStaleTempDirs).
+// and first removes the stale ones in root (removeStaleTempDirs). With
+// onDiskSetting set to 1 (getenv), the tests keep the directory they had,
+// and the choice says it was asked, before chooseTempDir probes root.
 func chooseTempDir(root string, probe func(string) (memoryFS, error), getenv func(string) string, setenv func(string, string) error, now time.Time) (tempDirChoice, func()) {
 	base := testTempBase(getenv)
 	keep := func(why string) (tempDirChoice, func()) {
@@ -120,6 +132,9 @@ func chooseTempDir(root string, probe func(string) (memoryFS, error), getenv fun
 	}
 	if fs, err := probe(base); err == nil && fs.tmpfs {
 		return tempDirChoice{dir: base, memory: true}, func() {}
+	}
+	if getenv(onDiskSetting) == "1" {
+		return keep(onDiskSetting + "=1 asks to keep them there")
 	}
 	fs, err := probe(root)
 	switch {
