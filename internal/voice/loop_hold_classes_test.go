@@ -697,7 +697,7 @@ func runEdge(t *testing.T, keeps, held bool, o *edgeOrder) (got edgeResult) {
 // keepsWhatNoHoldKeeps fails t if the run with the hold lost a word of the room, a function,
 // a result or an answer that the same events without the hold keep. With
 // limit, the hold refuses the one speech of the late voice that is taken without it, and no more.
-func keepsWhatNoHoldKeeps(t *testing.T, o *edgeOrder, plain, got edgeResult, limit bool) {
+func keepsWhatNoHoldKeeps(t *testing.T, o *edgeOrder, plain, got *edgeResult, limit bool) {
 	t.Helper()
 	all := func(m map[string][]string) []string { return slices.Concat(slices.Collect(maps.Values(m))...) }
 	if plain.took["c1"] != 1 {
@@ -812,7 +812,7 @@ func TestTheSettlePeriodsOfAHeldAnswer(t *testing.T) {
 							tc.check(t, p, path, res)
 						}
 					}
-					keepsWhatNoHoldKeeps(t, &o, plain, got, lc.keeps && slices.Contains(tc.limit, p))
+					keepsWhatNoHoldKeeps(t, &o, &plain, &got, lc.keeps && slices.Contains(tc.limit, p))
 				})
 			}
 		}
