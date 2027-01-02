@@ -133,6 +133,7 @@ threads=1
 played_text=
 read_text=
 played_seconds=300
+runs=3
 
 usage() {
   cat <<EOF
@@ -220,6 +221,26 @@ Steps:
                       and the step prints that time. It prints counts and times, never a word.
                       Its exit restores the .env, restarts the unit paused, and deletes each
                       meeting it recorded, on the unit and on Drive. Needs --speech.
+  seal-retry          a meeting's refinement that waits for its sealed lines, cut off by a stop, is
+                      retried once by the next start and completes. With no person: the step
+                      restarts the unit on the loopback (its .env put back at the exit), and each of
+                      --runs meetings is an ordinary one it starts with POST /api/resume, fills by
+                      playing --speech into the loopback, and ends with POST /api/pause, with a test
+                      Envoy session joined. Before the pause the step puts a hold in the unit's
+                      database (seal-hold.sql beside this file) that refuses to end that agent's
+                      join alone, so the end's refinement waits; once the journal says so, the step
+                      stops the unit at once (systemctl --user stop), drops the hold, starts it, and
+                      reads refinement_status until completed or 15 minutes. A run is proven
+                      interrupted when the journal holds, in order, for its meeting: the wait
+                      (operation end_session), the stop that ended it, the next start's owed retry,
+                      one retry, and the completion. Its controls: an ordinary end first, which must
+                      read as no retry, and a stop after the last completion, which must owe none.
+                      A run whose stop missed the wait is UNKNOWN; the step passes only when each
+                      refinement completed and at least one run is proven. It prints counts and
+                      states, never a word, drops any hold an earlier run left (at its start, with
+                      the unit stopped) and its own (at its exit), and deletes each meeting it
+                      recorded, on the unit and on Drive. A session active at its start is UNKNOWN,
+                      before any change. Needs --speech.
 
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
@@ -250,6 +271,7 @@ Options:
   --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech;
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
+  --runs N            seal-retry: the meetings whose wait the step interrupts (default $runs)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
                       the pull request's build that deploy/pi/branch-run.sh starts. Only states,
                       reach and agent-send-state run with --unit, and the last two write nothing on
@@ -367,7 +389,7 @@ while (($#)); do
     --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --calls | --stops | --engine | --rig-mic | \
       --event-timeout | --answer-timeout | --chime-ms | --speech-ms | --playback-seconds | --phrase | \
       --speech | --cpu-seconds | --hub-seconds | --threads | --script | --project | --played-text | \
-      --read-text | --played-seconds | --unit)
+      --read-text | --played-seconds | --runs | --unit)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -393,6 +415,7 @@ while (($#)); do
         --played-text) played_text=$2 ;;
         --read-text) read_text=$2 ;;
         --played-seconds) played_seconds=$2 ;;
+        --runs) runs=$2 ;;
         --unit) unit=$2 attached=true ;;
         --project) project=$2 ;;
         --script) script=$2 ;;
@@ -411,7 +434,7 @@ while (($#)); do
   esac
 done
 for value in "$calls" "$stops" "$event_timeout" "$answer_timeout" "$chime_ms" "$speech_ms" \
-  "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds"; do
+  "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds" "$runs"; do
   whole_number "$value" || usage_error "not a whole number: $value"
 done
 if [[ $attached == true && ! $unit =~ ^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service$ ]]; then
@@ -420,12 +443,13 @@ fi
 readonly unit attached
 
 # Every step that changes the unit restarts it on the loopback (restarts_unit), but measure-echo,
-# which runs on the unit as it is. With --unit no step restarts it: each runs on the unit as it runs.
+# which runs on the unit as it is. seal-retry stops and starts it on the loopback too, as its check
+# needs. With --unit no step restarts it: each runs on the unit as it runs.
 restarts_unit=true
 case $step in
   ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
-  agent-join) changes_unit=true ;;
+  agent-join | seal-retry) changes_unit=true ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   wake-text) changes_unit=true ;;
   reach | agent-send-state) changes_unit=false ;;
@@ -517,6 +541,11 @@ case $step in
     need --played-text "$played_text" 'the known speech the Jabra and a laptop play, one paragraph a line'
     need --read-text "$read_text" 'the known text two readers read over the Jabra'"'"'s speech'
     ((played_seconds >= 1)) || usage_error '--played-seconds takes at least 1'
+    ;;
+  seal-retry)
+    need --speech "$speech" 'recorded speech, several seconds long, which the step plays into the loopback for each meeting'
+    runs=$((10#$runs))
+    ((runs >= 1)) || usage_error '--runs takes at least 1'
     ;;
 esac
 ((${#missing[@]} == 0)) || unknown "$step needs: $(printf '%s; ' "${missing[@]}" | sed 's/; $//')"
@@ -1912,6 +1941,12 @@ echo_started=false
 # agent-join has begun to record a meeting: its exits delete what it recorded (join_cleanup), and
 # then restore the .env and the unit.
 join_started=false
+# seal-retry: whether its hold may be in the unit's database; its exits drop it (seal_cleanup)
+# before restore puts the unit back.
+seal_hold_placed=false
+# seal-retry: whether the step's own stop left the unit stopped; its exits start it again
+# (seal_cleanup) before they delete its meetings.
+seal_unit_stopped=false
 write_dispatch_url=
 write_token=
 write_actor=
@@ -1931,7 +1966,9 @@ write_event_scope=false
 on_exit() {
   local status=$?
   trap - EXIT
-  trap '' INT TERM HUP
+  # The cleanup runs to its end: a signal, or a write to an output whose reader has gone, does not
+  # stop it (a write there fails, and the cleanup goes on).
+  trap '' INT TERM HUP PIPE
   if [[ $step == write-acts && $write_tracking == true ]]; then
     stop_recording
     stop_poller
@@ -1946,11 +1983,22 @@ on_exit() {
     status=1
   fi
   stop_ws
-  # agent-join deletes the meetings it recorded while the unit that recorded them still runs, so
-  # that a restart cuts short no sync the cleanup waits on for a Drive folder; restore then puts
-  # the .env back and leaves the unit paused.
-  if [[ $join_started == true ]] && ! join_cleanup; then
+  # seal-retry drops its hold first, and starts the unit again when the step's own stop left it
+  # stopped, so that the cleanup below reads and deletes through a unit that runs.
+  if [[ $step == seal-retry ]] && ! seal_cleanup; then
     status=1
+  fi
+  # agent-join and seal-retry delete the meetings they recorded while the unit that recorded them
+  # still runs, so that a restart cuts short no sync the cleanup waits on for a Drive folder;
+  # restore then puts the .env back and leaves the unit paused.
+  if [[ $join_started == true ]]; then
+    if ! join_cleanup; then
+      status=1
+      [[ $step != seal-retry || ! -e $seal_marker ]] \
+        || note "$step: cleanup: $seal_marker still names the test agents whose meetings are not all deleted; the next run of this step deletes them"
+    elif [[ $step == seal-retry ]] && ! seal_unmark; then
+      status=1
+    fi
   fi
   if [[ $changed == true ]] && ! restore; then
     status=1
@@ -2023,6 +2071,11 @@ trap on_exit EXIT
 trap 'interrupted INT 130' INT
 trap 'interrupted TERM 143' TERM
 trap 'interrupted HUP 129' HUP
+# A write to an output whose reader has gone (the tee of "... | tee log" that a Ctrl-C ended) raises
+# SIGPIPE, which by default ends the driver with no cleanup. It exits through on_exit instead, as the
+# other signals do, with the status the signal gives (141), and prints nothing, since the output is
+# gone.
+trap 'exit 141' PIPE
 
 for command in curl jq python3 systemctl journalctl sudo; do
   command -v "$command" >/dev/null || refuse "missing required command: $command"
@@ -6340,7 +6393,7 @@ readonly speak_every_s=30
 readonly refine_seconds=900
 # The longest a test Envoy session of the step stays open. The step ends each one by closing its
 # input; this bounds one left behind by a driver that was killed.
-readonly agent_wait_s=3600
+agent_wait_s=3600
 # Google Drive, and the scope that deletes a folder the Pi's own identity made: drive.file covers
 # the files the unit's service account created, which a meeting's folder is.
 readonly drive_api=https://www.googleapis.com/drive/v3
@@ -7240,10 +7293,11 @@ join_cleanup() {
   return "$result"
 }
 
-# join_precondition: before any change, what the step reads: --speech, the clip it plays; the
-# unit's pointer interval, which its windows and its bound on a leave are built on; the Envoy hub
-# and the voice's own Envoy session, which its agents send to; and every session the unit holds
-# already, which the step leaves. Each one missing is a refusal, or UNKNOWN, with nothing changed.
+# join_precondition: before any change, what the step reads: --speech, the clip it plays; for
+# agent-join, the unit's pointer interval, which its windows and its bound on a leave are built on;
+# the Envoy hub and the voice's own Envoy session, which its agents send to; and every session the
+# unit holds already, which the step leaves. Each one missing is a refusal, or UNKNOWN, with nothing
+# changed.
 join_precondition() {
   local db id interval
   [[ -n $speech ]] || refuse "$step needs --speech, the clip of speech it plays into the loopback"
@@ -7252,13 +7306,16 @@ join_precondition() {
   # shorter one would fail a correct unit, so the step judges the shipped interval only. R3 states
   # its 90 s at that interval ("This holds at the default interval"), so a unit at another one is
   # outside R3, not failing it: its bound is UNKNOWN there, and never a pass. The shipped config
-  # sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer.
-  interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
-  case $interval in
-    60s | 1m | 1m0s) ;;
-    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on: R3's bound of $pointer_window_s s is UNKNOWN on this unit" ;;
-    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other: R3 states its bound of $pointer_window_s s at ${pointer_interval_s}s, and that bound is UNKNOWN on this unit" ;;
-  esac
+  # sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer. seal-retry
+  # judges no pointer, so the interval is no concern of it.
+  if [[ $step == agent-join ]]; then
+    interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
+    case $interval in
+      60s | 1m | 1m0s) ;;
+      '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on: R3's bound of $pointer_window_s s is UNKNOWN on this unit" ;;
+      *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other: R3 states its bound of $pointer_window_s s at ${pointer_interval_s}s, and that bound is UNKNOWN on this unit" ;;
+    esac
+  fi
   envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
     || refuse 'the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   envoy_url=${envoy_url%/}
@@ -7484,6 +7541,623 @@ step_agent_join() {
   delete_words "$session"
 }
 
+# ---- seal-retry ----
+
+# The hold (seal-hold.sql, beside this file): a trigger in the unit's database that refuses to end
+# the open join of the step's test agent, and nothing else, under a fixed name nothing else uses.
+# While it stands, the end of the meeting that agent joined cannot seal the meeting's lines, so the
+# end's refinement waits for them, which is the wait the step's stop cuts off.
+readonly seal_hold_file=${recording_times%/*}/seal-hold.sql
+readonly seal_hold_name=accept_voice_seal_retry_hold
+# The journal lines the step reads, word for word as the release writes them: the end's wait for
+# the sealed lines, the stop that ended it, the start's owed retry and its count of what it
+# recovered, the retry, a retry that failed, and the refinement's completion.
+# cmd/ghost-wispr/seal_hold_step_test.go reads each of them on a real unit, but the failed retry
+# (cmd/ghost-wispr/deletion_restore.go, retryOutcome), which no Go test reads, and checks that
+# this file holds each it reads.
+readonly seal_wait_line="the session's lines are not sealed for everything that counts them; its refinement waits until they are"
+readonly seal_stop_line="batch refinement not started: the stop came while it waited for the session's lines to be sealed"
+readonly seal_owed_line='the start owes one automatic retry to a refinement the last stop cut off'
+readonly seal_summary_line='the start recovered the refinements the last stop cut off'
+readonly seal_retry_line='retrying the refinement a stop cut off'
+readonly seal_retry_failed_line='retry refinement failed'
+readonly seal_completed_line='batch refinement completed'
+# The test agent's Envoy session id, which the hold names.
+seal_agent=
+# The run marker, beside the unit's database: what each run of this step whose exit has not
+# cleaned up yet made, one a line: "agent ID", its test agent, before its first meeting, and
+# "session ID STARTED_AT", each recorder session it recorded, as soon as it knows the id. Its exit
+# removes the file once its cleanup deleted every meeting it knew of. A run killed before that
+# leaves it, whatever it was doing, and the next run deletes those sessions alone, each only while
+# it is still that session, and ends those agents' joins (seal_precondition). It never chooses a
+# meeting from the roster: a killed run's agent may wait with a join, which binds to the next
+# meeting the unit records, and that can be someone's.
+seal_marker=
+declare -A seal_marked_sessions=()
+seal_marked_agents=()
+# The journal is read from the second before the step began, across the unit's restarts
+# (seal_read_journal).
+seal_since=
+# What seal_readings counted last for one recorder session, and the start's recovery lines.
+seal_w=0 seal_x=0 seal_r=0 seal_rr=0 seal_t=0 seal_f=0 seal_c=0 seal_ordered=false
+seal_summary_count=0 seal_summary_owed=none
+
+# seal_db DB ACTION [AGENT]: on the unit's database DB, through Python's sqlite3 (the Pi has no
+# sqlite3 command), print: for table, 1 when DB has a joined_agents table and 0 when it has none;
+# for count, how many triggers named as the hold it holds; for on, that count after the hold for
+# AGENT is put in; for off, that count after the hold is dropped; for leave, how many open joins
+# of AGENT in the roster (joined_agents) it ended, as the agent's LEAVE ends one; for retries, each
+# session whose automatic refinement retry the unit's start owes and can still take, or took and has
+# not ended (refinement_resume pending or attempted, as ClaimRefinementResume reads them), one a
+# line: its id, then "owed" or "under way". The API reads such a refinement as failed, and a stop
+# exhausts a retry under way, which a person's Retry alone runs again. It fails, saying why on
+# stderr, when DB cannot be read or written, or AGENT holds a character the hold's quoted id cannot
+# take.
+seal_db() {
+  python3 - "$1" "$2" "${3:-}" "$seal_hold_file" "$seal_hold_name" <<'EOF'
+import datetime
+import re
+import sqlite3
+import sys
+
+db, action, agent, hold_file, name = sys.argv[1:6]
+connection = sqlite3.connect(db, timeout=10, isolation_level=None)
+if action == "table":
+    print(connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'joined_agents'").fetchone()[0])
+    sys.exit(0)
+if action in ("on", "leave") and not re.fullmatch(r"[A-Za-z0-9._:-]+", agent):
+    sys.exit("the test agent's id %r holds a character other than letters, digits, '.', '_', ':' and '-'" % agent)
+if action == "on":
+    with open(hold_file) as f:
+        connection.executescript(f.read().replace("@AGENT@", agent))
+elif action == "off":
+    connection.execute('DROP TRIGGER IF EXISTS "%s"' % name)
+elif action == "retries":
+    for session_id, resume in connection.execute(
+            "SELECT id, refinement_resume FROM sessions WHERE test_session = 0 AND status != 'merged'"
+            " AND (refinement_resume = 'attempted' OR (refinement_resume = 'pending'"
+            " AND refinement_status IN ('failed', 'no_audio') AND deletion_generation = refinement_resume_generation))"
+            " ORDER BY id"):
+        print(session_id, "owed" if resume == "pending" else "under way")
+    sys.exit(0)
+elif action == "leave":
+    # What the agent's own LEAVE writes (SQLiteStore.LeaveJoinedAgent): the time, the reason "leave
+    # message", and no flight. A join ended so binds to no later meeting (BindJoinedAgent).
+    at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    ended = connection.execute(
+        "UPDATE joined_agents SET left_at = ?, leave_reason = 'leave message', flight = 0, flight_since_ms = 0,"
+        " flight_to_ms = 0, flight_lines = 0, flight_ended = 0 WHERE agent = ? AND left_at IS NULL", (at, agent)).rowcount
+    print(ended)
+    sys.exit(0)
+print(connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()[0])
+EOF
+}
+
+# seal_db_says: why the last seal_db failed.
+seal_db_says() {
+  head -c 300 "$work_dir/seal-db.err" 2>/dev/null | tr '\n' ' '
+}
+
+# seal_read_journal: the unit's JSON log records since the step began, of every process of the unit
+# in this boot, its own restarts' included (no _PID), one a line in the journal's order, in
+# $work_dir/seal-journal. A journal the step cannot read is UNKNOWN: a count of lines it never read
+# is no reading.
+seal_read_journal() {
+  local -a status
+  sudo -n journalctl _SYSTEMD_USER_UNIT="$unit" -o cat --boot=0 --since "@$seal_since" 2>"$work_dir/journal.err" \
+    | jq -R -c 'fromjson? | select(type == "object")' >"$work_dir/seal-journal" 2>/dev/null
+  status=("${PIPESTATUS[@]}")
+  ((status[0] == 0)) \
+    || unknown "$step: cannot read the unit's journal (sudo -n journalctl _SYSTEMD_USER_UNIT=$unit)$(journal_error)"
+  ((status[1] == 0)) || unknown "$step: cannot read the unit's journal records as JSON"
+}
+
+# seal_readings SESSION: read the journal (seal_read_journal) and count, for recorder session
+# SESSION, the lines the step correlates: seal_w, the end's wait, which names its path (operation
+# end_session); seal_x, the stop that ended that wait (operation end_session); seal_r, the start's
+# owed retry of a refinement the stop cut off while it was owed and unclaimed (refinement_was
+# owed), and seal_rr, of one it cut off while it ran; seal_t, the retries; seal_f, the retries that
+# failed; seal_c, the completions, of any path (the end's, operation end_session, or a retry's,
+# refine_session). seal_ordered is true when the first wait, stop, owed retry, retry and completion
+# come in that order. It also sets seal_summary_count to how many recovery lines, one at each start,
+# the journal holds since the step began, and seal_summary_owed to what the last of them counts owed.
+seal_readings() {
+  local counts
+  seal_read_journal
+  counts=$(jq -n -r --arg id "$1" --arg wait "$seal_wait_line" --arg stop "$seal_stop_line" \
+    --arg owed "$seal_owed_line" --arg retry "$seal_retry_line" --arg failed "$seal_retry_failed_line" \
+    --arg completed "$seal_completed_line" --arg summary "$seal_summary_line" '
+    [inputs] as $all
+    | [range(0; $all | length) as $i | $all[$i]
+        | select(.session_id == $id)
+        | (if .message == $wait and .operation == "end_session" then "w"
+           elif .message == $stop and .operation == "end_session" then "x"
+           elif .message == $owed and .refinement_was == "owed" then "r"
+           elif .message == $owed and .refinement_was == "running" then "rr"
+           elif .message == $retry then "t"
+           elif .message == $failed then "f"
+           elif .message == $completed then "c"
+           else empty end) as $k
+        | {k: $k, i: $i}] as $seen
+    | [$all[] | select(.message == $summary)] as $summaries
+    | def n($k): [$seen[] | select(.k == $k)] | length;
+      def at($k): [$seen[] | select(.k == $k) | .i] | min // -1;
+      [n("w"), n("x"), n("r"), n("rr"), n("t"), n("f"), n("c"),
+       (at("w") >= 0 and at("w") < at("x") and at("x") < at("r") and at("r") < at("t") and at("t") < at("c")),
+       ($summaries | length), ($summaries | last | .owed // "none")]
+    | map(tostring) | join(" ")' "$work_dir/seal-journal") \
+    || unknown "$step: cannot count the journal lines of recorder session $1"
+  read -r seal_w seal_x seal_r seal_rr seal_t seal_f seal_c seal_ordered seal_summary_count seal_summary_owed <<<"$counts"
+}
+
+# seal_counts: what seal_readings counted last, as the step prints it.
+seal_counts() {
+  printf 'wait %s (end_session), stop %s, owed retry %s (and %s cut off while running), retry %s, failed retry %s, completed %s' \
+    "$seal_w" "$seal_x" "$seal_r" "$seal_rr" "$seal_t" "$seal_f" "$seal_c"
+}
+
+# seal_restart WHAT: stop the unit at once (systemctl --user stop, which returns once it has
+# stopped), drop the hold while it is stopped and read that the database holds none, start it again
+# and wait for /api/status. found_pid becomes its new process, the one the step's exit requires.
+# The unit's Envoy session must still be the one the test agent sends to.
+seal_restart() {
+  local holds session pid status_json
+  # The stop is the step's alone: the unit runs as the process the step's last start began (no
+  # other restart wrote a recovery line the step would count as its own), and it is paused with no
+  # session, so the stop cuts off no meeting someone else began.
+  pid=$(service show --property=MainPID --value 2>/dev/null)
+  [[ -n $pid && $pid == "$found_pid" ]] \
+    || unknown "$step: $1: $unit runs as process ${pid:-none}, not $found_pid, the one the step's last start began: something else restarted it, so the step stops nothing"
+  status_json=$(api_status) || unknown "$step: $1: cannot read $api/api/status before the stop, so the step stops nothing"
+  jq -e '.paused == true and (.active_session_id // "") == ""' >/dev/null <<<"$status_json" \
+    || unknown "$step: $1: $unit is not paused with no active session before the stop (paused $(jq -r '.paused' <<<"$status_json"), session $(jq -r '.active_session_id // "none"' <<<"$status_json")): someone uses it, so the step stops nothing"
+  # Marked before the stop: a TERM that comes while systemctl stops the unit runs the exit's trap as
+  # soon as the stop returns, before the next line, and that exit must start the unit again. A start
+  # of a unit that runs already does nothing.
+  seal_unit_stopped=true
+  service stop || fail "$step: $1: systemctl --user stop $unit failed"
+  holds=$(seal_db "$database" off 2>"$work_dir/seal-db.err") \
+    || fail "$step: $1: cannot drop the hold in $database while $unit is stopped: $(seal_db_says)"
+  [[ $holds == 0 ]] || fail "$step: $1: $database still holds $holds triggers named $seal_hold_name after the drop"
+  seal_hold_placed=false
+  service start || fail "$step: $1: systemctl --user start $unit failed"
+  seal_unit_stopped=false
+  wait_for_status "$restart_seconds" || fail "$step: $1: $unit does not answer $api/api/status within $restart_seconds s of its start"
+  found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  session=$(app_state "$database" voice_envoy_session_id 2>/dev/null) || session=
+  [[ $session == "$voice_session" ]] \
+    || unknown "$step: $1: after the restart the unit's Envoy session is ${session:-unreadable}, not $voice_session, the one the test agent sends to"
+  pass "$step: $1: stopped $unit, dropped the hold ($database holds none), and started it again as process $found_pid"
+  if [[ -n $ws_pid ]]; then
+    stop_ws
+    subscribe_ws
+  fi
+}
+
+# seal_wait_recovery WHAT BEFORE SESSION: wait, for at most the event timeout, for the recovery line
+# of the start after the stop: the journal holds more than BEFORE of them. Then read SESSION's lines
+# (seal_readings). None is UNKNOWN: a release that writes no such line cannot show what its start
+# owed, or that it owed nothing, so no run and no control of the step can be judged.
+seal_wait_recovery() {
+  local deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    seal_readings "$3"
+    ((seal_summary_count > $2)) && return 0
+    (($(now_ms) < deadline)) \
+      || unknown "$step: $1: the start after the stop wrote no recovery line (\"$seal_summary_line\") within $event_timeout s: this release does not log what its start owes, so the step can judge no run"
+    sleep 0.5
+  done
+}
+
+# seal_wait_completed SESSION WHAT MODE: wait, for at most refine_seconds (15 minutes), until
+# recorder session SESSION's refinement reads completed (refinement_status in GET
+# /api/sessions/SESSION), and then, for at most the event timeout, for its completion line. pending
+# and running keep it waiting. In MODE once, where nothing owes a retry, failed or no_audio is a
+# FAIL. In MODE retry, failed is what the start's recovery writes over the refinement it owes a
+# retry, until the retry claims it (storage.RecoverStaleRefinements), so there only the journal's
+# line that the retry failed is a FAIL, and a retry that never ends runs into the 15 minutes.
+seal_wait_completed() {
+  local deadline=$(($(now_ms) + refine_seconds * 1000)) detail state=
+  while :; do
+    detail=$(api_get "/api/sessions/$1") || unknown "$step: $2: cannot read recorder session $1"
+    state=$(jq -r '.session.refinement_status // empty' <<<"$detail")
+    [[ $state == completed ]] && break
+    if [[ $3 == retry ]]; then
+      seal_readings "$1"
+      ((seal_f == 0)) \
+        || fail "$step: $2: the retry of recorder session $1's refinement failed (\"$seal_retry_failed_line\"), and its refinement_status reads ${state:-nothing}"
+    else
+      case $state in
+        failed | no_audio) fail "$step: $2: the refinement of recorder session $1 reads $state" ;;
+      esac
+    fi
+    (($(now_ms) < deadline)) \
+      || fail "$step: $2: recorder session $1 was not refined within $refine_seconds s (refinement_status ${state:-nothing})"
+    sleep 1
+  done
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    seal_readings "$1"
+    ((seal_c > 0)) && return 0
+    (($(now_ms) < deadline)) \
+      || unknown "$step: $2: recorder session $1 reads refinement_status completed, and the journal holds no completion line (\"$seal_completed_line\") for it within $event_timeout s, so the step cannot place the completion among the lines it correlates"
+    sleep 0.5
+  done
+}
+
+# seal_meeting WHAT: capture resumed if it is not capturing (a plain POST /api/resume, so an
+# ordinary session), and --speech played into the loopback; the test agent joins the meeting, the
+# page lists the join, and the meeting holds two lines or more, so the unit keeps it: a meeting of
+# fewer lines than the unit's minimum is discarded, and never refined.
+seal_meeting() {
+  local status_json
+  status_json=$(api_status) || fail "$step: $1: cannot read $api/api/status"
+  if ! jq -e '.capture_state == "capturing"' >/dev/null <<<"$status_json"; then
+    resume_capture "$step: $1: "
+    pass "$step: $1: capture resumed (POST $resume_path, an ordinary session) in $capturing_ms ms"
+  fi
+  speak_now
+  wait_meeting
+  # The run marker names the meeting as soon as the step knows its id: a later run deletes it if this
+  # one is killed, and only while it is still this session (seal_precondition).
+  printf 'session %s %s\n' "$meeting_id" "$(api_get "/api/sessions/$meeting_id" | jq -r '.session.started_at // "-"' 2>/dev/null)" >>"$seal_marker" \
+    || fail "$step: $1: cannot write $seal_marker, which names the step's meetings for a later run, if this one is killed"
+  send_agent S JOIN
+  wait_listed S "$meeting_id"
+  speak_now
+  wait_line "$meeting_id" 1 "$1: the meeting's second line"
+  pass "$step: $1: recorder session $meeting_id, which is no test session, holds $line_count lines from the speech played into the loopback, and test agent S ($seal_agent) joined it"
+}
+
+# seal_synced ID WHAT: wait, as the cleanup does (drive_folder_of), for the Drive folder of recorder
+# session ID, before the step's next stop: the unit syncs a meeting after its summary, which comes
+# after its completion line, and a stop before that sync leaves the folder to a sweep minutes after
+# the next start, past the wait of the cleanup that deletes it.
+seal_synced() {
+  local result=0
+  drive_folder_of "$1" || result=$?
+  if ((result == 0)) && [[ -n $drive_folder ]]; then
+    pass "$step: $2: recorder session $1 names its Drive folder, before the next stop"
+  elif ((result == 0)); then
+    note "$step: $2: recorder session $1 names no Drive folder, and the unit syncs none for it (${drive_never:-no Google identity})"
+  else
+    note "$step: $2: recorder session $1 names no Drive folder $( ((result == 1)) && printf 'the step could read' || printf 'within %d s' "$drive_folder_wait_s"); the cleanup reads it again"
+  fi
+}
+
+# seal_pause WHAT: end the meeting with POST /api/pause, which runs the same hooks as the power
+# button, and wait until capture is paused.
+seal_pause() {
+  api_post /api/pause >/dev/null || fail "$step: $1: POST /api/pause failed"
+  wait_paused "$1: the pause"
+}
+
+# seal_session_started SESSION: the started_at of recorder session SESSION (GET
+# /api/sessions/SESSION), when it is no test session; "gone" when it answers 404, the session
+# deleted; nothing when it cannot be read.
+seal_session_started() {
+  local code
+  code=$(curl --silent --max-time 10 --output "$work_dir/seal-session.json" --write-out '%{http_code}' "$api/api/sessions/$1")
+  case $code in
+    404) printf 'gone\n' ;;
+    200) jq -r '.session | select(.test_session != true) | .started_at // empty' "$work_dir/seal-session.json" 2>/dev/null ;;
+  esac
+}
+
+# seal_precondition: before the step's first change, and after join_precondition: the hold beside
+# the driver, under its name; a database with a roster of joined agents, whose join end a hold can
+# refuse; a journal the step can read; what an earlier run killed before its exit cleaned up left
+# (its run marker, seal_marker); and no hold an earlier run left.
+#
+# The marker's sessions are that run's meetings: each one the unit still holds, started when that
+# run read it and no test session, this run's cleanup deletes with its own, on the unit and on Drive
+# (join_cleanup); any other it leaves. The marker's agents only have their open joins ended, so
+# that none binds to a later meeting. A hold that run left would refuse that agent's join end in
+# every later meeting: the step drops it at once, as the exit does (seal_cleanup), and says so.
+# It restarts nothing here: the step's restart onto the loopback, after the wait on the unit's other
+# meetings (seal_others_settled), is the start that recovers a meeting the hold kept waiting.
+seal_precondition() {
+  local holds table kind id started found agent count names=
+  if [[ ! -r $seal_hold_file ]] || ! grep -qx "CREATE TRIGGER $seal_hold_name" "$seal_hold_file"; then
+    refuse "cannot read $seal_hold_file beside the driver, or it creates no trigger named $seal_hold_name"
+  fi
+  table=$(seal_db "$database" table 2>"$work_dir/seal-db.err") || refuse "cannot read $database: $(seal_db_says)"
+  [[ $table == 1 ]] \
+    || unknown "$step: $database has no joined_agents table: this release has no roster of joined agents, so no test agent's join can hold a meeting's refinement"
+  seal_marker="${database%/*}/accept-voice-seal-retry.run"
+  if [[ -e $seal_marker ]]; then
+    while read -r kind id started; do
+      case $kind in
+        agent) [[ $id =~ ^[A-Za-z0-9._:-]+$ ]] && seal_marked_agents+=("$id") ;;
+        session) [[ -n $id ]] && seal_marked_sessions[$id]=${started:--} ;;
+      esac
+    done <"$seal_marker" || refuse "cannot read $seal_marker"
+    join_started=true
+    for id in "${!seal_marked_sessions[@]}"; do
+      names+=" $id"
+    done
+    note "$step: $seal_marker: an earlier run of this step was killed before its exit cleaned up; it recorded the recorder sessions${names:- (none)}, and its test agents are ${seal_marked_agents[*]:-none}"
+  fi
+  holds=$(seal_db "$database" count 2>"$work_dir/seal-db.err") || refuse "cannot read $database: $(seal_db_says)"
+  if ((holds > 0)); then
+    seal_hold_placed=true
+    holds=$(seal_db "$database" off 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot drop the hold $seal_hold_name an earlier run left in $database: $(seal_db_says)"
+    [[ $holds == 0 ]] || unknown "$step: $database still holds $holds triggers named $seal_hold_name after the drop"
+    seal_hold_placed=false
+    pass "$step: dropped the hold $seal_hold_name, which an earlier run of this step left when it was killed before its exit dropped it; $database holds none"
+  else
+    note "$step: $database holds no hold ($seal_hold_name) that an earlier run left"
+  fi
+  for agent in "${seal_marked_agents[@]}"; do
+    count=$(seal_db "$database" leave "$agent" 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot end the open joins of test agent $agent of the earlier run in $database: $(seal_db_says)"
+    note "$step: ended $count open joins of test agent $agent of the earlier run, so that none binds to a later meeting"
+  done
+  for id in "${!seal_marked_sessions[@]}"; do
+    found=$(seal_session_started "$id")
+    if [[ $found == gone ]]; then
+      note "$step: recorder session $id, which the earlier run recorded, is deleted already"
+    elif [[ -n $found && $found == "${seal_marked_sessions[$id]}" ]]; then
+      join_sessions+=("$id")
+      note "$step: recorder session $id is the one the earlier run recorded (started $found): this run deletes it, on the unit and on Drive"
+    else
+      note "$step: recorder session $id is not the one the earlier run recorded (it reads started ${found:-nothing readable}, a test session or not, where the run read ${seal_marked_sessions[$id]}): the step leaves it"
+    fi
+  done
+  wall_s
+  seal_since=$((wall_now - 1))
+  seal_read_journal
+}
+
+# seal_unmark: at the exit of seal-retry, once its cleanup deleted every meeting it knew of, its own
+# and an earlier killed run's: remove the run marker, and print that. It returns 1 if it cannot.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+seal_unmark() {
+  [[ -n $seal_marker && -e $seal_marker ]] || return 0
+  if rm -f -- "$seal_marker"; then
+    pass "$step: cleanup: removed $seal_marker: no test agent of this step has a meeting left"
+  else
+    printf 'FAIL: %s: cleanup: cannot remove %s; remove it by hand\n' "$step" "$seal_marker"
+    return 1
+  fi
+}
+
+# seal_others_settled: wait, for at most refine_seconds, until no meeting the unit lists for the
+# day (the step's first day and today) has a refinement its end began pending or running: an
+# ordinary session that ended. The step's restarts would cut such a refinement off, and its meeting
+# may have spent its automatic retry already. A discarded meeting, a test session and one merged
+# into another never refine, and their refinement_status stays pending, so the step waits for none
+# of them. An automatic retry the unit's start owes, or took and has not ended, reads failed through
+# the API, and a stop would exhaust it: the step reads those from the database (seal_db retries) and
+# waits for them too. A session being recorded is someone using the unit: UNKNOWN, and the step
+# starts nothing. Still pending or running after refine_seconds is UNKNOWN. It prints how long it waited
+# and the ids it waited for, never a word. Every session it lists is one the step did not record
+# (known_session), so that the exit's cleanup, which deletes each ordinary session it does not
+# know, leaves a meeting someone recorded during the wait.
+seal_others_settled() {
+  local deadline=$(($(now_ms) + refine_seconds * 1000)) started busy active listing day today waited='' id retries was
+  started=$(now_ms)
+  while :; do
+    busy='' active=''
+    wall_s
+    today=$(date -u -d "@$wall_now" +%F)
+    while IFS= read -r day; do
+      listing=$(api_get "/api/sessions?date=$day&include_discarded=true") \
+        || unknown "$step: cannot list the unit's sessions (GET /api/sessions?date=$day) to read their refinements"
+      jq -e 'type == "array"' >/dev/null 2>&1 <<<"$listing" \
+        || unknown "$step: cannot read the refinements of the unit's sessions (GET /api/sessions?date=$day)"
+      while IFS= read -r id; do
+        known_session[$id]=1
+      done < <(jq -r '.[] | .id | strings' <<<"$listing")
+      active+=$(jq -r '[.[] | select(.status == "active") | " \(.id)"] | join("")' <<<"$listing")
+      busy+=$(jq -r '[.[] | select(.status == "ended" and .test_session != true
+        and (.refinement_status == "pending" or .refinement_status == "running")) | " \(.id) (\(.refinement_status))"] | join("")' <<<"$listing")
+    done < <(printf '%s\n' "$echo_day" "$today" | sort -u)
+    retries=$(seal_db "$database" retries 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot read from $database which automatic refinement retries the unit owes: $(seal_db_says)"
+    while read -r id was; do
+      [[ -n $id ]] && busy+=" $id (retry $was)"
+    done <<<"$retries"
+    for id in "${!seal_marked_sessions[@]}"; do
+      for was in pending running 'retry owed' 'retry under way'; do
+        busy=${busy// $id ($was)/}
+      done
+    done
+    [[ -z $active ]] \
+      || unknown "$step: recorder sessions$active are being recorded: someone uses the unit, so the step starts nothing"
+    if [[ -z $busy ]]; then
+      if [[ -n $waited ]]; then
+        pass "$step: the refinements of the unit's other meetings ($waited) ended after $(($(now_ms) - started)) ms; none is pending or running"
+      else
+        pass "$step: no meeting the unit lists has a refinement pending or running"
+      fi
+      return 0
+    fi
+    [[ -n $waited ]] || note "$step: recorder sessions$busy have a refinement pending or running, which a stop of $unit would cut off; the step waits for them, for at most $refine_seconds s"
+    waited=${busy# }
+    (($(now_ms) < deadline)) \
+      || unknown "$step: recorder sessions$busy still have a refinement pending or running $refine_seconds s on, which the step's restarts would cut off; the step changed nothing"
+    sleep 1
+  done
+}
+
+# seal_cleanup: on every exit of seal-retry, before join_cleanup deletes the step's meetings and
+# restore puts the unit back: drop the hold if the step may have put it in, and start the unit again
+# if the step's own stop left it stopped (an exit between the stop and the start), so that the
+# cleanup reads and deletes through a unit that runs; print each. It returns 1 if either failed. It
+# uses no fail or unknown, which would end the exit. restore then puts the .env back and restarts it.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+seal_cleanup() {
+  local holds result=0
+  if [[ $seal_hold_placed == true ]]; then
+    if holds=$(seal_db "$database" off 2>"$work_dir/seal-db.err") && [[ $holds == 0 ]]; then
+      seal_hold_placed=false
+      pass "$step: cleanup: dropped the hold ($seal_hold_name); $database holds none"
+    else
+      printf 'FAIL: %s: cleanup: the hold %s may still be in %s (%s): the next run of this step drops it at its start, or drop it by hand while %s is stopped\n' \
+        "$step" "$seal_hold_name" "$database" "${holds:-$(seal_db_says)}" "$unit"
+      result=1
+    fi
+  fi
+  if [[ $seal_unit_stopped == true ]]; then
+    if service start && wait_for_status "$restart_seconds"; then
+      seal_unit_stopped=false
+      pass "$step: cleanup: started $unit again, which the step's stop had left stopped"
+    else
+      printf 'FAIL: %s: cleanup: cannot start %s again, which the step'"'"'s stop left stopped, or it does not answer %s/api/status within %s s\n' \
+        "$step" "$unit" "$api" "$restart_seconds"
+      result=1
+    fi
+  fi
+  return "$result"
+}
+
+# step_seal_retry: the seal-retry check of the meeting seal (#t-meeting-seal), with no person, on the
+# loopback (start_unit_run), its .env put back at the exit (restore). An ordinary end first, whose
+# refinement must read as no retry. Then
+# --runs meetings, each joined by the test agent, with the hold in before the pause: the end's
+# refinement waits for the sealed lines, the step stops the unit as soon as the journal says so,
+# drops the hold and starts the unit, and reads the refinement to completed or 15 minutes. It
+# correlates the journal's lines by the meeting's id: the wait, which names its path; the stop that
+# ended it; the next start's owed retry; one retry; and the completion, in that order. Last, a stop
+# after every refinement completed, which must owe none. It prints counts and states, never a word,
+# and its exit deletes each meeting it recorded, on the unit and on Drive (join_cleanup).
+step_seal_retry() {
+  local run what id holds deadline before proven=0 unproven=0 why state ids=() counts
+  local -A counted=()
+  note "$step: mode loopback: no person; the step restarts $unit on the loopback, plays --speech into it, and starts and ends each meeting with POST /api/resume and POST /api/pause"
+  seal_readings ''
+  before=$seal_summary_count
+  start_unit_run "$loopback_mic" "$loopback_speaker" \
+    || unknown "$step: the meeting voice is off ($voice_off_reason), so no test agent can join a meeting"
+  found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  # The recovery line of the driver's own restart onto the loopback is the baseline of the ones the
+  # step's stops make: the step waits for one more than the journal held before that restart.
+  seal_wait_recovery 'the restart on the loopback' "$before" ''
+  pass "$step: the restart on the loopback wrote its recovery line (it counts $seal_summary_owed owed)"
+  # The test agent lives as long as the step may take: for each meeting, its speech and join, the
+  # wait, the stop and start, the recovery and the retry, the refinement and the Drive folder.
+  agent_wait_s=$(((runs + 2) * (refine_seconds + drive_folder_wait_s + restart_seconds + 6 * event_timeout)))
+  ((agent_wait_s >= 3600)) || agent_wait_s=3600
+  start_agent S
+  seal_agent=${agent_session[S]}
+  [[ $seal_agent =~ ^[A-Za-z0-9._:-]+$ ]] \
+    || unknown "$step: the test agent's Envoy session id holds a character other than letters, digits, '.', '_', ':' and '-', so the step does not put it in the hold"
+  note "$step: the hold refuses the end of the join of test agent $seal_agent, and of no other agent"
+  # The run marker names the agent before its first meeting: a run killed from here on leaves it,
+  # and the next run ends the agent's open joins.
+  printf 'agent %s\n' "$seal_agent" >>"$seal_marker" \
+    || fail "$step: cannot write $seal_marker, which names the step's test agent and meetings for a later run, if this one is killed"
+  join_started=true
+
+  # The control of the runs: an ordinary end, the agent joined and nothing held, is no retry.
+  seal_meeting 'control: an ordinary end'
+  id=$meeting_id
+  ids+=("$id")
+  seal_pause 'control: an ordinary end'
+  seal_wait_completed "$id" 'control: an ordinary end' once
+  ((seal_w == 0 && seal_x == 0 && seal_r == 0 && seal_rr == 0 && seal_t == 0 && seal_c == 1)) \
+    || fail "$step: control: recorder session $id, an ordinary end with nothing held, reads $(seal_counts): an ordinary end must read as no retry"
+  pass "$step: control: recorder session $id, an ordinary end with nothing held, reads $(seal_counts), and its refinement_status is completed: no retry"
+  seal_synced "$id" 'control: an ordinary end'
+
+  for ((run = 1; run <= runs; run++)); do
+    what="run $run of $runs"
+    seal_meeting "$what"
+    id=$meeting_id
+    ids+=("$id")
+    seal_hold_placed=true
+    holds=$(seal_db "$database" on "$seal_agent" 2>"$work_dir/seal-db.err") \
+      || fail "$step: $what: cannot put the hold in $database: $(seal_db_says)"
+    [[ $holds == 1 ]] || fail "$step: $what: $database holds $holds triggers named $seal_hold_name once the step put its hold in, want 1"
+    pass "$step: $what: the hold is in $database, for test agent $seal_agent alone"
+    seal_pause "$what"
+    deadline=$(($(now_ms) + event_timeout * 1000))
+    while :; do
+      seal_readings "$id"
+      ((seal_w > 0)) && break
+      (($(now_ms) < deadline)) || break
+      sleep 0.5
+    done
+    if ((seal_w > 0)); then
+      note "$step: $what: recorder session $id: the wait began (operation end_session); the step stops $unit at once"
+    else
+      note "$step: $what: recorder session $id: no wait line within $event_timeout s of the pause; the step stops $unit all the same"
+    fi
+    before=$seal_summary_count
+    seal_restart "$what"
+    seal_wait_recovery "$what" "$before" "$id"
+    ((seal_x == 0 || seal_r + seal_rr > 0)) \
+      || fail "$step: $what: the stop cut off the wait of recorder session $id's refinement (stop $seal_x), and the start after it owes it no retry (its recovery line counts $seal_summary_owed owed): the refinement is lost"
+    if ((seal_r + seal_rr > 0)); then
+      deadline=$(($(now_ms) + event_timeout * 1000))
+      while ((seal_t == 0)); do
+        (($(now_ms) < deadline)) \
+          || fail "$step: $what: the start owes recorder session $id's refinement a retry, and ran none within $event_timeout s"
+        sleep 0.5
+        seal_readings "$id"
+      done
+      seal_wait_completed "$id" "$what" retry
+    else
+      seal_wait_completed "$id" "$what" once
+    fi
+    ((seal_t <= 1)) \
+      || fail "$step: $what: recorder session $id's refinement was retried $seal_t times after one stop, and the start owes it one: $(seal_counts)"
+    seal_synced "$id" "$what"
+    if ((seal_w >= 1 && seal_x == 1 && seal_r == 1 && seal_rr == 0 && seal_t == 1 && seal_c == 1)) && [[ $seal_ordered == true ]]; then
+      proven=$((proven + 1))
+      pass "$step: $what: recorder session $id is proven interrupted: $(seal_counts), in that order, and its refinement_status is completed"
+      continue
+    fi
+    unproven=$((unproven + 1))
+    if ((seal_x == 0)); then
+      why='no line says the stop ended its wait: the stop missed the wait, or this release writes no such line'
+    elif ((seal_rr > 0)); then
+      why='the stop cut off a refinement that ran, not one that waited'
+    else
+      why='the lines are not one wait, one stop, one owed retry, one retry and one completion, in that order'
+    fi
+    printf 'UNKNOWN: %s: %s: recorder session %s is not proven interrupted: %s; %s. Its refinement_status is completed\n' \
+      "$step" "$what" "$id" "$(seal_counts)" "$why"
+  done
+
+  # The control of the restarts: a stop once every refinement has completed owes none, and the
+  # start after it says so in its recovery line. No start of the step owes the ordinary end a retry
+  # or retries it, and none owes or retries a run's meeting more than once.
+  seal_readings "${ids[0]}"
+  [[ "$seal_r $seal_rr $seal_t" == '0 0 0' ]] \
+    || fail "$step: control: a start of the step owed recorder session ${ids[0]}, the ordinary end, a retry or retried it, after its refinement completed: $(seal_counts); an ordinary end is owed none"
+  for id in "${ids[@]:1}"; do
+    seal_readings "$id"
+    ((seal_r + seal_rr <= 1 && seal_t <= 1)) \
+      || fail "$step: control: the starts of the step owed recorder session $id $((seal_r + seal_rr)) retries, or retried it $seal_t times: $(seal_counts); one stop owes one"
+  done
+  for id in "${ids[@]}"; do
+    seal_readings "$id"
+    counted[$id]="$seal_r $seal_rr $seal_t"
+  done
+  before=$seal_summary_count
+  seal_restart 'control: a stop after every refinement completed'
+  seal_wait_recovery 'control: a stop after every refinement completed' "$before" "${ids[0]}"
+  [[ $seal_summary_owed == 0 ]] \
+    || fail "$step: control: the start after a stop that came once every refinement had completed counts $seal_summary_owed refinements owed in its recovery line; a stop after completed owes none"
+  for id in "${ids[@]}"; do
+    seal_readings "$id"
+    counts="$seal_r $seal_rr $seal_t"
+    [[ $counts == "${counted[$id]}" ]] \
+      || fail "$step: control: the start after a stop that came once every refinement had completed owes recorder session $id a retry or retried it: owed retry, cut off while running and retry read $counts, and read ${counted[$id]} before that stop; a stop after completed owes none"
+    state=$(api_get "/api/sessions/$id" | jq -r '.session.refinement_status // empty' 2>/dev/null)
+    [[ $state == completed ]] \
+      || fail "$step: control: after a stop that came once every refinement had completed, recorder session $id reads refinement_status ${state:-nothing}, not completed"
+  done
+  pass "$step: control: a stop after every refinement completed owed none: the start after it wrote its recovery line (it counts $seal_summary_owed owed), and no owed retry and no retry for the ${#ids[@]} meetings of the step, each still completed"
+
+  ((proven > 0)) \
+    || unknown "$step: 0 of $runs runs proven interrupted: each refinement completed, but in no run does the journal show the stop ending the wait and the next start retrying it once"
+  pass "$step: $proven of $runs runs proven interrupted, $unproven UNKNOWN; every refinement completed (refinement_status completed)"
+}
+
 # ---- the run ----
 
 # With --unit, the run is on that unit as it runs, and on no other: a unit that is not active is
@@ -7524,10 +8198,11 @@ if [[ $restarts_unit == true ]]; then
     || refuse 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
 fi
 status_json=$(api_status) || refuse "cannot read $api/api/status"
-# not_ready REASON: the unit records, or a meeting is active. agent-join judges nothing then and
-# says so as UNKNOWN (loopback mode's contract); every other step refuses. Nothing has changed yet.
+# not_ready REASON: the unit records, or a meeting is active. agent-join and seal-retry judge nothing
+# then and say so as UNKNOWN (loopback mode's contract); every other step refuses. Nothing has
+# changed yet.
 not_ready() {
-  [[ $step != agent-join ]] || unknown "$step: $1; the step changed nothing"
+  [[ $step != agent-join && $step != seal-retry ]] || unknown "$step: $1; the step changed nothing"
   refuse "$1"
 }
 jq -e '.paused == true' >/dev/null <<<"$status_json" || not_ready 'the unit is not paused: pause it first, outside a meeting'
@@ -7565,6 +8240,11 @@ case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
   wake-text) wake_text_precondition ;;
   agent-join) join_precondition ;;
+  seal-retry)
+    join_precondition
+    seal_precondition
+    seal_others_settled
+    ;;
 esac
 
 if [[ $attached == true ]]; then
@@ -7602,6 +8282,7 @@ case $step in
   states) step_states ;;
   listener-cpu) step_listener_cpu ;;
   agent-join) step_agent_join ;;
+  seal-retry) step_seal_retry ;;
 esac
 [[ $step_unknown == false ]] || exit 2
 exit 0
