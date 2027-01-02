@@ -62,15 +62,11 @@ func TestTheWitnessMayReadWhatAThreadWaitsIn(t *testing.T) {
 }
 
 // TestAWitnessThatReadsNoThreadSaysSo holds that the witness ends with an error,
-// and gives no answer, when it cannot read the process that it is to watch. A
-// test that asks it then fails.
+// and gives no answer, when it cannot read the process that it is to watch: here
+// the ID that no process has. A test that asks it then fails.
 func TestAWitnessThatReadsNoThreadSaysSo(t *testing.T) {
-	gone := exec.Command("true")
-	if err := gone.Run(); err != nil {
-		t.Fatal(err)
-	}
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", witnessOf, gone.Process.Pid))
+	cmd.Env = append(os.Environ(), witnessOf+"=0")
 	cmd.Stdin = strings.NewReader("0 0 false 0 0\n")
 	var said strings.Builder
 	cmd.Stderr = &said

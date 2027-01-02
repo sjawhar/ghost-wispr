@@ -270,10 +270,10 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 		runInBubble(t, end.name, func(t *testing.T) {
 			ln := memnet.Listen()
 			f := newFakeAttendeeServerOn(t, memServer(ln))
-			began, from := time.Now(), momentNow()
+			began := momentNow()
 			var tries []time.Duration // the handler's, read once DeleteData returned
 			f.on(http.MethodPost, "/bots/bot_1/delete_data", func(w http.ResponseWriter, r *http.Request) {
-				tries = append(tries, time.Since(began))
+				tries = append(tries, time.Since(began.at))
 				attendeeTestReply(http.StatusBadRequest, refusal)(w, r)
 			})
 			f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "leaving")))
@@ -284,13 +284,13 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 			ctx, cancel := end.with(t.Context(), 12*time.Second)
 			defer cancel()
 			err := c.DeleteData(ctx, "bot_1")
-			if took := time.Since(began); !errors.Is(err, end.want) || took != 12*time.Second {
+			if took := time.Since(began.at); !errors.Is(err, end.want) || took != 12*time.Second {
 				t.Fatalf("DeleteData ended after %v with %v; want %v after 12s", took, err, end.want)
 			}
 			if want := []time.Duration{0, 5 * time.Second, 10 * time.Second}; !slices.Equal(tries, want) {
 				t.Fatalf("Attendee got delete_data at %v, want it at %v", tries, want)
 			}
-			if own := momentNow().after(t, from, 12*time.Second+200*time.Millisecond) - 12*time.Second; own >= 200*time.Millisecond {
+			if own := momentNow().after(t, began, 12*time.Second+200*time.Millisecond) - 12*time.Second; own >= 200*time.Millisecond {
 				t.Fatalf("DeleteData's three tries computed or were in system calls for %v; want less than 200ms", own)
 			}
 		})

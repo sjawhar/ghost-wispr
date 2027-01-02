@@ -292,9 +292,9 @@ func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 			}
 			// step moves the clock one tick once the loop waits for it.
 			step := func() {
-				from := time.Now()
+				from := momentNow()
 				clk.BlockUntil(t, 1)
-				if d := time.Since(from); d > held {
+				if d := momentNow().after(t, from, held); d > held {
 					t.Fatalf("%s held the loop %v, want at most %v", stalled, d, held)
 				}
 				clk.Advance(tickEvery)

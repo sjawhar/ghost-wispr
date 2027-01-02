@@ -98,8 +98,7 @@ func TestEachCallOfTheBridgeEndsAtItsLimit(t *testing.T) {
 				h.b.cal = silentCalendar{}
 			}
 			clockTakes(t, tc.limit, func(ctx context.Context) {
-				tc.do(ctx, h.b)
-				h.settle()
+				h.turn(func() { tc.do(ctx, h.b) })
 				if n := botFailureLines(t, h, tc.line); n != 1 {
 					t.Errorf("%s lines = %d, want 1; log %q", tc.line, n, h.logs.messages(t))
 				}

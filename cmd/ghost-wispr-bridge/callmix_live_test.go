@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -143,10 +144,164 @@ func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, ti
 	return longest, at
 }
 
-// mixFrames gives the call mix's frames that came within [from, to], and how
-// many of them are silence.
-func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
-	for _, e := range p.mix() {
+// The call mix's beat, and how late a beat may be whose frames the bridge still
+// makes up: for a later one it starts the beat again and drops them. mixSlack is
+// for the kernel, which wakes a thread late, and for what the tests compute.
+const (
+	mixBeat   = 20 * time.Millisecond
+	mixMadeUp = 100 * time.Millisecond
+	mixSlack  = 2 * time.Millisecond
+)
+
+// onAMachine gives the frames mix of the call mix, each with the time at which
+// it would have come by a clock of the machine. In a bubble the bridge reads a
+// clock that stands still while it computes or is in a system call. So it takes
+// no beat for late that was held in that way, and drops no frame for it.
+// A frame costs the loop of the call mix what it waited, on the bubble's clock,
+// and what it had for itself (own, of an interval of the host's clock), the one
+// after the other, and it begins a frame once it is through with the last. The
+// first silence frame starts the beat, and one more than mixMadeUp late starts it
+// again, as in the bridge: the silence frames after it are due that much later.
+// Nothing at the Pi tells whether the bridge was held before it read its clock for
+// that beat or after. After, it would still make the frames up; here they count as
+// lost too.
+func onAMachine(mix []liveEntry, own func(from, to time.Duration) time.Duration) []liveEntry {
+	out := slices.Clone(mix)
+	if len(mix) == 0 {
+		return out
+	}
+	// When each frame was due on the bubble's clock. The bridge sends at once
+	// what a late beat owes, so of several frames that came together the last
+	// was due then, and each before it a beat earlier. The silence and Attendee's
+	// audio each keep a beat of their own.
+	due := make([]time.Time, len(mix))
+	for i := len(mix) - 1; i >= 0; i-- {
+		due[i] = mix[i].at
+		if i+1 < len(mix) && mix[i+1].silent == mix[i].silent && due[i+1].Add(-mixBeat).Before(due[i]) {
+			due[i] = due[i+1].Add(-mixBeat)
+		}
+	}
+	later := func(a, b time.Time) time.Time {
+		if a.After(b) {
+			return a
+		}
+		return b
+	}
+	var late time.Duration // by how much the beat started later than on the bubble's clock
+	for i := 1; i < len(mix); i++ {
+		last, e, from := mix[i-1], mix[i], due[i]
+		if !e.silent {
+			late = 0 // Attendee's audio has a clock of its own
+		} else if next := due[i-1].Add(mixBeat); last.silent && next.Before(from) {
+			from = next // the beat started again in the bubble too
+		}
+		spent := e.at.Sub(later(last.at, from)) + own(last.host, e.host)
+		out[i].at = later(out[i-1].at, from.Add(late)).Add(spent)
+		if e.silent && (!last.silent || out[i].at.Sub(from.Add(late)) > mixMadeUp+mixSlack) {
+			late = out[i].at.Sub(due[i])
+		}
+	}
+	return out
+}
+
+// TestOnAMachineALateBeatLosesItsFrames holds how late the call mix comes by a
+// clock of the machine when its loop is held at each tenth frame, for what it
+// waits and then has for itself. Its frames come in the bubble as the bridge
+// sends them there: a beat late by its wait alone makes them up at once. The
+// 100th frame is held itself, so it comes after the 2 s in each row with a hold.
+func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
+	const ms = time.Millisecond
+	itself := func(from, to time.Duration) time.Duration { return to - from }
+	for _, tc := range []struct {
+		name      string
+		wait, own time.Duration
+		audio     bool // Attendee's audio, which the bridge drops none of
+		want      int  // frames in 2 s, of 100
+	}{
+		{"nothing", 0, 0, false, 100},
+		{"100 ms and a late waking, which it makes up", 0, 100*ms + 800*time.Microsecond, false, 99},
+		{"102 ms and a late waking", 0, 102*ms + 100*time.Microsecond, false, 69},
+		{"105 ms", 0, 105 * ms, false, 69},
+		{"100 ms of waiting", 100 * ms, 0, false, 99},
+		{"60 and 40 ms", 60 * ms, 40 * ms, false, 99},
+		{"60 and 43 ms", 60 * ms, 43 * ms, false, 69},
+		{"80 and 80 ms", 80 * ms, 80 * ms, false, 59},
+		{"audio, 80 and 80 ms", 80 * ms, 80 * ms, true, 99},
+		{"audio, 110 and 110 ms, which it does not keep up with", 110 * ms, 110 * ms, true, 89},
+	} {
+		start := time.Now()
+		var mix []liveEntry
+		var host time.Duration
+		for i := range 200 {
+			at := start.Add(time.Duration(i) * mixBeat)
+			if last := len(mix) - 1; last >= 0 && mix[last].at.After(at) {
+				at = mix[last].at // the bridge makes it up
+			} else if i%10 == 9 {
+				at = at.Add(tc.wait)
+			}
+			if i%10 == 9 {
+				host += tc.own
+			}
+			mix = append(mix, liveEntry{moment: moment{at: at, host: host}, silent: !tc.audio})
+		}
+		n, _ := framesIn(onAMachine(mix, itself), start, start.Add(2*time.Second-1))
+		if n != tc.want {
+			t.Errorf("%s at each tenth frame: %d frames in 2 s, want %d", tc.name, n, tc.want)
+		}
+	}
+
+	// A second of audio, a second of silence and audio again, each on a beat of
+	// its own. The silence starts when the bridge sends its first frame, 50 ms
+	// late here, and a hold of 100 ms in it loses no frame.
+	start := time.Now()
+	var mix []liveEntry
+	for i := range 50 {
+		mix = append(mix, liveEntry{moment: moment{at: start.Add(time.Duration(i) * mixBeat)}})
+	}
+	for i := range 50 {
+		e := liveEntry{moment: moment{at: start.Add(1067*ms + time.Duration(i)*mixBeat), host: 50 * ms}, silent: true}
+		if i >= 25 {
+			e.host += 100 * ms
+		}
+		mix = append(mix, e)
+	}
+	for i := range 50 {
+		mix = append(mix, liveEntry{moment: moment{at: start.Add(2053*ms + time.Duration(i)*mixBeat), host: 150 * ms}})
+	}
+	out := onAMachine(mix, itself)
+	for _, tc := range []struct {
+		i    int
+		want time.Duration
+	}{{49, 980 * ms}, {50, 1117 * ms}, {74, 1597 * ms}, {75, 1717 * ms}, {79, 1717 * ms}, {80, 1717 * ms}, {81, 1737 * ms}, {99, 2097 * ms}, {100, 2097 * ms}, {103, 2113 * ms}} {
+		if at := out[tc.i].at.Sub(start); at != tc.want {
+			t.Errorf("frame %d of audio, silence and audio came %v after the first, want %v", tc.i, at, tc.want)
+		}
+	}
+}
+
+// judgeMix fails the test for what wrong says of the frames mix of the call mix,
+// each with the time at which it would have come by a clock of the machine. If
+// wrong has nothing to say only because of what the host took, the run says
+// nothing of the bridge (note). It is near a limit if twice the bridge's own time
+// would break it.
+func judgeMix(t *testing.T, mix []liveEntry, wrong func(mix []liveEntry) string) {
+	t.Helper()
+	own := func(from, to time.Duration) time.Duration { return busyFor(t, from, to) }
+	if why := wrong(onAMachine(mix, own)); why != "" {
+		t.Fatal(why)
+	}
+	note(t, func() (unsure, near bool) {
+		if wrong(onAMachine(mix, func(from, to time.Duration) time.Duration { return to - from })) == "" {
+			return false, false
+		}
+		return true, wrong(onAMachine(mix, func(from, to time.Duration) time.Duration { return 2 * own(from, to) })) != ""
+	})
+}
+
+// framesIn gives how many of the frames mix came within [from, to], and how many
+// of these are silence.
+func framesIn(mix []liveEntry, from, to time.Time) (n, silent int) {
+	for _, e := range mix {
 		if !e.at.Before(from) && !e.at.After(to) {
 			n++
 			if e.silent {
@@ -157,13 +312,13 @@ func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
 	return n, silent
 }
 
-// lastAudio gives when the last frame of the call mix that is not silence came
+// lastAudio gives when the last of the frames mix that is not silence came
 // within [from, to]; from itself for none.
-func (p *livePi) lastAudio(from, to moment) moment {
+func lastAudio(mix []liveEntry, from, to time.Time) time.Time {
 	last := from
-	for _, e := range p.mix() {
-		if !e.silent && !e.at.Before(from.at) && !e.at.After(to.at) {
-			last = e.moment
+	for _, e := range mix {
+		if !e.silent && !e.at.Before(from) && !e.at.After(to) {
+			last = e.at
 		}
 	}
 	return last
@@ -402,18 +557,20 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 		}
 		// The gap less a margin each side for the audio and the frames in flight.
 		from, to := gapFrom.at.Add(200*time.Millisecond), gapTo.at.Add(-100*time.Millisecond)
-		n, silent := r.side.mixFrames(from, to)
-		t.Logf("frames of the call mix during %v of Attendee's silence: %d, %d of them silence", to.Sub(from), n, silent)
-		if want := int(to.Sub(from)/(20*time.Millisecond)) * 9 / 10; n < want || silent != n {
-			t.Fatalf("frames of the call mix during %v of Attendee's silence = %d, %d of them silence; want at least %d, all silence",
-				to.Sub(from), n, silent, want)
-		}
-		if n, silent := r.side.mixFrames(gapTo.at.Add(200*time.Millisecond), end); n == 0 || silent == n {
-			t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
-		}
-		if d := r.side.lastAudio(gapFrom, gapTo).after(t, gapFrom, 200*time.Millisecond); d >= 200*time.Millisecond {
-			t.Fatalf("the last of Attendee's audio came %v after it stopped, want less than 200ms", d)
-		}
+		judgeMix(t, r.side.mix(), func(mix []liveEntry) string {
+			n, silent := framesIn(mix, from, to)
+			if want := int(to.Sub(from)/mixBeat) * 9 / 10; n < want || silent != n {
+				return fmt.Sprintf("frames of the call mix during %v of Attendee's silence = %d, %d of them silence; want at least %d, all silence",
+					to.Sub(from), n, silent, want)
+			}
+			if n, silent := framesIn(mix, gapTo.at.Add(200*time.Millisecond), end); n == 0 || silent == n {
+				return fmt.Sprintf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
+			}
+			if d := lastAudio(mix, gapFrom.at, gapTo.at).Sub(gapFrom.at); d >= 200*time.Millisecond {
+				return fmt.Sprintf("the last of Attendee's audio came %v after it stopped, want less than 200ms", d)
+			}
+			return ""
+		})
 	})
 }
 
@@ -474,11 +631,13 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 			t.Fatalf("on the link-up during the loop's hold the Pi went %v with no message of the bridge, from %v after its hello; want less than 250 ms",
 				d, at.Sub(helloAt))
 		}
-		n, _ := r.side.mixFrames(helloAt, until)
-		t.Logf("frames of the call mix in the %v after the link-up during the hold: %d", until.Sub(helloAt), n)
-		if want := int(until.Sub(helloAt)/(20*time.Millisecond)) * 9 / 10; n < want {
-			t.Fatalf("frames of the call mix in the %v after the link-up during the hold = %d, want at least %d: one every 20 ms", until.Sub(helloAt), n, want)
-		}
+		judgeMix(t, r.side.mix(), func(mix []liveEntry) string {
+			n, _ := framesIn(mix, helloAt, until)
+			if want := int(until.Sub(helloAt)/mixBeat) * 9 / 10; n < want {
+				return fmt.Sprintf("frames of the call mix in the %v after the link-up during the hold = %d, want at least %d: one every 20 ms", until.Sub(helloAt), n, want)
+			}
+			return ""
+		})
 
 		r.audio <- *mixChunk(r.nonce, 1, callMixSamples, downAt)
 		r.audio <- *mixChunk(r.nonce, 1, callMixSamples, time.Now())

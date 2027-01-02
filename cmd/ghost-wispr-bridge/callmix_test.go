@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -343,12 +344,10 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		heldAt := clockRecv(t, held, clockWaitLimit, "the join's consent notice")
 
 		// 10 s and one message of the call mix, timed on the bridge's clock from
-		// start; the first 5 s of it while the loop waits, a message every 10 ms.
+		// start, a message every 10 ms; the first 5 s of it while the loop waits.
 		const messages = 1001
 		for i := range messages {
-			if i < 500 {
-				time.Sleep(time.Until(heldAt.at.Add(time.Duration(i) * 10 * time.Millisecond)))
-			}
+			time.Sleep(time.Until(heldAt.at.Add(time.Duration(i) * 10 * time.Millisecond)))
 			r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, start.Add(time.Duration(i)*10*time.Millisecond))
 		}
 		releasedAt := clockRecv(t, released, clockWaitLimit, "the held consent post to end with its 5 s")
@@ -356,7 +355,9 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 
 		// Each frame that came while the loop waited, between the hold's two ends.
 		times := []moment{heldAt}
+		var mix []liveEntry
 		for _, at := range r.side.mixTimes() {
+			mix = append(mix, liveEntry{moment: at})
 			if at.at.After(heldAt.at) && at.at.Before(releasedAt.at) {
 				times = append(times, at)
 			}
@@ -366,10 +367,13 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		for i := 1; i < len(times); i++ {
 			gap = max(gap, times[i].after(t, times[i-1], 250*time.Millisecond))
 		}
-		if n := len(times) - 2; gap >= 250*time.Millisecond || n < 200 {
-			t.Fatalf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
-				releasedAt.at.Sub(heldAt.at), n, gap)
-		}
+		judgeMix(t, mix, func(mix []liveEntry) string {
+			if n, _ := framesIn(mix, heldAt.at, releasedAt.at); gap >= 250*time.Millisecond || n < 200 {
+				return fmt.Sprintf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
+					releasedAt.at.Sub(heldAt.at), n, gap)
+			}
+			return ""
+		})
 
 		// The send of the last message returns once it is in the audio queue;
 		// the call mix counts it, which closes the window, a moment later.

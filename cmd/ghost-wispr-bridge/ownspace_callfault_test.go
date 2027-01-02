@@ -842,11 +842,11 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 	runInBubble(t, "a read that gets no answer ends with the 60 s", func(t *testing.T) {
 		meet := newOwnSpaceMeet(t, -1)
 		meet.hangRead = 12 // the read 55 s after the end time
-		began := time.Now()
+		began := momentNow()
 		_, reads := endsUnknown(t, meet)
 		// Only the read that hangs, and the test's looks of a millisecond,
 		// move the bubble's clock; the read's client alone would give it 15 s.
-		if took := time.Since(began); took < 5*time.Second || took > 6*time.Second {
+		if took := momentNow().after(t, began, 6*time.Second); took < 5*time.Second || took > 6*time.Second {
 			t.Fatalf("the read with no answer took %v, want the 5 s that were left of the 60", took)
 		}
 		if len(reads) != 12 || reads[11].Message != "OWN-SPACE-END read=12 active_conference=unread" || reads[11].Severity != "WARNING" {

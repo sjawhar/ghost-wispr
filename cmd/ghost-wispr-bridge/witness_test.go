@@ -239,11 +239,17 @@ type bubbleRun struct {
 
 // judge notes in the run of t's bubble what it says of a limit (unsureOf).
 func judge(t testing.TB, waited, own, host, limit time.Duration) {
+	note(t, func() (unsure, near bool) { return unsureOf(waited, own, host, limit) })
+}
+
+// note notes in the run of t's bubble, if t runs in one, whether the run is
+// unsure of a limit, and near it.
+func note(t testing.TB, says func() (unsure, near bool)) {
 	b, ok := bubbles.Load(t)
 	if !ok {
 		return
 	}
-	unsure, near := unsureOf(waited, own, host, limit)
+	unsure, near := says()
 	if unsure {
 		b.(*bubbleRun).unsure.Store(true)
 	}
@@ -682,10 +688,10 @@ const (
 	// (moment.after).
 	bubbleLate = 180 * time.Millisecond
 	// beatLate is bubbleLate for a test in which the call mix keeps its beat by
-	// the bubble's clock. The bridge makes up what a beat 100 ms late owes, and
-	// drops frames for a later one: the bubble's clock shows none of them missing,
-	// so a bridge that late must fail here.
-	beatLate    = 90 * time.Millisecond
+	// the bubble's clock. The bridge makes up what a beat 100 ms late owes. The
+	// rest is room for the kernel, which wakes a thread late, and for what the
+	// tests compute meanwhile. What a later beat loses, onAMachine counts.
+	beatLate    = 110 * time.Millisecond
 	bubbleSlice = 20 * time.Millisecond
 	// bubbleWatched is how far the bubble's clock may go. The watch keeps the
 	// clock moving, so a test whose goroutines all wait for ever is found out
@@ -703,18 +709,20 @@ type bubbleMark struct{ at, host time.Duration }
 // most, and when: how much more time they had for themselves (own, of an
 // interval of the host's clock) than the bubble's clock went on, since the
 // moment at which that was the least. On the machine's own clock the bridge
-// would be that late, also when each of its beats is late by a little. It gives
-// 0 for less than limit, and then does not ask own.
+// would be that late, also when each of its beats is late by a little. The
+// bubble's clock goes on once they wait, so what they had for themselves between
+// two marks counts in full: they were that late before it did. It gives 0 for
+// less than limit, and then does not ask own.
 func fellBehind(marks []bubbleMark, limit time.Duration, own func(from, to time.Duration) time.Duration) (most, at time.Duration) {
 	for i := 0; i < len(marks)-1; {
 		// They can be behind only while the host's clock is ahead.
 		first, end, ahead, top := marks[i], i+1, time.Duration(0), time.Duration(0)
 		for ; end < len(marks); end++ {
-			ahead += (marks[end].host - marks[end-1].host) - (marks[end].at - marks[end-1].at)
-			if ahead <= 0 {
+			ahead += marks[end].host - marks[end-1].host
+			top = max(top, ahead)
+			if ahead -= marks[end].at - marks[end-1].at; ahead <= 0 {
 				break
 			}
-			top = max(top, ahead)
 		}
 		end = min(end, len(marks)-1)
 		if top >= limit {
@@ -727,11 +735,11 @@ func fellBehind(marks []bubbleMark, limit time.Duration, own func(from, to time.
 					continue
 				}
 				asked = m
-				behind := own(first.host, m.host) - (m.at - first.at)
-				if behind-least > most {
-					most, at = behind-least, m.at
+				had := own(first.host, m.host)
+				if behind := had - (marks[j-1].at - first.at) - least; behind > most {
+					most, at = behind, m.at
 				}
-				least = min(least, behind)
+				least = min(least, had-(m.at-first.at))
 			}
 		}
 		i = end
@@ -1170,8 +1178,8 @@ func TestTheHostsShareCountsATimeOnce(t *testing.T) {
 
 // TestFellBehindAddsUpWhatEachBeatIsLate holds the rule by which bubble judges
 // a bridge that computes or is in a system call: what each beat of 20 ms has
-// for itself adds up, the clock's going on makes up for it, and the host's
-// share counts for nothing.
+// for itself adds up, the clock's going on makes up for it after that beat, and
+// the host's share counts for nothing.
 func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
 	type beat struct{ own, host time.Duration }
 	every := func(n, beats int, own time.Duration) []beat {
@@ -1187,14 +1195,15 @@ func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
 		beats []beat
 		want  time.Duration
 	}{
-		{"150 ms in each beat, ten times", every(1, 10, 150*ms), 1300 * ms},
-		{"25 ms in each beat, for 2 s", every(1, 100, 25*ms), 500 * ms},
-		{"200 ms in one beat", every(50, 50, 200*ms), 180 * ms},
-		{"120 ms in one beat, which the call mix can still make up", every(50, 50, 120*ms), 100 * ms},
-		{"100 ms in every 50th beat, for a minute: less than beatLate", every(50, 3000, 100*ms), 0},
+		{"150 ms in each beat, ten times", every(1, 10, 150*ms), 1320 * ms},
+		{"25 ms in each beat, for 2 s", every(1, 100, 25*ms), 520 * ms},
+		{"200 ms in one beat", every(50, 50, 200*ms), 200 * ms},
+		{"200 ms in the last beat, before a last look", append(every(50, 50, 200*ms), beat{}), 200 * ms},
+		{"110 ms in every 50th beat, for a minute", every(50, 3000, 110*ms), 110 * ms},
+		{"109 ms in every 50th beat, for a minute: less than beatLate", every(50, 3000, 109*ms), 0},
 		{"a stop of the host for 45 s", []beat{{}, {host: 45 * time.Second}, {}}, 0},
-		{"25 ms in each beat for 2 s, right after such a stop", append([]beat{{host: 45 * time.Second}}, every(1, 100, 25*ms)...), 500 * ms},
-		{"25 ms in each beat for 2 s, a second after such a stop", append(append([]beat{{host: 45 * time.Second}}, every(51, 50, 0)...), every(1, 100, 25*ms)...), 500 * ms},
+		{"25 ms in each beat for 2 s, right after such a stop", append([]beat{{host: 45 * time.Second}}, every(1, 100, 25*ms)...), 520 * ms},
+		{"25 ms in each beat for 2 s, a second after such a stop", append(append([]beat{{host: 45 * time.Second}}, every(51, 50, 0)...), every(1, 100, 25*ms)...), 520 * ms},
 		{"15 ms in each beat, for a minute", every(1, 3000, 15*ms), 0},
 	} {
 		marks, stops := []bubbleMark{{}}, [][2]time.Duration(nil)

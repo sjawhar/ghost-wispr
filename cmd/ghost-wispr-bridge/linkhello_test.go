@@ -57,11 +57,9 @@ func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 			t.Fatalf("the bridge's hello came %v after the Pi's, after the loop's 5 s wait ended; want within 750 ms, during it", helloAt.at.Sub(r.side.sentAt.at))
 		default:
 		}
-		if d := helloAt.after(t, r.side.sentAt, 750*time.Millisecond); d > 750*time.Millisecond {
-			t.Fatalf("the bridge's hello came %v after the Pi's, want within 750 ms", d)
-		}
-		if d := pongAt.after(t, r.side.sentAt, 750*time.Millisecond); d > 750*time.Millisecond {
-			t.Fatalf("the first pong came %v after the Pi's hello, want within 750 ms", d)
+		hello, pong := helloAt.after(t, r.side.sentAt, 750*time.Millisecond), pongAt.after(t, r.side.sentAt, 750*time.Millisecond)
+		if hello > 750*time.Millisecond || pong > 750*time.Millisecond {
+			t.Fatalf("the bridge's hello came %v after the Pi's, and the first pong, which waits for it, %v after; want each within 750 ms", hello, pong)
 		}
 		if h := hellos[0]; h.BotState != botInCall || h.Event == nil || h.Event.ID != "ev1" || h.Build != bridgeBuild {
 			t.Fatalf("the bridge's hello = %+v, want build %s, bot state in_call, event ev1", h, bridgeBuild)
