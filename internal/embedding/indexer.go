@@ -3,7 +3,9 @@ package embedding
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -98,7 +100,25 @@ func SplitIntoChunks(text string, chunkSize int) []string {
 // (storage.IndexedText): a run of text the session no longer has leaves no
 // chunk, even one that ends after the run of its newer text.
 func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, transcript string, generation int) error {
-	return i.indexSession(ctx, sessionID, transcript, generation)
+	for {
+		err := i.indexSession(ctx, sessionID, transcript, generation)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// The store refused a write: the session no longer has transcript at
+		// generation. Its text as it now is is indexed while the generation
+		// is the same; a deletion or a merge moved it otherwise, and what
+		// moved it makes what comes next. The same text read again has no
+		// change to follow.
+		now, _, nowGeneration, readErr := i.store.GetCanonicalTranscriptWithGeneration(sessionID)
+		if readErr != nil {
+			return errors.Join(err, fmt.Errorf("read the session's text again after the refused write: %w", readErr))
+		}
+		if nowGeneration != generation || now == transcript {
+			return err
+		}
+		transcript = now
+	}
 }
 
 // indexSession embeds each chunk of transcript whose stored vector is
