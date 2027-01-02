@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -46,9 +48,12 @@ func mainFreePort(t *testing.T) int {
 
 // mainServeBridge runs serveBridge on s with free ports, and waits for its
 // health server. A port that another process took between the test's choice
-// and serveBridge's bind is chosen again, up to 5 times; any other early
-// return fails the test. Each probe of the health server gives up after
-// 500 ms, since the process that took its port may accept and never answer.
+// and serveBridge's bind is chosen again, up to 5 times. So are the ports of a
+// serveBridge that returned after the host stopped the process for a second or
+// more (clockStops), which can end the limits that its Google clients have on
+// the wall clock. Any other early return fails the test. Each probe of the
+// health server gives up after 500 ms, since the process that took its port may
+// accept and never answer.
 // stop ends serveBridge and checks that it returned with no error.
 func mainServeBridge(t *testing.T, s *settings) (stop func()) {
 	t.Helper()
@@ -58,6 +63,7 @@ func mainServeBridge(t *testing.T, s *settings) (stop func()) {
 		s.SigninFrontAddr = mainFreeAddr(t, "127.0.0.1")
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
+		stopped := clockStops(t)
 		go func() { done <- serveBridge(ctx, s, newLogger(io.Discard, "bridge", slog.LevelDebug)) }()
 		health := "http://127.0.0.1:" + strconv.Itoa(s.HealthPort) + "/healthz"
 		var early error
@@ -76,25 +82,30 @@ func mainServeBridge(t *testing.T, s *settings) (stop func()) {
 			_ = resp.Body.Close()
 			return resp.StatusCode == http.StatusOK
 		}, "the bridge's health server")
+		longest := stopped()
 		if !returned {
 			return func() {
 				cancel()
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Errorf("serveBridge: %v", err)
-					}
-				case <-time.After(30 * time.Second):
-					t.Error("serveBridge did not return after its context ended")
+				if err := clockRecv(t, done, 30*time.Second, "serveBridge to return after its context ended"); err != nil {
+					t.Errorf("serveBridge: %v", err)
 				}
 			}
 		}
 		cancel()
-		if !errors.Is(early, syscall.EADDRINUSE) || try == 5 {
-			t.Fatalf("serveBridge returned %v before its servers were up (try %d)", early, try)
+		explained := errors.Is(early, syscall.EADDRINUSE) || longest >= time.Second
+		if !explained || try == 5 {
+			t.Fatalf("serveBridge returned %v before its servers were up (try %d; the longest stop of the host %v)", early, try, longest)
 		}
 		t.Logf("try %d: %v; choosing the ports again", try, early)
 	}
+}
+
+// mainAsk runs ask, a request to a bridge on real ports. A server of the
+// bridge gives a request's header 10 s on the wall clock (newServer), so ask
+// runs again when the host stopped the process under it (clockUnstopped).
+func mainAsk(t *testing.T, ask func(), format string, args ...any) {
+	t.Helper()
+	clockUnstopped(t, func() { clockDo(t, 5*time.Second, ask, format, args...) })
 }
 
 // TestServeBridgeServesTheSignInFrontOnlyWithItsSetting holds serveBridge's
@@ -140,9 +151,12 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 		_, _ = io.WriteString(w, "attendee page "+r.URL.Path)
 	}))
 	t.Cleanup(web.Close)
-	certPEM, keyFile, pool := audiosocketCert(t)
+	certPEM, keyPEM, pool := audiosocketPEM(t)
+	keyFile := filepath.Join(t.TempDir(), "key.pem")
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	client := &http.Client{
-		Timeout:   5 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12}},
 	}
 	t.Cleanup(client.CloseIdleConnections)
@@ -153,21 +167,24 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 				PiAddress: mainFreeAddr(t, "127.0.0.1"), PiName: "pi.example.com", PiAudience: "https://pi.example.com",
 				OrgDomains: []string{"example.com"}, CalendarUser: dwdBotUser,
 				AttendeeURL: web.URL, AttendeeAPIKey: "api-key", WebhookSecret: webhookTestSecret, BridgeKey: []byte("bridge-key"),
-				TLSCert: certPEM, TLSKeyFile: keyFile,
+				TLSCert: string(certPEM), TLSKeyFile: keyFile,
 				DelegationScope: "https://www.googleapis.com/auth/meetings.space.created",
 				SigninFront:     on,
 				MetadataURL:     md.URL,
 			}
 			defer mainServeBridge(t, &s)()
 
-			get := func(target string) (int, string, error) {
-				resp, err := client.Get(target)
-				if err != nil {
-					return 0, "", err
-				}
-				defer func() { _ = resp.Body.Close() }()
-				body, _ := io.ReadAll(resp.Body)
-				return resp.StatusCode, string(body), nil
+			get := func(target string) (code int, body string, err error) {
+				mainAsk(t, func() {
+					var resp *http.Response
+					if resp, err = client.Get(target); err != nil {
+						return
+					}
+					defer func() { _ = resp.Body.Close() }()
+					b, _ := io.ReadAll(resp.Body)
+					code, body = resp.StatusCode, string(b)
+				}, "the answer of %s", target)
+				return code, body, err
 			}
 			code, body, err := get("https://" + s.SigninFrontAddr + "/bot_sso/google_meet_sign_in?SAMLRequest=x")
 			switch {
@@ -191,13 +208,21 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 				{"/attendee/measure/x", mainMeasureSocketAnswer},
 				{"/attendee/none/x", http.StatusNotFound}, // control: a path of no socket
 			} {
-				resp, err := client.Post(audio+tc.path, "text/plain", strings.NewReader("x"))
+				var code int
+				var err error
+				mainAsk(t, func() {
+					var resp *http.Response
+					if resp, err = client.Post(audio+tc.path, "text/plain", strings.NewReader("x")); err != nil {
+						return
+					}
+					_ = resp.Body.Close()
+					code = resp.StatusCode
+				}, "the answer of POST %s", tc.path)
 				if err != nil {
 					t.Fatalf("POST %s: %v", tc.path, err)
 				}
-				_ = resp.Body.Close()
-				if resp.StatusCode != tc.want {
-					t.Errorf("POST %s answered %d, want %d", tc.path, resp.StatusCode, tc.want)
+				if code != tc.want {
+					t.Errorf("POST %s answered %d, want %d", tc.path, code, tc.want)
 				}
 			}
 		})

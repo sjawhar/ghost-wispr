@@ -99,56 +99,57 @@ func (g *dwdGoogle) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestTheCalendarSignsInAsTheBotUserThroughTheInstancesOwnAccount(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
-	google := &dwdGoogle{}
-	var authorization []string
-	cal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authorization = append(authorization, r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"kind":"calendar#events","items":[]}`)
-	}))
-	t.Cleanup(cal.Close)
+	bubble(t, func(t *testing.T) {
+		google := &dwdGoogle{}
+		var authorization []string
+		cal := memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+			authorization = append(authorization, r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"kind":"calendar#events","items":[]}`)
+		})
 
-	ctx := context.Background()
-	svc, err := delegatedCalendarVia(ctx, metadata.NewClient(&http.Client{Transport: google}),
-		calendarapi.CalendarReadonlyScope, dwdBotUser,
-		[]option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
-		[]option.ClientOption{option.WithEndpoint(cal.URL + "/calendar/v3/")})
-	if err != nil {
-		t.Fatalf("delegatedCalendarVia: %v", err)
-	}
-	if _, err := svc.Events.List("primary").Context(ctx).Do(); err != nil {
-		t.Fatalf("list the calendar: %v", err)
-	}
-
-	if len(google.metadata) != 1 {
-		t.Fatalf("%d metadata requests, want 1 for the instance's account", len(google.metadata))
-	}
-	if len(google.signJWT) != 1 {
-		t.Fatalf("%d signJwt requests, want 1: %q", len(google.signJWT), google.signJWT)
-	}
-	if want := "/v1/projects/-/serviceAccounts/" + dwdAccount + ":signJwt"; google.signJWT[0] != want {
-		t.Errorf("signJwt went to %q, want %q (the instance's own account signs)", google.signJWT[0], want)
-	}
-	claims := google.claims[0]
-	for claim, want := range map[string]string{
-		"iss":   dwdAccount,
-		"sub":   dwdBotUser,
-		"scope": "https://www.googleapis.com/auth/calendar.readonly",
-		"aud":   "https://oauth2.googleapis.com/token",
-	} {
-		if got, _ := claims[claim].(string); got != want {
-			t.Errorf("the signed JWT's %s is %q, want %q", claim, got, want)
+		ctx := context.Background()
+		svc, err := delegatedCalendarVia(ctx, metadata.NewClient(&http.Client{Transport: google}),
+			calendarapi.CalendarReadonlyScope, dwdBotUser,
+			[]option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
+			[]option.ClientOption{option.WithEndpoint(cal + "/calendar/v3/")})
+		if err != nil {
+			t.Fatalf("delegatedCalendarVia: %v", err)
 		}
-	}
-	if exp, _ := claims["exp"].(float64); time.Unix(int64(exp), 0).After(time.Now().Add(time.Hour + time.Minute)) {
-		t.Errorf("the JWT's exp is %v, more than an hour away", time.Unix(int64(exp), 0))
-	}
-	if len(google.exchange) != 1 || google.exchange[0].Get("assertion") != "header.payload.signature" {
-		t.Errorf("token exchanges %v, want one with the signed JWT as its assertion", google.exchange)
-	}
-	if len(authorization) != 1 || authorization[0] != "Bearer delegated-token" {
-		t.Errorf("the calendar was called with Authorization %q, want [\"Bearer delegated-token\"]", authorization)
-	}
+		if _, err := svc.Events.List("primary").Context(ctx).Do(); err != nil {
+			t.Fatalf("list the calendar: %v", err)
+		}
+
+		if len(google.metadata) != 1 {
+			t.Fatalf("%d metadata requests, want 1 for the instance's account", len(google.metadata))
+		}
+		if len(google.signJWT) != 1 {
+			t.Fatalf("%d signJwt requests, want 1: %q", len(google.signJWT), google.signJWT)
+		}
+		if want := "/v1/projects/-/serviceAccounts/" + dwdAccount + ":signJwt"; google.signJWT[0] != want {
+			t.Errorf("signJwt went to %q, want %q (the instance's own account signs)", google.signJWT[0], want)
+		}
+		claims := google.claims[0]
+		for claim, want := range map[string]string{
+			"iss":   dwdAccount,
+			"sub":   dwdBotUser,
+			"scope": "https://www.googleapis.com/auth/calendar.readonly",
+			"aud":   "https://oauth2.googleapis.com/token",
+		} {
+			if got, _ := claims[claim].(string); got != want {
+				t.Errorf("the signed JWT's %s is %q, want %q", claim, got, want)
+			}
+		}
+		if exp, _ := claims["exp"].(float64); time.Unix(int64(exp), 0).After(time.Now().Add(time.Hour + time.Minute)) {
+			t.Errorf("the JWT's exp is %v, more than an hour away", time.Unix(int64(exp), 0))
+		}
+		if len(google.exchange) != 1 || google.exchange[0].Get("assertion") != "header.payload.signature" {
+			t.Errorf("token exchanges %v, want one with the signed JWT as its assertion", google.exchange)
+		}
+		if len(authorization) != 1 || authorization[0] != "Bearer delegated-token" {
+			t.Errorf("the calendar was called with Authorization %q, want [\"Bearer delegated-token\"]", authorization)
+		}
+	})
 }
 
 // D5: a refused delegated sign-in, by the token exchange (no domain-wide
@@ -222,28 +223,29 @@ func TestGoogleSDKLoggingChild(t *testing.T) {
 		}
 	}
 	t.Setenv("GCE_METADATA_HOST", "")
-	google := &dwdGoogle{}
-	cal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"kind":"calendar#events","items":[{"id":"event1","summary":%q,"description":%q}]}`, sdkLogTitle, sdkLogDescription)
-	}))
-	defer cal.Close()
-	ctx := context.Background()
-	svc, err := delegatedCalendarVia(ctx, metadata.NewClient(&http.Client{Transport: google}),
-		calendarapi.CalendarReadonlyScope, dwdBotUser,
-		[]option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
-		[]option.ClientOption{option.WithEndpoint(cal.URL + "/calendar/v3/")})
-	if err != nil {
-		t.Fatalf("delegatedCalendarVia: %v", err)
-	}
-	evs, err := svc.Events.List("primary").Context(ctx).Do()
-	if err != nil {
-		t.Fatalf("list the calendar: %v", err)
-	}
-	if len(evs.Items) != 1 || evs.Items[0].Summary != sdkLogTitle {
-		t.Fatalf("the calendar gave %d events, want the fake's one", len(evs.Items))
-	}
-	fmt.Println("SDK-LOG-CHILD listed")
+	bubble(t, func(t *testing.T) {
+		google := &dwdGoogle{}
+		cal := memHTTP(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"kind":"calendar#events","items":[{"id":"event1","summary":%q,"description":%q}]}`, sdkLogTitle, sdkLogDescription)
+		})
+		ctx := context.Background()
+		svc, err := delegatedCalendarVia(ctx, metadata.NewClient(&http.Client{Transport: google}),
+			calendarapi.CalendarReadonlyScope, dwdBotUser,
+			[]option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
+			[]option.ClientOption{option.WithEndpoint(cal + "/calendar/v3/")})
+		if err != nil {
+			t.Fatalf("delegatedCalendarVia: %v", err)
+		}
+		evs, err := svc.Events.List("primary").Context(ctx).Do()
+		if err != nil {
+			t.Fatalf("list the calendar: %v", err)
+		}
+		if len(evs.Items) != 1 || evs.Items[0].Summary != sdkLogTitle {
+			t.Fatalf("the calendar gave %d events, want the fake's one", len(evs.Items))
+		}
+		fmt.Println("SDK-LOG-CHILD listed")
+	})
 }
 
 // GOOGLE_SDK_GO_LOGGING_LEVEL=debug makes Google's SDK logger write each

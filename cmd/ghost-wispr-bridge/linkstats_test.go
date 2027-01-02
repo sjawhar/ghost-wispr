@@ -12,37 +12,38 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/sjawhar/ghost-wispr/internal/calendar"
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
 // statsPi is the Pi's side of one connection in the LINK-STATS tests: it
 // sends its hello, pings every 100 ms, and reads all the bridge sends,
 // counting its audio frames by stream and its control messages by type, and
-// keeping the real time each call-mix frame came, the seq of each pong, the
+// keeping each message with the time it came, the seq of each pong, the
 // bridge's hellos, and the bot's state of each call message. sentAt is when
 // it sent its hello, and helloAt and pongAt when the bridge's first hello and
 // first pong came.
 type statsPi struct {
 	c      *linkConn
 	stop   func()
-	sentAt time.Time
+	sentAt moment
 
 	mu       sync.Mutex
 	frames   [call.StreamWisprChime + 1]int
-	mixAt    []time.Time
+	got      []liveEntry // all of it
 	controls map[string]int
 	pongs    map[uint64]bool
 	hellos   []call.Hello
-	helloAt  time.Time
-	pongAt   time.Time
+	helloAt  moment
+	pongAt   moment
 	states   []string
 }
 
 func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 	t.Helper()
 	p := &statsPi{c: c, controls: map[string]int{}, pongs: map[uint64]bool{}}
+	p.sentAt = momentNow() // before the send, which can wait until the bridge reads it
 	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-	p.sentAt = time.Now()
 	p.stop = c.keepAlive()
 	t.Cleanup(p.stop)
 	go func() {
@@ -51,27 +52,28 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 			if err != nil {
 				return
 			}
-			at := time.Now()
+			at := momentNow()
 			p.mu.Lock()
 			if kind == websocket.BinaryMessage {
 				var f call.Frame
 				if call.ParseFrame(data, &f) == nil {
 					p.frames[f.Stream]++
-					if f.Stream == call.StreamCallMix {
-						p.mixAt = append(p.mixAt, at)
-					}
+					p.got = append(p.got, liveEntry{moment: at, typ: "frame", stream: f.Stream, seq: f.Seq, clockUS: f.ClockUS})
 				}
 			} else if ctrl, err := call.ParseControl(data); err == nil {
 				p.controls[ctrl.Type]++
+				e := liveEntry{moment: at}
+				e.of(&ctrl)
+				p.got = append(p.got, e)
 				switch ctrl.Type {
 				case call.TypePong:
 					p.pongs[ctrl.Pong.Seq] = true
-					if p.pongAt.IsZero() {
+					if p.pongAt.at.IsZero() {
 						p.pongAt = at
 					}
 				case call.TypeHello:
 					p.hellos = append(p.hellos, *ctrl.Hello)
-					if p.helloAt.IsZero() {
+					if p.helloAt.at.IsZero() {
 						p.helloAt = at
 					}
 				case call.TypeCall:
@@ -86,7 +88,7 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 
 // bridgeHellos gives the bridge's hellos on this connection, and when the
 // first one and the first pong came; zero for none.
-func (p *statsPi) bridgeHellos() (hellos []call.Hello, helloAt, pongAt time.Time) {
+func (p *statsPi) bridgeHellos() (hellos []call.Hello, helloAt, pongAt moment) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Clone(p.hellos), p.helloAt, p.pongAt
@@ -105,11 +107,11 @@ func (p *statsPi) framesOf(stream uint8) int {
 	return p.frames[stream]
 }
 
-// mixTimes gives the real time each call-mix frame came.
-func (p *statsPi) mixTimes() []time.Time {
+// messages gives all that the bridge sent so far, each with when it came.
+func (p *statsPi) messages() []liveEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return slices.Clone(p.mixAt)
+	return slices.Clone(p.got)
 }
 
 func (p *statsPi) controlsOf(typ string) int {
@@ -143,9 +145,23 @@ type statsRig struct {
 	seq       [call.StreamWisprChime + 1]uint32
 }
 
+// newStatsRig makes the rig on the in-memory network (startMemLinkAs,
+// through newLinkBridge): call it inside a testing/synctest bubble, where a
+// host that stops the process cannot end the link (linkSilence).
 func newStatsRig(t *testing.T) *statsRig {
 	t.Helper()
-	r := &statsRig{t: t, linkBridge: startLinkBridge(t, nil, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))}
+	return startStatsRig(t, newLinkBridge(t, nil, statsEvent()))
+}
+
+func statsEvent() calendar.Event {
+	return botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute))
+}
+
+// startStatsRig runs b's bridge, and serves its first connection.
+func startStatsRig(t *testing.T, b *linkBridge) *statsRig {
+	t.Helper()
+	b.run(t)
+	r := &statsRig{t: t, linkBridge: b}
 	r.connect()
 	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
 	r.id, r.nonce = r.api.callsOf("CreateBot")[0].ID, r.api.createdSettings()[0].Nonce
@@ -237,6 +253,7 @@ func (r *statsRig) send(stream uint8, shift time.Duration, delays ...time.Durati
 		if err := r.side.c.write(websocket.BinaryMessage, call.AppendFrame(nil, f)); err != nil {
 			r.t.Fatalf("the Pi's write of a frame of stream %d: %v", stream, err)
 		}
+		time.Sleep(time.Millisecond) // the work for thousands of frames is not one moment of the bubble's clock
 	}
 	r.sync()
 }
@@ -302,63 +319,65 @@ func TestLinkStatsLogsEachMinuteInACallAndHoldsNoWord(t *testing.T) {
 		line1   = "please wispr pause, says quokka-4471"
 		line2   = "a line after the check from wombat-8812"
 	)
-	r := newStatsRig(t)
-	r.stepTo(botT0.Add(61 * time.Second))
-	r.wantLines("61 s after the bot was made, before its admission")
+	bubble(t, func(t *testing.T) {
+		r := newStatsRig(t)
+		r.stepTo(botT0.Add(61 * time.Second))
+		r.wantLines("61 s after the bot was made, before its admission")
 
-	r.admit(func() {
-		r.participant("spaces/s/devices/p1", person1)
-		r.chat("spaces/s/devices/p1", line1)
-	})
-	r.participant("spaces/s/devices/p2", person2)
-	r.chat("spaces/s/devices/p2", line2)
-	r.mix(2)
-	admitted := r.clk.Now()
+		r.admit(func() {
+			r.participant("spaces/s/devices/p1", person1)
+			r.chat("spaces/s/devices/p1", line1)
+		})
+		r.participant("spaces/s/devices/p2", person2)
+		r.chat("spaces/s/devices/p2", line2)
+		r.mix(2)
+		admitted := r.clk.Now()
 
-	const minute = "LINK-STATS delay_ms_office_to_call=none,none,none delay_out_of_range=0 late_frames_bot_output=0 " +
-		"link_down_count=0 link_down_gaps_ms=none sent=1:2,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:0,4:0,5:0 final="
-	r.stepTo(admitted.Add(59 * time.Second))
-	r.wantLines("59 s into the call")
-	r.stepTo(admitted.Add(60 * time.Second))
-	r.wantLines("60 s into the call", minute+"false")
-	r.stepTo(admitted.Add(119 * time.Second))
-	r.wantLines("119 s into the call", minute+"false")
-	r.stepTo(admitted.Add(120 * time.Second))
-	r.wantLines("120 s into the call", minute+"false", minute+"false")
-	r.stepTo(admitted.Add(150 * time.Second))
-	r.end()
-	r.wantLines("at the call's end, 150 s in", minute+"false", minute+"false", minute+"true")
-	r.stepTo(r.clk.Now().Add(3 * time.Minute))
-	r.wantLines("3 minutes after the call's end", minute+"false", minute+"false", minute+"true")
+		const minute = "LINK-STATS delay_ms_office_to_call=none,none,none delay_out_of_range=0 late_frames_bot_output=0 " +
+			"link_down_count=0 link_down_gaps_ms=none sent=1:2,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:0,4:0,5:0 final="
+		r.stepTo(admitted.Add(59 * time.Second))
+		r.wantLines("59 s into the call")
+		r.stepTo(admitted.Add(60 * time.Second))
+		r.wantLines("60 s into the call", minute+"false")
+		r.stepTo(admitted.Add(119 * time.Second))
+		r.wantLines("119 s into the call", minute+"false")
+		r.stepTo(admitted.Add(120 * time.Second))
+		r.wantLines("120 s into the call", minute+"false", minute+"false")
+		r.stepTo(admitted.Add(150 * time.Second))
+		r.end()
+		r.wantLines("at the call's end, 150 s in", minute+"false", minute+"false", minute+"true")
+		r.stepTo(r.clk.Now().Add(3 * time.Minute))
+		r.wantLines("3 minutes after the call's end", minute+"false", minute+"false", minute+"true")
 
-	words := []string{person1, person2, line1, line2, "Quokka", "quokka", "wombat", botMeetURL, "organizer@example.com", botTexts().Consent, botTexts().BotName}
-	n := 0
-	for _, raw := range strings.Split(strings.TrimSpace(r.logs.String()), "\n") {
-		var m map[string]any
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
-			t.Fatalf("a log line is not one JSON object: %s", raw)
-		}
-		if msg, _ := m["message"].(string); !strings.HasPrefix(msg, "LINK-STATS ") {
-			continue
-		}
-		n++
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		if want := []string{"logging.googleapis.com/labels", "message", "severity", "time"}; !slices.Equal(keys, want) {
-			t.Errorf("a LINK-STATS line has the keys %q, want %q alone: %s", keys, want, raw)
-		}
-		for _, w := range words {
-			if strings.Contains(raw, w) {
-				t.Errorf("a LINK-STATS line holds %q: %s", w, raw)
+		words := []string{person1, person2, line1, line2, "Quokka", "quokka", "wombat", botMeetURL, "organizer@example.com", botTexts().Consent, botTexts().BotName}
+		n := 0
+		for _, raw := range strings.Split(strings.TrimSpace(r.logs.String()), "\n") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatalf("a log line is not one JSON object: %s", raw)
+			}
+			if msg, _ := m["message"].(string); !strings.HasPrefix(msg, "LINK-STATS ") {
+				continue
+			}
+			n++
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			if want := []string{"logging.googleapis.com/labels", "message", "severity", "time"}; !slices.Equal(keys, want) {
+				t.Errorf("a LINK-STATS line has the keys %q, want %q alone: %s", keys, want, raw)
+			}
+			for _, w := range words {
+				if strings.Contains(raw, w) {
+					t.Errorf("a LINK-STATS line holds %q: %s", w, raw)
+				}
 			}
 		}
-	}
-	if n != 3 {
-		t.Fatalf("LINK-STATS lines read for words = %d, want 3", n)
-	}
+		if n != 3 {
+			t.Fatalf("LINK-STATS lines read for words = %d, want 3", n)
+		}
+	})
 }
 
 // C9: every figure of LINK-STATS is over the whole call so far, from its
@@ -369,40 +388,42 @@ func TestLinkStatsLogsEachMinuteInACallAndHoldsNoWord(t *testing.T) {
 // Wispr streams' frames, are not in the delay. The call's end gives the last
 // line, with final=true.
 func TestLinkStatsIsCumulativeWithP999AndAFinalLine(t *testing.T) {
-	r := newStatsRig(t)
-	// Before the admission: not the call's.
-	r.send(call.StreamOffice, 0, repeat(1900*time.Millisecond, 5)...)
-	r.admit(nil)
-	admitted := r.clk.Now()
+	bubble(t, func(t *testing.T) {
+		r := newStatsRig(t)
+		// Before the admission: not the call's.
+		r.send(call.StreamOffice, 0, repeat(1900*time.Millisecond, 5)...)
+		r.admit(nil)
+		admitted := r.clk.Now()
 
-	// The first minute: 1,000 frames 30 ms late, three 700 ms, and one
-	// 2,500 ms, past the 2 s above the first; Wispr's voice 1 s late, which
-	// is not the office stream; 3 frames of the call mix; a link down 3 s.
-	first := append(repeat(30*time.Millisecond, 1000), 700*time.Millisecond, 700*time.Millisecond, 700*time.Millisecond, 2500*time.Millisecond)
-	r.send(call.StreamOffice, 0, first...)
-	r.send(call.StreamWisprVoice, 0, repeat(time.Second, 3)...)
-	r.mix(3)
-	r.linkDownFor(3 * time.Second)
-	line1 := "LINK-STATS delay_ms_office_to_call=0,0,670 delay_out_of_range=1 late_frames_bot_output=0 " +
-		"link_down_count=1 link_down_gaps_ms=3000 sent=1:3,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:1004,4:3,5:0 final=false"
-	r.stepTo(admitted.Add(60 * time.Second))
-	r.wantLines("after the first minute", line1)
+		// The first minute: 1,000 frames 30 ms late, three 700 ms, and one
+		// 2,500 ms, past the 2 s above the first; Wispr's voice 1 s late, which
+		// is not the office stream; 3 frames of the call mix; a link down 3 s.
+		first := append(repeat(30*time.Millisecond, 1000), 700*time.Millisecond, 700*time.Millisecond, 700*time.Millisecond, 2500*time.Millisecond)
+		r.send(call.StreamOffice, 0, first...)
+		r.send(call.StreamWisprVoice, 0, repeat(time.Second, 3)...)
+		r.mix(3)
+		r.linkDownFor(3 * time.Second)
+		line1 := "LINK-STATS delay_ms_office_to_call=0,0,670 delay_out_of_range=1 late_frames_bot_output=0 " +
+			"link_down_count=1 link_down_gaps_ms=3000 sent=1:3,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:1004,4:3,5:0 final=false"
+		r.stepTo(admitted.Add(60 * time.Second))
+		r.wantLines("after the first minute", line1)
 
-	// The second minute: 1,500 frames 10 ms late, 2 of the call mix, a link
-	// down 1 s. Over the call: the median is the new least, p99 the 30 ms
-	// frames and p99.9 the 700 ms ones, each less 10 ms; one minute alone
-	// would give 0,0,0.
-	r.send(call.StreamOffice, 0, repeat(10*time.Millisecond, 1500)...)
-	r.mix(2)
-	r.linkDownFor(time.Second)
-	line2 := "LINK-STATS delay_ms_office_to_call=0,20,690 delay_out_of_range=1 late_frames_bot_output=0 " +
-		"link_down_count=2 link_down_gaps_ms=3000,1000 sent=1:5,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:2504,4:3,5:0 final="
-	r.stepTo(admitted.Add(120 * time.Second))
-	r.wantLines("after the second minute", line1, line2+"false")
+		// The second minute: 1,500 frames 10 ms late, 2 of the call mix, a link
+		// down 1 s. Over the call: the median is the new least, p99 the 30 ms
+		// frames and p99.9 the 700 ms ones, each less 10 ms; one minute alone
+		// would give 0,0,0.
+		r.send(call.StreamOffice, 0, repeat(10*time.Millisecond, 1500)...)
+		r.mix(2)
+		r.linkDownFor(time.Second)
+		line2 := "LINK-STATS delay_ms_office_to_call=0,20,690 delay_out_of_range=1 late_frames_bot_output=0 " +
+			"link_down_count=2 link_down_gaps_ms=3000,1000 sent=1:5,2:0,3:0,4:0,5:0 recv=1:0,2:0,3:2504,4:3,5:0 final="
+		r.stepTo(admitted.Add(120 * time.Second))
+		r.wantLines("after the second minute", line1, line2+"false")
 
-	r.stepTo(admitted.Add(130 * time.Second))
-	r.end()
-	r.wantLines("at the call's end", line1, line2+"false", line2+"true")
+		r.stepTo(admitted.Add(130 * time.Second))
+		r.end()
+		r.wantLines("at the call's end", line1, line2+"false", line2+"true")
+	})
 }
 
 // C9 and c-link: the delay change is each office frame's receive time less
@@ -421,7 +442,7 @@ func TestTheDelayChangeIsLessTheMinimumWithAnyClockOffset(t *testing.T) {
 	got := map[string]string{}
 	for _, shift := range []time.Duration{5 * time.Second, -5 * time.Second} {
 		name := "the Pi's clock " + shift.String() + " ahead"
-		t.Run(name, func(t *testing.T) {
+		runInBubble(t, name, func(t *testing.T) {
 			r := newStatsRig(t)
 			r.admit(nil)
 			r.send(call.StreamOffice, shift, delays...)

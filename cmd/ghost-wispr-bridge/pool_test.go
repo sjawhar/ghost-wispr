@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,6 +16,8 @@ import (
 
 	"google.golang.org/api/option"
 	runapi "google.golang.org/api/run/v2"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // fakePoolName is the worker pool every watcher test sets the count of.
@@ -79,33 +80,74 @@ type fakePoolPatch struct {
 	body  string
 }
 
-// newFakePoolServer starts the fake with the pool's count at count, and gives
-// it with the poolAPI the watcher uses, pointed at it. A count change reads
-// its operation every millisecond and waits for it at most fakePoolWait.
-func newFakePoolServer(t *testing.T, count int64) (*fakePoolServer, poolAPI) {
+// newMemPoolServer starts the fake with the pool's count at count, set by
+// each setup before the first call, and gives it with the poolAPI the watcher
+// uses, pointed at it. A count change reads its operation every 20 ms (a read
+// each millisecond would be the most work of these tests) and waits for it at
+// most fakePoolWait. Call it inside a testing/synctest bubble, as
+// startMemPoolServer.
+func newMemPoolServer(t *testing.T, count int64, setup ...func(*fakePoolServer)) (*fakePoolServer, poolAPI) {
 	t.Helper()
-	f, opts := startFakePoolServer(t, count)
+	f, opts := startMemPoolServer(t, count)
+	f.set(func(f *fakePoolServer) {
+		for _, set := range setup {
+			set(f)
+		}
+	})
+	pool := realPool(t, opts...)
+	pool.wait, pool.poll = fakePoolWait, 20*time.Millisecond
+	return f, timedPool{pool, t}
+}
+
+// timedPool fails the test when a count change that the bound did not end took
+// longer than it on the machine's own clock.
+type timedPool struct {
+	poolAPI
+	t *testing.T
+}
+
+func (p timedPool) SetCount(ctx context.Context, n int64) error {
+	began := momentNow()
+	err := p.poolAPI.SetCount(ctx, n)
+	if took, over := tookOver(p.t, began, fakePoolWait); over && !errors.Is(err, errPoolChangePending) {
+		p.t.Errorf("SetCount gave %v after %v; its bound is %v", err, took, fakePoolWait)
+	}
+	return err
+}
+
+// fakePoolWait is the bound of a count change whose operation the fake
+// holds: the test waits it out, on the clock of the bubble it runs in.
+const fakePoolWait = 500 * time.Millisecond
+
+// realPool gives the watcher's own poolAPI, with its own limits, on opts.
+func realPool(t *testing.T, opts ...option.ClientOption) *runPool {
+	t.Helper()
 	svc, err := runapi.NewService(context.Background(), opts...)
 	if err != nil {
 		t.Fatalf("run service: %v", err)
 	}
-	pool := newRunPool(svc, fakePoolName)
-	pool.wait, pool.poll = fakePoolWait, time.Millisecond
-	return f, pool
+	return newRunPool(svc, fakePoolName)
 }
 
-// fakePoolWait is a count change's bound in the watcher's tests: the time a
-// test with a pending operation waits, in real time.
-const fakePoolWait = 500 * time.Millisecond
-
-// startFakePoolServer starts the fake with the pool's count at count, and
-// gives it with the client options that reach it.
-func startFakePoolServer(t *testing.T, count int64) (*fakePoolServer, []option.ClientOption) {
+// startMemPoolServer starts the fake on the in-memory network
+// (internal/memnet) with the pool's count at count, and gives it with the
+// client options that reach it. Call it inside a testing/synctest bubble:
+// there both the bridge's limits and the fake's answers are on the bubble's
+// clock, which moves only while every goroutine waits, so a test whose
+// operation stays pending reaches its bound without waiting for it in real
+// time, and a stop of the host cannot bring a limit on.
+func startMemPoolServer(t *testing.T, count int64) (*fakePoolServer, []option.ClientOption) {
 	t.Helper()
 	f := &fakePoolServer{t: t, count: count}
-	srv := httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(srv.Close)
-	return f, []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
+	ln := memnet.Listen()
+	srv := &http.Server{Handler: http.HandlerFunc(f.serve), ReadHeaderTimeout: clockWaitLimit}
+	go func() { _ = srv.Serve(ln) }()
+	transport := &http.Transport{DialContext: dialOnly(ln, "pool.test:80")}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		_ = srv.Close()
+	})
+	return f, []option.ClientOption{option.WithEndpoint("http://pool.test/"), option.WithHTTPClient(&http.Client{Transport: transport})}
 }
 
 func (f *fakePoolServer) set(fn func(f *fakePoolServer)) {
@@ -244,9 +286,8 @@ func TestThePoolReadsTheDeniedPermissionFromGooglesError(t *testing.T) {
 				`"metadata":{"permission":"` + watchSentinel + ` of a meeting"}}]}}`,
 			403, ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f, pool := newFakePoolServer(t, 0)
-			f.set(func(f *fakePoolServer) { f.refuse = tc.body })
+		runInBubble(t, tc.name, func(t *testing.T) {
+			_, pool := newMemPoolServer(t, 0, func(f *fakePoolServer) { f.refuse = tc.body })
 			err := pool.SetCount(context.Background(), 1)
 			var perr *poolError
 			if !errors.As(err, &perr) {
@@ -260,23 +301,34 @@ func TestThePoolReadsTheDeniedPermissionFromGooglesError(t *testing.T) {
 }
 
 func TestThePoolCountIsReadFromTheWorkerPool(t *testing.T) {
-	for _, want := range []int64{0, 1} {
-		_, pool := newFakePoolServer(t, want)
-		got, err := pool.Count(context.Background())
-		if err != nil {
-			t.Fatalf("Count: %v", err)
+	bubble(t, func(t *testing.T) {
+		for _, want := range []int64{0, 1} {
+			_, pool := newMemPoolServer(t, want)
+			got, err := pool.Count(context.Background())
+			if err != nil {
+				t.Fatalf("Count: %v", err)
+			}
+			if got != want {
+				t.Errorf("Count = %d, want %d", got, want)
+			}
 		}
-		if got != want {
-			t.Errorf("Count = %d, want %d", got, want)
+		_, pool := newMemPoolServer(t, 1, func(f *fakePoolServer) { f.getFails = true })
+		_, err := pool.Count(context.Background())
+		var perr *poolError
+		if !errors.As(err, &perr) || perr.Status != 503 {
+			t.Errorf("Count with the API down gave %v, want a poolError of status 503", err)
 		}
-	}
-	f, pool := newFakePoolServer(t, 1)
-	f.set(func(f *fakePoolServer) { f.getFails = true })
-	_, err := pool.Count(context.Background())
-	var perr *poolError
-	if !errors.As(err, &perr) || perr.Status != 503 {
-		t.Errorf("Count with the API down gave %v, want a poolError of status 503", err)
-	}
+	})
+}
+
+// poolSetCount sets the pool's count to 1 and gives SetCount's error. It
+// fails the test if SetCount does not return within clockWaitLimit: a count
+// change that never ends its wait.
+func poolSetCount(t *testing.T, pool poolAPI) error {
+	t.Helper()
+	var err error
+	clockDo(t, clockWaitLimit, func() { err = pool.SetCount(context.Background(), 1) }, "SetCount to end its wait")
+	return err
 }
 
 // A count change is done only when Cloud Run's long-running operation ends
@@ -301,10 +353,9 @@ func TestACountChangeWaitsForItsOperation(t *testing.T) {
 		{"the operation cannot be read", func(f *fakePoolServer) { f.opRefuse = opsDenied }, 403, "run.operations.get", false, 0},
 		{"the operation is pending at the bound", func(f *fakePoolServer) { f.hold = true }, 0, "", true, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f, pool := newFakePoolServer(t, 0)
-			f.set(tc.setup)
-			err := pool.SetCount(context.Background(), 1)
+		runInBubble(t, tc.name, func(t *testing.T) {
+			f, pool := newMemPoolServer(t, 0, tc.setup)
+			err := poolSetCount(t, pool)
 			var perr *poolError
 			switch {
 			case tc.pending:
@@ -330,4 +381,20 @@ func TestACountChangeWaitsForItsOperation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestACountChangeEndsAfter15s holds that a count change gets 15 s, no more
+// and no less, when Cloud Run never answers it and when its operation never
+// ends.
+func TestACountChangeEndsAfter15s(t *testing.T) {
+	runInBubble(t, "no answer", func(t *testing.T) {
+		pool := realPool(t, option.WithHTTPClient(&http.Client{Transport: watchRoundTrip(noAnswer)}))
+		clockLimit(t, 15*time.Second, func(ctx context.Context) error { return pool.SetCount(ctx, 1) })
+	})
+	runInBubble(t, "the operation never ends", func(t *testing.T) {
+		f, opts := startMemPoolServer(t, 0)
+		f.set(func(f *fakePoolServer) { f.hold = true })
+		pool := realPool(t, opts...)
+		clockLimit(t, 15*time.Second, func(ctx context.Context) error { return pool.SetCount(ctx, 1) })
+	})
 }

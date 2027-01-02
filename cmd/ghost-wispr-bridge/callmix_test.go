@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -37,55 +38,55 @@ func (r *relinkOnHello) Hello() call.Hello {
 // out on the new link-up. The frame of the next link-up's audio, sent after
 // the bridge's answer, must.
 func TestTheCallMixQueuesAFrameOnlyOnTheLinkUpItChecked(t *testing.T) {
-	ca := newLinkCA(t)
-	pi := startLinkPi(t, ca, linkPiName, nil)
-	md := startLinkMetadata(t)
-	clk := newFakeClock(botT0)
-	l, _ := startTestLink(t, pi, md, clk)
-	up := func() *linkConn {
-		c := pi.next(t)
-		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-		linkRecvHello(t, l)
-		if err := l.Send(linkBridgeHello()); err != nil {
-			t.Fatalf("Send(the bridge's hello): %v", err)
+	bubble(t, func(t *testing.T) {
+		m := startMemLink(t)
+		clk := newFakeClock(botT0)
+		l, _ := startTestLink(t, m, clk)
+		up := func() *linkConn {
+			c := m.pi.next(t)
+			c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+			linkRecvHello(t, l)
+			if err := l.Send(linkBridgeHello()); err != nil {
+				t.Fatalf("Send(the bridge's hello): %v", err)
+			}
+			if got := c.nextControl(t); got.Type != call.TypeHello {
+				t.Fatalf("the bridge's first message = %+v, want its hello", got)
+			}
+			return c
 		}
-		if got := c.nextControl(t); got.Type != call.TypeHello {
-			t.Fatalf("the bridge's first message = %+v, want its hello", got)
+		first := up()
+		var second *linkConn
+		link := &relinkOnHello{linkClient: l, relink: func() {
+			first.close(websocket.CloseNormalClosure, "")
+			clockWaitFor(t, func() bool { return !l.Up() }, "link-up 1 down")
+			clk.BlockUntil(t, 1)
+			clk.Advance(time.Second)
+			second = up()
+		}}
+		mix := &callMix{link: link, clock: clk, log: newLogger(io.Discard, "bridge", slog.LevelDebug)}
+		mix.gate.Store(&mixGate{nonce: "n", answered: 1, since: botT0})
+		mix.take(mixChunk("n", 1, callMixSamples, clk.Now()))
+		if second == nil || l.Generation() != 2 {
+			t.Fatalf("the link did not come back during the call mix's send: generation %d", l.Generation())
 		}
-		return c
-	}
-	first := up()
-	var second *linkConn
-	link := &relinkOnHello{linkClient: l, relink: func() {
-		first.close(websocket.CloseNormalClosure, "")
-		clockWaitFor(t, func() bool { return !l.Up() }, "link-up 1 down")
-		clk.BlockUntil(t, 1)
-		clk.Advance(time.Second)
-		second = up()
-	}}
-	m := &callMix{link: link, clock: clk, log: newLogger(io.Discard, "bridge", slog.LevelDebug)}
-	m.gate.Store(&mixGate{nonce: "n", answered: 1, since: botT0})
-	m.take(mixChunk("n", 1, callMixSamples, clk.Now()))
-	if second == nil || l.Generation() != 2 {
-		t.Fatalf("the link did not come back during the call mix's send: generation %d", l.Generation())
-	}
 
-	m.gate.Store(&mixGate{nonce: "n", answered: 2, since: clk.Now()})
-	m.take(mixChunk("n", 9, callMixSamples, clk.Now()))
-	for {
-		kind, data := second.next(t)
-		if kind != websocket.BinaryMessage {
-			continue
+		mix.gate.Store(&mixGate{nonce: "n", answered: 2, since: clk.Now()})
+		mix.take(mixChunk("n", 9, callMixSamples, clk.Now()))
+		for {
+			kind, data := second.next(t)
+			if kind != websocket.BinaryMessage {
+				continue
+			}
+			var f call.Frame
+			if err := call.ParseFrame(data, &f); err != nil {
+				t.Fatalf("the bridge sent a frame the Pi cannot read: %v", err)
+			}
+			if !mixSamples(&f, 9) {
+				t.Fatalf("link-up 2's first frame holds %d…, the audio checked against link-up 1; want link-up 2's audio, all 9", f.PCM[0])
+			}
+			return
 		}
-		var f call.Frame
-		if err := call.ParseFrame(data, &f); err != nil {
-			t.Fatalf("the bridge sent a frame the Pi cannot read: %v", err)
-		}
-		if !mixSamples(&f, 9) {
-			t.Fatalf("link-up 2's first frame holds %d…, the audio checked against link-up 1; want link-up 2's audio, all 9", f.PCM[0])
-		}
-		return
-	}
+	})
 }
 
 // runBridge's loop gives the call mix and the link their state at the end of
@@ -194,8 +195,9 @@ func TestTheCallMixGoesToThePiOnlyAfterTheChatCheckInEveryState(t *testing.T) {
 		{State: "closed", PauseSource: "office_close"},
 		{State: "recording", PauseSource: "none", HearsRoom: true},
 	} {
-		h.b.onLink(h.ctx, call.Message{Control: &call.Control{Type: call.TypeState, State: &st}})
-		h.settle()
+		h.turn(func() {
+			h.b.onLink(h.ctx, call.Message{Control: &call.Control{Type: call.TypeState, State: &st}})
+		})
 		mixFeed(h, mixChunk(nonce, 8, 480, t0.Add(time.Second)))
 		frames = h.link.sentFrames()
 		if f := frames[len(frames)-1]; len(frames) != 3+i || f.Seq != uint32(2+i) || !mixSamples(&f, 8) {
@@ -269,48 +271,50 @@ func TestBridgeSendsNothingWhileTheLinkIsDown(t *testing.T) {
 // fake Pi over TLS carries the call mix of its bot to the Pi after the chat
 // check, as 20 ms frames of stream 1, and counts it for the rate count.
 func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
-	r := startLinkBridge(t, linkPiHello(call.BuildRelease, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
-	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
-	nonce := r.api.createdSettings()[0].Nonce
-	id := r.api.callsOf("CreateBot")[0].ID
-	for range 10 {
-		r.audio <- *mixChunk(nonce, 1, 240, botT0) // the call's, before its chat check
-	}
-	// The check passes a second later on the bridge's clock: audio of before
-	// it stays off the link, also when the call mix takes it late.
-	r.clk.BlockUntil(t, 1)
-	r.clk.Advance(time.Second)
-	passAt := r.clk.Now()
-
-	r.api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: botT0})
-	r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "joined_recording", EventType: "joined_meeting"}}
-	echo := chatMessage{ID: "c1", SenderID: "bot-device", Text: botTexts().Consent, At: botT0}
-	r.api.mu.Lock()
-	r.api.chats[id] = append(r.api.chats[id], echo)
-	r.api.mu.Unlock()
-	r.webhooks <- webhookEvent{Trigger: "chat_messages.update", BotID: id, Chat: &echo}
-	clockWaitFor(t, func() bool { return len(r.pi.controlsOf(t, call.TypeChatCheck)) == 1 }, "the chat check at the Pi")
-
-	clockWaitFor(t, func() bool {
-		r.audio <- *mixChunk(nonce, 2, 240, passAt)
-		return len(r.pi.frames(t)) >= 4
-	}, "four frames of the call mix at the Pi")
-	frames := r.pi.frames(t)
-	for i := range frames {
-		f := &frames[i]
-		if f.Stream != call.StreamCallMix || len(f.PCM) != 480 || f.Seq != frames[0].Seq+uint32(i) || f.ClockUS != passAt.UnixMicro() || !mixSamples(f, 2) {
-			t.Fatalf("frame %d at the Pi = stream %d seq %d clock %d with %d samples, all 2: %v; want stream 1, seq %d, clock %d, 480 samples of the audio after the check",
-				i, f.Stream, f.Seq, f.ClockUS, len(f.PCM), mixSamples(f, 2), frames[0].Seq+uint32(i), passAt.UnixMicro())
+	bubble(t, func(t *testing.T) {
+		r := startLinkBridge(t, linkPiHello(call.BuildRelease, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
+		clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
+		nonce := r.api.createdSettings()[0].Nonce
+		id := r.api.callsOf("CreateBot")[0].ID
+		for range 10 {
+			r.audio <- *mixChunk(nonce, 1, 240, botT0) // the call's, before its chat check
 		}
-	}
+		// The check passes a second later on the bridge's clock: audio of before
+		// it stays off the link, also when the call mix takes it late.
+		r.clk.BlockUntil(t, 1)
+		r.clk.Advance(time.Second)
+		passAt := r.clk.Now()
 
-	// 11 s of the call's audio, continuous from the check's pass, gives the
-	// rate count's first window. The messages above all came at one time, a
-	// burst, so the window starts at the first that comes at the audio's pace.
-	for i := range 1101 {
-		r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(time.Duration(i)*10*time.Millisecond))
-	}
-	clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")
+		r.api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: botT0})
+		r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "joined_recording", EventType: "joined_meeting"}}
+		echo := chatMessage{ID: "c1", SenderID: "bot-device", Text: botTexts().Consent, At: botT0}
+		r.api.mu.Lock()
+		r.api.chats[id] = append(r.api.chats[id], echo)
+		r.api.mu.Unlock()
+		r.webhooks <- webhookEvent{Trigger: "chat_messages.update", BotID: id, Chat: &echo}
+		clockWaitFor(t, func() bool { return len(r.pi.controlsOf(t, call.TypeChatCheck)) == 1 }, "the chat check at the Pi")
+
+		clockWaitFor(t, func() bool {
+			r.audio <- *mixChunk(nonce, 2, 240, passAt)
+			return len(r.pi.frames(t)) >= 4
+		}, "four frames of the call mix at the Pi")
+		frames := r.pi.frames(t)
+		for i := range frames {
+			f := &frames[i]
+			if f.Stream != call.StreamCallMix || len(f.PCM) != 480 || f.Seq != frames[0].Seq+uint32(i) || f.ClockUS != passAt.UnixMicro() || !mixSamples(f, 2) {
+				t.Fatalf("frame %d at the Pi = stream %d seq %d clock %d with %d samples, all 2: %v; want stream 1, seq %d, clock %d, 480 samples of the audio after the check",
+					i, f.Stream, f.Seq, f.ClockUS, len(f.PCM), mixSamples(f, 2), frames[0].Seq+uint32(i), passAt.UnixMicro())
+			}
+		}
+
+		// 11 s of the call's audio, continuous from the check's pass, gives the
+		// rate count's first window. The messages above all came at one time, a
+		// burst, so the window starts at the first that comes at the audio's pace.
+		for i := range 1101 {
+			r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(time.Duration(i)*10*time.Millisecond))
+		}
+		clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")
+	})
 }
 
 // The spec, "Keepalive and a lost link": in a call after the chat check the
@@ -321,79 +325,77 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 // every 20 ms, and the rate count (R10) still counts every sample: 10 s at
 // 24,000 a second reports 24,000, and no fault.
 func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
-	r := newStatsRig(t)
-	r.admit(nil)
-	// No audio yet, so no rate window runs. 11 s after the admission's
-	// consent notice, a join posts the next one at once.
-	r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
-	start := r.clk.Now()
-	held, released := make(chan time.Time, 1), make(chan time.Time, 1)
-	r.api.fail(func(a *fakeAttendee) {
-		a.chatHold = func(ctx context.Context) {
-			held <- time.Now()
-			<-ctx.Done()
-			released <- time.Now()
-		}
-	})
-	r.participant("spaces/s/devices/p1", "Person One")
-	var heldAt time.Time
-	select {
-	case heldAt = <-held:
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the join's consent notice was not posted")
-	}
+	bubble(t, func(t *testing.T) {
+		r := newStatsRig(t)
+		r.admit(nil)
+		// No audio yet, so no rate window runs. 11 s after the admission's
+		// consent notice, a join posts the next one at once.
+		r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
+		start := r.clk.Now()
+		held, released := make(chan moment, 1), make(chan moment, 1)
+		r.api.fail(func(a *fakeAttendee) {
+			a.chatHold = func(ctx context.Context) {
+				held <- momentNow()
+				<-ctx.Done()
+				released <- momentNow()
+			}
+		})
+		r.participant("spaces/s/devices/p1", "Person One")
+		heldAt := clockRecv(t, held, clockWaitLimit, "the join's consent notice")
 
-	// 10 s and one message of the call mix, timed on the bridge's clock from
-	// start; the first 5 s of it while the loop waits, a message every 10 ms.
-	const messages = 1001
-	for i := range messages {
-		if i < 500 {
-			time.Sleep(time.Until(heldAt.Add(time.Duration(i) * 10 * time.Millisecond)))
+		// 10 s and one message of the call mix, timed on the bridge's clock from
+		// start, a message for every 10 ms, the two of a frame together; the first 5 s
+		// of it while the loop waits.
+		const messages = 1001
+		for i := range messages {
+			time.Sleep(time.Until(heldAt.at.Add(time.Duration(i|1) * 10 * time.Millisecond)))
+			r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, start.Add(time.Duration(i)*10*time.Millisecond))
 		}
-		r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, start.Add(time.Duration(i)*10*time.Millisecond))
-	}
-	var releasedAt time.Time
-	select {
-	case releasedAt = <-released:
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the held consent post did not end with its 5 s")
-	}
-	r.sync()
+		releasedAt := clockRecv(t, released, clockWaitLimit, "the held consent post to end with its 5 s")
+		r.sync()
 
-	// Each frame that came while the loop waited, between the hold's two ends.
-	times := []time.Time{heldAt}
-	for _, at := range r.side.mixTimes() {
-		if at.After(heldAt) && at.Before(releasedAt) {
-			times = append(times, at)
-		}
-	}
-	times = append(times, releasedAt)
-	var gap time.Duration
-	for i := 1; i < len(times); i++ {
-		gap = max(gap, times[i].Sub(times[i-1]))
-	}
-	if n := len(times) - 2; gap >= 250*time.Millisecond || n < 200 {
-		t.Fatalf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
-			releasedAt.Sub(heldAt), n, gap)
-	}
-
-	// The send of the last message returns once it is in the audio queue;
-	// the call mix counts it, which closes the window, a moment later.
-	rateLinesOf := func() []string {
-		var out []string
-		for _, m := range r.logs.messages(t) {
-			if strings.HasPrefix(m, "RATE") {
-				out = append(out, m)
+		// Each frame that came while the loop waited, between the hold's two ends.
+		times := []moment{heldAt}
+		run := r.relay.account(r.told.mix(), r.side.messages(), nil)
+		for i := range run.frames {
+			e := &run.frames[i]
+			e.came = heldAt.at.Add(time.UnixMicro(e.clockUS).Sub(start))
+			if !e.spent.lost && e.at.After(heldAt.at) && e.at.Before(releasedAt.at) {
+				times = append(times, e.moment)
 			}
 		}
-		return out
-	}
-	clockWaitFor(t, func() bool { return len(rateLinesOf()) > 0 }, "the window's RATE line")
-	r.stepTo(r.clk.Now().Add(tickEvery))
-	rates := rateLinesOf()
-	if want := []string{"RATE samples_per_second=24000"}; !slices.Equal(rates, want) {
-		t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
-	}
+		times = append(times, releasedAt)
+		var gap time.Duration
+		for i := 1; i < len(times); i++ {
+			gap = max(gap, times[i].after(t, times[i-1], 250*time.Millisecond))
+		}
+		judgeMix(t, run, func(mix []liveEntry) string {
+			n, _ := framesIn(mix, heldAt.at, releasedAt.at)
+			if longest := max(gap, longestGap(mix, heldAt.at, releasedAt.at)); longest >= 250*time.Millisecond || n < 200 {
+				return fmt.Sprintf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
+					releasedAt.at.Sub(heldAt.at), n, longest)
+			}
+			return ""
+		})
+
+		// The send of the last message returns once it is in the audio queue;
+		// the call mix counts it, which closes the window, a moment later.
+		rateLinesOf := func() []string {
+			var out []string
+			for _, m := range r.logs.messages(t) {
+				if strings.HasPrefix(m, "RATE") {
+					out = append(out, m)
+				}
+			}
+			return out
+		}
+		clockWaitFor(t, func() bool { return len(rateLinesOf()) > 0 }, "the window's RATE line")
+		r.stepTo(r.clk.Now().Add(tickEvery))
+		rates := rateLinesOf()
+		if want := []string{"RATE samples_per_second=24000"}; !slices.Equal(rates, want) {
+			t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
+		}
+	})
 }
 
 // selfAnsweredLink is the tests' fake link, which answered its open link-up
@@ -453,7 +455,7 @@ func TestSilenceFramesAreNotAttendeesAudioToTheRateCount(t *testing.T) {
 	feed(t0, time.Second)
 	h.clk.Advance(time.Second)
 	for range 475 { // 9.5 s of beats
-		h.clk.Advance(callMixBeat)
+		h.clk.Advance(20 * time.Millisecond)
 		h.b.mix.beat()
 	}
 	silent := 0
@@ -496,11 +498,12 @@ func TestTheBeatMakesUpTheBeatsItMissed(t *testing.T) {
 		after time.Duration
 		sent  int
 	}{
-		{time.Second, 1},      // Attendee's audio stopped long ago: quiet from now
-		{callMixBeat, 1},      // the next beat on time
-		{5 * callMixBeat, 5},  // four beats missed: this one makes them up
-		{15 * callMixBeat, 1}, // a 300 ms stall: no burst, the beat starts again
-		{callMixBeat, 1},      // on time again
+		{time.Second, 1},            // Attendee's audio stopped long ago: quiet from now
+		{20 * time.Millisecond, 1},  // the next beat on time
+		{100 * time.Millisecond, 5}, // four beats missed: this one makes them up
+		{140 * time.Millisecond, 1}, // six missed, more than it makes up: no burst, the beat starts again
+		{300 * time.Millisecond, 1}, // the same for a longer stall
+		{20 * time.Millisecond, 1},  // on time again
 	} {
 		before := silent()
 		h.clk.Advance(step.after)

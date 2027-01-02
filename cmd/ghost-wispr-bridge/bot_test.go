@@ -755,20 +755,40 @@ func (h *botHarness) start() {
 	d := h.deps()
 	logBridgeStart(h.ctx, s.MetadataURL, d.Log)
 	h.b = newBridge(&s, &d)
-	h.b.start(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.start(h.ctx) })
 }
 
-// settle applies the results of the calls that run beside the bridge's
-// loop, as runBridge's loop does, until none runs, then waits for delete_data,
-// and ends as each turn of the loop ends: what runs beside the loop follows
-// the bridge's state (publish).
-func (h *botHarness) settle() {
-	for h.b.inflight > 0 {
-		h.b.take(<-h.b.results)
+// turnLimit is far more than the bridge's loop takes for one turn with fakes
+// that answer at once. In a bubble a turn has bubbleTurnLimit: a fake that never
+// answers holds it up to the bridge's own limits, which the tests there measure.
+const (
+	turnLimit       = 5 * time.Second
+	bubbleTurnLimit = 10 * time.Minute
+)
+
+// turn gives the bridge's loop one turn, do, and waits for all that it began:
+// it applies the results of the calls that run beside the loop, as runBridge's
+// loop does, until none runs, then waits for delete_data, and ends as each turn
+// of the loop ends: what runs beside the loop follows the bridge's state
+// (publish). The clock of a harness stands still meanwhile, so a turn that
+// waits by the machine's clock would make a test of some hundred turns last for
+// hours, and one that never ends would hold it for good: past turnLimit the
+// test fails.
+func (h *botHarness) turn(do func()) {
+	h.t.Helper()
+	all := func() {
+		do()
+		for h.b.inflight > 0 {
+			h.b.take(<-h.b.results)
+		}
+		h.b.bg.Wait()
+		h.b.publish()
 	}
-	h.b.bg.Wait()
-	h.b.publish()
+	limit := turnLimit
+	if _, ok := bubbles.Load(h.t); ok {
+		limit = bubbleTurnLimit
+	}
+	clockDo(h.t, limit, all, "one turn of the bridge's loop to end")
 }
 
 // advance moves the clock d forward, one tick a second.
@@ -776,8 +796,7 @@ func (h *botHarness) advance(d time.Duration) {
 	h.t.Helper()
 	for end := h.clk.Now().Add(d); h.clk.Now().Before(end); {
 		h.clk.Advance(tickEvery)
-		h.b.tick(h.ctx)
-		h.settle()
+		h.turn(func() { h.b.tick(h.ctx) })
 	}
 }
 
@@ -788,8 +807,7 @@ func (h *botHarness) advanceTo(t time.Time) { h.advance(t.Sub(h.clk.Now())) }
 func (h *botHarness) linkUp(hello *call.Hello) {
 	h.t.Helper()
 	m := h.link.set(true, hello)
-	h.b.onLink(h.ctx, *m)
-	h.settle()
+	h.turn(func() { h.b.onLink(h.ctx, *m) })
 }
 
 func (h *botHarness) linkDown() {
@@ -799,8 +817,7 @@ func (h *botHarness) linkDown() {
 
 func (h *botHarness) webhook(ev webhookEvent) {
 	h.t.Helper()
-	h.b.onWebhook(h.ctx, ev)
-	h.settle()
+	h.turn(func() { h.b.onWebhook(h.ctx, ev) })
 }
 
 // admit moves the bot into Attendee's joined state, the admission.

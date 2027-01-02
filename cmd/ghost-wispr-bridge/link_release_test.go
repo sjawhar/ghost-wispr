@@ -22,7 +22,7 @@ func TestNoBotWhileThePiRunsAFaultBuild(t *testing.T) {
 		{"the Pi runs its callfault build", call.BuildCallfault, false},
 		{"the Pi runs its release build (control)", call.BuildRelease, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runInBubble(t, tc.name, func(t *testing.T) {
 			r := startLinkBridge(t, linkPiHello(tc.build, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
 			clockWaitFor(t, func() bool { return len(r.pi.controlsOf(t, call.TypeHello)) == 1 }, "the bridge's hello at the Pi")
 			if h := r.pi.controlsOf(t, call.TypeHello)[0].Hello; h.Build != call.BuildRelease {

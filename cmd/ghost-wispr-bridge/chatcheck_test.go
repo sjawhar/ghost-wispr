@@ -254,11 +254,13 @@ func (a *chatcheckAttendee) Bot(ctx context.Context, id string) (bot, error) {
 // of the check's 30 s also while a calendar read or a poll of the bot
 // stalls across the deadline, and while the write of the leave's reason
 // stalls from the deadline on. The test runs runBridge's own loop and moves
-// the clock only while the loop waits for its next tick, so a call that
-// holds the loop fails it.
+// the clock only while the loop waits for its next tick. It runs in a
+// testing/synctest bubble, whose clock moves only while every goroutine waits:
+// a call that holds the loop for its own limit shows there in full, and the
+// loop is back at its tick at once, or within recordLimit of a write.
 func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 	for _, stalled := range []string{"a calendar read", "a poll of the bot", "a write of the leave's reason"} {
-		t.Run(stalled, func(t *testing.T) {
+		runInBubble(t, stalled, func(t *testing.T) {
 			clk := newFakeClock(botT0)
 			stall := &chatcheckStall{clock: clk}
 			api := &chatcheckAttendee{fakeAttendee: newFakeAttendee(clk)}
@@ -284,9 +286,17 @@ func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 					t.Errorf("runBridge: %v", err)
 				}
 			}()
+			held := 100 * time.Millisecond // the test looks every millisecond
+			if cal.writes != nil {
+				held += 2 * time.Second // the write's own limit
+			}
 			// step moves the clock one tick once the loop waits for it.
 			step := func() {
+				from := momentNow()
 				clk.BlockUntil(t, 1)
+				if d := momentNow().after(t, from, held); d > held {
+					t.Fatalf("%s held the loop %v, want at most %v", stalled, d, held)
+				}
 				clk.Advance(tickEvery)
 			}
 
@@ -323,6 +333,26 @@ func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTheWriteOfALeavesReasonHoldsTheLoopFor2s holds that a calendar that
+// never answers the write of a leave's reason holds the bridge's loop for 2 s,
+// no more and no less. The leave itself may wait 10 s for its record
+// (leaveRecordWait), so it is the write's own limit that ends it here.
+func TestTheWriteOfALeavesReasonHoldsTheLoopFor2s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		h, _ := joinOneBot(t)
+		h.b.cal = &chatcheckCalendar{fakeCalendar: h.cal, writes: &chatcheckStall{on: true, clock: h.clk}}
+		clockTakes(t, 2*time.Second, func(ctx context.Context) {
+			h.b.leave(ctx, calendar.EndLeaveRule)
+			if n := botFailureLines(t, h, "PENDING-WRITE-FAILED event=ev1"); n != 1 {
+				t.Errorf("PENDING-WRITE-FAILED lines = %d, want 1", n)
+			}
+		})
+		if n := len(h.api.callsOf("Leave")); n != 0 {
+			t.Fatalf("Leave calls = %d before the reason is on record, want 0", n)
+		}
+	})
 }
 
 // R2: the echo counts only from the consent notice's post to 30 s after the

@@ -162,7 +162,7 @@ func (s *audioSocket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.nonce != nonce { // the bot was retired during the handshake
 		s.mu.Unlock()
-		_ = conn.Close()
+		closeSocket(conn)
 		return
 	}
 	old, oldCancel := s.conn, s.cancel
@@ -175,17 +175,18 @@ func (s *audioSocket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.conn, s.cancel = nil, nil
 	}
 	s.mu.Unlock()
-	_ = conn.Close()
+	closeSocket(conn)
 }
 
 // closeAudioConn closes a connection the socket no longer holds, and
-// releases its reader.
+// releases its reader. The bridge's loop calls it at a bot's end, so it does
+// not wait for a bot that reads nothing.
 func closeAudioConn(conn *websocket.Conn, cancel context.CancelFunc) {
 	if cancel != nil {
 		cancel()
 	}
 	if conn != nil {
-		_ = conn.Close()
+		closeSocket(conn)
 	}
 }
 
@@ -293,7 +294,9 @@ func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(now)))
 	if err := conn.WriteMessage(websocket.TextMessage, s.out); err != nil {
-		_ = conn.Close()
+		// The bot may read nothing: a close that waited for it would hold every
+		// later send.
+		closeSocket(conn)
 		return fmt.Errorf("write bot output: %w", err)
 	}
 	return nil

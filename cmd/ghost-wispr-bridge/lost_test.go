@@ -275,7 +275,7 @@ func TestARestartedBridgeCountsNoLinkDownBeforeItsFirstDialEnds(t *testing.T) {
 	cancelled := func(r *linkBridge) bool {
 		return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "BOT-CANCEL") })
 	}
-	t.Run("the first dial waits on a slow metadata server", func(t *testing.T) {
+	runInBubble(t, "the first dial waits on a slow metadata server", func(t *testing.T) {
 		r := restarted(t)
 		release := r.md.hold(t)
 		r.run(t)
@@ -300,7 +300,7 @@ func TestARestartedBridgeCountsNoLinkDownBeforeItsFirstDialEnds(t *testing.T) {
 			t.Fatalf("with the link up: Remove calls %+v, BOT-CANCEL %v; want none", removed, cancelled(r))
 		}
 	})
-	t.Run("the first dial refused (control)", func(t *testing.T) {
+	runInBubble(t, "the first dial refused (control)", func(t *testing.T) {
 		r := restarted(t)
 		r.pi.setRefuse(http.StatusServiceUnavailable)
 		r.run(t)

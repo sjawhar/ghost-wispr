@@ -11,7 +11,6 @@ import (
 	stdlog "log"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -114,7 +113,7 @@ func TestANewBotAfterALostLinkWaitsForTheLink(t *testing.T) {
 	h.inCall()
 	h.linkDown()
 	h.advance(2 * time.Minute)
-	h.b.leave(h.ctx, calendar.EndLinkLost)
+	h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 	h.advance(5 * time.Second)
 	h.end(id, "ended", botRecord(h.clk.Now(), "leave_requested/user_requested", "left_meeting", "post_processing_completed")...)
 	h.advance(3 * time.Minute)
@@ -209,7 +208,7 @@ func TestTheBridgeLogsOnlyMarkedLines(t *testing.T) {
 // and gives its URL.
 func botLifeMetadata(t *testing.T, instance string) string {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Metadata-Flavor") != "Google" {
 			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
 			return
@@ -219,9 +218,20 @@ func botLifeMetadata(t *testing.T, instance string) string {
 			return
 		}
 		_, _ = fmt.Fprint(w, instance)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	})
+}
+
+// TestTheReadOfTheInstancesIDEndsAfter5s holds that a metadata server that never
+// answers holds up the bridge's start for 5 s, no more and no less.
+func TestTheReadOfTheInstancesIDEndsAfter5s(t *testing.T) {
+	useDefaultTransport(t, watchRoundTrip(noAnswer))
+	bubble(t, func(t *testing.T) {
+		clockTakes(t, 5*time.Second, func(ctx context.Context) {
+			if id := instanceID(ctx, "http://metadata.invalid", slog.New(slog.DiscardHandler)); id != "unknown" {
+				t.Errorf("the instance's id is %q, want unknown", id)
+			}
+		})
+	})
 }
 
 // botLifeStartLines counts the log's BRIDGE-START lines.
@@ -240,27 +250,33 @@ func botLifeStartLines(msgs []string) int {
 // bridge reads Attendee's bots, and in the callfault build also when it
 // refuses its run spec (here none is set), which c-cloudrun-first reads.
 func TestTheBridgeLogsItsInstanceAtStart(t *testing.T) {
-	const instance = "0069c7a988e1d4fe5e2f00a1"
-	clk := newFakeClock(botT0)
-	api := newFakeAttendee(clk)
-	logs := &botLogs{}
-	s := botSettingsForTest()
-	s.MetadataURL = botLifeMetadata(t, instance)
-	deps := bridgeDeps{API: api, Calendar: newFakeCalendar(clk), Clock: clk, Log: newLogger(logs, "bridge", slog.LevelDebug), Sockets: &botSockets{}}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- startBridge(ctx, &s, &deps) }()
-	clockWaitFor(t, func() bool {
-		return len(api.callsOf("Bots")) == 1 || strings.Contains(logs.String(), "RUN-SPEC-REFUSED")
-	}, "the bridge's read of Attendee's bots, or its refusal of the run spec")
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("startBridge: %v", err)
-	}
-	msgs := logs.messages(t)
-	if len(msgs) == 0 || msgs[0] != "BRIDGE-START instance="+instance || botLifeStartLines(msgs) != 1 {
-		t.Fatalf("log = %q, want BRIDGE-START with the instance id first and once", msgs)
-	}
+	bubble(t, func(t *testing.T) {
+		const instance = "0069c7a988e1d4fe5e2f00a1"
+		clk := newFakeClock(botT0)
+		api := newFakeAttendee(clk)
+		logs := &botLogs{}
+		s := botSettingsForTest()
+		s.MetadataURL = botLifeMetadata(t, instance)
+		deps := bridgeDeps{API: api, Calendar: newFakeCalendar(clk), Clock: clk, Log: newLogger(logs, "bridge", slog.LevelDebug), Sockets: &botSockets{}}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		began := momentNow()
+		go func() { done <- startBridge(ctx, &s, &deps) }()
+		clockWaitFor(t, func() bool {
+			return len(api.callsOf("Bots")) == 1 || strings.Contains(logs.String(), "RUN-SPEC-REFUSED")
+		}, "the bridge's read of Attendee's bots, or its refusal of the run spec")
+		if d := momentNow().after(t, began, 5*time.Second); d >= 5*time.Second {
+			t.Fatalf("the bridge's start took %v; the read of its instance's id has 5s of the machine's clock", d)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("startBridge: %v", err)
+		}
+		msgs := logs.messages(t)
+		if len(msgs) == 0 || msgs[0] != "BRIDGE-START instance="+instance || botLifeStartLines(msgs) != 1 {
+			t.Fatalf("log = %q, want BRIDGE-START with the instance id first and once", msgs)
+		}
+	})
 }
 
 // A8: JOIN-TIME gives the seconds from the bridge's start and from the bot's
@@ -533,6 +549,26 @@ func botLifeNoSentinel(t *testing.T, stdout, stderr *botLogs, want ...string) {
 	}
 	if s := stderr.String(); strings.Contains(s, botLifeSentinel) {
 		t.Errorf("stderr holds the error's text: %s", s)
+	}
+}
+
+// The spec, "Deletion": the bridge reads the bot every 30 s during a call, so
+// it sees within 30 s that the bot ended when Attendee's webhook is lost.
+func TestTheBridgeReadsTheBotEach30sInACall(t *testing.T) {
+	h := newBotHarness(t, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
+	h.start()
+	h.linkUp(botPiHello(botTexts()))
+	h.inCall()
+	before := len(h.api.callsOf("Bot"))
+	h.advance(2*time.Minute + time.Second)
+	reads := h.api.callsOf("Bot")[before:]
+	if len(reads) != 4 {
+		t.Fatalf("reads of the bot in 2 min of a call: %+v, want 4", reads)
+	}
+	for i, r := range reads[1:] {
+		if d := r.At.Sub(reads[i].At); d != 30*time.Second {
+			t.Fatalf("read %d of the bot came %v after the last, want 30 s", i+2, d)
+		}
 	}
 }
 

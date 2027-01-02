@@ -101,10 +101,14 @@ type helloAnswerer interface {
 // the name its certificate must carry, the audience of the bridge's ID
 // token, the metadata server that mints it, and the roots that check the
 // certificate (nil: the system's). The link client and the callfault
-// build's probe_network reach the Pi through it alike.
+// build's probe_network reach the Pi through it alike. Only a test sets
+// netDial and metadata; unset, as in both builds, the dial is the network's
+// and the token comes through metadataClient.
 type piTarget struct {
 	addr, name, audience, metadataURL string
 	roots                             *x509.CertPool
+	netDial                           func(ctx context.Context, network, address string) (net.Conn, error)
+	metadata                          *http.Client
 }
 
 // tlsConfig checks the Pi's certificate for its tailnet name, so the bridge
@@ -135,7 +139,11 @@ func (p *piTarget) idToken(ctx context.Context, audience string) (string, error)
 		return "", err
 	}
 	req.Header.Set("Metadata-Flavor", "Google")
-	resp, err := metadataClient.Do(req)
+	client := p.metadata
+	if client == nil {
+		client = metadataClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -159,7 +167,7 @@ func (p *piTarget) idToken(ctx context.Context, audience string) (string, error)
 // shrinks, and the link's delay counts.
 func (p *piTarget) dial(ctx context.Context, token string) (*websocket.Conn, *http.Response, error) {
 	d := websocket.Dialer{
-		NetDialContext:   (&net.Dialer{}).DialContext,
+		NetDialContext:   p.netDial, // nil: a net.Dialer's
 		TLSClientConfig:  p.tlsConfig(),
 		HandshakeTimeout: linkDialTimeout,
 	}
@@ -317,7 +325,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 		if ctx.Err() != nil {
 			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
 		}
-		_ = conn.Close()
+		closeSocket(conn)
 	}()
 	defer func() {
 		cancel()
@@ -496,6 +504,22 @@ func (l *linkClient) deliver(ctx context.Context, m call.Message) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// closeSocket closes the socket under conn, a WebSocket's or a TLS
+// connection, with no TLS goodbye. tls.Conn's Close sends one first and gives
+// it 5 s: a peer that takes nothing leaves it no room, and what waits for the
+// close would wait for all of them, as the link's next dial or the bridge's
+// loop. The goodbye tells the peer nothing: with it or without, the peer reads
+// a connection that broke off, or the close message of a bridge that stops. It
+// sets no SetLinger(0), by which a peer that has read everything would get a
+// reset instead.
+func closeSocket(conn interface{ NetConn() net.Conn }) {
+	sock := conn.NetConn()
+	if c, ok := sock.(*tls.Conn); ok {
+		sock = c.NetConn()
+	}
+	_ = sock.Close()
 }
 
 // linkWriter writes one message of the link's queue within linkSilence, and

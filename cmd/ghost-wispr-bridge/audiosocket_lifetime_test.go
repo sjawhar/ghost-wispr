@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // A replacement or shutdown must cancel a reader blocked behind the audio
@@ -19,39 +20,42 @@ func TestReplacingAnAudioSocketReleasesItsBlockedReader(t *testing.T) {
 		if replace {
 			name = "replacement"
 		}
-		t.Run(name, func(t *testing.T) {
+		runInBubble(t, name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			parsed := make(chan struct{}, 2)
 			finished := make(chan struct{}, 2)
 			in := make(chan audioIn)
+			defer func() { // a reader that stays blocked fails this test alone
+				select {
+				case <-in:
+				default:
+				}
+			}()
 			sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time {
 				parsed <- struct{}{}
 				return audiosocketNow
 			})
 			sock.Register("nonce-1")
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ln := memnet.Listen()
+			srv := memServer(ln)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				sock.ServeHTTP(w, r.WithContext(ctx))
 				finished <- struct{}{}
 			}))
+			srv.Start()
 			defer srv.Close()
 			defer sock.closeConn()
 			url := "ws" + strings.TrimPrefix(srv.URL, "http") + audioSocketPath + audiosocketSecret1
-			first, _, err := websocket.DefaultDialer.Dial(url, nil)
+			dialer := websocket.Dialer{NetDialContext: peerDial(t, ln)}
+			first, _, err := dialer.Dial(url, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = first.Close() }()
-			if err := first.WriteMessage(websocket.TextMessage, []byte(`{"trigger":"realtime_audio.mixed","data":{"chunk":"AQACAA=="}}`)); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-parsed:
-			case <-time.After(time.Second):
-				t.Fatal("the first socket never decoded its audio")
-			}
+			audiosocketWrite(t, first, websocket.TextMessage, `{"trigger":"realtime_audio.mixed","data":{"chunk":"AQACAA=="}}`)
+			clockRecv(t, parsed, time.Second, "the first socket to decode its audio")
 			if replace {
-				second, _, err := websocket.DefaultDialer.Dial(url, nil)
+				second, _, err := dialer.Dial(url, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -59,11 +63,7 @@ func TestReplacingAnAudioSocketReleasesItsBlockedReader(t *testing.T) {
 			} else {
 				sock.closeConn()
 			}
-			select {
-			case <-finished:
-			case <-time.After(time.Second):
-				t.Fatal("the old audio reader remained blocked after its connection closed")
-			}
+			clockRecv(t, finished, time.Second, "the old audio reader to end after its connection closed")
 			select {
 			case a := <-in:
 				t.Fatalf("the closed socket delivered stale audio: %v", a.PCM)

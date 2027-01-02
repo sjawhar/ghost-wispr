@@ -440,7 +440,8 @@ func (m *measureBot) leave(ctx context.Context, id string) {
 func (m *measureBot) deleteWhenEnded(ctx context.Context, id string) {
 	from := m.clock.Now()
 	for at := from.Add(measurePoll); !m.done; at = at.Add(measurePoll) {
-		if at.Sub(from) > deleteDataLimit {
+		// A read that gets no answer ends after the next one's time.
+		if at.Sub(from) > deleteDataLimit || m.clock.Now().Sub(from) > deleteDataLimit {
 			m.log.Warn("DELETE-DATA-FAILED bot=" + logID(id) + " reason=not_ended")
 			return
 		}

@@ -35,8 +35,7 @@ func TestBotDataIsKeptUntilTheDoneRecordIsDurable(t *testing.T) {
 		t.Fatalf("DeleteData ran %d times while the calendar had not recorded done", n)
 	}
 	cal.fail = false
-	h.b.joinPass(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.joinPass(h.ctx) })
 	if !h.cal.event("ev1").Done || len(h.api.callsOf("DeleteData")) != 1 {
 		t.Fatal("retry did not record done before deleting the bot's data")
 	}
@@ -77,30 +76,33 @@ func (a *stalledPollAttendee) Leave(context.Context, string) error {
 
 // A fake API returning immediately hides the 15-second HTTP timeout in the
 // foreground poll. R2 allows only ten seconds to leave after check failure.
+// The test runs in a testing/synctest bubble, whose clock moves only while
+// every goroutine waits: the ten seconds are measured on it, so a host that
+// stops the process cannot reach them.
 func TestChatCheckLeaveIsNotDelayedByAStalledPoll(t *testing.T) {
-	h, _ := joinOneBot(t)
-	b := h.b
-	now := time.Now()
-	b.clock = realClock{}
-	b.bot.admitted = now.Add(-chatCheckWindow)
-	b.bot.lastPoll = now.Add(-pollEvery)
-	api := &stalledPollAttendee{attendeeAPI: h.api, left: make(chan time.Time, 1)}
-	b.api = api
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		b.botTick(ctx, b.bot, now)
-	}()
-	defer func() { cancel(); <-done }()
-	select {
-	case at := <-api.left:
-		if at.Sub(now) > 10*time.Second {
-			t.Fatalf("leave came %v after the chat check deadline", at.Sub(now))
+	bubble(t, func(t *testing.T) {
+		h, _ := joinOneBot(t)
+		b := h.b
+		now := time.Now()
+		b.clock = realClock{}
+		b.bot.admitted = now.Add(-chatCheckWindow)
+		b.bot.lastPoll = now.Add(-pollEvery)
+		api := &stalledPollAttendee{attendeeAPI: h.api, left: make(chan time.Time, 1)}
+		b.api = api
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.botTick(ctx, b.bot, now)
+		}()
+		defer func() { cancel(); <-done }()
+		// The poll stalls until its own limit, callLimit, ends it, and the
+		// bubble's clock shows that wait in full.
+		at := clockRecv(t, api.left, clockWaitLimit, "the bot to leave after its check failed")
+		if d := at.Sub(now); d > 100*time.Millisecond {
+			t.Fatalf("leave came %v after the chat check deadline: the stalled poll held the loop", d)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the bot did not leave within ten real seconds of check failure")
-	}
+	})
 }
 
 type unreadableBotAttendee struct{ attendeeAPI }
@@ -192,8 +194,9 @@ func TestDeleteDataComesBy60sWhenTheDoneWriteFails(t *testing.T) {
 		endedAt := h.clk.Now()
 		h.end(id, "ended", botRecord(endedAt, "meeting_ended", "post_processing_completed")...)
 		h.advance(60 * time.Second)
-		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].At.Sub(endedAt) > 60*time.Second {
-			t.Fatalf("DeleteData calls %+v, want one by 60 s after the end %v", deletes, endedAt)
+		// The bridge saw the end at once, so it waits doneWait for the mark.
+		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].At.Sub(endedAt) != 30*time.Second {
+			t.Fatalf("DeleteData calls %+v, want one 30 s after the end %v", deletes, endedAt)
 		}
 		before := botFailureLines(t, h, "MARK-DONE-FAILED")
 		h.advance(joinEvery)
@@ -232,5 +235,21 @@ func TestDeleteDataComesBy60sWhenTheDoneWriteFails(t *testing.T) {
 		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].ID != "bot_1" {
 			t.Fatalf("DeleteData calls %+v by 60 s after the start, want bot_1's", deletes)
 		}
+	})
+}
+
+// TestDeleteDataIsTriedFor10Minutes holds that the bridge tries delete_data for
+// 10 minutes, no more and no less, when Attendee answers none of its tries.
+func TestDeleteDataIsTriedFor10Minutes(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		h, id := joinOneBot(t)
+		h.b.api = silentAttendee()
+		clockTakes(t, 10*time.Minute, func(ctx context.Context) {
+			h.b.deleteData(ctx, id)
+			h.b.bg.Wait()
+			if n := botFailureLines(t, h, "DELETE-DATA-FAILED bot="+id); n != 1 {
+				t.Errorf("DELETE-DATA-FAILED lines = %d, want 1", n)
+			}
+		})
 	})
 }

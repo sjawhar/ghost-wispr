@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -10,11 +11,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // mainTestEnv is a full set of C6's bridge settings, with neutral values,
@@ -171,135 +176,202 @@ func TestBridgeModeWithABadSettingExits2(t *testing.T) {
 	}
 }
 
+// mainAheadConn is a client's connection that takes each write of the server
+// whole. The in-memory network buffers nothing: a client that ends a handshake
+// with a part of the server's message unread gets no alert through to it.
+type mainAheadConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c mainAheadConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// mainClientAddr is the client's address on the connections that a
+// mainAddrListener gives: the in-memory network's own is a word, and what must
+// not reach a log line is an address and a port.
+const mainClientAddr = "192.0.2.7:4431"
+
+type mainAddrListener struct{ net.Listener }
+
+func (l mainAddrListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return mainAddrConn{conn}, err
+}
+
+type mainAddrConn struct{ net.Conn }
+
+func (mainAddrConn) RemoteAddr() net.Addr {
+	return net.TCPAddrFromAddrPort(netip.MustParseAddrPort(mainClientAddr))
+}
+
 // C9: net/http's own report of a failed TLS handshake, as Attendee's socket
 // client makes when it does not trust the certificate, is one marked line
 // that names the server and the failure's kind; nothing goes to the standard
 // logger, the process's stderr, and the line holds no client address or
 // error text.
 func TestAServerFailureIsOneMarkedLine(t *testing.T) {
-	stderr := botLifeStderr(t)
-	logs := &botLogs{}
-	certPEM, keyFile, _ := audiosocketCert(t)
-	cert, err := loadAudioCert(certPEM, keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	sock := newAudioSocket([]byte(audiosocketKey), make(chan audioIn), time.Now)
-	go func() { done <- serveAudioSocket(ctx, ln, cert, sock, newLogger(logs, "bridge", slog.LevelDebug)) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("serveAudioSocket: %v", err)
-		}
-	}()
+	bubble(t, func(t *testing.T) {
+		stderr := botLifeStderr(t)
+		logs := &botLogs{}
+		cert, _ := audiosocketCert(t)
+		ln := memnet.Listen()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		sock := newAudioSocket([]byte(audiosocketKey), make(chan audioIn), time.Now)
+		go func() {
+			done <- serveAudioSocket(ctx, mainAddrListener{ln}, cert, sock, newLogger(logs, "bridge", slog.LevelDebug))
+		}()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serveAudioSocket: %v", err)
+			}
+		}()
 
-	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{ServerName: "localhost", RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12})
-	if err == nil {
-		_ = conn.Close()
-		t.Fatal("the handshake passed with a client that trusts no certificate")
-	}
-	clockWaitFor(t, func() bool { return logs.String() != "" || stderr.String() != "" }, "the server's report of the failed handshake")
-	time.Sleep(100 * time.Millisecond) // a second report would come by now
-	if s := stderr.String(); s != "" {
-		t.Fatalf("net/http wrote an unmarked line to stderr: %q", s)
-	}
-	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-	var line map[string]any
-	if len(lines) != 1 || json.Unmarshal([]byte(lines[0]), &line) != nil {
-		t.Fatalf("log = %q, want one JSON line", logs.String())
-	}
-	if line["message"] != "SERVER-ERROR server=audio_socket kind=tls_handshake" || loglineMark(line, "bridge") != nil {
-		t.Fatalf("the line = %s, want the bridge's marked SERVER-ERROR of the audio socket's TLS handshake (%v)", lines[0], loglineMark(line, "bridge"))
-	}
-	for _, word := range []string{"127.0.0.1", "tls:", "handshake error"} {
-		if strings.Contains(lines[0], word) {
-			t.Fatalf("the line holds %q: %s", word, lines[0])
+		conn, err := peerDial(t, ln)(t.Context(), "", "")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		defer func() { _ = conn.Close() }()
+		client := tls.Client(mainAheadConn{conn, bufio.NewReaderSize(conn, 1<<16)}, &tls.Config{ServerName: "localhost", RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12})
+		began := time.Now()
+		if err := client.HandshakeContext(t.Context()); err == nil {
+			t.Fatal("the handshake passed with a client that trusts no certificate")
+		}
+		if d := time.Since(began); d != 0 {
+			t.Fatalf("the handshake ended after %v, want at once: the server did not read the client's refusal", d)
+		}
+		clockWaitFor(t, func() bool { return logs.String() != "" || stderr.String() != "" }, "the server's report of the failed handshake")
+		time.Sleep(100 * time.Millisecond) // a second report would come by now
+		if s := stderr.String(); s != "" {
+			t.Fatalf("net/http wrote an unmarked line to stderr: %q", s)
+		}
+		lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+		var line map[string]any
+		if len(lines) != 1 || json.Unmarshal([]byte(lines[0]), &line) != nil {
+			t.Fatalf("log = %q, want one JSON line", logs.String())
+		}
+		if line["message"] != "SERVER-ERROR server=audio_socket kind=tls_handshake" || loglineMark(line, "bridge") != nil {
+			t.Fatalf("the line = %s, want the bridge's marked SERVER-ERROR of the audio socket's TLS handshake (%v)", lines[0], loglineMark(line, "bridge"))
+		}
+		for _, word := range append(memNames(), "192.0.2.7", "4431", "tls:", "handshake error") {
+			if strings.Contains(lines[0], word) {
+				t.Fatalf("the line holds %q: %s", word, lines[0])
+			}
+		}
+	})
 }
 
-// mainServe runs serve on a listener of 127.0.0.1 and gives its address and
-// a stop that ends serve's context, waits for its return and gives how long
-// the return took.
-func mainServe(t *testing.T, serve func(ctx context.Context, ln net.Listener) error) (string, func() time.Duration) {
+// mainServeOn runs serve on ln and gives its address and a stop that ends
+// serve's context and waits for its return.
+func mainServeOn(t *testing.T, ln net.Listener, serve func(ctx context.Context, ln net.Listener) error) (string, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, ln) }()
-	return ln.Addr().String(), func() time.Duration {
+	return ln.Addr().String(), func() {
 		t.Helper()
-		begin := time.Now()
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("serve: %v", err)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the server did not return after its context ended")
+		if err := clockRecv(t, done, clockWaitLimit, "the server to return after its context ended"); err != nil {
+			t.Errorf("serve: %v", err)
 		}
-		return time.Since(begin)
 	}
 }
 
 // CR17: the webhook server stops with the service. A webhook whose delivery
 // waits on the bridge's loop gets 503 when the service's context ends, so
-// Attendee tries it again, and the server's stop does not wait on it.
+// Attendee tries it again, and the server's stop does not wait on it. The 2
+// s tells that stop from a Shutdown that waits out its own 5 s, so the test
+// runs in a testing/synctest bubble, on the in-memory network of
+// internal/memnet with a client of its own: the stop's time is the bubble's
+// clock, which no stop of the host moves.
 func TestTheWebhookServerStopsWithTheService(t *testing.T) {
-	logs := &botLogs{}
-	log := newLogger(logs, "bridge", slog.LevelDebug)
-	r, err := newWebhookReceiver(webhookTestSecret, make(chan webhookEvent), log) // nobody takes a webhook
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr, stop := mainServe(t, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, r, log) })
 	f := webhookReadFixture(t, "state_change_ended.json")
-	answered := make(chan int, 1)
-	go func() {
-		req, err := http.NewRequest(http.MethodPost, "http://"+addr+webhookPath, strings.NewReader(f.Body))
+	bubble(t, func(t *testing.T) {
+		logs := &botLogs{}
+		log := newLogger(logs, "bridge", slog.LevelDebug)
+		r, err := newWebhookReceiver(webhookTestSecret, make(chan webhookEvent), log) // nobody takes a webhook
 		if err != nil {
-			answered <- -1
-			return
+			t.Fatal(err)
 		}
-		req.Header.Set("X-Webhook-Signature", f.Signature)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			answered <- 0
-			return
+		ln := memnet.Listen()
+		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, r, log) })
+		client := &http.Client{Transport: &http.Transport{DialContext: peerDial(t, ln)}}
+		t.Cleanup(client.CloseIdleConnections)
+		answered := make(chan int, 1)
+		go func() {
+			req, err := http.NewRequest(http.MethodPost, "http://"+addr+webhookPath, strings.NewReader(f.Body))
+			if err != nil {
+				answered <- -1
+				return
+			}
+			req.Header.Set("X-Webhook-Signature", f.Signature)
+			resp, err := client.Do(req)
+			if err != nil {
+				answered <- 0
+				return
+			}
+			_ = resp.Body.Close()
+			answered <- resp.StatusCode
+		}()
+		clockWaitFor(t, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.pending) == 1
+		}, "the webhook waiting on its delivery")
+		began := momentNow()
+		stop()
+		if d := momentNow().after(t, began, 2*time.Second); d > 2*time.Second {
+			t.Fatalf("the webhook server took %v to stop with a webhook waiting", d)
 		}
-		_ = resp.Body.Close()
-		answered <- resp.StatusCode
-	}()
-	clockWaitFor(t, func() bool {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return len(r.pending) == 1
-	}, "the webhook waiting on its delivery")
-	if d := stop(); d > 2*time.Second {
-		t.Fatalf("the webhook server took %v to stop with a webhook waiting", d)
-	}
-	select {
-	case code := <-answered:
-		if code != http.StatusServiceUnavailable {
+		if code := clockRecv(t, answered, 5*time.Second, "the waiting webhook's answer after the service stopped"); code != http.StatusServiceUnavailable {
 			t.Fatalf("the waiting webhook got %d, want 503", code)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the waiting webhook got no answer after the service stopped")
-	}
-	if strings.Contains(logs.String(), "SERVER-SHUTDOWN-FAILED") {
-		t.Fatalf("the stop failed: %s", logs.String())
-	}
+		if strings.Contains(logs.String(), "SERVER-SHUTDOWN-FAILED") {
+			t.Fatalf("the stop failed: %s", logs.String())
+		}
+	})
+}
+
+// TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s holds that a request that
+// goes on after the service's context ended holds up the server's stop for 5 s,
+// no more and no less, and that a marked line names the server that was given
+// up.
+func TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		logs := &botLogs{}
+		log := newLogger(logs, "bridge", slog.LevelDebug)
+		began, over := make(chan struct{}), make(chan struct{})
+		endless := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(began)
+			<-over
+		})
+		ln := memnet.Listen()
+		_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, endless, log) })
+		conn, err := peerDial(t, ln)(t.Context(), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := sync.OnceFunc(func() {
+			_ = conn.Close()
+			close(over)
+		})
+		defer end()
+		if _, err := io.WriteString(conn, "POST "+webhookPath+" HTTP/1.1\r\nHost: bridge\r\nContent-Length: 0\r\n\r\n"); err != nil {
+			t.Fatalf("send the request that never ends: %v", err)
+		}
+		clockRecv(t, began, clockWaitLimit, "the request that never ends")
+		defer time.AfterFunc(clockWaitLimit-time.Second, end).Stop() // the end of a stop with no limit, before mainServeOn's
+		stopped := time.Now()
+		stop()
+		if took := time.Since(stopped); took != 5*time.Second {
+			t.Fatalf("the server with a request that never ends took %v to stop, want 5s", took)
+		}
+		if got := logs.String(); !strings.Contains(got, `"message":"SERVER-SHUTDOWN-FAILED"`) || !strings.Contains(got, `"server":"webhook"`) {
+			t.Fatalf("log = %q, want the webhook server's SERVER-SHUTDOWN-FAILED line", got)
+		}
+	})
 }
 
 // C9: each of the bridge's HTTP servers is made by newServer, so net/http's
@@ -308,58 +380,139 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 // nothing on stderr; the health server's report of a handshake holds no
 // client address.
 func TestEachServerWritesOnlyMarkedLines(t *testing.T) {
-	const sentinel = "zebra-sentinel-3301"
-	stderr := botLifeStderr(t)
-	logs := &botLogs{}
-	log := newLogger(logs, "bridge", slog.LevelDebug)
-	panics := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(sentinel) })
-	addr, stop := mainServe(t, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, panics, log) })
-	if resp, err := http.Post("http://"+addr+webhookPath, "application/json", strings.NewReader("{}")); err == nil {
-		_ = resp.Body.Close()
-	}
-	clockWaitFor(t, func() bool { return logs.String() != "" || stderr.String() != "" }, "the webhook server's report of the panic")
-	stop()
-	if s := stderr.String(); s != "" {
-		t.Fatalf("net/http wrote an unmarked line to stderr: %q", s)
-	}
-	want := `"message":"SERVER-ERROR server=webhook kind=panic"`
-	if got := logs.String(); !strings.Contains(got, want) || strings.Contains(got, sentinel) || strings.Count(got, "\n") != 1 {
-		t.Fatalf("log = %s, want one line %s without the panic's text", got, want)
-	}
+	bubble(t, func(t *testing.T) {
+		const sentinel = "zebra-sentinel-3301"
+		stderr := botLifeStderr(t)
+		logs := &botLogs{}
+		log := newLogger(logs, "bridge", slog.LevelDebug)
+		panics := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(sentinel) })
+		ln := memnet.Listen()
+		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, panics, log) })
+		client := &http.Client{Transport: &http.Transport{DialContext: peerDial(t, ln)}}
+		t.Cleanup(client.CloseIdleConnections)
+		if resp, err := client.Post("http://"+addr+webhookPath, "application/json", strings.NewReader("{}")); err == nil {
+			_ = resp.Body.Close()
+		}
+		clockWaitFor(t, func() bool { return logs.String() != "" || stderr.String() != "" }, "the webhook server's report of the panic")
+		stop()
+		if s := stderr.String(); s != "" {
+			t.Fatalf("net/http wrote an unmarked line to stderr: %q", s)
+		}
+		want := `"message":"SERVER-ERROR server=webhook kind=panic"`
+		if got := logs.String(); !strings.Contains(got, want) || strings.Contains(got, sentinel) || strings.Count(got, "\n") != 1 {
+			t.Fatalf("log = %s, want one line %s without the panic's text", got, want)
+		}
 
-	health := newServer(t.Context(), "health", healthHandler(), log)
-	health.ErrorLog.Printf("http: TLS handshake error from 192.0.2.7:4431: EOF")
-	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-	if last := lines[len(lines)-1]; !strings.Contains(last, `"message":"SERVER-ERROR server=health kind=tls_handshake"`) || strings.Contains(last, "192.0.2.7") {
-		t.Fatalf("the health server's line = %s, want its marked TLS handshake line with no address", last)
-	}
-	for _, raw := range lines {
-		var line map[string]any
-		if err := json.Unmarshal([]byte(raw), &line); err != nil || loglineMark(line, "bridge") != nil {
-			t.Fatalf("a server's line is not the bridge's marked line: %s (%v)", raw, loglineMark(line, "bridge"))
+		health := newServer(t.Context(), "health", healthHandler(), log)
+		health.ErrorLog.Printf("http: TLS handshake error from 192.0.2.7:4431: EOF")
+		lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+		if last := lines[len(lines)-1]; !strings.Contains(last, `"message":"SERVER-ERROR server=health kind=tls_handshake"`) || strings.Contains(last, "192.0.2.7") {
+			t.Fatalf("the health server's line = %s, want its marked TLS handshake line with no address", last)
+		}
+		for _, raw := range lines {
+			var line map[string]any
+			if err := json.Unmarshal([]byte(raw), &line); err != nil || loglineMark(line, "bridge") != nil {
+				t.Fatalf("a server's line is not the bridge's marked line: %s (%v)", raw, loglineMark(line, "bridge"))
+			}
+		}
+	})
+}
+
+// Each of the bridge's servers gives a client 10 s for a request's header, and
+// one over TLS 10 s for the handshake before it, no more and no less. The rest
+// of a request has no limit: a server waits for a body that comes a minute
+// after its header.
+func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	sock := newAudioSocket([]byte(audiosocketKey), nil, time.Now)
+	upstream := &url.URL{Scheme: "http", Host: "attendee.invalid"}
+	for _, tc := range []struct {
+		name  string
+		tls   bool
+		serve func(ctx context.Context, ln net.Listener, cert *tls.Certificate) error
+	}{
+		{"health", false, func(ctx context.Context, ln net.Listener, _ *tls.Certificate) error {
+			return serveHealth(ctx, ln, log)
+		}},
+		{"webhook", false, func(ctx context.Context, ln net.Listener, _ *tls.Certificate) error {
+			return serveWebhooks(ctx, ln, http.NotFoundHandler(), log)
+		}},
+		{"audio socket", true, func(ctx context.Context, ln net.Listener, cert *tls.Certificate) error {
+			return serveAudioSocket(ctx, ln, cert, sock, log)
+		}},
+		{"sign-in front", true, func(ctx context.Context, ln net.Listener, cert *tls.Certificate) error {
+			return serveSigninFront(ctx, ln, cert, upstream, log)
+		}},
+	} {
+		for _, step := range []string{"handshake", "header", "body"} {
+			if step == "handshake" && !tc.tls {
+				continue
+			}
+			runInBubble(t, tc.name+", no end of the "+step, func(t *testing.T) {
+				cert, pool := audiosocketCert(t)
+				ln := memnet.Listen()
+				_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return tc.serve(ctx, ln, cert) })
+				defer stop()
+				conn, err := peerDial(t, ln)(t.Context(), "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conn.Close() }()
+				client := conn
+				if step != "handshake" && tc.tls {
+					client = tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12})
+				}
+				if step == "body" {
+					if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"); err != nil {
+						t.Fatalf("send a header: %v", err)
+					}
+					began := time.Now()
+					time.AfterFunc(time.Minute, func() { _, _ = io.WriteString(client, "x") })
+					resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatalf("the server ended a request %v after its header, with its body to come: %v", time.Since(began), err)
+					}
+					_ = resp.Body.Close()
+					if took := time.Since(began); took != time.Minute {
+						t.Fatalf("the server answered %v after a request's header; want it to wait for the body, which came after 1m0s", took)
+					}
+					return
+				}
+				if step == "header" {
+					if _, err := io.WriteString(client, "GET / HTTP/1.1\r\n"); err != nil {
+						t.Fatalf("send the first line of a header: %v", err)
+					}
+				}
+				clockLimit(t, 10*time.Second, func(ctx context.Context) error {
+					defer context.AfterFunc(ctx, func() { _ = conn.Close() })() // the end of a server with no limit
+					_, err := client.Read(make([]byte, 1))
+					return err
+				})
+			})
 		}
 	}
 }
 
 func TestHealthzAnswers200(t *testing.T) {
-	srv := httptest.NewServer(healthHandler())
-	defer srv.Close()
-	resp, err := http.Get(srv.URL + "/healthz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/healthz: %d", resp.StatusCode)
-	}
-	resp, err = http.Get(srv.URL + "/other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("/other: %d, want 404", resp.StatusCode)
-	}
+	bubble(t, func(t *testing.T) {
+		server := memHTTP(t, healthHandler().ServeHTTP)
+		resp, err := http.Get(server + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("/healthz: %d", resp.StatusCode)
+		}
+		resp, err = http.Get(server + "/other")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("/other: %d, want 404", resp.StatusCode)
+		}
+	})
 }
 
 func TestServeBridgeRefusesABadAudioCertificate(t *testing.T) {

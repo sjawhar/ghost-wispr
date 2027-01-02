@@ -47,36 +47,22 @@ func TestAWebhookRetryIsNotAcknowledgedBeforeDelivery(t *testing.T) {
 		return result, observed.ready
 	}
 	first, ready := post(firstCtx)
-	select {
-	case <-ready:
-	case <-time.After(time.Second):
-		t.Fatal("the first attempt did not reach delivery")
-	}
+	clockRecv(t, ready, time.Second, "the first attempt to reach delivery")
 	second, waiting := post(t.Context())
+	clockRecv(t, waiting, time.Second, "the retry to reach delivery")
 	select {
 	case code := <-second:
 		t.Fatalf("retry returned %d before either request delivered its event", code)
-	case <-waiting:
-	case <-time.After(time.Second):
-		t.Fatal("the retry neither waited nor returned")
+	default:
 	}
 	// The canceled attempt returns before the test takes an event: with a
 	// reader on the events at the same time, its delivery select could take
 	// the send as well as the cancel.
 	cancel()
-	select {
-	case code := <-first:
-		if code != http.StatusServiceUnavailable {
-			t.Errorf("canceled attempt returned %d, want 503", code)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("the canceled attempt did not return")
+	if code := clockRecv(t, first, time.Second, "the canceled attempt to return"); code != http.StatusServiceUnavailable {
+		t.Errorf("canceled attempt returned %d, want 503", code)
 	}
-	select {
-	case <-events:
-	case <-time.After(time.Second):
-		t.Fatal("the retry did not deliver after the original request was canceled")
-	}
+	clockRecv(t, events, time.Second, "the retry's delivery after the original request was canceled")
 	if code := <-second; code != http.StatusOK {
 		t.Errorf("delivered retry returned %d, want 200", code)
 	}

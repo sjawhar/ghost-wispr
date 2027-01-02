@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
+	calendarapi "google.golang.org/api/calendar/v3"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
@@ -181,7 +181,9 @@ type watchRig struct {
 }
 
 // startWatch starts the watcher at now with the pool's count at count, and
-// returns once its first pass ended.
+// returns once its first pass ended. Call it inside a testing/synctest bubble:
+// the limits of a pass and of a count change are on the bubble's clock; the
+// passes come on the rig's own.
 func startWatch(t *testing.T, now time.Time, cal *watchCalendar, count int64) *watchRig {
 	t.Helper()
 	return startWatchWith(t, now, cal, count, func(*fakePoolServer) {})
@@ -191,9 +193,8 @@ func startWatch(t *testing.T, now time.Time, cal *watchCalendar, count int64) *w
 // before the first pass.
 func startWatchWith(t *testing.T, now time.Time, cal *watchCalendar, count int64, setup func(*fakePoolServer)) *watchRig {
 	t.Helper()
+	pool, api := newMemPoolServer(t, count, setup)
 	cal.t = t
-	pool, api := newFakePoolServer(t, count)
-	pool.set(setup)
 	r := &watchRig{t: t, clock: newFakeClock(now), cal: cal, pool: pool, logs: &watchLogBuffer{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -201,13 +202,8 @@ func startWatchWith(t *testing.T, now time.Time, cal *watchCalendar, count int64
 	go func() { done <- runWatch(ctx, watchTestSettings, deps) }()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("runWatch: %v", err)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Errorf("runWatch did not return %v after its context ended", clockWaitLimit)
+		if err := clockRecv(t, done, clockWaitLimit, "runWatch to return after its context ended"); err != nil {
+			t.Errorf("runWatch: %v", err)
 		}
 	})
 	r.passes = 1
@@ -231,7 +227,7 @@ func (r *watchRig) wantMessages(prefix string, want ...string) {
 }
 
 func TestAFailedReadChangesNoCountAndLogsNoPass(t *testing.T) {
-	t.Run("the calendar", func(t *testing.T) {
+	runInBubble(t, "the calendar", func(t *testing.T) {
 		refused := fmt.Errorf("list the bot user's events: %w", &googleapi.Error{Code: 403, Message: "Not Authorized to access this resource/api"})
 		r := startWatch(t, watchStart, &watchCalendar{err: refused}, 1)
 		if got := r.pool.patchList(); len(got) != 0 {
@@ -248,7 +244,7 @@ func TestAFailedReadChangesNoCountAndLogsNoPass(t *testing.T) {
 		}
 		r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=none events=")
 	})
-	t.Run("the pool", func(t *testing.T) {
+	runInBubble(t, "the pool", func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0)}}
 		pool := func(f *fakePoolServer) { f.getFails = true }
 		r := startWatchWith(t, watchStart, cal, 0, pool)
@@ -261,43 +257,45 @@ func TestAFailedReadChangesNoCountAndLogsNoPass(t *testing.T) {
 }
 
 func TestThePassLogsTheCountTheNextStartAndEachEvent(t *testing.T) {
-	cal := &watchCalendar{events: []calendar.Event{
-		watchEvent("early", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", true, 1),
-		watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
-		watchEvent("c", "2026-12-01T18:00:00Z", "2026-12-01T18:45:00Z", false, 0),
-	}}
-	r := startWatch(t, watchStart, cal, 0)
-	r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=early:true:1,b:false:0,c:false:0")
+	bubble(t, func(t *testing.T) {
+		cal := &watchCalendar{events: []calendar.Event{
+			watchEvent("early", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", true, 1),
+			watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
+			watchEvent("c", "2026-12-01T18:00:00Z", "2026-12-01T18:45:00Z", false, 0),
+		}}
+		r := startWatch(t, watchStart, cal, 0)
+		r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=early:true:1,b:false:0,c:false:0")
 
-	reads := cal.readList()
-	if len(reads) != 1 {
-		t.Fatalf("%d reads in the first pass, want 1", len(reads))
-	}
-	wantFrom, wantTo := time.Date(2026, 12, 1, 12, 52, 0, 0, time.UTC), time.Date(2026, 12, 2, 16, 52, 0, 0, time.UTC)
-	if !reads[0][0].Equal(wantFrom) || !reads[0][1].Equal(wantTo) {
-		t.Errorf("the pass read from %s to %s, want %s (4 hours back, for events that may hold the pool) to %s (a day ahead)",
-			reads[0][0].Format(time.RFC3339), reads[0][1].Format(time.RFC3339), wantFrom.Format(time.RFC3339), wantTo.Format(time.RFC3339))
-	}
-	if next, ok := r.clock.Next(); !ok || !next.Equal(watchStart.Add(30*time.Second)) {
-		t.Errorf("the next pass waits until %s, want %s (a pass every 30 s)", next.Format(time.RFC3339), watchStart.Add(30*time.Second).Format(time.RFC3339))
-	}
+		reads := cal.readList()
+		if len(reads) != 1 {
+			t.Fatalf("%d reads in the first pass, want 1", len(reads))
+		}
+		wantFrom, wantTo := time.Date(2026, 12, 1, 12, 52, 0, 0, time.UTC), time.Date(2026, 12, 2, 16, 52, 0, 0, time.UTC)
+		if !reads[0][0].Equal(wantFrom) || !reads[0][1].Equal(wantTo) {
+			t.Errorf("the pass read from %s to %s, want %s (4 hours back, for events that may hold the pool) to %s (a day ahead)",
+				reads[0][0].Format(time.RFC3339), reads[0][1].Format(time.RFC3339), wantFrom.Format(time.RFC3339), wantTo.Format(time.RFC3339))
+		}
+		if next, ok := r.clock.Next(); !ok || !next.Equal(watchStart.Add(30*time.Second)) {
+			t.Errorf("the next pass waits until %s, want %s (a pass every 30 s)", next.Format(time.RFC3339), watchStart.Add(30*time.Second).Format(time.RFC3339))
+		}
 
-	// An event under way is the next start, so a test run refuses to start.
-	cal.set([]calendar.Event{
-		watchEvent("early", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", true, 1),
-		watchEvent("under-way", "2026-12-01T16:30:00Z", "2026-12-01T17:30:00Z", false, 1),
-	}, nil)
-	r.pass()
-	cal.set(nil, nil)
-	r.pass()
-	r.wantMessages("WATCHER-PASS",
-		"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=early:true:1,b:false:0,c:false:0",
-		"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T16:30:00Z events=early:true:1,under-way:false:1",
-		"WATCHER-PASS count=0 owed=0 next_start=none events=",
-	)
-	if got := r.pool.patchList(); len(got) != 2 {
-		t.Errorf("%d count changes, want 2 (to 1, then to 0): the count is set only when it differs", len(got))
-	}
+		// An event under way is the next start, so a test run refuses to start.
+		cal.set([]calendar.Event{
+			watchEvent("early", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", true, 1),
+			watchEvent("under-way", "2026-12-01T16:30:00Z", "2026-12-01T17:30:00Z", false, 1),
+		}, nil)
+		r.pass()
+		cal.set(nil, nil)
+		r.pass()
+		r.wantMessages("WATCHER-PASS",
+			"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=early:true:1,b:false:0,c:false:0",
+			"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T16:30:00Z events=early:true:1,under-way:false:1",
+			"WATCHER-PASS count=0 owed=0 next_start=none events=",
+		)
+		if got := r.pool.patchList(); len(got) != 2 {
+			t.Errorf("%d count changes, want 2 (to 1, then to 0): the count is set only when it differs", len(got))
+		}
+	})
 }
 
 // WATCHER-PASS gives owed, the number of done events that still owe the unit
@@ -306,62 +304,68 @@ func TestThePassLogsTheCountTheNextStartAndEachEvent(t *testing.T) {
 // with every event done. It fails if owed counts every done event, or misses
 // the one that owes.
 func TestThePassLogsTheDoneEventsThatOweAMessage(t *testing.T) {
-	served := watchEvent("served", "2026-12-01T15:00:00Z", "2026-12-01T15:30:00Z", true, 1)
-	busy := watchEvent("busy", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", true, 0)
-	busy.Pending = calendar.Pending{Busy: true}
-	later := watchEvent("later", "2026-12-01T19:00:00Z", "2026-12-01T19:30:00Z", false, 0)
-	cal := &watchCalendar{events: []calendar.Event{served, busy, later}}
-	r := startWatch(t, watchStart, cal, 0)
+	bubble(t, func(t *testing.T) {
+		served := watchEvent("served", "2026-12-01T15:00:00Z", "2026-12-01T15:30:00Z", true, 1)
+		busy := watchEvent("busy", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", true, 0)
+		busy.Pending = calendar.Pending{Busy: true}
+		later := watchEvent("later", "2026-12-01T19:00:00Z", "2026-12-01T19:30:00Z", false, 0)
+		cal := &watchCalendar{events: []calendar.Event{served, busy, later}}
+		r := startWatch(t, watchStart, cal, 0)
 
-	// The control: once a link took the busy, no event owes and the pool goes
-	// down.
-	busy.Pending = calendar.Pending{}
-	cal.set([]calendar.Event{served, busy, later}, nil)
-	r.pass()
-	r.wantMessages("WATCHER-PASS",
-		"WATCHER-PASS count=1 owed=1 next_start=2026-12-01T19:00:00Z events=served:true:1,busy:true:0,later:false:0",
-		"WATCHER-PASS count=0 owed=0 next_start=2026-12-01T19:00:00Z events=served:true:1,busy:true:0,later:false:0",
-	)
-	if got := r.pool.patchList(); len(got) != 2 {
-		t.Errorf("%d count changes, want 2 (to 1 for the owed busy alone, then to 0)", len(got))
-	}
+		// The control: once a link took the busy, no event owes and the pool goes
+		// down.
+		busy.Pending = calendar.Pending{}
+		cal.set([]calendar.Event{served, busy, later}, nil)
+		r.pass()
+		r.wantMessages("WATCHER-PASS",
+			"WATCHER-PASS count=1 owed=1 next_start=2026-12-01T19:00:00Z events=served:true:1,busy:true:0,later:false:0",
+			"WATCHER-PASS count=0 owed=0 next_start=2026-12-01T19:00:00Z events=served:true:1,busy:true:0,later:false:0",
+		)
+		if got := r.pool.patchList(); len(got) != 2 {
+			t.Errorf("%d count changes, want 2 (to 1 for the owed busy alone, then to 0)", len(got))
+		}
+	})
 }
 
 func TestAnUnservedEventIsLogged(t *testing.T) {
-	cal := &watchCalendar{events: []calendar.Event{
-		watchEvent("unserved", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
-		watchEvent("served", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 1),
-		watchEvent("busy", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", true, 0),
-		watchEvent("later", "2026-12-01T18:00:00Z", "2026-12-01T18:30:00Z", false, 0),
-	}}
-	r := startWatch(t, time.Date(2026, 12, 1, 17, 29, 0, 0, time.UTC), cal, 1)
-	r.pass() // 17:29:30, before the end
-	r.wantMessages("EVENT-UNSERVED")
-	r.pass() // 17:30:00, the end
-	r.wantMessages("EVENT-UNSERVED", "EVENT-UNSERVED unserved")
-	r.pass()
-	r.pass()
-	r.wantMessages("EVENT-UNSERVED", "EVENT-UNSERVED unserved")
+	bubble(t, func(t *testing.T) {
+		cal := &watchCalendar{events: []calendar.Event{
+			watchEvent("unserved", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
+			watchEvent("served", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 1),
+			watchEvent("busy", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", true, 0),
+			watchEvent("later", "2026-12-01T18:00:00Z", "2026-12-01T18:30:00Z", false, 0),
+		}}
+		r := startWatch(t, time.Date(2026, 12, 1, 17, 29, 0, 0, time.UTC), cal, 1)
+		r.pass() // 17:29:30, before the end
+		r.wantMessages("EVENT-UNSERVED")
+		r.pass() // 17:30:00, the end
+		r.wantMessages("EVENT-UNSERVED", "EVENT-UNSERVED unserved")
+		r.pass()
+		r.pass()
+		r.wantMessages("EVENT-UNSERVED", "EVENT-UNSERVED unserved")
+	})
 }
 
 func TestARefusedCountChangeIsLoggedAndNotPassedAsDone(t *testing.T) {
-	cal := &watchCalendar{events: []calendar.Event{watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0)}}
-	r := startWatchWith(t, watchStart, cal, 0, func(f *fakePoolServer) { f.refuse = fakePoolActAs })
-	r.wantMessages("POOL-PATCH-FAILED", "POOL-PATCH-FAILED count=1 status=403 permission=iam.serviceAccounts.actAs")
-	for _, l := range r.logs.lines(t) {
-		if strings.HasPrefix(l.Message, "POOL-PATCH-FAILED") && l.Severity != "ERROR" {
-			t.Errorf("POOL-PATCH-FAILED at severity %s, want ERROR: %s", l.Severity, l.raw)
+	bubble(t, func(t *testing.T) {
+		cal := &watchCalendar{events: []calendar.Event{watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0)}}
+		r := startWatchWith(t, watchStart, cal, 0, func(f *fakePoolServer) { f.refuse = fakePoolActAs })
+		r.wantMessages("POOL-PATCH-FAILED", "POOL-PATCH-FAILED count=1 status=403 permission=iam.serviceAccounts.actAs")
+		for _, l := range r.logs.lines(t) {
+			if strings.HasPrefix(l.Message, "POOL-PATCH-FAILED") && l.Severity != "ERROR" {
+				t.Errorf("POOL-PATCH-FAILED at severity %s, want ERROR: %s", l.Severity, l.raw)
+			}
 		}
-	}
-	r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0")
+		r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0")
 
-	// The control: once Cloud Run takes the change, the pass gives 1.
-	r.pool.set(func(f *fakePoolServer) { f.refuse = "" })
-	r.pass()
-	r.wantMessages("WATCHER-PASS",
-		"WATCHER-PASS count=0 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0",
-		"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0",
-	)
+		// The control: once Cloud Run takes the change, the pass gives 1.
+		r.pool.set(func(f *fakePoolServer) { f.refuse = "" })
+		r.pass()
+		r.wantMessages("WATCHER-PASS",
+			"WATCHER-PASS count=0 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0",
+			"WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0",
+		)
+	})
 }
 
 // WATCHER-PASS gives the count Cloud Run reports, not the one the watcher
@@ -378,7 +382,7 @@ func TestAPassLogsTheCountCloudRunReports(t *testing.T) {
 		pass0 = "WATCHER-PASS count=0 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0"
 		pass1 = "WATCHER-PASS count=1 owed=0 next_start=2026-12-01T17:00:00Z events=b:false:0"
 	)
-	t.Run("an operation still pending", func(t *testing.T) {
+	runInBubble(t, "an operation still pending", func(t *testing.T) {
 		r := startWatchWith(t, watchStart, event(), 0, func(f *fakePoolServer) { f.hold = true })
 		r.wantMessages("POOL-PATCH-FAILED", "POOL-PATCH-FAILED count=1 status=none permission=")
 		r.wantMessages("WATCHER-PASS", pass0)
@@ -392,7 +396,7 @@ func TestAPassLogsTheCountCloudRunReports(t *testing.T) {
 			t.Errorf("%d count changes, want 1: the second pass reads the count the operation set", len(got))
 		}
 	})
-	t.Run("an operation that fails", func(t *testing.T) {
+	runInBubble(t, "an operation that fails", func(t *testing.T) {
 		r := startWatchWith(t, watchStart, event(), 0, func(f *fakePoolServer) { f.opFails = fakePoolOpActAs })
 		failed := "POOL-PATCH-FAILED count=1 status=403 permission=iam.serviceAccounts.actAs"
 		r.wantMessages("POOL-PATCH-FAILED", failed)
@@ -408,7 +412,7 @@ func TestAPassLogsTheCountCloudRunReports(t *testing.T) {
 			t.Errorf("%d count changes, want 2", len(got))
 		}
 	})
-	t.Run("a count that cannot be read back", func(t *testing.T) {
+	runInBubble(t, "a count that cannot be read back", func(t *testing.T) {
 		r := startWatchWith(t, watchStart, event(), 0, func(f *fakePoolServer) { f.readBackFails = true })
 		r.wantMessages("WATCHER-READ-FAILED", "WATCHER-READ-FAILED source=pool status=503")
 		r.wantMessages("WATCHER-PASS")
@@ -420,66 +424,90 @@ func TestAPassLogsTheCountCloudRunReports(t *testing.T) {
 	})
 }
 
+// TestAPassEndsAfter25s holds that a pass gets 25 s, no more and no less, when
+// the calendar never answers and when Cloud Run never does.
+func TestAPassEndsAfter25s(t *testing.T) {
+	silent := option.WithHTTPClient(&http.Client{Transport: watchRoundTrip(noAnswer)})
+	for _, source := range []string{"calendar", "pool"} {
+		runInBubble(t, source, func(t *testing.T) {
+			svc, err := calendarapi.NewService(t.Context(), silent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := &watchLogBuffer{}
+			deps := watchDeps{Calendar: calendar.NewReader(svc, calendar.Filter{}), Pool: realPool(t, silent),
+				Clock: newFakeClock(watchStart), Log: newLogger(logs, "watcher", slog.LevelDebug)}
+			if source == "pool" {
+				deps.Calendar = &watchCalendar{t: t}
+			}
+			clockTakes(t, 25*time.Second, func(ctx context.Context) {
+				(&watcher{deps: &deps}).pass(ctx)
+				if got, want := logs.messages(t, ""), []string{"WATCHER-READ-FAILED source=" + source + " status=none"}; !slices.Equal(got, want) {
+					t.Errorf("the pass logged %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
 // The watcher passes every 30 s on the clock, whatever a pass takes: after a
 // pass that takes 20 s the next comes 10 s later, at the next 30 s mark, and
 // after a pass that runs past a mark the next waits for the mark after. It
 // fails if the watcher waits 30 s from the end of each pass.
 func TestThePassesKeepTo30sWhenAPassTakes20s(t *testing.T) {
-	cal := &watchCalendar{}
-	r := startWatch(t, watchStart, cal, 0)
-	for _, tc := range []struct{ at, takes, next time.Duration }{
-		{30 * time.Second, 20 * time.Second, 60 * time.Second},
-		{60 * time.Second, 20 * time.Second, 90 * time.Second},
-		{90 * time.Second, 45 * time.Second, 150 * time.Second},
-	} {
-		cal.setDuring(func() { r.clock.Advance(tc.takes) })
-		r.clock.Advance(watchStart.Add(tc.at).Sub(r.clock.Now()))
-		r.passes++
-		r.clock.WaitCalls(t, r.passes)
-		if next, ok := r.clock.Next(); !ok || !next.Equal(watchStart.Add(tc.next)) {
-			t.Errorf("a pass at +%v that takes %v: the next waits until +%v, want +%v",
-				tc.at, tc.takes, next.Sub(watchStart), tc.next)
+	bubble(t, func(t *testing.T) {
+		cal := &watchCalendar{}
+		r := startWatch(t, watchStart, cal, 0)
+		for _, tc := range []struct{ at, takes, next time.Duration }{
+			{30 * time.Second, 20 * time.Second, 60 * time.Second},
+			{60 * time.Second, 20 * time.Second, 90 * time.Second},
+			{90 * time.Second, 45 * time.Second, 150 * time.Second},
+		} {
+			cal.setDuring(func() { r.clock.Advance(tc.takes) })
+			r.clock.Advance(watchStart.Add(tc.at).Sub(r.clock.Now()))
+			r.passes++
+			r.clock.WaitCalls(t, r.passes)
+			if next, ok := r.clock.Next(); !ok || !next.Equal(watchStart.Add(tc.next)) {
+				t.Errorf("a pass at +%v that takes %v: the next waits until +%v, want +%v",
+					tc.at, tc.takes, next.Sub(watchStart), tc.next)
+			}
 		}
-	}
-	var starts []time.Duration
-	for _, read := range cal.readList() {
-		starts = append(starts, read[0].Add(calendar.PoolHold).Sub(watchStart))
-	}
-	if want := []time.Duration{0, 30 * time.Second, 60 * time.Second, 90 * time.Second}; !slices.Equal(starts, want) {
-		t.Errorf("the passes read the calendar at +%v, want +%v", starts, want)
-	}
+		var starts []time.Duration
+		for _, read := range cal.readList() {
+			starts = append(starts, read[0].Add(calendar.PoolHold).Sub(watchStart))
+		}
+		if want := []time.Duration{0, 30 * time.Second, 60 * time.Second, 90 * time.Second}; !slices.Equal(starts, want) {
+			t.Errorf("the passes read the calendar at +%v, want +%v", starts, want)
+		}
+	})
 }
 
 // The watcher waits for its next 30 s mark, not for a span from a reading of
 // the clock: with a clock that moves 1 s right after each reading
 // (steppingClock), as a loaded machine can between the reading and the
-// wait, the pass after the first one still waits until +30 s, not +31 s
-// (GPT-6.1 Sol's reading of #229 at d287614f). Control: the wait made as a
-// span from the reading again fails it.
+// wait, the pass after the first one still waits until +30 s, not +31 s.
+// Control: the wait made as a span from the reading again fails it.
 func TestTheWatchersMarksHoldWhenTheClockMoves(t *testing.T) {
-	clk := newFakeClock(watchStart)
-	cal := &watchCalendar{t: t}
-	_, api := newFakePoolServer(t, 0)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	deps := watchDeps{Calendar: cal, Pool: api, Clock: &steppingClock{fakeClock: clk, step: time.Second},
-		Log: newLogger(&watchLogBuffer{}, "watcher", slog.LevelDebug)}
-	go func() { done <- runWatch(ctx, watchTestSettings, deps) }()
-	defer func() {
-		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
+	bubble(t, func(t *testing.T) {
+		clk := newFakeClock(watchStart)
+		cal := &watchCalendar{t: t}
+		_, api := newMemPoolServer(t, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		deps := watchDeps{Calendar: cal, Pool: api, Clock: &steppingClock{fakeClock: clk, step: time.Second},
+			Log: newLogger(&watchLogBuffer{}, "watcher", slog.LevelDebug)}
+		go func() { done <- runWatch(ctx, watchTestSettings, deps) }()
+		defer func() {
+			cancel()
+			if err := clockRecv(t, done, clockWaitLimit, "runWatch to return after its context ended"); err != nil {
 				t.Errorf("runWatch: %v", err)
 			}
-		case <-time.After(clockWaitLimit):
-			t.Errorf("runWatch did not return %v after its context ended", clockWaitLimit)
+		}()
+		clk.BlockUntil(t, 1)
+		if next, _ := clk.Next(); !next.Equal(watchStart.Add(watchEvery)) {
+			t.Fatalf("after the first pass the next waits until +%v, want +%v: its mark", next.Sub(watchStart), watchEvery)
 		}
-	}()
-	clk.BlockUntil(t, 1)
-	if next, _ := clk.Next(); !next.Equal(watchStart.Add(watchEvery)) {
-		t.Fatalf("after the first pass the next waits until +%v, want +%v: its mark", next.Sub(watchStart), watchEvery)
-	}
+	})
 }
 
 // watchRoundTrip answers every request a client sends with the function.
@@ -493,7 +521,7 @@ func (f watchRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { ret
 // fails if a line copies an error's text, such as a refusal's message or a
 // permission slot that holds other words.
 func TestTheWatcherLogsNoErrorText(t *testing.T) {
-	t.Run("a pass", func(t *testing.T) {
+	runInBubble(t, "a pass", func(t *testing.T) {
 		refusal := `{"error":{"code":403,"message":"Permission '` + watchSentinel + `' denied on resource: ` + watchSentinel + `",` +
 			`"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"permission":"` + watchSentinel + `"}}]}}`
 		cal := &watchCalendar{err: fmt.Errorf("list the bot user's events: %w", &googleapi.Error{Code: 500, Message: watchSentinel})}
@@ -543,62 +571,66 @@ func TestTheWatcherLogsNoErrorText(t *testing.T) {
 }
 
 func TestOnlyWatcherPassIsNotice(t *testing.T) {
-	cal := &watchCalendar{events: []calendar.Event{
-		watchEvent("unserved", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", false, 0),
-		watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
-	}}
-	r := startWatchWith(t, watchStart, cal, 0, func(f *fakePoolServer) { f.refuse = fakePoolActAs })
-	cal.set(nil, errors.New("context deadline exceeded"))
-	r.pass()
-	cal.set(nil, nil)
-	r.pool.set(func(f *fakePoolServer) { f.getFails = true })
-	r.pass()
+	bubble(t, func(t *testing.T) {
+		cal := &watchCalendar{events: []calendar.Event{
+			watchEvent("unserved", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", false, 0),
+			watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
+		}}
+		r := startWatchWith(t, watchStart, cal, 0, func(f *fakePoolServer) { f.refuse = fakePoolActAs })
+		cal.set(nil, errors.New("context deadline exceeded"))
+		r.pass()
+		cal.set(nil, nil)
+		r.pool.set(func(f *fakePoolServer) { f.getFails = true })
+		r.pass()
 
-	seen := map[string]int{}
-	for _, l := range r.logs.lines(t) {
-		kind, _, _ := strings.Cut(l.Message, " ")
-		seen[kind]++
-		if !l.marked("watcher") {
-			t.Errorf("a line without the watcher's mark as its labels: %s", l.raw)
+		seen := map[string]int{}
+		for _, l := range r.logs.lines(t) {
+			kind, _, _ := strings.Cut(l.Message, " ")
+			seen[kind]++
+			if !l.marked("watcher") {
+				t.Errorf("a line without the watcher's mark as its labels: %s", l.raw)
+			}
+			if (kind == "WATCHER-PASS") != (l.Severity == "NOTICE") {
+				t.Errorf("%s at severity %s: only WATCHER-PASS is NOTICE: %s", kind, l.Severity, l.raw)
+			}
 		}
-		if (kind == "WATCHER-PASS") != (l.Severity == "NOTICE") {
-			t.Errorf("%s at severity %s: only WATCHER-PASS is NOTICE: %s", kind, l.Severity, l.raw)
+		// A check that saw none of a kind has not checked it.
+		for _, kind := range []string{"WATCHER-START", "WATCHER-PASS", "WATCHER-READ-FAILED", "POOL-PATCH-FAILED", "EVENT-UNSERVED"} {
+			if seen[kind] == 0 {
+				t.Errorf("no %s line was written, so its severity was not checked; lines: %v", kind, seen)
+			}
 		}
-	}
-	// A check that saw none of a kind has not checked it.
-	for _, kind := range []string{"WATCHER-START", "WATCHER-PASS", "WATCHER-READ-FAILED", "POOL-PATCH-FAILED", "EVENT-UNSERVED"} {
-		if seen[kind] == 0 {
-			t.Errorf("no %s line was written, so its severity was not checked; lines: %v", kind, seen)
+		if seen["WATCHER-READ-FAILED"] != 2 {
+			t.Errorf("%d WATCHER-READ-FAILED lines, want 2 (the calendar's, then the pool's)", seen["WATCHER-READ-FAILED"])
 		}
-	}
-	if seen["WATCHER-READ-FAILED"] != 2 {
-		t.Errorf("%d WATCHER-READ-FAILED lines, want 2 (the calendar's, then the pool's)", seen["WATCHER-READ-FAILED"])
-	}
+	})
 }
 
 func TestTheWatcherSendsZeroAsACount(t *testing.T) {
-	r := startWatch(t, watchStart, &watchCalendar{}, 1)
-	patches := r.pool.patchList()
-	if len(patches) != 1 {
-		t.Fatalf("%d count changes, want 1 (from 1 to 0)", len(patches))
-	}
-	p := patches[0]
-	if got := p.query.Get("updateMask"); got != "scaling.manualInstanceCount" {
-		t.Errorf("update mask %q, want scaling.manualInstanceCount", got)
-	}
-	if !strings.Contains(p.body, `"manualInstanceCount":0`) {
-		t.Errorf("the patch's body %s does not send \"manualInstanceCount\":0", p.body)
-	}
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(p.body), &body); err != nil || len(body) != 1 || body["scaling"] == nil {
-		t.Errorf("the patch's body %s, want only scaling (err %v)", p.body, err)
-	}
-	r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=none events=")
-	var count int64
-	r.pool.set(func(f *fakePoolServer) { count = f.count })
-	if count != 0 {
-		t.Errorf("the pool's count is %d after the pass, want 0", count)
-	}
+	bubble(t, func(t *testing.T) {
+		r := startWatch(t, watchStart, &watchCalendar{}, 1)
+		patches := r.pool.patchList()
+		if len(patches) != 1 {
+			t.Fatalf("%d count changes, want 1 (from 1 to 0)", len(patches))
+		}
+		p := patches[0]
+		if got := p.query.Get("updateMask"); got != "scaling.manualInstanceCount" {
+			t.Errorf("update mask %q, want scaling.manualInstanceCount", got)
+		}
+		if !strings.Contains(p.body, `"manualInstanceCount":0`) {
+			t.Errorf("the patch's body %s does not send \"manualInstanceCount\":0", p.body)
+		}
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(p.body), &body); err != nil || len(body) != 1 || body["scaling"] == nil {
+			t.Errorf("the patch's body %s, want only scaling (err %v)", p.body, err)
+		}
+		r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=none events=")
+		var count int64
+		r.pool.set(func(f *fakePoolServer) { count = f.count })
+		if count != 0 {
+			t.Errorf("the pool's count is %d after the pass, want 0", count)
+		}
+	})
 }
 
 // watchTestEnv is the watch mode's settings with neutral values.
@@ -714,81 +746,77 @@ func watchModeEvent(id, organizer string, start time.Time) map[string]any {
 // metadata server, signJwt, token endpoint, Calendar API and Cloud Run API.
 func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
-	google := &dwdGoogle{}
-	start := time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
-	var calMu sync.Mutex
-	var authorization []string
-	cal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calMu.Lock()
-		authorization = append(authorization, r.Header.Get("Authorization"))
-		calMu.Unlock()
-		if r.URL.Path != "/calendar/v3/calendars/primary/events" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"kind": "calendar#events", "items": []any{
-			watchModeEvent("tester-call", "alice@example.com", start),
-			watchModeEvent("other-call", "carol@example.com", start.Add(time.Hour)),
-		}})
-	}))
-	t.Cleanup(cal.Close)
-	pool, poolOpts := startFakePoolServer(t, 0)
-
-	env := watchTestEnv()
-	stdout := &watchLogBuffer{}
-	var stderr bytes.Buffer
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	code := make(chan int, 1)
-	go func() {
-		code <- watchModeWith(ctx, func(k string) string { return env[k] }, stdout, &stderr, &googleClients{
-			metadata: metadata.NewClient(&http.Client{Transport: google}),
-			signIn:   []option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
-			calendar: []option.ClientOption{option.WithEndpoint(cal.URL + "/calendar/v3/")},
-			run:      poolOpts,
+	bubble(t, func(t *testing.T) {
+		google := &dwdGoogle{}
+		start := time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
+		var calMu sync.Mutex
+		var authorization []string
+		cal := memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+			calMu.Lock()
+			authorization = append(authorization, r.Header.Get("Authorization"))
+			calMu.Unlock()
+			if r.URL.Path != "/calendar/v3/calendars/primary/events" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "calendar#events", "items": []any{
+				watchModeEvent("tester-call", "alice@example.com", start),
+				watchModeEvent("other-call", "carol@example.com", start.Add(time.Hour)),
+			}})
 		})
-	}()
-	clockWaitFor(t, func() bool {
-		select {
-		case c := <-code:
-			code <- c
-			return true
-		default:
-			return len(stdout.messages(t, "WATCHER-PASS")) > 0
-		}
-	}, "the watch mode's first WATCHER-PASS")
-	cancel()
-	select {
-	case c := <-code:
-		if c != 0 {
+		pool, poolOpts := startMemPoolServer(t, 0)
+
+		env := watchTestEnv()
+		stdout := &watchLogBuffer{}
+		var stderr bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		code := make(chan int, 1)
+		go func() {
+			code <- watchModeWith(ctx, func(k string) string { return env[k] }, stdout, &stderr, &googleClients{
+				metadata: metadata.NewClient(&http.Client{Transport: google}),
+				signIn:   []option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
+				calendar: []option.ClientOption{option.WithEndpoint(cal + "/calendar/v3/")},
+				run:      poolOpts,
+			})
+		}()
+		clockWaitFor(t, func() bool {
+			select {
+			case c := <-code:
+				code <- c
+				return true
+			default:
+				return len(stdout.messages(t, "WATCHER-PASS")) > 0
+			}
+		}, "the watch mode's first WATCHER-PASS")
+		cancel()
+		if c := clockRecv(t, code, clockWaitLimit, "the watch mode to return after its context ended"); c != 0 {
 			t.Errorf("the watch mode exited %d, want 0 after its context ended; stderr: %s", c, stderr.String())
 		}
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the watch mode did not return after its context ended")
-	}
 
-	if got, want := stdout.messages(t, "WATCHER-PASS"), fmt.Sprintf("WATCHER-PASS count=1 owed=0 next_start=%s events=tester-call:false:0", start.Format(time.RFC3339)); len(got) != 1 || got[0] != want {
-		t.Errorf("WATCHER-PASS lines %q, want [%q]: only the tester's event counts", got, want)
-	}
-	if got := stdout.messages(t, "WATCHER-START"); len(got) != 1 || got[0] != "WATCHER-START pool="+fakePoolName+" org_domains=2 testers=1" {
-		t.Errorf("WATCHER-START lines %q", got)
-	}
-	google.mu.Lock()
-	claims := google.claims
-	google.mu.Unlock()
-	if len(claims) != 1 {
-		t.Fatalf("%d signed JWTs, want 1", len(claims))
-	}
-	if claims[0]["scope"] != "https://www.googleapis.com/auth/calendar.readonly" || claims[0]["sub"] != "ghost-wispr@meet.example.org" {
-		t.Errorf("the watcher signed in for scope %v as %v, want calendar.readonly as the bot user", claims[0]["scope"], claims[0]["sub"])
-	}
-	calMu.Lock()
-	defer calMu.Unlock()
-	if len(authorization) == 0 || authorization[0] != "Bearer delegated-token" {
-		t.Errorf("the calendar was read with Authorization %q, want the delegated token", authorization)
-	}
-	if patches := pool.patchList(); len(patches) != 1 || !strings.Contains(patches[0].body, `"manualInstanceCount":1`) {
-		t.Errorf("count changes %v, want one to 1 on the pool BRIDGE_POOL names", patches)
-	}
+		if got, want := stdout.messages(t, "WATCHER-PASS"), fmt.Sprintf("WATCHER-PASS count=1 owed=0 next_start=%s events=tester-call:false:0", start.Format(time.RFC3339)); len(got) != 1 || got[0] != want {
+			t.Errorf("WATCHER-PASS lines %q, want [%q]: only the tester's event counts", got, want)
+		}
+		if got := stdout.messages(t, "WATCHER-START"); len(got) != 1 || got[0] != "WATCHER-START pool="+fakePoolName+" org_domains=2 testers=1" {
+			t.Errorf("WATCHER-START lines %q", got)
+		}
+		google.mu.Lock()
+		claims := google.claims
+		google.mu.Unlock()
+		if len(claims) != 1 {
+			t.Fatalf("%d signed JWTs, want 1", len(claims))
+		}
+		if claims[0]["scope"] != "https://www.googleapis.com/auth/calendar.readonly" || claims[0]["sub"] != "ghost-wispr@meet.example.org" {
+			t.Errorf("the watcher signed in for scope %v as %v, want calendar.readonly as the bot user", claims[0]["scope"], claims[0]["sub"])
+		}
+		calMu.Lock()
+		defer calMu.Unlock()
+		if len(authorization) == 0 || authorization[0] != "Bearer delegated-token" {
+			t.Errorf("the calendar was read with Authorization %q, want the delegated token", authorization)
+		}
+		if patches := pool.patchList(); len(patches) != 1 || !strings.Contains(patches[0].body, `"manualInstanceCount":1`) {
+			t.Errorf("count changes %v, want one to 1 on the pool BRIDGE_POOL names", patches)
+		}
+	})
 }

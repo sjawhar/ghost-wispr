@@ -4,12 +4,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -199,15 +204,20 @@ func faultProbeLines(t *testing.T, r *faultRun) []string {
 // settings name, with ID tokens from the metadata server, and logs each
 // result (c-bridge-reach).
 func TestProbeNetworkLogsEachResult(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	forwarder := faultStartDNS(t, true)
-	public := faultStartDNS(t, true)
-	// httptest's certificate names example.com.
-	s, env := faultProbeSettings(t, pi, md, "example.com", forwarder, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
+	var pi *faultPi
+	var md *faultMetadata
+	var forwarder, public *faultDNS
+	var r *faultRun
+	var got []string
+	clockUnstopped(t, func() {
+		pi, md = faultStartPi(t), faultStartMetadata(t)
+		forwarder, public = faultStartDNS(t, true), faultStartDNS(t, true)
+		// httptest's certificate names example.com.
+		s, env := faultProbeSettings(t, pi, md, "example.com", forwarder, public)
+		r = faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 
 	want := []string{
 		"PROBE name=tcp_443 result=ok",
@@ -221,7 +231,7 @@ func TestProbeNetworkLogsEachResult(t *testing.T) {
 		"PROBE name=dns result=ok",
 		"PROBE name=udp_public_dns result=sent",
 	}
-	if got := faultProbeLines(t, r); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("probe lines:\n got %q\nwant %q", got, want)
 	}
 
@@ -275,14 +285,15 @@ func TestProbeNetworkLogsEachResult(t *testing.T) {
 // BRIDGE_PI_NAME fails the handshake and each request after it, so a
 // passing handshake is the name's check and not any certificate's.
 func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	forwarder := faultStartDNS(t, true)
-	public := faultStartDNS(t, false)
-	s, env := faultProbeSettings(t, pi, md, "pi.example.org", forwarder, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
+	var pi *faultPi
+	var got []string
+	clockUnstopped(t, func() {
+		pi = faultStartPi(t)
+		s, env := faultProbeSettings(t, pi, faultStartMetadata(t), "pi.example.org", faultStartDNS(t, true), faultStartDNS(t, false))
+		r := faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 
 	want := []string{
 		"PROBE name=tcp_443 result=ok",
@@ -296,7 +307,7 @@ func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
 		"PROBE name=dns result=ok",
 		"PROBE name=udp_public_dns result=sent",
 	}
-	if got := faultProbeLines(t, r); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("probe lines:\n got %q\nwant %q", got, want)
 	}
 	pi.mu.Lock()
@@ -310,15 +321,14 @@ func TestProbeNetworkRefusesACertificateForAnotherName(t *testing.T) {
 // With BRIDGE_PROBE_DNS_ADDRESS unset, the DNS probe cannot run: it says
 // UNKNOWN and why, never ok (contract A4), and the other probes still run.
 func TestProbeNetworkReportsTheDNSQueryUnknownWithNoAddress(t *testing.T) {
-	pi := faultStartPi(t)
-	md := faultStartMetadata(t)
-	public := faultStartDNS(t, true)
-	s, env := faultProbeSettings(t, pi, md, "example.com", nil, public)
-
-	r := faultApply(t, &s, env)
-	faultAccepted(t, r)
-
-	got := faultProbeLines(t, r)
+	var r *faultRun
+	var got []string
+	clockUnstopped(t, func() {
+		s, env := faultProbeSettings(t, faultStartPi(t), faultStartMetadata(t), "example.com", nil, faultStartDNS(t, true))
+		r = faultApply(t, &s, env)
+		faultAccepted(t, r)
+		got = faultProbeLines(t, r)
+	})
 	if got[8] != "PROBE name=dns result=UNKNOWN" || got[4] != "PROBE name=call_own_token result=101" {
 		t.Fatalf("probe lines = %q, want the DNS probe UNKNOWN and the others run", got)
 	}
@@ -365,4 +375,97 @@ func TestProbeNetworkLogsNoErrorText(t *testing.T) {
 			t.Errorf("a PROBE line holds the error's text: %s", line.Raw)
 		}
 	}
+}
+
+// TestAProbeStepEndsAfter10s holds that a step of probe_network that gets no
+// answer, here the first ID token's request, ends after 10 s, no more and no
+// less. Every other step fails at once, so the whole list takes that long.
+func TestAProbeStepEndsAfter10s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		var ended error // of the request that gets no answer
+		p := probeTargets{pi: piTarget{
+			addr: "no port", name: linkPiName, audience: faultAudience, metadataURL: "http://metadata.invalid", // a dial fails before it reaches the network
+			netDial: func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed },
+			metadata: &http.Client{Transport: watchRoundTrip(func(r *http.Request) (*http.Response, error) {
+				if ended == nil {
+					_, ended = noAnswer(r)
+				}
+				return nil, ended
+			})},
+		}}
+		log := &faultLog{}
+		clockLimit(t, 10*time.Second, func(ctx context.Context) error {
+			probeNetwork(ctx, &p, log.logger())
+			return ended
+		})
+		if lines := log.lines(t); len(lines) != 10 {
+			t.Fatalf("probe lines = %v, want one for each of the 10 probes", lines)
+		}
+	})
+}
+
+// TestTheForwardersReplyIsWaitedForUntilTheStepEnds holds that the probe of the
+// forwarding address waits for a reply that does not come until its step's 10 s
+// are over, no more and no less.
+func TestTheForwardersReplyIsWaitedForUntilTheStepEnds(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, far) }() // ends when the probe closes near
+		p := probeTargets{dnsAddr: "192.0.2.1:53"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		began := time.Now()
+		_, _, err := p.forwarderQuery(ctx, func(context.Context, string, string) (net.Conn, error) { return near, nil })
+		if took := time.Since(began); !errors.Is(err, os.ErrDeadlineExceeded) || took != 10*time.Second {
+			t.Fatalf("the query ended after %v: %v; want 10s, %v", took, err, os.ErrDeadlineExceeded)
+		}
+	})
+}
+
+// TestThePublicDNSProbeWaits2sForReplies holds that the probe of the public DNS
+// address waits 2 s for replies that do not come, no more and no less, and
+// counts what it sent.
+func TestThePublicDNSProbeWaits2sForReplies(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, far) }() // ends when the probe closes near
+		p := probeTargets{publicDNS: "192.0.2.1:53"}
+		began := time.Now()
+		sent, replies, err := p.publicDNSPackets(t.Context(), func(_ context.Context, network, address string) (net.Conn, error) {
+			if network != "udp" || address != p.publicDNS {
+				return nil, fmt.Errorf("dial %s %s, want udp %s", network, address, p.publicDNS)
+			}
+			return near, nil
+		})
+		if took := time.Since(began); err != nil || sent != 100 || replies != 0 || took != 2*time.Second {
+			t.Fatalf("the probe sent %d packets and got %d replies in %v, %v; want 100, 0 in 2s, nil", sent, replies, took, err)
+		}
+	})
+}
+
+// TestTheCallProbesCloseEndsAfter1s holds that the call probe gives its close
+// message 1 s, no more and no less, when the Pi opens the call and then reads
+// nothing, and that no TLS goodbye follows it: that one would have 5 s.
+func TestTheCallProbesCloseEndsAfter1s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		m := startMemLink(t)
+		// The test's own end, for a close message with no limit.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		p := probeTargets{pi: piTarget{addr: m.pi.addr(), name: linkPiName, roots: m.pi.ca.roots,
+			netDial: func(dctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := dialOnly(m.relay.pi, memTLSAddr)(dctx, network, address)
+				if err == nil {
+					context.AfterFunc(ctx, func() { _ = conn.Close() })
+				}
+				return conn, err
+			}}}
+		began := time.Now()
+		if status, err := p.call(ctx, ""); err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("the call probe = %d, %v; want 101", status, err)
+		}
+		if took := time.Since(began); took != time.Second {
+			t.Fatalf("the call probe took %v, want 1s, all of it for the close message", took)
+		}
+	})
 }

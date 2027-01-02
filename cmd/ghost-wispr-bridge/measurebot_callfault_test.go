@@ -44,7 +44,7 @@ type measureSend struct {
 // until the clock reaches its deadline and then fails, as a write to a bot
 // that reads nothing does; entered closes at the first such send. A send
 // whose deadline the test's clock never reaches gives up after
-// clockWaitLimit of real time, so a row that fails ends instead of holding
+// clockWaitLimit, so a row that fails ends instead of holding
 // the package until its timeout.
 type measureOutput struct {
 	clk       *fakeClock
@@ -262,11 +262,7 @@ func (a *measureHeld) free() { a.freeOnce.Do(func() { close(a.release) }) }
 // waitEntered waits for the held call to begin.
 func (a *measureHeld) waitEntered(t *testing.T, what string) {
 	t.Helper()
-	select {
-	case <-a.entered:
-	case <-time.After(clockWaitLimit):
-		t.Fatalf("waited %v for %s", clockWaitLimit, what)
-	}
+	clockRecv(t, a.entered, clockWaitLimit, "%s", what)
 }
 
 // measureWaitLine waits for the measuring bot's n-th MEASURE-BOT-LINE line,
@@ -314,6 +310,10 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	spec["sentinel_audio"] = base64.StdEncoding.EncodeToString([]byte{0x80, 0xFF, 0x00})
 	spec["meet_url"] = botMeetURL
 
+	source, err := os.Getwd() // faultWriteSpec leaves it
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := newBotHarness(t)
 	held := newMeasureHeld(t, h.api, line, "", 0, false)
 	h.attendee = held
@@ -328,8 +328,7 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 		t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", stop, err, h.logs.messages(t))
 	}
 	h.b = newBridge(&s, &d)
-	h.b.start(h.ctx)
-	h.settle()
+	h.turn(func() { h.b.start(h.ctx) })
 
 	clockWaitFor(t, func() bool {
 		left := h.api.callsOf("Leave")
@@ -571,7 +570,9 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 			{"callfault", "[mix.wav]"}, // control: go list sees the callfault build's embed
 			{"", "[]"},
 		} {
-			got, err := exec.Command("go", "list", "-tags", tc.tags, "-f", "{{.EmbedFiles}}", ".").Output()
+			list := exec.Command("go", "list", "-tags", tc.tags, "-f", "{{.EmbedFiles}}", ".")
+			list.Dir = source
+			got, err := list.Output()
 			if err != nil {
 				t.Fatalf("go list -tags %q: %v", tc.tags, err)
 			}
@@ -644,9 +645,9 @@ func (s *measureSpy) deadlines() []time.Time {
 func measurePipeBot(t *testing.T, sock *audioSocket, path string) {
 	t.Helper()
 	ln := memnet.Listen()
-	srv := &http.Server{Handler: sock, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: sock, ReadHeaderTimeout: clockWaitLimit}
 	go func() { _ = srv.Serve(ln) }()
-	d := websocket.Dialer{NetDialContext: ln.Dial, HandshakeTimeout: 5 * time.Second}
+	d := websocket.Dialer{NetDialContext: peerDial(t, ln), HandshakeTimeout: clockWaitLimit}
 	conn, resp, err := d.Dial("ws://measure.test"+path, nil)
 	if err != nil {
 		t.Fatalf("connect the bot that reads nothing: %v", err)
@@ -693,11 +694,7 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 		ctx, stop := m.untilEnd(t.Context())
 		defer stop()
 		clk.Advance(end.Sub(clk.Now()))
-		select {
-		case <-ctx.Done():
-		case <-time.After(clockWaitLimit):
-			t.Fatalf("the end-time context did not end at the end time %v, with the clock there", end)
-		}
+		clockRecv(t, ctx.Done(), clockWaitLimit, "the end-time context to end at %v, with the clock there", end)
 	})
 
 	t.Run("a sleep ends at its time", func(t *testing.T) {
@@ -706,15 +703,98 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 		go func() { woke <- sleepUntil(t.Context(), &steppingClock{fakeClock: clk, step: time.Second}, end) }()
 		clockWaitFor(t, func() bool { _, ok := clk.Next(); return ok }, "the sleep's wait")
 		clk.Advance(end.Sub(clk.Now()))
-		select {
-		case ok := <-woke:
-			if !ok {
-				t.Fatal("the sleep ended without its time")
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatalf("the sleep for %v did not end with the clock there", end)
+		if !clockRecv(t, woke, clockWaitLimit, "the sleep to end at %v, with the clock there", end) {
+			t.Fatal("the sleep ended without its time")
 		}
 	})
+}
+
+// TestTheMeasuringBotsDeletionGetsTwice10Minutes holds that the bridge reads the
+// measuring bot for 10 minutes for its end, and once it ended tries its
+// delete_data for 10 minutes, no more and no less each time. The reads are 5 s
+// apart, so the last one is at the 10 minutes. Reads that get no answer take
+// 10 s each: the last begins 5 s before the 10 minutes, and ends 5 s after.
+func TestTheMeasuringBotsDeletionGetsTwice10Minutes(t *testing.T) {
+	const id = "bot_9"
+	silent := silentAttendee()
+	inCall := newFakeAttendee(realClock{})
+	inCall.bots = append(inCall.bots, &bot{ID: id, State: "joined_recording"})
+	for _, tc := range []struct {
+		name, line string
+		api        attendeeAPI
+		ended      bool
+		limit      time.Duration
+	}{
+		{"a bot that never ends", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", inCall, false, 10 * time.Minute},
+		{"a bot whose reads get no answer", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", silent, false, 10*time.Minute + 5*time.Second},
+		{"a delete_data that gets no answer", "DELETE-DATA-FAILED bot=" + id, silent, true, 10 * time.Minute},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			logs := &botLogs{}
+			m := &measureBot{api: tc.api, clock: realClock{}, log: newLogger(logs, "bridge", slog.LevelDebug), done: tc.ended}
+			clockTakes(t, tc.limit, func(ctx context.Context) {
+				m.deleteWhenEnded(ctx, id)
+				got := slices.DeleteFunc(logs.messages(t), func(m string) bool { return m == "MEASURE-BOT-READ-FAILED bot="+id })
+				if want := []string{tc.line}; !slices.Equal(got, want) {
+					t.Errorf("the measuring bot's deletion logged %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+// readsAlone answers the reads of Attendee's bots at once, with bots, and no
+// other call.
+type readsAlone struct {
+	attendeeAPI
+	bots []bot
+}
+
+func (a readsAlone) Bots(context.Context) ([]bot, error) { return a.bots, nil }
+
+func (a readsAlone) Bot(context.Context, string) (bot, error) { return a.bots[0], nil }
+
+// TestEachCallOfTheMeasuringBotEndsAtItsLimit holds that a call of the
+// measuring bot that Attendee never answers ends after 10 s (callLimit), and a
+// chat line and its leave after 5 s (loopCallLimit), no more and no less.
+func TestEachCallOfTheMeasuringBotEndsAtItsLimit(t *testing.T) {
+	const id = "bot_9"
+	t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		reads []bot // what the reads answer; nil: they get no answer either
+		limit time.Duration
+		do    func(ctx context.Context, m *measureBot)
+		lines []string
+	}{
+		{"the list of what an earlier process left", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leaveLeftovers(ctx) }, []string{"MEASURE-BOT-LEFTOVER-READ-FAILED"}},
+		{"the leave of a bot that an earlier process left", []bot{{ID: id, State: "joined_recording", Measuring: true}}, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leaveLeftovers(ctx) }, []string{"MEASURE-BOT-LEFTOVER-LEAVE-FAILED bot=" + id}},
+		{"the making", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.create(ctx, t0) }, []string{"MEASURE-BOT-CREATE-FAILED"}},
+		{"a read", nil, 10 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.read(ctx, id) }, []string{"MEASURE-BOT-READ-FAILED bot=" + id}},
+		{"a chat line", nil, 5 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.typeLine(ctx, id, 1, make(chan time.Time, 1)) }, []string{"MEASURE-BOT-LINE bot=" + id + " n=1 spoken_samples=3 chat=failed"}},
+		{"the leave of a bot that ends meanwhile", []bot{{ID: id, State: "ended"}}, 5 * time.Second,
+			func(ctx context.Context, m *measureBot) { m.leave(ctx, id) }, []string{"MEASURE-BOT-LEAVE-FAILED bot=" + id, "MEASURE-BOT-END bot=" + id + " state=ended"}},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			var api attendeeAPI = silentAttendee()
+			if tc.reads != nil {
+				api = readsAlone{api, tc.reads}
+			}
+			clk, logs := newFakeClock(t0), &botLogs{}
+			m := measureUnit(api, newMeasureOutput(clk), clk, t0.Add(time.Hour), logs)
+			clockTakes(t, tc.limit, func(ctx context.Context) {
+				tc.do(ctx, m)
+				if got := logs.messages(t); !slices.Equal(got, tc.lines) {
+					t.Errorf("the measuring bot logged %q, want %q", got, tc.lines)
+				}
+			})
+		})
+	}
 }
 
 // TestTheMeasuringBotKeepsTimeWhileEachStepBlocks holds measure_bot's timing
@@ -727,6 +807,10 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 // and none is bounded past it, no slot holds two chunks or a late one (no
 // burst), and the bot is asked to leave at the end time with the clock held
 // there. A late slot is dropped and counted in the bot's output line.
+// Each row runs in a testing/synctest bubble, whose clock moves only while
+// every goroutine waits: the leave's 1 s below is measured on it, so a host
+// that stops the process cannot reach the bound, and the socket row's bot
+// is on the in-memory network (memnet).
 // Controls, each failing its row: the join read, a bot read or a chat call
 // not bounded by the end time; a pacer that sends a late chunk; a send
 // bounded past the end time; a socket write that keeps its own 2 s deadline.
@@ -743,14 +827,14 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		return api
 	}
 	// leaveAt holds that the bot is asked to leave at the end time, and
-	// soon in real time: a step that waits past the end time on its own
-	// call timeout, seconds later, is not bounded by the end time.
+	// soon on the bubble's clock: a step that waits past the end time on its
+	// own call timeout, seconds later, is not bounded by the end time.
 	leaveAt := func(t *testing.T, api *fakeAttendee, end time.Time) {
 		t.Helper()
-		began := time.Now()
+		began := momentNow()
 		clockWaitFor(t, func() bool { return len(api.callsOf("Leave")) > 0 }, "the leave at the end time, with the clock held there")
-		if took := time.Since(began); took > time.Second {
-			t.Fatalf("the leave came %v of real time after the clock reached the end time: a step of the call is not bounded by the end time", took)
+		if took := momentNow().after(t, began, time.Second); took > time.Second {
+			t.Fatalf("the leave came %v after the clock reached the end time: a step of the call is not bounded by the end time", took)
 		}
 		if left := api.callsOf("Leave"); len(left) != 1 || left[0].ID != id || !left[0].At.Equal(end) {
 			t.Fatalf("leaves %+v, want one of %s at the end time %v", left, id, end)
@@ -780,7 +864,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 			return api, out.entered
 		}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runInBubble(t, tc.name, func(t *testing.T) {
 			clk := newFakeClock(t0)
 			api := newAPI(clk)
 			out := newMeasureOutput(clk)
@@ -801,11 +885,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 					}, "the join read's return")
 				}
 			}
-			select {
-			case <-entered:
-			case <-time.After(clockWaitLimit):
-				t.Fatalf("the step did not begin at %v", from)
-			}
+			clockRecv(t, entered, clockWaitLimit, "the step to begin at %v", from)
 			clk.Advance(250 * time.Millisecond)
 			for clk.Now().Before(end) {
 				clk.Advance(50 * time.Millisecond)
@@ -818,7 +898,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		})
 	}
 
-	t.Run("a write on its socket", func(t *testing.T) {
+	runInBubble(t, "a write on its socket", func(t *testing.T) {
 		clk := newFakeClock(t0)
 		api := newAPI(clk)
 		sock := newMeasureSocket([]byte(audiosocketKey), clk.Now)
@@ -833,11 +913,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		for clk.Now().Before(seen) {
 			clk.Advance(time.Second)
 		}
-		select {
-		case <-spy.entered:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("no write began at the join read's return")
-		}
+		clockRecv(t, spy.entered, clockWaitLimit, "a write to begin at the join read's return")
 		clk.Advance(end.Sub(clk.Now()))
 		leaveAt(t, api, end)
 		// The end time falls in the first slot, so that slot's write is

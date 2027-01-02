@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,6 +105,14 @@ func TestABadRunSpecIsRefused(t *testing.T) {
 			spec := faultSpec(end)
 			spec["fault"] = "fake_pi"
 			return faultWriteSpec(t, spec)
+		}, ""},
+		{"a good one by its full path, as the instance gives it", func(t *testing.T) string {
+			path := filepath.Join(dir, "spec.json")
+			spec, err := os.ReadFile(faultWriteSpec(t, faultSpec(end)))
+			if err := errors.Join(err, os.WriteFile(path, spec, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			return path
 		}, ""},
 		{"one unknown fault as a name", func(t *testing.T) string {
 			spec := faultSpec(end)

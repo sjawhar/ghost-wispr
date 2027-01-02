@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // restartBridge stops the harness's bridge and starts a new one on the same
@@ -28,7 +28,8 @@ func restartBridge(h *botHarness) {
 }
 
 // restartProcess is one bridge process: runBridge's loop with its own audio
-// socket served over TLS, and its own link and webhook channel.
+// socket served over TLS on the in-memory network, and its own link and
+// webhook channel.
 type restartProcess struct {
 	link     *fakeLink
 	webhooks chan webhookEvent
@@ -36,22 +37,16 @@ type restartProcess struct {
 	stop     func()
 }
 
-// restartRun starts a bridge process on api and cal.
+// restartRun starts a bridge process on api and cal. Call it inside a
+// testing/synctest bubble, as audiosocketServe.
 func restartRun(t *testing.T, s *settings, api *fakeAttendee, cal *fakeCalendar, clk *fakeClock) *restartProcess {
 	t.Helper()
-	certPEM, keyFile, pool := audiosocketCert(t)
-	cert, err := loadAudioCert(certPEM, keyFile)
-	if err != nil {
-		t.Fatalf("loadAudioCert: %v", err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, pool := audiosocketCert(t)
+	ln := memnet.Listen()
 	in := make(chan audioIn, 64)
 	sock := newAudioSocket(s.BridgeKey, in, clk.Now)
 	p := &restartProcess{link: newFakeLink(), webhooks: make(chan webhookEvent),
-		srv: audiosocketServer{addr: ln.Addr().String(), pool: pool}}
+		srv: audiosocketServer{ln: ln, pool: pool}}
 	ctx, cancel := context.WithCancel(t.Context())
 	log := newLogger(io.Discard, "bridge", slog.LevelDebug)
 	served, ran := make(chan error, 1), make(chan error, 1)
@@ -79,53 +74,55 @@ func restartRun(t *testing.T, s *settings, api *fakeAttendee, cal *fakeCalendar,
 // A restarted bridge makes each bot's socket secret again from the nonce in
 // its metadata, so Attendee's reconnect on the bot's old URL is taken.
 func TestABotsSocketSecretSurvivesABridgeRestart(t *testing.T) {
-	clk := newFakeClock(botT0)
-	api := newFakeAttendee(clk)
-	cal := newFakeCalendar(clk, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
-	s := botSettingsForTest()
+	bubble(t, func(t *testing.T) {
+		clk := newFakeClock(botT0)
+		api := newFakeAttendee(clk)
+		cal := newFakeCalendar(clk, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
+		s := botSettingsForTest()
 
-	first := restartRun(t, &s, api, cal, clk)
-	first.link.recv <- *first.link.set(true, botPiHello(botTexts()))
-	clockWaitFor(t, func() bool { return len(api.callsOf("CreateBot")) == 1 }, "the first bridge's bot")
-	id := api.callsOf("CreateBot")[0].ID
-	api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: clk.Now()})
-	first.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "joined_recording", EventType: "joined_meeting"}}
-	echo := chatMessage{ID: "c1", SenderID: "bot-device", Text: botTexts().Consent, At: clk.Now()}
-	api.mu.Lock()
-	api.chats[id] = append(api.chats[id], echo)
-	api.mu.Unlock()
-	first.webhooks <- webhookEvent{Trigger: "chat_messages.update", BotID: id, Chat: &echo}
-	clockWaitFor(t, func() bool { return len(first.link.sentOf(call.TypeChatCheck)) == 1 }, "the chat check")
+		first := restartRun(t, &s, api, cal, clk)
+		first.link.recv <- *first.link.set(true, botPiHello(botTexts()))
+		clockWaitFor(t, func() bool { return len(api.callsOf("CreateBot")) == 1 }, "the first bridge's bot")
+		id := api.callsOf("CreateBot")[0].ID
+		api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: clk.Now()})
+		first.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "joined_recording", EventType: "joined_meeting"}}
+		echo := chatMessage{ID: "c1", SenderID: "bot-device", Text: botTexts().Consent, At: clk.Now()}
+		api.mu.Lock()
+		api.chats[id] = append(api.chats[id], echo)
+		api.mu.Unlock()
+		first.webhooks <- webhookEvent{Trigger: "chat_messages.update", BotID: id, Chat: &echo}
+		clockWaitFor(t, func() bool { return len(first.link.sentOf(call.TypeChatCheck)) == 1 }, "the chat check")
 
-	u, err := url.Parse(api.createdSettings()[0].SocketURL)
-	if err != nil || u.Scheme != "wss" || u.Hostname() != "localhost" {
-		t.Fatalf("the bot's socket URL %q is not wss on localhost: %v", api.createdSettings()[0].SocketURL, err)
-	}
-	conn, _, err := audiosocketDial(t, first.srv, u.Path)
-	if err != nil {
-		t.Fatalf("the first bridge refused its own bot's socket: %v", err)
-	}
-	_ = conn.Close()
-	first.stop()
-
-	second := restartRun(t, &s, api, cal, clk)
-	var taken bool
-	clockWaitFor(t, func() bool {
-		c, _, err := audiosocketDial(t, second.srv, u.Path)
-		if err == nil {
-			_ = c.Close()
-			taken = true
+		u, err := url.Parse(api.createdSettings()[0].SocketURL)
+		if err != nil || u.Scheme != "wss" || u.Hostname() != "localhost" {
+			t.Fatalf("the bot's socket URL %q is not wss on localhost: %v", api.createdSettings()[0].SocketURL, err)
 		}
-		return taken
-	}, "the restarted bridge to take the bot's old URL")
-	// Control: the restarted bridge's socket refuses a secret it was not given.
-	if c, _, err := audiosocketDial(t, second.srv, audioSocketPath+socketSecret(s.BridgeKey, "another-nonce")); err == nil {
-		_ = c.Close()
-		t.Fatal("the restarted bridge took a socket secret of no bot")
-	}
-	if n := len(api.callsOf("CreateBot")); n != 1 {
-		t.Fatalf("bots made = %d, want the one in the call", n)
-	}
+		conn, _, err := audiosocketDial(t, first.srv, u.Path)
+		if err != nil {
+			t.Fatalf("the first bridge refused its own bot's socket: %v", err)
+		}
+		_ = conn.Close()
+		first.stop()
+
+		second := restartRun(t, &s, api, cal, clk)
+		var taken bool
+		clockWaitFor(t, func() bool {
+			c, _, err := audiosocketDial(t, second.srv, u.Path)
+			if err == nil {
+				_ = c.Close()
+				taken = true
+			}
+			return taken
+		}, "the restarted bridge to take the bot's old URL")
+		// Control: the restarted bridge's socket refuses a secret it was not given.
+		if c, _, err := audiosocketDial(t, second.srv, audioSocketPath+socketSecret(s.BridgeKey, "another-nonce")); err == nil {
+			_ = c.Close()
+			t.Fatal("the restarted bridge took a socket secret of no bot")
+		}
+		if n := len(api.callsOf("CreateBot")); n != 1 {
+			t.Fatalf("bots made = %d, want the one in the call", n)
+		}
+	})
 }
 
 func TestARestartDuringAnEventJoinsAtOnce(t *testing.T) {
@@ -566,8 +563,7 @@ func TestABridgesOwnLeaveSurvivesARestartBeforeTheBotsEnd(t *testing.T) {
 		{"a leave for a lost link", func(h *botHarness) {
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLinkLost)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 		}, true},
 		{"a leave for a failed socket", func(h *botHarness) {
 			h.sockets.setClosed(true)
@@ -577,8 +573,7 @@ func TestABridgesOwnLeaveSurvivesARestartBeforeTheBotsEnd(t *testing.T) {
 		{"a leave by the leave rule, in the lost link's place", func(h *botHarness) {
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLeaveRule)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLeaveRule) })
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -659,8 +654,7 @@ func TestTheLeaveReasonIsOnRecordFromBeforeTheLeaveUntilTheEndIsDecided(t *testi
 			h.inCall()
 			h.linkDown()
 			h.advance(2 * time.Minute)
-			h.b.leave(h.ctx, calendar.EndLinkLost)
-			h.settle()
+			h.turn(func() { h.b.leave(h.ctx, calendar.EndLinkLost) })
 		}, calendar.Pending{Passed: "bot_1", Sender: "bot-device"}, true, true},
 		{"a failed socket", calendar.EndSocketFailed, func(h *botHarness, _ string) {
 			h.inCall()
@@ -853,8 +847,7 @@ func TestAnOwedBusyIsNotConfirmedOnALinkUpWhoseHelloWaits(t *testing.T) {
 					t.Errorf("B's record after a tick before the new link's hello = %+v, want the busy still owed", got)
 				}
 			}
-			h.b.onLink(h.ctx, *m)
-			h.settle()
+			h.turn(func() { h.b.onLink(h.ctx, *m) })
 			if n := len(h.link.sentOf(call.TypeBusy)); n != 2 {
 				t.Fatalf("busy sent %d times after the new link's hello, want twice: the dropped link may have lost it; B's record %+v", n, h.cal.event("evB").Pending)
 			}

@@ -8,11 +8,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // signinFrontSeen is one request that the fake web app behind the front got.
@@ -38,61 +39,64 @@ func TestTheSignInFrontForwardsOnlyBotSSO(t *testing.T) {
 		mu   sync.Mutex
 		seen []signinFrontSeen
 	)
-	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		seen = append(seen, signinFrontSeen{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Cookie: r.Header.Get("Cookie"), Host: r.Host})
-		mu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: "web_app_cookie", Value: "c1", Path: "/"})
-		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, "attendee page "+r.URL.Path)
-	}))
-	t.Cleanup(web.Close)
 	seenCount := func() int {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(seen)
 	}
-	upstream, err := url.Parse(web.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM, keyFile, pool := audiosocketCert(t)
-	cert, err := loadAudioCert(certPEM, keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
 	logs := &botLogs{}
-	addr, stop := mainServe(t, func(ctx context.Context, ln net.Listener) error {
-		return serveSigninFront(ctx, ln, cert, upstream, newLogger(logs, "bridge", slog.LevelDebug))
-	})
-	defer stop()
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12}},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	t.Cleanup(client.CloseIdleConnections)
-	// get asks the front for target as the bot's Chrome does: Host
-	// localhost:8443, with the sign-in cookie.
-	get := func(t *testing.T, target string) (int, string, []*http.Cookie) {
+	// start serves the front, with the web app behind it, on the in-memory
+	// network until the subtest ends. The get it gives asks the front for target
+	// as the bot's Chrome does: Host localhost:8443, with the sign-in cookie.
+	start := func(t *testing.T) (get func(t *testing.T, target string) (int, string, []*http.Cookie)) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodGet, "https://"+addr+target, http.NoBody)
+		upstream, err := url.Parse(memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seen = append(seen, signinFrontSeen{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Cookie: r.Header.Get("Cookie"), Host: r.Host})
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "web_app_cookie", Value: "c1", Path: "/"})
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, "attendee page "+r.URL.Path)
+		}))
 		if err != nil {
-			t.Fatalf("%s: %v", target, err)
+			t.Fatal(err)
 		}
-		req.Host = "localhost:8443"
-		req.Header.Set("Cookie", "google_meet_sign_in_session_id="+session)
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("%s: %v", target, err)
+		cert, pool := audiosocketCert(t)
+		ln := memnet.Listen()
+		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error {
+			return serveSigninFront(ctx, ln, cert, upstream, newLogger(logs, "bridge", slog.LevelDebug))
+		})
+		t.Cleanup(func() { stop() })
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext:     peerDial(t, ln),
+				TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12},
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(body), resp.Cookies()
+		t.Cleanup(client.CloseIdleConnections)
+		return func(t *testing.T, target string) (int, string, []*http.Cookie) {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodGet, "https://"+addr+target, http.NoBody)
+			if err != nil {
+				t.Fatalf("%s: %v", target, err)
+			}
+			req.Host = "localhost:8443"
+			req.Header.Set("Cookie", "google_meet_sign_in_session_id="+session)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s: %v", target, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, string(body), resp.Cookies()
+		}
 	}
 
-	t.Run("a /bot_sso/ page reaches the web app with its query and cookies", func(t *testing.T) {
+	runInBubble(t, "a /bot_sso/ page reaches the web app with its query and cookies", func(t *testing.T) {
+		get := start(t)
 		for _, tc := range []struct{ path, query string }{
 			{"/bot_sso/google_meet_sign_in", "SAMLRequest=" + samlRequest + "&RelayState=https%3A%2F%2Faccounts.google.com%2Fx"},
 			{"/bot_sso/google_meet_set_cookie", "session_id=" + session},
@@ -120,7 +124,8 @@ func TestTheSignInFrontForwardsOnlyBotSSO(t *testing.T) {
 		}
 	})
 
-	t.Run("every other path answers 404 and reaches nothing", func(t *testing.T) {
+	runInBubble(t, "every other path answers 404 and reaches nothing", func(t *testing.T) {
+		get := start(t)
 		for _, path := range []string{
 			"/admin/",
 			"/",
