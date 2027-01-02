@@ -10,8 +10,9 @@ name: Heavy
 # run's inputs, logs and artifacts.
 #
 # GitHub shows each job as a check on the commit at the tip of the branch the run was dispatched on
-# (main, unless the caller names another branch), not on the commit under test: a command that
-# fails leaves a failed Heavy check there, beside CI's.
+# (main, unless the caller names another branch), not on the commit under test. So dispatch it on a
+# scratch branch whose tip is an empty commit of its own, as the README shows: then a command that
+# fails leaves its failed Heavy check on that commit, not on main's newest commit or a pull request's.
 #
 # The inputs reach a run: script only through env:, never as ${{ }} text in the script.
 run-name: heavy ${{ inputs.token }}
