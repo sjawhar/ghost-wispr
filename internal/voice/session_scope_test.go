@@ -333,6 +333,15 @@ func TestASessionEventLeavesAnotherSessionsItems(t *testing.T) {
 					if loopHolds(s.r, "LATE-A") {
 						t.Errorf("%s of %s left the final whose callback came late, which the loop cannot place", event.name, of.id)
 					}
+					if event.name == "an end" && of.id == meetingB {
+						// B's row is decided as its conversation's close ends: read it at
+						// the settle barrier, as a reader of a closed conversation does.
+						eventually(t, "the ended meeting's conversation to settle", func() bool {
+							s.r.l.mu.Lock()
+							defer s.r.l.mu.Unlock()
+							return s.ex[of.id].talk.settled
+						})
+					}
 					got := s.items(t, of.id)
 					if want := ownItems(event.name, of.id); !sessionItemsEqual(got, want) {
 						t.Errorf("%s of %s left the loop holding of it %+v, want %+v", event.name, of.id, got, want)
