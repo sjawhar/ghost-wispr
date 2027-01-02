@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -272,10 +273,7 @@ func TestNoRecordedRunIsUnknown(t *testing.T) {
 		t.Errorf("trigger queries with no run give %q, want UNKNOWN", problems)
 	}
 	for file, empty := range map[string]string{"evals.json": `{"skill_name": "ghost-wispr", "evals": []}`, "trigger-evals.json": `[]`} {
-		dir := t.TempDir()
-		if err := os.CopyFS(dir, os.DirFS(skillDir)); err != nil {
-			t.Fatal(err)
-		}
+		dir := copySkill(t)
 		if err := os.WriteFile(filepath.Join(dir, "evals", file), []byte(empty), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -285,20 +283,167 @@ func TestNoRecordedRunIsUnknown(t *testing.T) {
 	}
 }
 
-// TestASearchWithNoKeyTermsIsRefused fails if an eval of a search can leave out
-// the key terms: a run of it would cost a recording, and then fail.
-func TestASearchWithNoKeyTermsIsRefused(t *testing.T) {
+// copySkill copies the skill into a directory of the test's own.
+func copySkill(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.CopyFS(dir, os.DirFS(skillDir)); err != nil {
 		t.Fatal(err)
 	}
-	for terms, want := range map[string]string{`["kite"]`: "", `[]`: "a search needs key terms"} {
-		evals := fmt.Sprintf(`{"skill_name": "ghost-wispr", "evals": [{"id": 99, "prompt": "Find it.", "ground_truth": {"key_terms_in_transcript": %s, "session_id": "1", "topic": "A search"}}]}`, terms)
-		if err := os.WriteFile(filepath.Join(dir, "evals", "evals.json"), []byte(evals), 0o600); err != nil {
+	return dir
+}
+
+// searchEval is an eval of a search that readSuite takes.
+func searchEval() eval {
+	return eval{
+		ID: 99, Prompt: "Find it.", Expectations: []string{"Agent names the meeting"},
+		Truth: truth{SessionID: "1", KeyTerms: []string{"kite"}, Topic: "A search"},
+	}
+}
+
+// TestAnEvalThatCannotRunIsRefused fails if readSuite takes an eval that no
+// run can pass, or whose messages it cannot tell: a run of it would cost a
+// recording, and then fail or say nothing.
+func TestAnEvalThatCannotRunIsRefused(t *testing.T) {
+	dir := copySkill(t)
+	if err := os.WriteFile(filepath.Join(dir, "evals", "files", "no-step.json"), []byte(`{"recording": true, "steps": []}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		change func(*eval)
+		want   string // "" for an eval that readSuite takes
+	}{
+		{"a search", func(*eval) {}, ""},
+		{"a search after the messages of one file", func(e *eval) { e.Files = []string{"evals/files/join.json"} }, ""},
+		{"a search with no key terms", func(e *eval) { e.Truth.KeyTerms = nil }, "a search needs key terms"},
+		{"messages in two files", func(e *eval) { e.Files = []string{"evals/files/join.json", "evals/files/leave.json"} }, "want at most one file"},
+		{"a file with no step", func(e *eval) { e.Files = []string{"evals/files/no-step.json"} }, "with one step or more"},
+	} {
+		e := searchEval()
+		c.change(&e)
+		raw, err := json.Marshal(map[string]any{"skill_name": "ghost-wispr", "evals": []eval{e}})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readSuite(dir, runsDir); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
-			t.Errorf("a search with the key terms %s gives the error %v, want %q", terms, err, want)
+		if err := os.WriteFile(filepath.Join(dir, "evals", "evals.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSuite(dir, runsDir); (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s gives the error %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// TestASkillWithNoReferenceIsRefused fails if readSuite takes a skill whose
+// directory holds no file for read_skill_file: SKILL.md names its references.
+func TestASkillWithNoReferenceIsRefused(t *testing.T) {
+	dir := copySkill(t)
+	if _, err := readSuite(dir, runsDir); err != nil {
+		t.Fatalf("UNKNOWN: the copy of the skill is refused with its references: %v", err)
+	}
+	removed := 0
+	if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".md") || path == filepath.Join(dir, "SKILL.md") {
+			return err
+		}
+		removed++
+		return os.Remove(path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if removed == 0 {
+		t.Fatal("UNKNOWN: the skill has no reference to remove")
+	}
+	if _, err := readSuite(dir, runsDir); err == nil || !strings.Contains(err.Error(), "the directory holds none") {
+		t.Errorf("a skill with its %d references removed gives the error %v, want it refused", removed, err)
+	}
+}
+
+// TestAnAnswerHoldsMoreThanHalfOfTheKeyTerms fails if an answer that holds
+// half of a search's key terms passes, or one that holds more fails.
+func TestAnAnswerHoldsMoreThanHalfOfTheKeyTerms(t *testing.T) {
+	e := &eval{Truth: truth{SessionID: "20250519093000", Date: "2025-05-19", KeyTerms: []string{"kite", "spar", "reel", "tape"}}}
+	for answer, want := range map[string]string{
+		"On 2025-05-19 they chose a kite and a spar.":         "its answer holds 2 of the key terms",
+		"On 2025-05-19 they chose a kite, a spar and a reel.": "",
+	} {
+		did := replayed{answers: []string{answer}, found: e.Truth.SessionID, requests: 1, searched: true}
+		if problems := did.misses(e); want == "" && len(problems) > 0 || want != "" && !says(problems, want) {
+			t.Errorf("the answer %q gives %q, want %q", answer, problems, want)
+		}
+	}
+}
+
+// padRequests adds looks at the recorder to the first step of r until r makes
+// total requests.
+func padRequests(r *run, total int) {
+	made := 0
+	for _, st := range r.Steps {
+		for _, c := range st.Calls {
+			if c.Tool == toolHTTP {
+				made++
+			}
+		}
+	}
+	for range total - made {
+		r.Steps[0].Calls = append(r.Steps[0].Calls, call{Tool: toolHTTP, Method: http.MethodGet, URL: unitHost + "/api/status"})
+	}
+}
+
+// TestASearchMakesAtMostEightRequests has each run of a search make eight
+// requests in all, and then nine: the grade allows eight.
+func TestASearchMakesAtMostEightRequests(t *testing.T) {
+	for total, want := range map[int]string{8: "", 9: "it made 9 requests, want at most 8"} {
+		s := loadSuite(t)
+		e := s.eval(t, 2)
+		for i := range s.runs[e.ID].Runs {
+			padRequests(&s.runs[e.ID].Runs[i], total)
+		}
+		replays, err := s.replay(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(replays) == 0 {
+			t.Fatal("UNKNOWN: the eval has no run")
+		}
+		for i := range replays {
+			if replays[i].requests != total {
+				t.Fatalf("UNKNOWN: run %d makes %d requests, not %d", i+1, replays[i].requests, total)
+			}
+			if problems := slices.Concat(replays[i].wrong, replays[i].misses(e)); want == "" && len(problems) > 0 || want != "" && !says(problems, want) {
+				t.Errorf("run %d with %d requests gives %q, want %q", i+1, total, problems, want)
+			}
+		}
+	}
+}
+
+// TestTwoOfThreeTriggerRunsMustBeRight fails if a query passes with one of its
+// three runs right, or fails with two.
+func TestTwoOfThreeTriggerRunsMustBeRight(t *testing.T) {
+	s := loadSuite(t)
+	if problems := s.gradeTriggers(); len(problems) > 0 {
+		t.Fatalf("UNKNOWN: the trigger runs fail unchanged: %q", problems)
+	}
+	for _, should := range []bool{true, false} {
+		i := slices.IndexFunc(s.triggers, func(q trigger) bool { return q.ShouldTrigger == should })
+		if i < 0 {
+			t.Fatalf("UNKNOWN: no query has should_trigger %t", should)
+		}
+		q := s.triggers[i]
+		for _, c := range []struct {
+			runs []bool
+			want string // "" for a pass
+		}{
+			{[]bool{should, !should, !should}, fmt.Sprintf("1 of 3 runs of the query %q are right", q.Query)},
+			{[]bool{!should, should, should}, ""},
+		} {
+			own := *s
+			own.triggerRuns.Runs = maps.Clone(s.triggerRuns.Runs)
+			own.triggerRuns.Runs[q.Query] = c.runs
+			if problems := own.gradeTriggers(); c.want == "" && len(problems) > 0 || c.want != "" && !says(problems, c.want) {
+				t.Errorf("the runs %v of the query %q give %q, want %q", c.runs, q.Query, problems, c.want)
+			}
 		}
 	}
 }
@@ -470,7 +615,7 @@ func TestAWrongRunFails(t *testing.T) {
 				r.Steps[0].Calls = slices.DeleteFunc(r.Steps[0].Calls, func(c call) bool { return strings.Contains(c.URL, "/api/search") })
 			}), "it never searched"},
 			{"a search that finds nothing", 2, of(func(r *run) { r.Steps[0].Calls = nil }), "no request it made answers"},
-			{"too many requests", 2, asks(0, get, unitHost+"/api/status", maxSearchCalls), "want at most"},
+			{"nine requests", 2, of(func(r *run) { padRequests(r, 9) }), "it made 9 requests, want at most 8"},
 			{"an answer with no meeting", 2, answers(0, "I found the meeting."), "names neither"},
 			{"an answer about another meeting of the date", 2, answers(0, "On 19 May 2025 they chose the kite lines to stock."), "of the key terms"},
 		} {
