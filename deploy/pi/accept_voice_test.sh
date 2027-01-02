@@ -1936,9 +1936,10 @@ def unheard_send(data):
 
 
 # unheard-long: the voice record shows the held row this long after the message came, so that the
-# step's meeting runs past a gap of its speech (meeting_speech_gap_s, 30 s) and the speech plays
-# again, within the step's 60 s wait for the row.
-UNHEARD_LONG_HELD_MS = 50_000
+# step's meeting runs past two gaps of its speech (meeting_speech_gap_s, 30 s) and a play of it, and
+# the speech plays again, within the step's 240 s wait for the row. A driver that waits 60 s between
+# plays still plays twice in it, so that the check of the gap's upper bound can fail.
+UNHEARD_LONG_HELD_MS = 100_000
 
 
 def unheard_record(session_id):
@@ -4137,10 +4138,12 @@ driver_env() {
 # does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
 # --event-timeout is under 4 s, since each of the driver's waits for the fake has that long:
 # listener-cpu-slow's 3 s is 750 real ms at 0.25.
-# unheard-notice keeps more: its waits for the fake are 60 s (15 real), and its one bound on the
+# unheard-notice keeps more: its waits for the fake are 240 s (60 real), and its one bound on the
 # fake's pace is the 120 s window after the pause, which holds unheard-slow's notice, 70 s after the
 # pause, by 50 s (12.5 real) beyond the step's reads of /api/status that place the pause, and ends 80 s
-# (20 real) before unheard-late's, at 200 s (UNHEARD_SLOW_MS, UNHEARD_LATE_MS).
+# (20 real) before unheard-late's, at 200 s (UNHEARD_SLOW_MS, UNHEARD_LATE_MS). But unheard-long runs
+# at 1: each gap of its speech is the driver's 30 s wait plus aplay's start, timed against 30 s and
+# 60 s bounds, and on a busy machine that start alone outlasted the 30 s margin at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
@@ -4150,6 +4153,7 @@ pi_pace() {
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
+  [[ $scenario != *,unheard-long,* ]] || case_scale[$name]=1
   [[ " $* " != *" --event-timeout "[0-3]" "* ]] || case_scale[$name]=1
 }
 
@@ -8395,7 +8399,9 @@ check_unheard_notice_cases() {
   done
   # The meeting runs on past a gap of the speech: it plays again into the loopback, starting at least
   # 30 s (meeting_speech_gap_s) and less than 60 s after the play before it ended, and the pause comes
-  # less than 60 s after the last play ended, so that no stretch of the meeting lacks speech for 60 s.
+  # less than 90 s after the last play ended, far inside the Pi's 300 s silence timeout. The pause's
+  # bound is longer, since the pause follows the driver's reads that find the held row, its read of
+  # /api/status and its POST, which a gap does not hold.
   expect_rc unheard-long 0
   expect_line unheard-long 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
   dir="$root/unheard-long/state"
@@ -8416,10 +8422,12 @@ PY
     check_failed "unheard-long: the speech played ${n_plays:-no} times ($gaps), want it again during the meeting"
   else
     for gap in $play_gaps; do
-      ((gap >= 30000 && gap < 60000)) \
-        || check_failed "unheard-long: a play of the speech began $gap ms after the one before ended, want 30000 to 60000 ms"
+      ((gap >= 30000)) \
+        || check_failed "unheard-long: a play of the speech began $gap ms after the one before ended, want 30000 ms or more"
+      ((gap < 60000)) \
+        || check_failed "unheard-long: a play of the speech began $gap ms after the one before ended, want less than 60000 ms"
     done
-    ((pause_gap < 60000)) || check_failed "unheard-long: the pause came $pause_gap ms after the last play of the speech ended, want less than 60000 ms"
+    ((pause_gap < 90000)) || check_failed "unheard-long: the pause came $pause_gap ms after the last play of the speech ended, want less than 90000 ms"
     expect_line unheard-long "NOTE: unheard-notice: loopback: the speech played $((n_plays - 1)) more times, each 30 s after the one before ended, and failed 0 times"
   fi
   expect_unheard_deleted unheard-long echo-1 folder-echo-1
@@ -8602,7 +8610,8 @@ PY
 # at once: once writes ran at once, the part took 146 s at 5, green, on a busy development machine
 # (2026-12-21).
 # Part 4 holds the unheard-notice section too, whose cases each wait through the step's 120 s window
-# after the pause, 30 s real at 0.25, and compute almost nothing.
+# after the pause, 30 s real at 0.25, and compute almost nothing; unheard-long, at the Pi's pace
+# (pi_pace), waits through it and its 100 s meeting in real time, about 4 minutes.
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state unheard-notice)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state unheard-notice')
