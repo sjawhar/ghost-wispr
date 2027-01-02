@@ -209,15 +209,17 @@ Steps:
                       starts meanwhile, whose part it reports UNKNOWN. Needs a person.
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
-  agent-join          c-join-pi, with a person at the Pi, on the unit as it runs: the person starts
-                      a meeting with the power button and reads a test text aloud, two test Envoy
-                      sessions join it with JOIN and read the ranges their pointers name, one
-                      leaves with LEAVE and the other leaves with the meeting, and the page lists
-                      each join and leave. It then deletes one line's words with "Delete text" and
-                      reads the meeting again. A pointer must come within 90 s after the unit
-                      stored the line it names, and the step prints that time. It prints counts
-                      and times, never a word. It writes no .env and restarts no unit, and deletes
-                      each meeting it recorded, on the unit and on Drive. Needs a person.
+  agent-join          c-join-pi in loopback mode, with no person: the unit restarts with its
+                      microphone and speaker on the ALSA loopback (nothing plays in the room), a
+                      plain resume starts an ordinary meeting, and --speech plays into it at
+                      least every 30 s until the pause. Two test Envoy sessions join it with JOIN
+                      and read the ranges their pointers name, one leaves with LEAVE and the
+                      other with the meeting, and the page lists each join and leave. It then
+                      deletes one line's words with "Delete text" and reads the meeting again.
+                      A pointer must come within 90 s after the unit stored the line it names,
+                      and the step prints that time. It prints counts and times, never a word.
+                      Its exit restores the .env, restarts the unit paused, and deletes each
+                      meeting it recorded, on the unit and on Drive. Needs --speech.
 
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
@@ -422,7 +424,8 @@ readonly unit attached
 restarts_unit=true
 case $step in
   ask-agent | write-acts) changes_unit=true ;;
-  measure-echo | agent-join) changes_unit=true restarts_unit=false ;;
+  measure-echo) changes_unit=true restarts_unit=false ;;
+  agent-join) changes_unit=true ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   wake-text) changes_unit=true ;;
   reach | agent-send-state) changes_unit=false ;;
@@ -1906,7 +1909,8 @@ step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
-# agent-join has begun to record a meeting: its exits clean up (join_cleanup), never restore.
+# agent-join has begun to record a meeting: its exits delete what it recorded (join_cleanup), and
+# then restore the .env and the unit.
 join_started=false
 write_dispatch_url=
 write_token=
@@ -1942,13 +1946,16 @@ on_exit() {
     status=1
   fi
   stop_ws
+  # agent-join deletes the meetings it recorded while the unit that recorded them still runs, so
+  # that a restart cuts short no sync the cleanup waits on for a Drive folder; restore then puts
+  # the .env back and leaves the unit paused.
+  if [[ $join_started == true ]] && ! join_cleanup; then
+    status=1
+  fi
   if [[ $changed == true ]] && ! restore; then
     status=1
   fi
   if [[ $echo_started == true ]] && ! echo_cleanup; then
-    status=1
-  fi
-  if [[ $join_started == true ]] && ! join_cleanup; then
     status=1
   fi
   if [[ $attached == true || $changed != true || $env_restored == true ]]; then
@@ -6324,9 +6331,9 @@ readonly pointer_window_s=$((pointer_interval_s + 30))
 # most 500 ppm, 300 ms in the step's ten minutes; a step of it, as NTP makes one, moves it by the
 # whole step, and every time measured across it by as much.
 readonly wall_drift_ms=500
-# How often the person reads the test text again while a meeting runs: twice in each window the step
-# judges, so that the unit has a line to name in it and the silence timeout (300 s on the Pi) never
-# ends the recorder session before the person pauses it.
+# How often the step plays --speech again while a meeting runs: twice in each window it judges, so
+# that the unit has a line to name in it and the silence timeout (300 s on the Pi) never ends the
+# recorder session before the step pauses it.
 readonly speak_every_s=30
 # The longest the step waits for a meeting's refinement, which replaces its lines and their times
 # once, before the deletion reads them.
@@ -6359,9 +6366,9 @@ voice_session=
 # agent_offset is the Pi's wall clock less CLOCK_MONOTONIC as the agent stamped its registration
 # (clock_offset), against which each pointer measured from a line's stored time is checked.
 declare -A agent_pid=() agent_in=() agent_log=() agent_session=() agent_read=() agent_offset=()
-# The recorder sessions the person started during the step, which its cleanup deletes.
+# The recorder sessions the step started, which its cleanup deletes.
 join_sessions=()
-# When the person last read the test text, on the driver's clock.
+# When the step last played --speech, on the driver's clock.
 spoke_at=0
 # The message an agent received that the step read last, and the end of the range it names.
 pointer_text=
@@ -6380,15 +6387,24 @@ lines_read=
 line_ms=0
 line_stored_ms=
 
-# speak_now: the person reads the test text aloud. The step reads the lines the unit stored only to
-# count them, and prints no word of them.
+# speak_now: play --speech into the loopback (play_clip), one reading of the meeting. The step reads
+# the lines the unit stored only to count them, and prints no word of them.
 speak_now() {
-  ask_person 'Read the test text aloud now, about ten seconds of it, then type done.'
+  play_clip "$step: speech" "$speech"
   spoke_at=$(now_ms)
 }
 
-# keep_speaking: ask for another reading once the last one was speak_every_s ago, so that a wait of
-# the step leaves no minute of the meeting silent.
+# join_pause and join_resume: end and start a meeting through the unit's API: POST /api/pause, and a
+# plain POST /api/resume (no test_session), which opens an ordinary meeting, not a test session.
+join_pause() {
+  api_post /api/pause >/dev/null || fail "$step: POST /api/pause failed"
+}
+join_resume() {
+  api_post /api/resume >/dev/null || fail "$step: POST /api/resume failed"
+}
+
+# keep_speaking: play --speech again once the last clip was speak_every_s ago, so that a wait of the
+# step leaves no minute of the meeting silent.
 keep_speaking() {
   (($(now_ms) - spoke_at < speak_every_s * 1000)) || speak_now
 }
@@ -6536,7 +6552,7 @@ read_live_pointers() {
 }
 
 # wait_pointer NAME DEADLINE_MS: the next pointer of NAME, before DEADLINE_MS on the driver's clock,
-# with the person reading again as the meeting needs it; 1 when none came. A log it cannot read is
+# playing --speech again as the meeting needs it; 1 when none came. A log it cannot read is
 # read again until the deadline, and is UNKNOWN there: no pointer in a window the step could not
 # read is no answer about the unit.
 wait_pointer() {
@@ -6618,9 +6634,8 @@ pointer_after_line() {
 # wait_last_pointer NAME FROM_MS SESSION: the next pointer of NAME that says its join is over,
 # within the window R3 gives it from FROM_MS (pointer_by). A pointer of SESSION that says it is not
 # over was sent while the meeting was still recording: the unit's round runs on its own interval,
-# and between the step's last read and the press of the power button stands a person, reading a
-# line aloud and walking to the button, so such a round fires there on a unit that is doing exactly
-# what R3 asks. Each of those is read and left behind, and the count of them is printed. It returns
+# and between the step's last read and its pause stands a clip of --speech, whose line the unit
+# stores, so such a round fires there on a unit that is doing exactly what R3 asks. Each of those is read and left behind, and the count of them is printed. It returns
 # 1 when no last pointer came in time.
 wait_last_pointer() {
   local skipped=0 named
@@ -6636,7 +6651,7 @@ wait_last_pointer() {
     || note "$step: $1 got $skipped pointers of recorder session $3 before its last one, each sent while the meeting still recorded"
 }
 
-# quiet_window NAME UNTIL_MS WHAT: wait to UNTIL_MS with the person reading, and return 0 when NAME
+# quiet_window NAME UNTIL_MS WHAT: wait to UNTIL_MS with --speech playing, and return 0 when NAME
 # got no message in the meantime; otherwise the message is in pointer_text and it returns 1.
 quiet_window() {
   while (($(now_ms) < $2)); do
@@ -6690,7 +6705,7 @@ refined_already() {
 window_grew() {
   count_lines "$1" "$3"
   ((line_count > $2)) \
-    || unknown "$step: $3: the unit stored no line of recorder session $1 in this window ($2 lines before it, $line_count after): the room was silent or the transcript heard nothing, so the window judges no pointer"
+    || unknown "$step: $3: the unit stored no line of recorder session $1 in this window ($2 lines before it, $line_count after): the loopback was silent or the transcript heard nothing, so the window judges no pointer"
 }
 
 # pointer_in_window NAME FROM_MS SESSION BEFORE WHAT WINDOW: pointer_by NAME FROM_MS WHAT. When none
@@ -6705,7 +6720,7 @@ pointer_in_window() {
 # wait_line SESSION BEFORE WHAT: wait until the unit holds more than BEFORE lines of SESSION, and
 # set line_ms to when the step first saw them, on now_ms's clock, and line_stored_ms to the stored
 # time of the first of them (line_stored), on the unit's wall clock. The step reads every 0.5 s
-# while nothing else holds it, but a person it asks to read again, and a loaded machine, hold it
+# while nothing else holds it, but a clip of --speech it plays again, and a loaded machine, hold it
 # longer: line_ms can come well after the store, and only line_stored_ms is the store's own time.
 wait_line() {
   local deadline=$(($(now_ms) + answer_timeout * 1000))
@@ -6717,7 +6732,7 @@ wait_line() {
       return 0
     fi
     (($(now_ms) < deadline)) \
-      || fail "$step: $3: the unit stored no line of recorder session $1 within $answer_timeout s of the person reading the test text aloud"
+      || fail "$step: $3: the unit stored no line of recorder session $1 within $answer_timeout s of the step playing --speech into the loopback"
     keep_speaking
     sleep 0.5
   done
@@ -6740,7 +6755,7 @@ line_stored() {
     || unknown "$step: $3: GET /api/sessions/$1/segments gave ${#stored[@]} lines with a stored time, not the $(($2 + 1)) the step counted"
 }
 
-# wait_meeting: the recorder session the person started, in meeting_id, once the unit records and
+# wait_meeting: the recorder session the step's resume started, in meeting_id, once the unit records and
 # has heard words. A test session, whose words never leave the unit and which sends no pointer, is
 # not the meeting this step needs.
 meeting_id=
@@ -6750,7 +6765,7 @@ wait_meeting() {
     status_json=$(api_status 2>/dev/null) && id=$(jq -r '.active_session_id // empty' <<<"$status_json")
     [[ -n $id ]] && break
     (($(now_ms) < deadline)) \
-      || fail "$step: the unit opened no recorder session within $answer_timeout s of the person reading the test text aloud"
+      || fail "$step: the unit opened no recorder session within $answer_timeout s of the step playing --speech into the loopback"
     keep_speaking
     sleep 0.5
   done
@@ -6761,15 +6776,15 @@ wait_meeting() {
   join_sessions+=("$id")
 }
 
-# wait_paused WHAT: wait for the unit to stop capturing, as the person's press of the power button
-# makes it, which ends the meeting it was recording.
+# wait_paused WHAT: wait for the unit to stop capturing, as POST /api/pause makes it, which ends the
+# meeting it was recording.
 wait_paused() {
   local deadline=$(($(now_ms) + event_timeout * 1000)) state=
   while :; do
     status_json=$(api_status 2>/dev/null) && state=$(jq -r '.capture_state // empty' <<<"$status_json")
     [[ -n $state && $state != capturing ]] && break
     (($(now_ms) < deadline)) \
-      || fail "$step: $1: /api/status still reads capture_state ${state:-nothing} $event_timeout s after the press of the power button"
+      || fail "$step: $1: /api/status still reads capture_state ${state:-nothing} $event_timeout s after POST /api/pause"
     sleep 0.2
   done
 }
@@ -6852,7 +6867,7 @@ read_pointer() {
   p_ended=$(pointer_field ended "$pointer_text")
   p_read=$(pointer_field read "$pointer_text")
   [[ $p_session == "$session" ]] \
-    || fail "$step: $what: the pointer names recorder session ${p_session:-none}, and the person is recording $session"
+    || fail "$step: $what: the pointer names recorder session ${p_session:-none}, and the step is recording $session"
   if ! { whole_number "$p_since" && whole_number "$p_to" && whole_number "$p_lines"; }; then
     fail "$step: $what: the pointer's since (${p_since:-none}), to_ms (${p_to:-none}) or lines (${p_lines:-none}) is no whole number"
   fi
@@ -6930,7 +6945,8 @@ joined_of() {
 # NAME, with its Envoy session title and its join time, and no leave time yet. The title is waited
 # for as the row is: a unit whose read of the hub's registry did not answer within its 5 s at the
 # JOIN stores an empty title and fills it in a later round, so a title that is not there yet is a
-# unit still working, and only one that is missing a whole pointer window later is a fault.
+# unit still working, and only one that is missing a whole pointer window later is a fault. It plays
+# --speech again as the meeting needs it (keep_speaking), so that the wait leaves no minute silent.
 wait_listed() {
   local row_by=$(($(now_ms) + event_timeout * 1000)) title_by listed_title=''
   title_by=$(($(now_ms) + pointer_window_s * 1000))
@@ -6944,6 +6960,7 @@ wait_listed() {
       (($(now_ms) < row_by)) \
         || fail "$step: the page of recorder session $2 does not list $1 (${agent_session[$1]}) within $event_timeout s of its JOIN; it lists $(jq -c 'map(.agent)' <<<"$joined_json" 2>/dev/null)"
     fi
+    keep_speaking
     sleep 0.5
   done
   jq -e '((.joined_at // "") | strings | length > 0) and ((.left_at // "") == "")' >/dev/null <<<"$joined_row" \
@@ -6952,7 +6969,8 @@ wait_listed() {
 }
 
 # wait_left NAME SESSION REASON: wait for the page of SESSION to show NAME's leave time, with the
-# reason REASON, and keep that time, as the page gives it, in left_at.
+# reason REASON, and keep that time, as the page gives it, in left_at. It plays --speech again as the
+# meeting needs it (keep_speaking).
 left_at=
 wait_left() {
   local deadline=$(($(now_ms) + event_timeout * 1000)) why left=''
@@ -6963,6 +6981,7 @@ wait_left() {
     [[ -n $left ]] && break
     (($(now_ms) < deadline)) \
       || fail "$step: the page of recorder session $2 shows no leave time for $1 within $event_timeout s: $joined_row"
+    keep_speaking
     sleep 0.5
   done
   why=$(jq -r '.leave_reason // ""' <<<"$joined_row")
@@ -7129,14 +7148,13 @@ stop_agents() {
   done
 }
 
-# join_cleanup: on every exit once the step has begun to record: end the test Envoy sessions; pause
-# capture, which ends the meeting the person started, and put it back as the step found it
-# (capture_back); delete each meeting the step recorded and each ordinary session that started
-# during it, which its own presses opened, on the unit and then its Drive folder with the Pi's own
-# identity, unless the unit never syncs it (drive_folder_of); and read that capture, the saved
-# capture state, the .env and the unit's process are as the step found them. Each part prints its
-# line and the next runs whatever happened; it returns 1 if any failed. It uses no fail or unknown,
-# which would end the exit.
+# join_cleanup: on every exit once the step has begun to record, before restore puts the .env and
+# the unit back: end the test Envoy sessions; pause capture if it records, which ends the meeting;
+# delete each meeting the step recorded and each ordinary session that started during it, which its
+# own resumes opened, on the unit and then its Drive folder with the Pi's own identity, unless the
+# unit never syncs it (drive_folder_of), naming each. Each part prints its line and the next runs
+# whatever happened; it returns 1 if any failed. It uses no fail or unknown, which would end the
+# exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 join_cleanup() {
   local result=0 id folder folder_read never left=() status_json
@@ -7151,17 +7169,14 @@ join_cleanup() {
         result=1
       fi
     fi
-    # A pause leaves a unit whose paused listener is on listening, where the step may have found
-    # capture closed.
-    capture_back "$step: cleanup:" "$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)" || result=1
   else
     printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status\n' "$step" "$unit" "$api"
     result=1
   fi
-  # A meeting the step started and never read, as an exit between the press of the power button and
-  # the read of /api/status leaves, is the step's too: the room was told a test recording runs, so
-  # the cleanup deletes it on the unit and on Drive like the rest. Every ordinary session the unit
-  # did not list before the step began is one the step's presses started.
+  # A meeting the step started and never read, as an exit between its resume and its read of
+  # /api/status leaves, is the step's too, so the cleanup deletes it on the unit and on Drive like
+  # the rest. Every ordinary session the unit did not list before the step began is one the step's
+  # resumes started.
   if new_sessions; then
     for id in "${new_ordinary[@]}"; do
       [[ " ${join_sessions[*]} " != *" $id "* ]] || continue
@@ -7222,16 +7237,28 @@ join_cleanup() {
     printf 'FAIL: %s: cleanup: cannot list the unit'"'"'s sessions (GET /api/sessions), so what the step left is not known\n' "$step"
     result=1
   fi
-  unit_as_found "$step:" || result=1
   return "$result"
 }
 
-# join_precondition: before any change, what the step reads and what its exit puts back: the Envoy
-# hub and the voice's own Envoy session, which its agents send to; the capture state and the process
-# the step found; the .env's checksum; and every session the unit holds already, which the step
-# leaves.
+# join_precondition: before any change, what the step reads: --speech, the clip it plays; the
+# unit's pointer interval, which its windows and its bound on a leave are built on; the Envoy hub
+# and the voice's own Envoy session, which its agents send to; and every session the unit holds
+# already, which the step leaves. Each one missing is a refusal, or UNKNOWN, with nothing changed.
 join_precondition() {
-  local db id
+  local db id interval
+  [[ -n $speech ]] || refuse "$step needs --speech, the clip of speech it plays into the loopback"
+  # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
+  # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
+  # shorter one would fail a correct unit, so the step judges the shipped interval only. R3 states
+  # its 90 s at that interval ("This holds at the default interval"), so a unit at another one is
+  # outside R3, not failing it: its bound is UNKNOWN there, and never a pass. The shipped config
+  # sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer.
+  interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
+  case $interval in
+    60s | 1m | 1m0s) ;;
+    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on: R3's bound of $pointer_window_s s is UNKNOWN on this unit" ;;
+    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other: R3 states its bound of $pointer_window_s s at ${pointer_interval_s}s, and that bound is UNKNOWN on this unit" ;;
+  esac
   envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
     || refuse 'the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   envoy_url=${envoy_url%/}
@@ -7253,42 +7280,32 @@ join_precondition() {
   done
 }
 
-# step_agent_join: verification c-join-pi, with a person at the Pi, on the unit as it runs: its own
-# microphone, its .env untouched and no restart. The person starts a meeting with the power button
-# and reads a test text aloud; two test Envoy sessions join it, read the ranges their pointers name,
-# and leave, one with LEAVE and one with the meeting's end; the page lists each join and leave; and
-# the step deletes one line's words and reads the meeting again. It prints counts and times and
-# never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
+# step_agent_join: verification c-join-pi in loopback mode, with no person: the unit restarts with
+# its microphone and speaker on the loopback, so that nothing plays in the room, a plain resume
+# starts the meeting and --speech is its speech. Two test Envoy sessions join it, read the ranges
+# their pointers name, and leave, one with LEAVE and one with the meeting's end; the page lists each
+# join and leave; and the step deletes one line's words and reads the meeting again. It prints
+# counts and times and never a word, and its exit deletes each meeting it recorded, on the unit and
+# on Drive, and restores the .env and the unit.
 step_agent_join() {
-  local session second before answers spokens deadline last_to_ms name landed gap interval opened
+  local session second before answers spokens deadline last_to_ms name landed gap opened
   local left_pointer told_json told told_wall recorded
-  # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
-  # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
-  # shorter one would fail a correct unit, so the step judges the shipped interval only. R3 states
-  # its 90 s at that interval ("This holds at the default interval"), so a unit at another one is
-  # outside R3, not failing it: its bound is UNKNOWN there, and never a pass. The shipped config
-  # sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer.
-  interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
-  case $interval in
-    60s | 1m | 1m0s) ;;
-    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on: R3's bound of $pointer_window_s s is UNKNOWN on this unit" ;;
-    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other: R3 states its bound of $pointer_window_s s at ${pointer_interval_s}s, and that bound is UNKNOWN on this unit" ;;
-  esac
-  ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
-  [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
-  subscribe_ws
+  note "$step: mode loopback: the unit's microphone and speaker on the ALSA loopback, speech from --speech, no person"
+  # The meeting the step starts, which is no test session: its words reach the page, and its end
+  # ends each join. Its exit deletes each meeting the step recorded (join_cleanup), from here on.
+  join_started=true
+  # The agents register with the hub before the meeting starts, so that the step plays --speech
+  # straight after its resume. The voice keeps its Envoy session id across the restart
+  # (voice_envoy_session_id in app_state), so the agents send to the session read before it.
   start_agent A
   start_agent B
-
-  # The meeting the person starts, which is no test session: its words reach the page, and its end
-  # ends each join.
-  join_started=true
-  press 'power button'
+  # The unit restarts on the loopback, and a plain resume opens the capture (start_unit_run).
+  start_voice_run "$loopback_mic" "$loopback_speaker"
   wait_capture_state capturing "$step: the meeting"
   speak_now
   wait_meeting
   session=$meeting_id
-  pass "$step: the person started recorder session $session, which is no test session"
+  pass "$step: the step started recorder session $session with a plain resume (POST /api/resume), which is no test session"
 
   # A and B join. Neither JOIN is a held result: no sound plays and the voice says nothing.
   answers=$(ws_count voice_answer_ready)
@@ -7315,7 +7332,7 @@ step_agent_join() {
     read_pointer "$name" "$name's first pointer" "$session" false
   done
 
-  # A leaves straight after a pointer to it arrives, while the person reads. The unit sends a joined
+  # A leaves straight after a pointer to it arrives, while --speech plays. The unit sends a joined
   # agent at most one pointer in a round, and its next round that names new lines starts no sooner
   # than one interval after this one started, so when the leave lands nothing is planned for A and
   # nothing is on the wire to it: every message A gets after the leave is one the unit decided after
@@ -7381,24 +7398,24 @@ step_agent_join() {
     || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
   # B's rounds go on while A is judged to the window's end, so the window leaves B's rounds at any
-  # phase. Its pointers in the rest of the window are read here, and the press waits for a fresh one,
-  # as it did when it followed B's pointer straight away: between the step's last read and the press
-  # then stands the person alone, and the count before B's last pointer below is that of the press.
+  # phase. Its pointers in the rest of the window are read here, and the pause waits for a fresh one,
+  # as it did when it followed B's pointer straight away: between the step's last read and the pause
+  # then stands --speech alone, and the count before B's last pointer below is that of the pause.
   read_live_pointers B "$session" 'the window after A left'
-  count_lines "$session" 'the lines before the press'
+  count_lines "$session" 'the lines before the pause'
   before=$line_count
   opened=$(now_ms)
-  pointer_in_window B "$opened" "$session" "$before" 'the window before the press' 'before the press'
-  read_pointer B "B's pointer before the press" "$session" false
+  pointer_in_window B "$opened" "$session" "$before" 'the window before the pause' 'before the pause'
+  read_pointer B "B's pointer before the pause" "$session" false
 
-  # The person pauses with the power button, which ends the meeting: B's last pointer ends at the
-  # stored time of the meeting's newest line, says the join is over, and is the last one. The press
-  # is no bound of it: the unit takes the meeting's end before it saves the recording and before the
-  # flushes already running finish (session.Manager.endSession), so a line of the meeting can be
-  # stored after the press, and the last pointer's range is unbounded above to name it
+  # The step pauses, which ends the meeting: B's last pointer ends at the stored time of the
+  # meeting's newest line, says the join is over, and is the last one. The pause is no bound of it:
+  # the unit takes the meeting's end before it saves the recording and before the flushes already
+  # running finish (session.Manager.endSession), so a line of the meeting can be stored after the
+  # pause, and the last pointer's range is unbounded above to name it
   # (internal/voice/joined_agents.go, lastRange), there being no later round to.
   keep_speaking
-  press 'power button'
+  join_pause
   wait_paused 'the pause'
   opened=$(now_ms)
   wait_last_pointer B "$opened" "$session" \
@@ -7423,14 +7440,14 @@ step_agent_join() {
   # being written.
   drain_messages B
 
-  # The person records again: B left with the meeting before, so the next meeting's lines give it no
+  # The step records again: B left with the meeting before, so the next meeting's lines give it no
   # pointer, and no pointer follows its last one.
-  press 'power button'
+  join_resume
   wait_capture_state capturing "$step: the next meeting"
   speak_now
   wait_meeting
   second=$meeting_id
-  pass "$step: the person started recorder session $second, the meeting after the one that ended"
+  pass "$step: the step started recorder session $second with a plain resume, the meeting after the one that ended"
   count_lines "$second" 'the next meeting'
   before=$line_count
   deadline=$(($(now_ms) + pointer_window_s * 1000))
@@ -7455,8 +7472,8 @@ step_agent_join() {
   fi
   read_pointer B "B's pointer after it joined again" "$second" false
 
-  # The person ends the second meeting, so that the step can read and delete both.
-  press 'power button'
+  # The step ends the second meeting, so that it can read and delete both.
+  join_pause
   wait_paused 'the second pause'
   stop_agents
 
@@ -7506,11 +7523,17 @@ if [[ $restarts_unit == true ]]; then
     || refuse 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
 fi
 status_json=$(api_status) || refuse "cannot read $api/api/status"
-jq -e '.paused == true' >/dev/null <<<"$status_json" || refuse 'the unit is not paused: pause it first, outside a meeting'
+# not_ready REASON: the unit records, or a meeting is active. agent-join judges nothing then and
+# says so as UNKNOWN (loopback mode's contract); every other step refuses. Nothing has changed yet.
+not_ready() {
+  [[ $step != agent-join ]] || unknown "$step: $1; the step changed nothing"
+  refuse "$1"
+}
+jq -e '.paused == true' >/dev/null <<<"$status_json" || not_ready 'the unit is not paused: pause it first, outside a meeting'
 jq -e 'has("active_session_id") and (.active_session_id | type == "string")' >/dev/null <<<"$status_json" \
   || refuse '/api/status does not say whether a session is active (no active_session_id)'
 active_session=$(jq -r '.active_session_id' <<<"$status_json")
-[[ -z $active_session ]] || refuse "a session is active: $active_session"
+[[ -z $active_session ]] || not_ready "a session is active: $active_session"
 [[ -r $env_file ]] || refuse "cannot read $env_file"
 # With --unit the step reads the unit's own environment, never the .env: a .env that routes sound to
 # the loopback is the release's, and the run never restarts the release on it.
@@ -7532,10 +7555,6 @@ if [[ $restarts_unit == false ]]; then
       echo_precondition
       step_measure_echo
       ;;
-    agent-join)
-      join_precondition
-      step_agent_join
-      ;;
   esac
   [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
@@ -7544,6 +7563,7 @@ fi
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
   wake-text) wake_text_precondition ;;
+  agent-join) join_precondition ;;
 esac
 
 if [[ $attached == true ]]; then
@@ -7580,6 +7600,7 @@ case $step in
   pause-closes-vendors) step_pause_closes_vendors ;;
   states) step_states ;;
   listener-cpu) step_listener_cpu ;;
+  agent-join) step_agent_join ;;
 esac
 [[ $step_unknown == false ]] || exit 2
 exit 0
