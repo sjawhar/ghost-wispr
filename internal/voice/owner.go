@@ -561,7 +561,10 @@ func (l *Loop) saidSpanLocked(ex *loopExchange) (time.Time, time.Time) {
 // heardRowLocked writes ex's heard row once it can: when
 // ex ended and its meeting and every part are decided, or once no word can go
 // to its meeting any more (Closed), without the parts still undecided. It
-// holds only the parts its meeting keeps, and none with no such part.
+// holds only the parts its meeting keeps, and none with no such part. An
+// interim it ended with is decided by its final (finalOfInterimLocked): the
+// row waits for it, or, at Closed, holds none of the interim's words, as no
+// final can take them to the meeting then.
 func (l *Loop) heardRowLocked(ex *loopExchange) {
 	if !ex.ended || ex.heardDone {
 		return
@@ -581,6 +584,12 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 		done()
 		return
 	}
+	if len(ex.interim) > 0 {
+		if !l.closedIDs[id] {
+			return // the interim's final may still come, and decides its words
+		}
+		ex.interim = nil
+	}
 	for _, p := range ex.heardParts() {
 		if _, pd := l.meetingOfLocked(p.owner); !pd && !l.closedIDs[id] {
 			return // a part may still be id's
@@ -593,5 +602,30 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 	done()
 	if n > 0 {
 		l.rowLocked(ex, &storage.VoiceItem{Kind: "heard", At: ex.openedAt, Text: text, HeardFrom: &from, HeardTo: &to}, nil)
+	}
+}
+
+// finalOfInterimLocked gives the final t to each exchange that ended with an
+// interim of the words t has, said where t's words were, and whose heard row
+// waits: t's words, with the owners its placement gives them, stand for the
+// interim's from then on, as they do in the open exchange (hear), and the row
+// is written if nothing else waits. An exchange's own wake is heard from its
+// wake word on.
+func (l *Loop) finalOfInterimLocked(t *Transcript) {
+	if len(t.Words) == 0 {
+		return // an untimed final cannot be placed against an interim
+	}
+	from, to := t.wordSpan(0, len(t.Words))
+	m, wake := l.wakeOf(t)
+	for _, ex := range slices.Clone(l.heardWaiting) {
+		if !slices.ContainsFunc(ex.interim, func(p heardPart) bool { return !to.Before(p.from) && !from.After(p.to) }) {
+			continue
+		}
+		i, text := 0, t.Text
+		if wake && ex.isOwnWake(t, m) && len(ex.finals) == 0 {
+			i, text = wakeIndex(t, m), fromWake(t, m)
+		}
+		ex.hear(t, partsOf(t, i, text))
+		l.heardRowLocked(ex)
 	}
 }
