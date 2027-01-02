@@ -240,11 +240,11 @@ type Loop struct {
 	closed         bool
 	off            bool
 	closings       int
-	ex             *loopExchange   // the open exchange; at most one is
-	woke           []*loopExchange // those opened in the last recentKept, whose wakes a late final repeats (staleWakeLocked)
-	floor          chan struct{}   // closed once no exchange is open
-	talks          []*talk         // the voice's conversations, open or closing
-	unstarted      []*talk         // those that are gone and whose answers wait for a start (awaitStartLocked)
+	ex             *loopExchange // the open exchange; at most one is
+	woke           []wakeMark    // the wakes of the exchanges opened in the last recentKept, which a late final repeats (staleWakeLocked)
+	floor          chan struct{} // closed once no exchange is open
+	talks          []*talk       // the voice's conversations, open or closing
+	unstarted      []*talk       // those that are gone and whose answers wait for a start (awaitStartLocked)
 	numbers        map[string]int
 	recent         []recentTurn
 	saved          []SeedTurn // the saved conversation of savedFor
@@ -392,12 +392,8 @@ type loopExchange struct {
 
 	// The quiet that ends it.
 	wordAfterWake bool
-	// The wake word that opened it: its capture time (zero untimed) and its
-	// start on the socket, which an interim and its final share; wakeWords
-	// says its result had words at all.
-	wakeSaid   time.Time
-	wakeStart  float64
-	wakeWords  bool
+	// The wake word that opened it.
+	wake       wakeMark
 	lastRoom   time.Time
 	voiceLast  time.Time
 	voiceSpoke bool
@@ -1215,18 +1211,35 @@ func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
 	return l.cfg.Detector.Find(t.Text)
 }
 
-// isOwnWake reports whether the wake m in t is the one that opened ex, as the
-// final of its interim is: its wake word was captured when ex's was, within
-// finalMoves, or, untimed, starts where ex's did on the socket. A result with
+// wakeMark is the wake word that opened an exchange: its capture time (zero
+// untimed), its start on the socket, which an interim and its final share,
+// whether its result had words at all, and when the exchange opened. The loop
+// keeps the marks of recent wakes, not their exchanges, so that an ended
+// exchange is let go.
+type wakeMark struct {
+	said   time.Time
+	start  float64
+	words  bool
+	opened time.Time
+}
+
+// isOwnWake reports whether the wake m in t is the one w marks, as the final
+// of its interim is: its wake word was captured when w's was, within
+// finalMoves, or, untimed, starts where w's did on the socket. A result with
 // no words cannot be placed, and is not.
-func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
-	if len(t.Words) == 0 || !ex.wakeWords {
+func (w wakeMark) isOwnWake(t *Transcript, m transcript.Match) bool {
+	if len(t.Words) == 0 || !w.words {
 		return false
 	}
-	if said := wakeSaidAt(t, m); !said.IsZero() && !ex.wakeSaid.IsZero() {
-		return said.Sub(ex.wakeSaid).Abs() <= finalMovesDuration
+	if said := wakeSaidAt(t, m); !said.IsZero() && !w.said.IsZero() {
+		return said.Sub(w.said).Abs() <= finalMovesDuration
 	}
-	return sameStart(ex.wakeStart, wakeStart(t, m))
+	return sameStart(w.start, wakeStart(t, m))
+}
+
+// isOwnWake reports whether the wake m in t is the one that opened ex.
+func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
+	return ex.wake.isOwnWake(t, m)
 }
 
 // fromWake is t's text from the wake phrase m on.
@@ -1271,7 +1284,6 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	ex := &loopExchange{meeting: t.Placement.Meeting, openedAt: now, lastRoom: now, notified: map[string]bool{}}
 	ex.savedWake = parts[0].owner.Kind == meeting.Undecided && parts[0].owner.Session == t.Placement.Meeting.Session
 	l.ex = ex
-	l.woke = append(slices.DeleteFunc(l.woke, func(w *loopExchange) bool { return now.Sub(w.openedAt) >= recentKept }), ex)
 	l.floor = make(chan struct{})
 	if out := l.cfg.Output; out != nil {
 		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
@@ -1292,8 +1304,9 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		defer l.unlock()
 		l.exTimingLocked(ex, "wake_chime_queued", at)
 	})
-	ex.wakeSaid, ex.wakeStart, ex.wakeWords = wakeSaidAt(t, m), wakeStart(t, m), len(t.Words) > 0
-	ex.heardFrom = ex.wakeSaid
+	ex.wake = wakeMark{said: wakeSaidAt(t, m), start: wakeStart(t, m), words: len(t.Words) > 0, opened: now}
+	l.woke = append(slices.DeleteFunc(l.woke, func(w wakeMark) bool { return now.Sub(w.opened) >= recentKept }), ex.wake)
+	ex.heardFrom = ex.wake.said
 	if ex.heardFrom.IsZero() {
 		ex.heardFrom = t.From
 	}
@@ -1431,8 +1444,9 @@ func (l *Loop) staleWakeLocked(t *Transcript) {
 	if !wake || l.ownLocked(t.Words, t.saidBy()) {
 		return
 	}
-	for _, ex := range l.woke {
-		if ex.isOwnWake(t, m) {
+	now := l.now()
+	for _, w := range l.woke {
+		if now.Sub(w.opened) < recentKept && w.isOwnWake(t, m) {
 			return
 		}
 	}
