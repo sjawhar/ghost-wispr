@@ -3,10 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
-  # A draft runs only the short jobs: Web, the trace reader and the Slice 3 driver. Marking it ready
-  # (ready_for_review) runs every job on its head. A draft cannot merge, so the jobs it skips hold
-  # nothing back: the ready head runs them before the merge. To test a draft's head in full, mark it
-  # ready, or run the command on GitHub's runners with the Heavy workflow.
+  # A draft runs only the short jobs: Web, the trace reader, and the Slice 3 driver where the changes
+  # job selects it. Marking it ready (ready_for_review) runs the rest on its head: Go, and the deploy
+  # tests where the changes job selects them. A draft cannot merge, so the jobs it skips hold nothing
+  # back: the ready head runs them before the merge. To test a draft's head in full, mark it ready,
+  # or run the command on GitHub's runners with the Heavy workflow.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
