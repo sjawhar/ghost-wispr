@@ -1730,9 +1730,10 @@ def stop_speech(stop_at, reason, cause):
     log_to("stops.log", "%d: %s, and no speech plays at its stop, %d" % (now_ms(), cause, stop_at))
 
 
-def clip(path):
+def clip(path, tagged=True):
     """The self-test's clip at PATH: its words, from its "gwfk" chunk, and its length in whole ms, from
-    its fmt and data chunks, as the driver reads it."""
+    its fmt and data chunks, as the driver reads it. With TAGGED false a clip with no "gwfk" chunk, such
+    as the driver's tone, has no words: only a rig speaker's aplay plays one."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
@@ -1748,9 +1749,9 @@ def clip(path):
         elif cid == b"data":
             size = n
         pos += 8 + n + (n & 1)
-    if not words or not rate or not frame or size is None:
+    if (tagged and not words) or not rate or not frame or size is None:
         raise ValueError("no gwfk, fmt or data chunk")
-    return words, size * 1000 // (rate * frame)
+    return words or [], size * 1000 // (rate * frame)
 
 
 def aplay(args):
@@ -1765,6 +1766,8 @@ def aplay(args):
         else:
             path = args[i]
             i += 1
+    if rig_device(device):
+        return rig_aplay(device, path)
     try:
         words, length = clip(path)
     except (OSError, ValueError) as e:
@@ -1802,6 +1805,113 @@ def aplay(args):
     if "slow-exit-" + words[0] in SCENARIO:
         nap(1.8)
     write("aplay-end.%d" % n, "%d\n" % now_ms())
+    return 0
+
+
+# ---- the rig speakers: loudspeakers in the room that the Pi drives ----
+
+
+def rig_device(device):
+    """Whether DEVICE, an ALSA PCM, is a rig speaker: a card whose id starts with Rigspk (Rigspk, card
+    5, which every case's cards lists)."""
+    match = re.search(r"CARD=([^,]+)", device)
+    return bool(match) and match.group(1).startswith("Rigspk")
+
+
+def room_db():
+    """The room's level at the rig microphone, RMS in dB of full scale: a hum at -62, or -45 with
+    noisy-room, or -5 with loud-room (the other steps' room too loud to hear the Jabra in)."""
+    return -5.0 if "loud-room" in SCENARIO else -45.0 if "noisy-room" in SCENARIO else -62.0
+
+
+def rig_play_db(kind):
+    """The level at the rig microphone of a rig speaker's play of KIND, RMS in dB of full scale: the
+    driver's tone at -20, or -55 with rig-tone-unheard (a loudspeaker off, or far from its place);
+    a clip at -30."""
+    if kind == "tone":
+        return -55.0 if "rig-tone-unheard" in SCENARIO else -20.0
+    return -30.0
+
+
+def rig_transcript(kind, words):
+    """What the unit's live transcript takes (hear) of a clip a rig speaker plays, as the Jabra hears it:
+    a clip whose "gwfk" chunk names it, played-clip or reading-clip, and then holds its WORDS. Of the
+    played clip, every third word from the first, or with control-blind only words the room said. Of
+    the reading clip with the Jabra silent (the baseline: no line of the Jabra's speech began since the
+    last resume), every word, or with baseline-10 all but every tenth, with baseline-lossy all but every
+    third. Of the reading clip over the Jabra's speech (the readers' part), all but every fourth, or
+    with readers-heard all but every tenth, with readers-silent none."""
+    if kind == "played-clip":
+        hear("okay can everyone hear this".split() if "control-blind" in SCENARIO else words[::3])
+        return
+    if kind != "reading-clip":
+        return
+    t = now_ms()
+    resumed = int(read("resumed-at", "0").strip() or 0)
+    if any(resumed <= s["start"] <= t for s in speeches()):
+        if "readers-silent" in SCENARIO:
+            return
+        every = 10 if "readers-heard" in SCENARIO else 4
+    else:
+        every = 10 if "baseline-10" in SCENARIO else 3 if "baseline-lossy" in SCENARIO else 0
+    hear([w for i, w in enumerate(words) if not every or i % every != every - 1])
+
+
+def rig_aplay(device, path):
+    """aplay to a rig speaker: it plays PATH for its WAV length and logs it, in rig-aplay.log (the
+    device, the clip's kind, its path) and in rig-plays.log (when it played, which the rig microphone
+    hears: rig_arecord); the unit's transcript takes a clip's words at once (rig_transcript). A clip
+    with no "gwfk" chunk is the driver's tone. With rig-aplay-fails-KIND it fails at once, as an aplay
+    that cannot open the device; with rig-aplay-dies-KIND it fails halfway through, once the
+    transcript took its words, as a loudspeaker unplugged while it plays."""
+    try:
+        words, length = clip(path, tagged=False)
+    except (OSError, ValueError) as e:
+        sys.stderr.write("aplay: cannot play %s: %s\n" % (path, e))
+        return 1
+    kind = words[0] if words else "tone"
+    log_to("rig-aplay.log", "%s %s %s" % (device, kind, path))
+    if "rig-aplay-fails-" + kind in SCENARIO:
+        sys.stderr.write("aplay: main:831: audio open error: No such device\n")
+        return 1
+    dies = "rig-aplay-dies-" + kind in SCENARIO
+    start = now_ms()
+    end = start + (length // 2 if dies else length)
+    log_to("rig-plays.log", json.dumps({"device": device, "kind": kind, "start": start, "end": end}))
+    rig_transcript(kind, words[1:])
+    nap(max(0, end - now_ms()) / 1000)
+    if dies:
+        sys.stderr.write("aplay: pcm_write:2127: write error: No such device\n")
+        return 1
+    return 0
+
+
+def rig_arecord(path, seconds):
+    """The rig microphone recorded for SECONDS (arecord -d), which takes that long on the Pi's clock,
+    as arecord does, written once it ends: mono PCM16 at 24 kHz, the room's hum (a square wave at
+    room_db), and where a rig speaker played during the recording (rig-plays.log) that play's sound in
+    its place, a square wave at rig_play_db. A square wave's RMS is its amplitude."""
+    begun = now_ms()
+    nap(seconds)
+    count = seconds * 24000
+
+    def amplitude(db):
+        return max(1, round(32768 * 10 ** (db / 20)))
+
+    room = amplitude(room_db())
+    samples = array.array("h", [room, -room]) * (count // 2)
+    for line in read("rig-plays.log").splitlines():
+        play = json.loads(line)
+        first = max(0, (play["start"] - begun) * 24)
+        last = min(count, (play["end"] - begun) * 24)
+        if last > first:
+            level = amplitude(rig_play_db(play["kind"]))
+            samples[first:last] = (array.array("h", [level, -level]) * ((last - first + 1) // 2))[:last - first]
+    if sys.byteorder == "big":
+        samples.byteswap()
+    with open(path, "wb") as f:
+        f.write(wav_header(2 * count))
+        f.write(samples.tobytes())
     return 0
 
 
@@ -1989,13 +2099,8 @@ def arecord(args):
     log_to("arecord.log", " ".join(args))
     path = args[-1]
     if "-d" in args:
-        # The room, for so many seconds: a hum that peaks at -62 dBFS, or -5 dBFS with loud-room.
-        seconds = int(args[args.index("-d") + 1])
-        level = round(32768 * 10 ** ((-5.0 if "loud-room" in SCENARIO else -62.0) / 20))
-        with open(path, "wb") as f:
-            f.write(wav_header(seconds * 48000))
-            f.write((array.array("h", [level, -level]) * (seconds * 12000)).tobytes())
-        return 0
+        # The rig microphone, for so many seconds: the room's hum, and what a rig speaker played.
+        return rig_arecord(path, int(args[args.index("-d") + 1]))
     # The capture substream arecord holds, in the case's /proc/asound: its status names arecord as
     # owner_pid, with the trigger_time the kernel sets at every start, stop (an overrun's included),
     # suspend and resume, and its hw_params give the 40 ms buffer and 10 ms period arecord asks for,
@@ -3750,7 +3855,8 @@ new_case() {
   [[ -z ${alt_config[$1]+set} ]] || printf '%s' "${alt_config[$1]}" >"$dir/deploy/alt.yaml"
   write_fake_binary "$dir/deploy/ghost-wispr" release
   write_fake_binary "$dir/run/ghost-wispr-branch/ghost-wispr" branch
-  printf ' 2 [Loopback       ]: Loopback - Loopback\n                      Loopback 1\n 3 [J75            ]: USB-Audio - Jabra Speak2 75\n                      Jabra Speak2 75 at usb-1\n' >"$dir/asound/cards"
+  # The cards: the loopback, the Jabra, the rig microphone and the rig speaker (rig_device).
+  printf ' 2 [Loopback       ]: Loopback - Loopback\n                      Loopback 1\n 3 [J75            ]: USB-Audio - Jabra Speak2 75\n                      Jabra Speak2 75 at usb-1\n 4 [Rigmic         ]: USB-Audio - USB Rig Mic\n                      USB Rig Mic at usb-2\n 5 [Rigspk         ]: USB-Audio - USB Rig Speaker\n                      USB Rig Speaker at usb-3\n' >"$dir/asound/cards"
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
   printf 'closed\n' >"$dir/asound/card3/pcm0p/sub0/status"
