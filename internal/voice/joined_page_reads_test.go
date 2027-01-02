@@ -65,19 +65,35 @@ func pageReadCounts(rig *joinRig) map[string]int {
 // loads in a minute made twenty reads of each, all at once, each up to 15 s.
 // The limit holds also while the registry fails: a failed read is a read
 // made, and a registry that fails is the one the reads would load most.
+//
+// The count is of every registry read, a round's too. Each page read wakes
+// every joined agent (wakeJoined), and the third case has each agent owed a
+// pointer to a line stored inside its interval: the wakes must start no
+// round that reads Envoy before the interval ends, and at its end the
+// agent's own round reads Envoy once, as R3 needs.
 func TestPageReadsAskEnvoyAboutEachAgentAtMostOnceAMinute(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		fails bool
+		owed  bool
+		// again is each agent's registry reads once the page read a
+		// minute after the first has run.
+		again int
 	}{
-		{name: "the registry answers"},
-		{name: "the registry fails every read", fails: true},
+		{name: "the registry answers", again: 2},
+		{name: "the registry fails every read", fails: true, again: 2},
+		{name: "each agent is owed a pointer inside its interval", owed: true, again: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newPageRig(t)
 			if tc.fails {
 				rig.useEnvoy(&failingRegistry{joinEnvoy: rig.envoy})
+			}
+			if tc.owed {
+				rig.say("sess-1", "the first line")
+				rig.round() // each agent's pointer: its interval starts
+				rig.say("sess-1", "a line inside the interval")
 			}
 			before := pageReadCounts(rig)
 			// Twenty loads of the page spread over 57 s, as twenty readers
@@ -99,8 +115,8 @@ func TestPageReadsAskEnvoyAboutEachAgentAtMostOnceAMinute(t *testing.T) {
 			rig.clock.Advance(listedReadEvery - 3*time.Second*(loads-1))
 			readThePage(t, rig, "sess-1")
 			for agent, n := range pageReads(rig, before) {
-				if n != 2 {
-					t.Errorf("the page read one minute after the first left %s with %d registry reads, want 2: it must ask again", agent, n)
+				if n != tc.again {
+					t.Errorf("the page read one minute after the first left %s with %d registry reads, want %d: it must ask again", agent, n, tc.again)
 				}
 			}
 		})
