@@ -1169,9 +1169,6 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
-	store.SetVoiceRecordErased(func(sessionID string) {
-		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
-	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 
@@ -1498,7 +1495,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		pollSummaryBatch:   pollSummaryBatch,
 	})
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
-	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
+	wireVoiceRecordErased(store, hub, &voiceHooks)
 
 	// A refinement that cannot use the model a "Delete text" was recorded
 	// under publishes nothing and says so here, until the session refines.
@@ -1947,6 +1944,12 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 			opener: envoyOpener{hub: envoyCredential},
 		}
+		// The unit's agent sender, and the outbox of the notices owed to the
+		// agents whose held messages the room never heard. A notice goes once
+		// the unit's Envoy session is open, and the notices this start's
+		// recovery queued wait for that open, so this wiring comes before it.
+		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		notices := startUnheardNotices(store, agents, voiceEnvoy, manager, nil)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -1964,9 +1967,8 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		// The exchange loop's functions: Dispatch's reads, the meeting record's
-		// and wispr_state.
-		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		// The exchange loop's functions: Dispatch's reads, the meeting
+		// record's and wispr_state.
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
@@ -1988,6 +1990,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
+			notices:     notices,
 			waiting:     waitingLED{hardware},
 		}, manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)

@@ -175,7 +175,8 @@ const voiceRecordSchema = `(
 	arguments TEXT,
 	held INTEGER NOT NULL DEFAULT 0,
 	announced_at TEXT,
-	speech INTEGER NOT NULL DEFAULT 0
+	speech INTEGER NOT NULL DEFAULT 0,
+	said INTEGER NOT NULL DEFAULT 0
 )`
 
 // migrateVoiceRecordIDs keeps ids stable while rebuilding a reusable-rowid
@@ -214,7 +215,10 @@ var ErrVoiceItemErased = errors.New("the voice item was erased")
 
 // AddVoiceItem stores an item and returns its id. Spoken rows erased by a
 // segment deletion and reply events erased by a deletion are refused. A
-// redelivered reply returns its original id without storing another row.
+// redelivered reply returns its original id without storing another row. A
+// reply asked held that the write stores unheld, because its meeting is no
+// longer recording, has its notice queued in the same transaction
+// (queueNoMeetingNotice): no end's write will queue one for it.
 //
 //nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
@@ -231,30 +235,29 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	if item.Kind == "write" || item.Kind == "message" || item.Kind == "call" {
 		arguments = item.Arguments
 	}
-	// One statement: a deletion commits wholly before it or after it. SQLite
-	// keeps signed 64-bit integers, and the Deepgram agent numbers its
-	// speeches from 1<<63, so a speech is stored as its bits.
-	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
-		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
-		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
-		ON CONFLICT DO NOTHING`,
-		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
-		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
-		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
+	// One transaction: a deletion commits wholly before it or after it, and
+	// a stored row and its notice commit together. SQLite keeps signed 64-bit
+	// integers, and the Deepgram agent numbers its speeches from 1<<63, so a
+	// speech is stored as its bits.
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
-	if n, err := result.RowsAffected(); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	id, inserted, err := insertVoiceItemTx(tx, item, from, to, arguments, spoken)
+	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
-	} else if n == 1 {
-		id, err := result.LastInsertId()
-		if err != nil {
+	}
+	if inserted {
+		if err := tx.Commit(); err != nil {
 			return 0, false, fmt.Errorf("%s: %w", what, err)
 		}
 		return id, true, nil
+	}
+	// Nothing was written. The store has one connection, which the
+	// transaction holds until it ends, so it ends before the reads below.
+	if err := tx.Rollback(); err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
 	if spoken {
 		return 0, false, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
@@ -267,6 +270,44 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		return 0, false, fmt.Errorf("%s: it was not stored and no reply exists for the event", what)
 	}
 	return reply.ID, false, nil
+}
+
+// insertVoiceItemTx stores item in tx and reports whether it stored a row.
+// It writes nothing, with no error, for a row a deletion erased and for a
+// reply event already stored; the caller decides what that means.
+//
+//nolint:gocritic // hugeParam: it takes the item AddVoiceItem took by value
+func insertVoiceItemTx(tx *sql.Tx, item VoiceItem, from, to, arguments any, spoken bool) (int64, bool, error) {
+	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
+		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
+		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
+		ON CONFLICT DO NOTHING`,
+		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
+		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
+		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	if n != 1 {
+		return 0, false, nil
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, false, err
+	}
+	if item.Held && item.Kind == "reply" {
+		if err := queueNoMeetingNotice(tx, id, item.EventID); err != nil {
+			return 0, false, err
+		}
+	}
+	return id, true, nil
 }
 
 // SetVoiceItem updates nonempty fields; only writes and messages can change

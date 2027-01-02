@@ -55,6 +55,7 @@ func (s *sideCalls) hold() (release func()) {
 
 func (s *sideCalls) SessionStarted(string, uint64) { s.note("SessionStarted") }
 func (s *sideCalls) SessionEnded(string)           { s.note("SessionEnded") }
+func (s *sideCalls) BeforeSessionEnd(string)       { s.note("BeforeSessionEnd") }
 func (s *sideCalls) EnabledChanged()               { s.note("EnabledChanged") }
 func (s *sideCalls) SessionsDeleted([]string)      { s.note("SessionsDeleted") }
 func (s *sideCalls) SegmentsDeleted(string)        { s.note("SegmentsDeleted") }
@@ -108,6 +109,7 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 	link.Stop("Jabra button")
 	link.EnabledChanged()
 	link.SessionStarted("s1", 1)
+	link.BeforeSessionEnd("s1")
 	link.SessionEnded("s1")
 	link.SessionsDeleted([]string{"s1"})
 	link.SegmentsDeleted("s1")
@@ -119,7 +121,7 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 		t.Errorf("an Envoy message to the set voice: %v", err)
 	}
 	link.Close()
-	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
+	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "BeforeSessionEnd", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
 	if got := side.got(); !slices.Equal(got, want) {
 		t.Errorf("the voice heard %v, want %v", got, want)
 	}

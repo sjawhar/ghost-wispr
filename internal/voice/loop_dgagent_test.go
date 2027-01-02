@@ -249,7 +249,8 @@ func (c closesAtTheEnd) Mute(muted bool) error {
 }
 
 // dgRig is the exchange loop over the Deepgram voice's real session and the
-// fake Voice Agent server, in recorder session sess-1, on the loop's clock.
+// fake Voice Agent server, in recorder session session (sess-1 unless a
+// change sets it), on the loop's clock.
 type dgRig struct {
 	t         *testing.T
 	clock     *fakeclock.Clock
@@ -268,6 +269,7 @@ type dgRig struct {
 	// ignores HoldAudio(true).
 	ignoreHold  bool
 	failedOpens atomic.Int64
+	session     string // its recorder session; "" before a change is sess-1
 
 	mu sync.Mutex
 	// openFailed has the error of each Open of the loop that began while it
@@ -291,6 +293,10 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	if change != nil {
 		change(r)
 	}
+	if r.session == "" {
+		r.session = "sess-1"
+	}
+	sessionID := r.session
 	a, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
@@ -317,9 +323,9 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		Output:         r.out,
 		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
 		Red:            func() bool { return true },
-		Session:        func() string { return "sess-1" },
-		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) string { return "sess-1" },
+		Session:        func() string { return sessionID },
+		SessionMark:    func() (string, uint64) { return sessionID, 1 },
+		SessionOfStart: func(uint64) string { return sessionID },
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()

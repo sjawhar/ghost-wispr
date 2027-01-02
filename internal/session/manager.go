@@ -38,6 +38,7 @@ type Manager struct {
 	refinementWarning  func(sessionID, warning string)
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
+	beforeSessionEnd   func(sessionID string)
 
 	mu                             sync.Mutex
 	currentSessionID               string
@@ -755,6 +756,10 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		queue = sessionEndedEvent
 	}
 	m.mu.Unlock()
+	// The hook's marks decide which held messages this write gives a notice.
+	// It runs with no lock of the manager held: the voice it calls reads the
+	// manager under its own lock.
+	m.runBeforeSessionEndHook(sessionID)
 	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue); err != nil {
 		return fmt.Errorf("end session: %w", err)
 	}
@@ -1311,6 +1316,27 @@ func (m *Manager) SetSessionStartedHook(hook func(sessionID string, seq uint64))
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessionStarted = hook
+}
+
+// SetBeforeSessionEndHook sets what runs on the manager's own end path just
+// before the end's clearing write (storage.SQLiteStore.EndSession): after
+// the session's recording closed and its flushes stored their words, with no
+// lock of the manager held. The end waits for it, so it must return soon:
+// the meeting voice writes the said marks of the session's held messages, so
+// the end's write queues a notice only for each one the voice did not say.
+func (m *Manager) SetBeforeSessionEndHook(hook func(sessionID string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beforeSessionEnd = hook
+}
+
+func (m *Manager) runBeforeSessionEndHook(sessionID string) {
+	m.mu.Lock()
+	hook := m.beforeSessionEnd
+	m.mu.Unlock()
+	if hook != nil {
+		hook(sessionID)
+	}
 }
 
 // settledStart is a session start that is done: the id it settled on, and when.

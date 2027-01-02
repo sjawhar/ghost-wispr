@@ -1403,3 +1403,10 @@ func seedHas(s Seed, text string) bool {
 	}
 	return false
 }
+
+// HeldReplies lists none: a notice needs the store's end write, so no test
+// that reads notices uses this fake.
+func (r *fakeLoopRecorder) HeldReplies(string) ([]storage.HeldReply, error) { return nil, nil }
+
+// SetHeldSaid keeps no mark, as HeldReplies lists no message.
+func (r *fakeLoopRecorder) SetHeldSaid(string, []int64) error { return nil }

@@ -197,3 +197,10 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 		}
 	})
 }
+
+// HeldReplies lists none: a notice needs the store's end write, so no test
+// that reads notices uses this fake.
+func (r *liveHeldRecord) HeldReplies(string) ([]storage.HeldReply, error) { return nil, nil }
+
+// SetHeldSaid keeps no mark, as HeldReplies lists no message.
+func (r *liveHeldRecord) SetHeldSaid(string, []int64) error { return nil }

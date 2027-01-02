@@ -266,6 +266,28 @@ func TestSendAsksForAReplyAsThisSession(t *testing.T) {
 	}
 }
 
+// TestASendInReplyNamesTheMessageItAnswers fails if a send that answers a
+// message does not name it in the listener's body: the agent could not tell
+// which of its messages a notice that nobody heard it replies to.
+func TestASendInReplyNamesTheMessageItAnswers(t *testing.T) {
+	fake, server := newFakeListener(t)
+	fake.answer("/v1/messages/send", http.StatusOK, `{"event_id":"evt-9","recipient":"agent-7","recipient_state":"live","state":"connected"}`)
+	session := testSession(t, server, nil, nil)
+	if _, err := session.Send(context.Background(), &SendRequest{Target: "agent-7", Message: "Nobody heard it.", IdempotencyKey: "key-1", InReplyTo: "evt-3", Reply: ReplyNone}); err != nil {
+		t.Fatal(err)
+	}
+	if body := fake.lastBody(t, "/v1/messages/send"); body["in_reply_to"] != "evt-3" {
+		t.Errorf("a reply's in_reply_to = %#v in %v, want evt-3, the message it answers", body["in_reply_to"], body)
+	}
+	// Control: a send that answers nothing carries no in_reply_to.
+	if _, err := session.Send(context.Background(), &SendRequest{Target: "agent-7", Message: "What is left?", IdempotencyKey: "key-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if body := fake.lastBody(t, "/v1/messages/send"); body["in_reply_to"] != nil {
+		t.Errorf("a send that answers nothing carries in_reply_to %#v, want none", body["in_reply_to"])
+	}
+}
+
 func TestASendToAGoneSessionSaysSo(t *testing.T) {
 	fake, server := newFakeListener(t)
 	fake.answer("/v1/messages/send", http.StatusNotFound, `{"error":"no live session agent-7","state":"gone"}`)

@@ -908,9 +908,11 @@ are unknown rather than assigned to either speech. A fragment of text takes the 
 the words it holds. Audio with no transcript has no recorded words. GPT-Live's own stop on a
 barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
 session's words unknown. A word still undecided 10 minutes after its audio could start is
-unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
-makes every pending row written so far "not confirmed heard", and so does a restart of the
-service; each row keeps the words it already had. An old held row whose recording session ended
+unknown, and the session's close makes every undecided word unknown. A deletion of a meeting's
+words makes every pending row of that meeting written so far "not confirmed heard", and a restart
+of the service makes every pending row so; each row keeps the words it already had. A delete in a
+merged session reaches the meeting each deleted word was recorded in, and a cut of a line with a
+recording time reaches every source of the merged session. An old held row whose recording session ended
 before delivery status was recorded cannot be distinguished from a heard row and still reads as
 said.
 
@@ -924,6 +926,13 @@ What the voice hears, and where the room's words go:
 - Every pause, light hold, press of the Jabra's Mute button and shutdown closes the voice's sessions
   at once, cuts its speech and its sounds, and refuses every function call after it. A gate closing
   also clears the two minutes of transcript the voice keeps.
+- A recording session's end or delete cuts only that meeting's sounds and refuses only that
+  meeting's held reply. It clears the transcript and the saved conversation the voice keeps, except
+  the words the voice can prove belong to a later meeting: a later conversation of that meeting
+  still gets them, while it is the latest start the voice has learned and has not ended. A line
+  delete in a merged session first names the merged session alone, which the voice cannot place,
+  so that notice clears all the words and turns it kept, and no later end keeps the rest of the
+  saved conversation.
 - GPT-Live (`voice.engine: gptlive`) sends room audio to OpenAI's GPT-Live during an exchange only,
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
   When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of
@@ -959,8 +968,10 @@ What the voice hears, and where the room's words go:
   the message also reaches that model's vendor.
 - A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
   held result as an agent's answer does: it goes where held results go, to the voice's model when
-  a session opens and at each wake, and Wispr says it in the room when someone asks for it. One
-  that arrives while nothing records is taken and dropped: nothing is stored, and nobody is told.
+  a session opens and at each wake, and Wispr says it in the room when someone asks for it. If
+  nobody asks for it before the meeting ends, nobody is told: unlike an agent's message, it names no
+  Envoy session to send a notice to. One that arrives while nothing records is taken and dropped:
+  nothing is stored, and nobody is told.
 - A write leaves the unit, and so does a message to an agent: deleting a segment or the session
   recalls neither. An agent that read the transcript through the unit's API keeps what it read.
 - The voice record (`voice_record`), which the session's page shows, holds what the room said to
@@ -1105,7 +1116,12 @@ session is open while the voice is enabled; it is titled "Ghost Wispr", in the d
 (`GET /v1/sessions?title=Ghost%20Wispr`). The message becomes a held result of the meeting that
 records now: the answer sound plays, LED 2 flashes, and Wispr says it when someone asks. It stays in
 writing on the session's page. A message that comes while no meeting records is not kept, and its
-sender gets a notice that nobody heard it. A reply to a message the unit sent goes to that message's
+sender gets a notice that nobody heard it. A sender whose held message nobody asked for before the
+meeting ended is told so too, in a message of its own, once the voice's Envoy session is open:
+when the meeting ends, or when the next start finds a meeting a crash left open. A held message
+whose words the voice said gets no notice, also when the unit had not confirmed that their audio
+played, or the end cut that audio before any of it played. A reply to a message the unit sent goes
+to that message's
 meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
 meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
 unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which

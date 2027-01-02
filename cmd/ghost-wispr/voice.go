@@ -16,7 +16,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -30,6 +29,7 @@ import (
 type voiceControl interface {
 	SessionStarted(sessionID string, seq uint64)
 	SessionEnded(sessionID string)
+	BeforeSessionEnd(sessionID string)
 	EnabledChanged()
 	SessionsDeleted(sessionIDs []string)
 	SegmentsDeleted(sessionID string)
@@ -164,6 +164,15 @@ func (l *voiceLink) SessionEnded(sessionID string) {
 	}
 }
 
+// BeforeSessionEnd has the voice write the said marks of the ending
+// session's held messages, before the end's clearing write decides which of
+// them get a notice; with the voice off, it does nothing.
+func (l *voiceLink) BeforeSessionEnd(sessionID string) {
+	if v := l.get(); v != nil {
+		v.BeforeSessionEnd(sessionID)
+	}
+}
+
 // SessionsDeleted forgets deleted sessions.
 func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	if v := l.get(); v != nil {
@@ -171,7 +180,8 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript after a segment delete.
+// SegmentsDeleted tells the voice that a line delete erased words of
+// sessionID's meeting.
 func (l *voiceLink) SegmentsDeleted(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SegmentsDeleted(sessionID)
@@ -247,6 +257,7 @@ type voiceDeps struct {
 	red         func() bool // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
+	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
@@ -265,6 +276,31 @@ type waitingLED struct{ hardware *hardwareControl }
 
 func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
+
+// startUnheardNotices is the unit's outbox of the notices store owes the
+// agents whose held messages the room never heard: it sends through agents'
+// Envoy session under the queue's own key. It sends what is queued each time
+// that session opens, as work the stop waits for (work.Go), and holds the
+// notices while the session is closed; those a start's recovery queued wait
+// for the first open. Its hooks carry the run's generation, so a close that
+// arrives after the next run opened changes nothing (internal/voice,
+// Outbox); main calls it before the lifetime first follows voice.enabled,
+// as envoyLifetime's hooks require. Its retries run as work too: the unit's
+// work is the session manager's, so the stop waits for a retry in flight and
+// starts none once it has stopped that work (backgroundWork). The exchange
+// loop gets the same outbox, so a meeting's end sends what its write queued
+// (startVoice, LoopConfig.Unheard). A nil clock is the wall clock, which the
+// unit runs on; a test gives its own.
+func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
+	Go(func(context.Context))
+}, clock voice.LoopTime) *voice.Outbox {
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, clock, work.Go, nil)
+	envoySession.whenOpened(func(generation uint64) {
+		work.Go(func(ctx context.Context) { notices.EnvoyOpened(ctx, generation) })
+	})
+	envoySession.whenClosed(notices.EnvoyClosed)
+	return notices
+}
 
 // startVoice starts the exchange loop over the speaker output and the
 // recorder's sessions, and sets it on deps.link. voice.enabled and voice.engine
@@ -298,6 +334,7 @@ func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopC
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
+		Unheard:        deps.notices,
 	}
 }
 
@@ -498,29 +535,29 @@ func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
 }
 
 // wireVoiceSessionHooks makes every session start and end reach the voice,
-// and returns what a session delete (the API's and the GC's) calls to make it
-// forget them.
+// each end also before its clearing write, and returns what a session delete
+// (the API's and the GC's) calls to make it forget them.
 func wireVoiceSessionHooks(manager interface {
 	SetSessionStartedHook(func(string, uint64))
 	SetSessionEndedHook(func(string))
+	SetBeforeSessionEndHook(func(string))
 }, link *voiceLink) func([]string) {
 	manager.SetSessionStartedHook(link.SessionStarted)
 	manager.SetSessionEndedHook(link.SessionEnded)
+	manager.SetBeforeSessionEndHook(link.BeforeSessionEnd)
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
-	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
-		deleteSegment := *hook
-		if deleteSegment == nil {
-			continue
-		}
-		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
-			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
-			return err
-		}
-	}
+// wireVoiceRecordErased makes the store's notice that a line delete erased
+// meeting words reach the /ws clients and the voice. The store sends it after
+// the delete commits, once for each session that held the words: a merged
+// session and each source the delete scrubbed, so the voice forgets the words
+// under the session it keeps them in.
+func wireVoiceRecordErased(store interface{ SetVoiceRecordErased(func(string)) }, hub interface {
+	BroadcastVoiceEvent(kind, sessionID string)
+}, link *voiceLink) {
+	store.SetVoiceRecordErased(func(sessionID string) {
+		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
+		link.SegmentsDeleted(sessionID)
+	})
 }

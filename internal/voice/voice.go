@@ -306,6 +306,12 @@ type Recorder interface {
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 	SetVoiceDelivery(int64, string, string, bool, int, uint64, time.Time, time.Time) (bool, error)
+	// HeldReplies and SetHeldSaid read the held messages of a session and
+	// set the said mark of each to whether the voice said it: the end's
+	// write queues a notice for each held message still unmarked
+	// (storage.SQLiteStore.EndSession).
+	HeldReplies(string) ([]storage.HeldReply, error)
+	SetHeldSaid(string, []int64) error
 	ClearHeld(string) error
 	ClearHeldResult([]int64) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)

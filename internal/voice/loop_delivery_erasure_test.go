@@ -227,6 +227,12 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 // conversation, and the answer waits in the record: the next wake tells it, and
 // with no wake it is still a held result when the meeting ends. The control
 // deletes nothing.
+//
+// When the late answer says an agent's held message and the meeting then ends
+// with no wake, the words decided held never played, so each way a meeting ends
+// owes that agent its notice, after a deletion in another meeting too. Its
+// control is the same answer decided unknown: its words may have played, so the
+// end owes no notice.
 func TestALateAnswerWaitsAfterADeletionElsewhere(t *testing.T) {
 	runParallel(t)
 	const late, after = "Kestrel lands Friday.", " Osprey lands Monday."
@@ -258,7 +264,44 @@ func TestALateAnswerWaitsAfterADeletionElsewhere(t *testing.T) {
 				goAhead(t, r, c, keeps).is(t, []string{late + after}, false)
 			})
 		}
+		for _, how := range midSpeechEnds {
+			for _, deleted := range []string{"", "sess-0"} {
+				for _, outcome := range []Outcome{OutcomeHeld, OutcomeUnknown} {
+					name := fmt.Sprintf("keeps its session %v, deleted %q, the answer says a message, decided %s, no wake, %s", keeps, deleted, deliveryStatus(outcome), how)
+					t.Run(name, func(t *testing.T) {
+						m := lateAnswerOnStore(t, keeps)
+						m.deliver("evt-1", "agent-1", late)
+						m.r.clock.Advance(time.Second)
+						keys := sayUndecided(t, m.c, 713, late)
+						if deleted != "" {
+							m.r.l.SegmentsDeleted(deleted)
+						}
+						decide(t, m.r, m.c, outcome, keys...)
+						m.c.setPending(0)
+						m.r.quiet()
+						owed, record := m.end(how)
+						var want []string
+						if outcome == OutcomeHeld {
+							want = []string{"agent-1"}
+						}
+						if !slices.Equal(owed, want) {
+							t.Errorf("the store owes notices to %q, want %q; the record holds %q", owed, want, record)
+						}
+					})
+				}
+			}
+		}
 	}
+}
+
+// lateAnswerOnStore is lateAnswerRig on a real store that records meeting
+// sess-1, so that the meeting's end queues the notices it owes.
+func lateAnswerOnStore(t *testing.T, keeps bool) *midSpeech {
+	t.Helper()
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	r, _, c := lateAnswerRigWith(t, keeps, func(cfg *LoopConfig, _ *loopRig, _ *heldRecorder) { cfg.Recorder = store })
+	return &midSpeech{t: t, store: store, r: r, c: c, started: make(map[uint64]bool)}
 }
 
 // holdQueue holds the loop's write queue still, behind what is in it, until
