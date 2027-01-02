@@ -488,6 +488,57 @@ func TestMicStreamKeepsTheCountsLagAcrossAnOpen(t *testing.T) {
 	}
 }
 
+// TestMicStreamLearnsTheRateOnPeriodsCountedInPackets fails if the rate the
+// Mic learned is more than 10 ppm off (the most a learned rate can be off,
+// half of captureRateSpread) after the reads kept up for 10 min on a capture
+// clock 20 ppm slow or fast, or 5 min on one 50 ppm slow or fast, on 250 ms
+// periods counted in 2, 4 and 6 ms packets (2 ms at 50 ppm), with the looks
+// 10 to 10.3 ms apart, in 12 streams each. On a slow clock the bounds that
+// allow no rate are mostly a new lower bound, which the count showed late,
+// against the upper bounds before it, so the lag must double when the range
+// with every lower bound 8 ms earlier would allow a rate on that side too.
+// Had that range taken the new lower bound only the lag earlier, the range
+// started again at such bounds with no more lag, and the rate stayed near
+// nominal: on 2 ms packets at 20 ppm slow, 7 of the 12 streams 19.9 to 21.6
+// ppm off after 10 min (reviewer round 17, L4).
+func TestMicStreamLearnsTheRateOnPeriodsCountedInPackets(t *testing.T) {
+	if inOwnProcess(t) {
+		return
+	}
+	const ms = time.Millisecond
+	for _, c := range []struct {
+		packet time.Duration
+		ppm    float64
+		learn  time.Duration
+	}{
+		{2 * ms, -20, 10 * time.Minute},
+		{2 * ms, 20, 10 * time.Minute},
+		{4 * ms, -20, 10 * time.Minute},
+		{4 * ms, 20, 10 * time.Minute},
+		{6 * ms, -20, 10 * time.Minute},
+		{6 * ms, 20, 10 * time.Minute},
+		{2 * ms, -50, 5 * time.Minute},
+		{2 * ms, 50, 5 * time.Minute},
+	} {
+		for seed := uint64(0); seed < 12; seed++ {
+			t.Run(fmt.Sprintf("%v packets, %+.0f ppm, %v, stream %d", c.packet, c.ppm, c.learn, seed), func(t *testing.T) {
+				r := rand.New(rand.NewPCG(seed, 20))
+				capture := stepCapture(clockRate*(1+c.ppm/1e6), clockFrames)
+				capture.Packet = c.packet
+				capture.Delay = time.Duration(r.IntN(10000)) * time.Microsecond
+				capture.Waits = func(int) time.Duration {
+					return 10*ms + time.Duration(r.IntN(300))*time.Microsecond
+				}
+				mic := stepMic(t, capture, clockFrames)
+				runClock(t, mic, &clockWriter{t: t, capture: capture, n: buffersIn(c.learn), hold: noHold})
+				if off := (audio.MicCaptureRate(mic)/capture.Rate - 1) * 1e6; math.Abs(off) > 10 {
+					t.Errorf("after %v of prompt reads the rate is %+.1f ppm off, want within 10 ppm", c.learn, off)
+				}
+			})
+		}
+	}
+}
+
 // TestMicStreamKeepsTheRateThroughGapsAndLateCounts fails if gaps of 300 ms
 // and counts 50, 100 or 200 ms late, each two minutes for an hour while the
 // reads keep up, move the rate the Mic times buffers by more than 2 ppm from
