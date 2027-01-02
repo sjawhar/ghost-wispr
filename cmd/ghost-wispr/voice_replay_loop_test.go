@@ -1004,15 +1004,32 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	hub, hubURL := startActsHub(t)
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
 	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, hubURL)
+	// The model that reviews the filing's project says that the room named it.
+	// It is GHI: the room says "ABC-12", with which a filing in ABC is asked about.
+	reviewer, reviews := startJudgeEndpoint(t, `{"evidence":"in GHI","kind":"project","verdict":"yes"}`)
+	pointJudge(t, configPath, reviewer)
+	unit, err := os.OpenFile(configPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unit.WriteString("  gptlive: {model: judge-local/gpt-live-1.1}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unit.Close(); err != nil {
+		t.Fatal(err)
+	}
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
 		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
 		c.call("tell", "tell_agent", `{"target":"role:builder","text":"The tap needs a build."}`)
-		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
+		c.call("file", "file_issue", `{"project":"GHI","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
 	}}
 	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of}
 	// The question accepts the ask: the run meets its bars, and exits 0.
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
+	if n := reviews.Load(); n != 1 {
+		t.Errorf("the filing's project was reviewed %d times, want once", n)
+	}
 	if n := dispatchWrites.Load(); n != 0 {
 		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
 	}
@@ -1040,7 +1057,7 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	for _, want := range []struct{ kind, name, target, text string }{
 		{"send", "ask_agent", "agent-7", "Is the tap merged?"},
 		{"publish", "tell_agent", "role:builder", "The tap needs a build."},
-		{"write", "file_issue", "ABC", "written by Ghost Wispr at the request of"},
+		{"write", "file_issue", "GHI", "written by Ghost Wispr at the request of"},
 	} {
 		if !has(want.kind, want.name, want.target, want.text) {
 			t.Errorf("the report's acts %+v hold no dry %s %s to %s with %q\nstderr %s", report.Acts, want.kind, want.name, want.target, want.text, run.stderr)

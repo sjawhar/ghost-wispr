@@ -114,7 +114,8 @@ type Voice struct {
 	// 1 to 8); never in the file.
 	PausedListenerThreads int `yaml:"-"`
 	// BackendModel is the model GPT-Live hands each turn to through Responses
-	// delegation, by OpenAI's model name, such as gpt-6-luna.
+	// delegation, by OpenAI's model name, such as gpt-6-luna. On GPT-Live's
+	// provider it also reviews the project of each issue that either voice files.
 	BackendModel string `yaml:"backend_model"`
 	// GPTLive is voice B's provider/model.
 	GPTLive GPTLive `yaml:"gptlive"`

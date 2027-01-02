@@ -130,3 +130,38 @@ func TestAClientAsksNoTemperatureUnlessGivenOne(t *testing.T) {
 		}
 	}
 }
+
+// TestAnOpenAIClientAsksTheEffortItIsGiven fails if an OpenAI API client given
+// WithReasoningEffort does not send it in Complete and CompleteJSON, or if one
+// given none sends one: a model with no reasoning refuses the field.
+func TestAnOpenAIClientAsksTheEffortItIsGiven(t *testing.T) {
+	for _, c := range []struct {
+		opts []Option
+		want any
+	}{
+		{nil, nil},
+		{[]Option{WithReasoningEffort("medium")}, "medium"},
+	} {
+		var got bodies
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got.record(t, r)
+			chatCompletion(w, `{"answer":"ok"}`)
+		}))
+		client, err := NewClient(gatewayProvider(t, config.APIOpenAI, srv.URL+"/v1", &idTokens{}), "model-x", c.opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages := []Message{{Role: "user", Content: "ping"}}
+		if _, err := client.Complete(context.Background(), messages); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		if _, err := client.CompleteJSON(context.Background(), messages, JSONSchema(map[string]string{"answer": "string"})); err != nil {
+			t.Fatalf("CompleteJSON: %v", err)
+		}
+		srv.Close()
+		sent := got.all()
+		if len(sent) != 2 || sent[0]["reasoning_effort"] != c.want || sent[1]["reasoning_effort"] != c.want {
+			t.Errorf("sent %v; want reasoning_effort %v in both requests", sent, c.want)
+		}
+	}
+}
