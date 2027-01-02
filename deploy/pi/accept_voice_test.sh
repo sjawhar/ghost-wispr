@@ -5773,7 +5773,7 @@ done
 # unit never acts on (press-dead); the ring's read failing (ring-fails); logind set to power the Pi off
 # at its key, read over D-Bus (logind-poweroff); busctl refused with the installed file saying ignore
 # (busctl-refused) or poweroff (states-busctl-refused-conf); a release without press and jabra-ring
-# (subcommands-missing); and the Jabra's presses sent to a node the unit does not read (--press-node,
+# (subcommands-missing), found before any change; and the Jabra's presses sent to a node the unit does not read (--press-node,
 # the check's control).
 for scenario in press-dead ring-fails logind-poweroff busctl-refused; do
   # shellcheck disable=SC2086
@@ -6899,6 +6899,7 @@ expect_no_line states-pass 'FAIL'
 # No person: stdin is closed, the step asks nothing, and it pressed each button itself, on the node the
 # unit reads, in the order of the control table's presses; logind ignores the power key (busctl).
 expect_no_line states-pass 'PERSON:'
+expect_line states-pass 'PASS: states: this build has ghost-wispr press and jabra-ring'
 expect_line states-pass 'PASS: states: logind ignores the power key: HandlePowerKey ignore (busctl)'
 expect_line states-pass 'NOTE: states: pressed power (KEY_POWER) on /dev/input/event0 after 1.75s'
 expect_line states-pass 'NOTE: states: pressed jabra (KEY_MICMUTE) on /dev/input/event1 after 1.75s'
@@ -6947,10 +6948,12 @@ expect_line states-busctl-refused-conf "UNKNOWN: states: $root/states-busctl-ref
   || check_failed "states-busctl-refused-conf: the step pressed: $(paste -sd '|' "$root/states-busctl-refused-conf/state/presses.log")"
 expect_untouched states-busctl-refused-conf
 # A release without press and jabra-ring, which answers each as an unknown subcommand: UNKNOWN naming
-# the build.
+# the build, before any change, from probes that press and read nothing.
 expect_rc states-no-press 2
-expect_line states-no-press 'UNKNOWN: states: this build has no ghost-wispr jabra-ring, which reads the Jabra'"'"'s ring from the kernel; the step needs a build that has it'
-expect_restored states-no-press
+expect_exact_line states-no-press "UNKNOWN: states: this build has no ghost-wispr press, which the step needs to press the buttons and read the Jabra's ring from the kernel; nothing changed"
+[[ ! -e $root/states-no-press/state/presses.log ]] \
+  || check_failed "states-no-press: the step pressed: $(paste -sd '|' "$root/states-no-press/state/presses.log")"
+expect_untouched states-no-press
 # The check's control: the Jabra's presses go to a node the unit does not read, so the first of them
 # moves nothing and its wait FAILs.
 expect_rc states-press-node 1

@@ -2583,8 +2583,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      as a real one does, so before it changes anything the step reads logind's `HandlePowerKey`
      (`busctl get-property`, or, when busctl fails, the installed
      `/etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf`); any value but `ignore` is
-     `UNKNOWN`, with nothing pressed. `--press-node PATH` sends the Jabra's presses to the input
-     node PATH instead, with a `NOTE` saying so: the check's control, below.
+     `UNKNOWN`, with nothing pressed. A build without `press` or `jabra-ring` is `UNKNOWN` before
+     any change too: the step runs each first so that it does nothing. `--press-node PATH` sends
+     the Jabra's presses to the input node PATH instead, with a `NOTE` saying so: the check's
+     control, below.
    - `--step listener-cpu --speech speech.wav` reads the whole process's CPU time from
      `/proc/<MainPID>/stat` for `--cpu-seconds` (600 by default) in listening and again in closed,
      each quiet and with `--speech` played in, and passes when the listener's share of one core is

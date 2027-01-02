@@ -5583,6 +5583,26 @@ logind_power_key() {
   pass "$step: logind ignores the power key: HandlePowerKey=ignore in $logind_conf (busctl failed: ${busctl_err:-no message})"
 }
 
+# states_subcommands: before the states step changes anything, the unit's binary must have press and
+# jabra-ring. Each is run so that it does nothing: press with no button, and jabra-ring with an
+# argument it does not take. A build that has the subcommand refuses with exit 2 and its own usage;
+# one without it answers as subcommand_missing knows. A missing subcommand, or any other answer, is
+# UNKNOWN, with nothing changed and nothing pressed or read.
+states_subcommands() {
+  local probe name rc
+  for probe in press 'jabra-ring --unknown-option'; do
+    name=${probe%% *}
+    # shellcheck disable=SC2086 # The probe is words.
+    unit_command $probe >"$work_dir/probe.out" 2>"$work_dir/probe.err"
+    rc=$?
+    subcommand_missing "$rc" "$work_dir/probe.err" \
+      && unknown "$step: this build has no ghost-wispr $name, which the step needs to press the buttons and read the Jabra's ring from the kernel; nothing changed"
+    { [[ $rc == 2 ]] && grep -Fq "usage: ghost-wispr $name " "$work_dir/probe.err"; } \
+      || unknown "$step: ghost-wispr $probe, run to do nothing, exited $rc, not 2 with its usage, so whether this build has ghost-wispr $name is not known; nothing changed: $(head -c 300 "$work_dir/probe.err" | tr '\n' ' ')"
+  done
+  pass "$step: this build has ghost-wispr press and jabra-ring"
+}
+
 # unit_sockets [all]: service-owned TCP sockets as "LOCAL PEER BYTES_SENT". The all mode includes
 # every TCP state and sockets with no byte counter, so a closing socket cannot disappear from view.
 unit_sockets() {
@@ -5773,8 +5793,8 @@ check_listening_sends_nothing() {
 # step_states: the control table on the Pi, with the paused listener on and the loopback as the
 # microphone, so that no room audio is captured. No person: the unit's binary injects each press at
 # the kernel's input layer on the node the service reads (press), and the ring is read from the
-# kernel (jabra_ring). logind_power_key has checked, before any change, that a press of the power
-# button cannot power the Pi off.
+# kernel (jabra_ring). Before any change, states_subcommands has checked that the build has both, and
+# logind_power_key that a press of the power button cannot power the Pi off.
 step_states() {
   local limit value
   [[ -z $press_node ]] \
@@ -6481,7 +6501,10 @@ fi
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
   wake-text) wake_text_precondition ;;
-  states) logind_power_key ;;
+  states)
+    states_subcommands
+    logind_power_key
+    ;;
 esac
 
 if [[ $attached == true ]]; then
