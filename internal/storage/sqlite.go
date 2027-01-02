@@ -3671,10 +3671,11 @@ func (s *SQLiteStore) StoreEmbedding(sessionID string, chunkIndex int, vector []
 // refinement published, or a Resummarize's read that rebuilds it from the
 // segments while a refinement runs), the indexer reads it again and indexes
 // it, which replaces them (embedding's IndexSessionAtGeneration). When the
-// generation moved (a segment deletion, a merge), the run stops there, and
-// what moved it makes what comes next. A run of text the session still has
-// writes on, whatever summary started since: a summary of the same text
-// changes nothing it indexes.
+// generation moved (a segment deletion, a merge), the run stops there: the
+// route that moved it owes the session's next summary, and each summary's
+// store starts an index of the text the session then has. A run of text the
+// session still has writes on, whatever summary started since: a summary of
+// the same text changes nothing it indexes.
 type IndexedText struct {
 	Transcript string
 	Generation int

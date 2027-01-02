@@ -105,10 +105,11 @@ func SplitIntoChunks(text string, chunkSize int) []string {
 // them, and again after each such refusal. So a writer that changes the text
 // at the same generation and indexes nothing, as a Resummarize's read of it
 // can, leaves the chunks of the text as it now is, also when every chunk of
-// the text read was already stored. It returns the refusal once the
-// generation moved (a segment deletion or a merge, whose route makes what
-// comes next) or the text read is the one refused; a read that fails ends it
-// with both errors.
+// the text read was already stored. It returns the refusal once the text
+// read is the one refused, or once the generation moved (a segment deletion,
+// a merge): a moved generation stops the run, and the route that moved it
+// owes the session's next summary, whose store starts an index of the text
+// the session then has. A read that fails ends it with both errors.
 func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, transcript string, generation int) error {
 	for {
 		err := i.indexSession(ctx, sessionID, transcript, generation)
@@ -117,9 +118,9 @@ func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, trans
 		}
 		// The store refused a write or a removal: the session no longer has
 		// transcript at generation. Its text as it now is is indexed while
-		// the generation is the same; a deletion or a merge moved it
-		// otherwise, and what moved it makes what comes next. The same text
-		// read again has no change to follow.
+		// the generation is the same. A moved generation stops the run: the
+		// route that moved it owes the session's next summary, whose store
+		// starts an index. The same text read again has no change to follow.
 		now, _, nowGeneration, readErr := i.store.GetCanonicalTranscriptWithGeneration(sessionID)
 		if readErr != nil {
 			return errors.Join(err, fmt.Errorf("read the session's text again after the refused write: %w", readErr))
