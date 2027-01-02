@@ -164,12 +164,20 @@ func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
 	for i := 1; i < readers; i++ {
 		read(i)
 	}
-	for deadline := time.Now().Add(testWait); rig.roster.listedWaiters() < readers; time.Sleep(time.Millisecond) {
+	// most is the most page reads seen waiting at once. A held read ends by
+	// itself after registryReadWait, so fewer may wait at the deadline than
+	// waited before it.
+	most := 0
+	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
+		waiting := rig.roster.listedWaiters()
+		most = max(most, waiting)
+		if waiting >= readers {
+			break
+		}
 		if time.Now().After(deadline) {
-			waiting := rig.roster.listedWaiters()
 			close(release)
 			pages.Wait()
-			t.Fatalf("while the read of agent-1 was out, %d of %d page reads waited for it; the others did not wait for its answer", waiting, readers)
+			t.Fatalf("while the read of agent-1 was out, at most %d of %d page reads waited for it at once; the others did not wait for its answer", most, readers)
 		}
 	}
 	close(release)
