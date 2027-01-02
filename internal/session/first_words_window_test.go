@@ -80,15 +80,21 @@ func TestNoHoldWhileASessionIsOpen(t *testing.T) {
 
 // slowEndRecorder is the real recorder whose first EndSession, once the
 // recording is closed, waits for release: the time the MP3 encode and the
-// session row's write take while the session is still current.
+// session row's write take while the session is still current. It notes
+// each session whose end asks it to save the recording (endBegins).
 type slowEndRecorder struct {
 	*audio.Recorder
 	once    sync.Once
 	closed  chan struct{}
 	release chan struct{}
+	mu      sync.Mutex
+	begun   []string
 }
 
 func (s *slowEndRecorder) EndSession(id string) (string, error) {
+	s.mu.Lock()
+	s.begun = append(s.begun, id)
+	s.mu.Unlock()
 	path, err := s.Recorder.EndSession(id)
 	first := false
 	s.once.Do(func() { first = true; close(s.closed) })
@@ -96,6 +102,26 @@ func (s *slowEndRecorder) EndSession(id string) (string, error) {
 		<-s.release
 	}
 	return path, err
+}
+
+// endBegins reports whether an end of session id asks the recorder to save
+// its recording within wait: what a silence timer starts. The save, an MP3
+// encode by ffmpeg, then takes as long as the machine lets it, so a bound
+// on the whole end would time the encoder, not the timer.
+func (s *slowEndRecorder) endBegins(id string, wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for {
+		s.mu.Lock()
+		begun := slices.Contains(s.begun, id)
+		s.mu.Unlock()
+		if begun {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // endingCapture is a capture whose recorder holds its first session end
@@ -271,8 +297,11 @@ func TestASessionWordsOpenAfterAnEndEndsAfterSilence(t *testing.T) {
 	time.Sleep(6 * time.Second)
 	close(slow.release)
 	next := c.nextSession(first, 2*time.Second)
-	if !c.endsWithin(next, 10*timeout) {
-		t.Fatalf("session %s, opened by words spoken while %s ended, is still open after %v of silence with a %v silence timeout", next, first, 10*timeout, timeout)
+	if !slow.endBegins(next, 10*timeout) {
+		t.Fatalf("no end of session %s, opened by words spoken while %s ended, began within %v of silence with a %v silence timeout", next, first, 10*timeout, timeout)
+	}
+	if !c.endsWithin(next, time.Minute) {
+		t.Fatalf("the end of session %s began, and the session is still open a minute later", next)
 	}
 }
 
@@ -297,10 +326,13 @@ func TestASilenceTimerFromBeforeAnEndDoesNotEndTheNextSession(t *testing.T) {
 	time.Sleep(timeout + 500*time.Millisecond) // the timer fires; its end waits for the end under way
 	close(slow.release)
 	next := c.nextSession(first, 2*time.Second)
-	if c.endsWithin(next, timeout/2) {
-		t.Fatalf("session %s ended within %v of opening, before its own %v of silence: a timer from before it ended it", next, timeout/2, timeout)
+	if slow.endBegins(next, timeout/2) {
+		t.Fatalf("an end of session %s began within %v of its opening, before its own %v of silence: a timer from before it ended it", next, timeout/2, timeout)
 	}
-	if !c.endsWithin(next, 5*timeout) {
-		t.Fatalf("session %s is still open after %v of silence with a %v silence timeout", next, 5*timeout, timeout)
+	if !slow.endBegins(next, 5*timeout) {
+		t.Fatalf("no end of session %s began within %v of silence with a %v silence timeout", next, 5*timeout, timeout)
+	}
+	if !c.endsWithin(next, time.Minute) {
+		t.Fatalf("the end of session %s began, and the session is still open a minute later", next)
 	}
 }
