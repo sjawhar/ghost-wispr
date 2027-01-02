@@ -69,6 +69,63 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 	}
 }
 
+func TestPhoneCommentRecipients(t *testing.T) {
+	const callerText = "The caller confirms these words."
+	for _, tc := range []struct {
+		name, target, recipient string
+		steer                   bool
+	}{
+		{name: "under a session ask", target: `"ask":"ask-0001"`, recipient: "session:ask-author"},
+		{name: "reply to a session", target: `"issue":"ISSUE-1","reply_to":"agent-comment"`, recipient: "session:comment-author", steer: true},
+		{name: "reply to a person", target: `"issue":"ISSUE-1","reply_to":"person-comment"`},
+		{name: "reply to the phone's own comment", target: `"issue":"ISSUE-1","reply_to":"phone-comment"`},
+		{name: "ordinary issue comment", target: `"issue":"ISSUE-1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStandIn()
+			s.asks[0].Author = &Author{Kind: "session", ID: "ask-author"}
+			s.comments = map[string]standInComment{
+				"agent-comment":  {ID: "agent-comment", Author: Author{Kind: "session", ID: "comment-author"}},
+				"person-comment": {ID: "person-comment", Author: Author{Kind: "user", ID: "person@example.test"}},
+				"phone-comment":  {ID: "phone-comment", Author: Author{Kind: "session", ID: "ghost-wispr-phone"}},
+			}
+			f := testFunctions(t, s)
+			var heard []string
+			defer f.Listen(func(n *Note) bool {
+				heard = append(heard, n.Text)
+				return true
+			})()
+			r := call(t, f, "comment", `{`+tc.target+`,"body":"`+callerText+`"}`)
+			if r.Status != tools.StatusOK {
+				t.Fatalf("comment: %+v", r)
+			}
+			writes := s.took()
+			if len(writes) != 1 || writes[0].Path != "/issues/ISSUE-1/comments" {
+				t.Fatalf("expected one issue comment, got %+v", writes)
+			}
+			var want []string
+			if tc.recipient != "" {
+				want = []string{tc.recipient}
+			}
+			if !slices.Equal(writes[0].Recipients, want) {
+				t.Errorf("comment recipients = %q, want %q", writes[0].Recipients, want)
+			}
+			body := writes[0].Body
+			if tc.steer {
+				mentions, _ := json.Marshal(body["mentions"])
+				if string(mentions) != `[{"target":"session:comment-author"}]` || body["delivery"] != "steer" {
+					t.Errorf("mentions = %s, delivery = %v, want one steering mention to the author's session", mentions, body["delivery"])
+				}
+			} else if body["mentions"] != nil || body["delivery"] != nil {
+				t.Errorf("unexpected explicit delivery: mentions %v, delivery %v", body["mentions"], body["delivery"])
+			}
+			if body["body"] != callerText+"\n\n(by voice)" || !slices.Equal(heard, []string{"commented: " + callerText}) {
+				t.Errorf("unexpected caller text: sent %q, spoken %q", body["body"], heard)
+			}
+		})
+	}
+}
+
 // TestAnAnswerToAChangedAskIsNotMade fails if an answer goes to an ask that
 // was edited after the voice read it to Sami, or if the voice is not told
 // to read it again. The control: once read again, the same answer is made.

@@ -52,8 +52,18 @@ func (p personWriter) Comment(ctx context.Context, issue, text string) (dispatch
 }
 
 func (p personWriter) CommentThread(ctx context.Context, on *tools.CommentTarget, text string) (dispatch.Created, error) {
+	var replySession string
+	if on.Ask == "" && on.ReplyTo != "" {
+		author, err := p.f.cfg.Dispatch.commentAuthor(ctx, on.ReplyTo)
+		if err != nil {
+			return dispatch.Created{}, &tools.WriteError{Status: tools.StatusError, Message: err.Error()}
+		}
+		if author.Kind == "session" && author.ID != phoneSessionID {
+			replySession = author.ID
+		}
+	}
 	id, err := sendWrite(ctx, p.f, "", false, func(ctx context.Context) (string, error) {
-		return p.f.cfg.Dispatch.Comment(ctx, on.Issue, text, on.Ask, on.ReplyTo, p.f.cfg.Signature)
+		return p.f.cfg.Dispatch.Comment(ctx, on.Issue, text, on.Ask, on.ReplyTo, p.f.cfg.Signature, replySession)
 	})
 	if err != nil {
 		return dispatch.Created{}, err

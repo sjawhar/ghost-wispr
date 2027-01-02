@@ -414,6 +414,23 @@ func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	return a, nil
 }
 
+func (d *Dispatch) commentAuthor(ctx context.Context, id string) (Author, error) {
+	if !safeID(id) {
+		return Author{}, errors.New("a comment id is letters, digits and dashes")
+	}
+	var answer struct {
+		ID     string `json:"id"`
+		Author Author `json:"author"`
+	}
+	if err := d.call(ctx, http.MethodGet, "comment_author", "/api/v2/comments/"+id, nil, &answer); err != nil {
+		return Author{}, err
+	}
+	if answer.ID == "" || answer.Author.Kind == "" || answer.Author.ID == "" {
+		return Author{}, errors.New("GET comment: the answer has no comment or author")
+	}
+	return answer.Author, nil
+}
+
 // VersionText reads one version of a document as markdown.
 func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version int) (string, error) {
 	if !safeID(artifactID) || version <= 0 {
@@ -506,10 +523,12 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 	return d.call(ctx, http.MethodPost, "decline", "/api/v1/asks/"+askID+"/decline", body, nil)
 }
 
+const phoneSessionID = "ghost-wispr-phone"
+
 func voiceActor(signature string) map[string]any {
 	return map[string]any{
 		"kind":   "session",
-		"id":     "ghost-wispr-phone",
+		"id":     phoneSessionID,
 		"origin": map[string]string{"session_title": signature},
 	}
 }
@@ -517,7 +536,7 @@ func voiceActor(signature string) map[string]any {
 // Comment writes on an issue as the phone session and returns the comment
 // ID. It can write under an ask or reply to a comment. A receipt that includes
 // a body must match the text sent.
-func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signature string) (string, error) {
+func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signature, replySession string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
@@ -527,6 +546,10 @@ func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signa
 		in["ask_id"] = askID
 	} else if replyTo != "" {
 		in["reply_to"] = replyTo
+		if replySession != "" {
+			in["mentions"] = []map[string]string{{"target": "session:" + replySession}}
+			in["delivery"] = "steer"
+		}
 	}
 	var answer struct {
 		ID   string `json:"id"`
