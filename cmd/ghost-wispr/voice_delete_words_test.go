@@ -447,8 +447,8 @@ func anyHas(texts []string, words string) bool {
 
 // TestAFollowUpAfterTheExchangeIsInTheNextRecordingsTranscript fails if a follow-up with
 // no wake word, which comes more than 10 s after the voice's last answer as the next
-// recording runs, is missing from that recording's stored transcript. The order is that
-// of class D: a delete holds the call of the first question, its recording ends and
+// recording runs, is missing from that recording's stored transcript. The order is:
+// a delete holds the call of the first question, its recording ends and
 // takes 15 s to save, the delete fails and the call runs late, a wake comes during the
 // save and joins the exchange, and the voice hears of each end and start late. The
 // follow-up joins no exchange, as the voice answered on time and the exchange then ended:
@@ -512,7 +512,7 @@ func TestAFollowUpAfterTheExchangeIsInTheNextRecordingsTranscript(t *testing.T) 
 
 // TestWordsAfterAWithdrawnQuestionAreInTheTranscript fails if the room's words, which
 // come once the exchange of a question ended with no answer, are missing from the stored
-// transcript of the recording that runs. The order is that of class E: a delete holds the
+// transcript of the recording that runs. The order is: a delete holds the
 // call of the question, the voice withdraws the call, the delete fails, a second delete
 // holds the calls of the recording for half a minute, and meanwhile the room says a word
 // and then a follow-up with no wake word. They join no exchange: no row of the voice's

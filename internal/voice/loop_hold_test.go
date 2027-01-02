@@ -728,6 +728,44 @@ func TestAQuestionWhosePlaceIsNotKnownLeavesTheLateAnswer(t *testing.T) {
 	}
 }
 
+// TestTwoDeletesAtOnceMakeOneHold fails if the end of the first of two deletes of one
+// recording ends the hold of its calls for the time that the quiet counts from. Without the
+// deletes the voice calls its second function 8 s after the question and says the answer
+// 1 s later, so the exchange is open for a wake at 17 s. Here the second delete holds both
+// calls until 10 s: the answer is late by 2 s, not by the 7 s that the holds lasted.
+func TestTwoDeletesAtOnceMakeOneHold(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, c, first := heldWake(t, lc.keeps, false, nil)
+				second := r.l.HoldCalls([]string{"sess-1"})
+				passSeconds(r, 5)
+				first()
+				passSeconds(r, 3)
+				c.call(t, "c2", time.Time{})
+				passSeconds(r, 2)
+				if runs := r.tools.runsNow(); len(runs) > 0 {
+					t.Errorf("the functions %+v ran during the second delete", runs)
+				}
+				second()
+				passSeconds(r, 1)
+				answerNow(c, "All is well.")
+				passSeconds(r, 6)
+				r.hear("Wispr, what is next?", true)
+				passSeconds(r, 15)
+				want := map[string][]string{"sess-1": {"Wispr, what is happening? Wispr, what is next?"}}
+				if got := roomWords(t, r); !maps.EqualFunc(got, want, slices.Equal) {
+					t.Errorf("the record heard %q, want %q", got, want)
+				}
+				if runs := r.tools.runsNow(); len(runs) != 2 {
+					t.Errorf("the functions %+v ran, want both", runs)
+				}
+			})
+		})
+	}
+}
+
 // TestAWakeDoesNotWaitOnceTheRecordingIsDeleted fails if a wake waits for the end of a
 // second delete of a recording that the first one deleted: no function of that one can run
 // any more.
