@@ -1090,12 +1090,22 @@ func (m *Manager) endSessionFrom(ctx context.Context, want string, duringStart b
 	// Both wait until no word the end took for the session waits in the
 	// queue of words to store: a take whose deadline passed left its words
 	// to the flush ahead of it (waitQueuedFor). A stop does not cut that
-	// wait short: it waits for those words too.
+	// wait short: it waits for those words too. The refinement is claimed
+	// before that wait, as it was claimed as soon as the end returned: a
+	// stop whose limit ends the wait leaves it running, and the next start
+	// runs it again once (storage.SQLiteStore.RecoverStaleRefinements).
+	// Left pending, nothing would run it.
 	if batchTranscriber != nil && strings.TrimSpace(end.audioPath) != "" {
 		m.Go(func(ctx context.Context) {
-			if m.waitQueuedFor(sessionID) {
-				m.runBatchRefinement(ctx, sessionID, end.audioPath)
+			transcriber, generation, claimed := m.claimBatchRefinement(sessionID, end.audioPath)
+			if !claimed {
+				return
 			}
+			if !m.waitQueuedFor(sessionID) {
+				m.batchLogger.Info("batch refinement cut off by the stop; the next start runs it again", "operation", "batch_refinement", "session_id", sessionID, "audio_path", end.audioPath)
+				return
+			}
+			m.refineClaimed(ctx, transcriber, sessionID, end.audioPath, generation)
 		})
 	}
 
@@ -1347,11 +1357,20 @@ func (m *Manager) wakeEndsAtDeadline(ctx context.Context) (stop func() bool) {
 }
 
 func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string) {
+	if batchTranscriber, generation, claimed := m.claimBatchRefinement(sessionID, audioPath); claimed {
+		m.refineClaimed(ctx, batchTranscriber, sessionID, audioPath, generation)
+	}
+}
+
+// claimBatchRefinement claims session sessionID's refinement of audioPath,
+// and reports the batch transcriber to run it with and the generation it
+// claimed at; claimed is false when no refinement is to run.
+func (m *Manager) claimBatchRefinement(sessionID, audioPath string) (batchTranscriber transcribe.BatchTranscriber, generation int, claimed bool) {
 	m.mu.Lock()
-	batchTranscriber := m.batchTranscriber
+	batchTranscriber = m.batchTranscriber
 	m.mu.Unlock()
 	if batchTranscriber == nil {
-		return
+		return nil, 0, false
 	}
 
 	// Claim the refinement only while the session still names the recording:
@@ -1362,13 +1381,18 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 	generation, claimed, err := m.db().ClaimRefinement(sessionID, audioPath)
 	if err != nil {
 		m.batchLogger.Error("failed to mark refinement running", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
+		return nil, 0, false
 	}
 	if !claimed {
 		m.batchLogger.Info("batch refinement not started: the session no longer has this recording (removed to free space)", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
-		return
+		return nil, 0, false
 	}
+	return batchTranscriber, generation, true
+}
 
+// refineClaimed runs the refinement claimBatchRefinement claimed at
+// generation, and stores its result at that generation.
+func (m *Manager) refineClaimed(ctx context.Context, batchTranscriber transcribe.BatchTranscriber, sessionID, audioPath string, generation int) {
 	m.batchLogger.Info("starting batch refinement", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
 	result, err := m.transcribeRecordings(ctx, batchTranscriber, audioPath)
 	m.mu.Lock()

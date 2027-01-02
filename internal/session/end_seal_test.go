@@ -240,17 +240,23 @@ func TestTheRefinementAndTheSummaryReadTheLastTakesWords(t *testing.T) {
 // store, and the end's context ends, so the last take leaves Late behind
 // Next. Once the end has returned, Next's store goes on. With a refinement,
 // which transcribes "Base Late", the session must hold Late once; with none,
-// the summary must read Late.
+// the summary must read Late. The same holds when the stop begins while they
+// wait, as it waits for those words too. When the stop's limit passes while
+// Next still holds the store, the refinement must be running: claimed, so
+// the next start runs it again once (RecoverStaleRefinements), where a
+// refinement left pending no start runs.
 func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		refine bool
 		stop   bool // the stop begins while they wait
+		limit  bool // the stop's limit passes while they wait
 	}{
-		{"with a refinement", true, false},
-		{"with no refinement", false, false},
-		{"with a refinement, the stop while it waits", true, true},
-		{"with no refinement, the stop while the summary waits", false, true},
+		{"with a refinement", true, false, false},
+		{"with no refinement", false, false, false},
+		{"with a refinement, the stop while it waits", true, true, false},
+		{"with no refinement, the stop while the summary waits", false, true, false},
+		{"with a refinement, the stop's limit while it waits", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refine := tc.refine
@@ -301,6 +307,23 @@ func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testi
 						t.Fatalf("the end = %v", err)
 					}
 					synctest.Wait()
+					if tc.limit {
+						stopCtx, cancelStop := context.WithTimeout(context.Background(), time.Second)
+						defer cancelStop()
+						if err := manager.StopBackground(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
+							t.Errorf("the stop = %v, want its limit's error: Next still holds the store", err)
+						}
+						store.mu.Lock()
+						status := store.refinementStatus[id]
+						store.mu.Unlock()
+						if status != storage.RefinementRunning {
+							t.Errorf("the refinement is %q once the stop's limit passed while it waited for the last take's words, want %q: claimed, the next start runs it again once; left %q, no start runs it", status, storage.RefinementRunning, status)
+						}
+						close(store.release)
+						<-flushed
+						synctest.Wait()
+						return
+					}
 					why := "while the last take's words waited behind the next session's flush"
 					stopped := make(chan error, 1)
 					if tc.stop {
