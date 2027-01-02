@@ -697,6 +697,10 @@ func TestAWrongRunFails(t *testing.T) {
 			}
 		}
 	})
+	// A -run pattern that names no case of "records" must not read as a pass.
+	if caught.Load() == 0 && !t.Failed() {
+		t.Fatal("UNKNOWN: no wrong record or run was tried")
+	}
 	if !t.Failed() {
 		t.Logf("%d wrong records and runs, each one caught", caught.Load())
 	}
