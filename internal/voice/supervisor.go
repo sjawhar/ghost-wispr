@@ -373,6 +373,11 @@ type loopExchange struct {
 	deleted   bool // its session was deleted
 	heardDone bool // its heard row was written, or will never be
 	noRows    bool // its conversation held deleted words when the loop let it go (letGoLocked)
+	// savedWake says its wake word waits for the outcome of its meeting's
+	// end, as a wake said while that meeting is saved does: its calls hear
+	// every word it heard, whatever meeting that outcome gives them, as the
+	// person asked its question of this meeting.
+	savedWake bool
 	openedAt  time.Time
 	endedAt   time.Time
 
@@ -1264,6 +1269,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		return
 	}
 	ex := &loopExchange{meeting: t.Placement.Meeting, openedAt: now, lastRoom: now, notified: map[string]bool{}}
+	ex.savedWake = parts[0].owner.Kind == meeting.Undecided && parts[0].owner.Session == t.Placement.Meeting.Session
 	l.ex = ex
 	l.woke = append(slices.DeleteFunc(l.woke, func(w *loopExchange) bool { return now.Sub(w.openedAt) >= recentKept }), ex)
 	l.floor = make(chan struct{})
@@ -3412,11 +3418,16 @@ func (l *Loop) startOrRefuseLocked(c *loopCall) {
 	switch why := l.callRefusalLocked(c); why {
 	case "":
 		// What the room said in the exchange when c came, as it had it, unless
-		// a part of it is another meeting's.
+		// a part of it is another meeting's. A wake said while its meeting was
+		// saved hears its question whatever meeting stores it: its
+		// conversation closes soon after that meeting's end, and no seed or
+		// row holds those words.
 		ex := c.ex
-		kept := slices.DeleteFunc(slices.Clone(c.heard), func(p heardPart) bool { return !l.partOfLocked(ex.meeting, p.owner) })
-		if len(kept) != len(c.heard) {
-			c.call.Heard, c.call.HeardFrom, c.call.HeardTo = joinParts(kept)
+		if !ex.savedWake {
+			kept := slices.DeleteFunc(slices.Clone(c.heard), func(p heardPart) bool { return !l.partOfLocked(ex.meeting, p.owner) })
+			if len(kept) != len(c.heard) {
+				c.call.Heard, c.call.HeardFrom, c.call.HeardTo = joinParts(kept)
+			}
 		}
 		l.startCallLocked(c)
 	case refusedUnbound:
