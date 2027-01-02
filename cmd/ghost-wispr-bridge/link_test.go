@@ -1535,6 +1535,7 @@ func linkNextNotPong(t *testing.T, c *linkConn) call.Control {
 type linkBridge struct {
 	pi       *linkPi
 	md       *linkMetadata
+	told     *toldLink // link, as the bridge has it
 	relay    *lagRelay // to the Pi; nil on the kernel's sockets
 	link     *linkClient
 	api      *fakeAttendee
@@ -1580,6 +1581,7 @@ func newLinkBridgeTo(pi *linkPi, md *linkMetadata, evs ...calendar.Event) *linkB
 	r.s = linkSettings(r.pi, r.md)
 	r.s.AudioPort, r.s.WebhookPort, r.s.BridgeKey = 9443, 9081, []byte("bridge-key")
 	r.link = newLinkClient(&r.s, pi.ca.roots, clk, newLogger(r.logs, "bridge", slog.LevelDebug))
+	r.told = &toldLink{linkClient: r.link}
 	return r
 }
 
@@ -1587,7 +1589,7 @@ func newLinkBridgeTo(pi *linkPi, md *linkMetadata, evs ...calendar.Event) *linkB
 func (r *linkBridge) run(t *testing.T) {
 	t.Helper()
 	log := newLogger(r.logs, "bridge", slog.LevelDebug)
-	deps := bridgeDeps{API: r.api, Link: r.link, Calendar: r.cal, Clock: r.clk, Log: log,
+	deps := bridgeDeps{API: r.api, Link: r.told, Calendar: r.cal, Clock: r.clk, Log: log,
 		Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

@@ -19,7 +19,7 @@ import (
 // statsPi is the Pi's side of one connection in the LINK-STATS tests: it
 // sends its hello, pings every 100 ms, and reads all the bridge sends,
 // counting its audio frames by stream and its control messages by type, and
-// keeping the time each call-mix frame came, the seq of each pong, the
+// keeping each message with the time it came, the seq of each pong, the
 // bridge's hellos, and the bot's state of each call message. sentAt is when
 // it sent its hello, and helloAt and pongAt when the bridge's first hello and
 // first pong came.
@@ -30,7 +30,7 @@ type statsPi struct {
 
 	mu       sync.Mutex
 	frames   [call.StreamWisprChime + 1]int
-	mixAt    []moment
+	got      []liveEntry // all of it
 	controls map[string]int
 	pongs    map[uint64]bool
 	hellos   []call.Hello
@@ -58,12 +58,13 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 				var f call.Frame
 				if call.ParseFrame(data, &f) == nil {
 					p.frames[f.Stream]++
-					if f.Stream == call.StreamCallMix {
-						p.mixAt = append(p.mixAt, at)
-					}
+					p.got = append(p.got, liveEntry{moment: at, typ: "frame", stream: f.Stream, seq: f.Seq, clockUS: f.ClockUS})
 				}
 			} else if ctrl, err := call.ParseControl(data); err == nil {
 				p.controls[ctrl.Type]++
+				e := liveEntry{moment: at}
+				e.of(&ctrl)
+				p.got = append(p.got, e)
 				switch ctrl.Type {
 				case call.TypePong:
 					p.pongs[ctrl.Pong.Seq] = true
@@ -106,11 +107,11 @@ func (p *statsPi) framesOf(stream uint8) int {
 	return p.frames[stream]
 }
 
-// mixTimes gives the time each call-mix frame came.
-func (p *statsPi) mixTimes() []moment {
+// messages gives all that the bridge sent so far, each with when it came.
+func (p *statsPi) messages() []liveEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return slices.Clone(p.mixAt)
+	return slices.Clone(p.got)
 }
 
 func (p *statsPi) controlsOf(typ string) int {
