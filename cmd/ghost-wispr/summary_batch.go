@@ -27,7 +27,8 @@ const batchResultDiscarded = "discarded"
 // summary starts before its text is read (startBatchSummaries); a session
 // whose summary is being made now, or was made since it was listed, is left
 // out, and with none left it sends no job. A session with no words gets an
-// empty completed summary at once. A provider that takes no batch job
+// empty completed summary at once, announced on hub and handed to publish as
+// a completed one is (completeEmptySummaries). A provider that takes no batch job
 // returns errNoBatchProvider before any session starts. A batch job that is
 // not taken after the sessions started (the provider refused it), or not
 // recorded (no poll could store its results), fails each under its claim,
@@ -48,7 +49,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 		}
 
 		batch, err := startBatchSummaries(store, sessionIDs)
-		completeEmptySummaries(store, batch.empty)
+		completeEmptySummaries(store, hub, publish, batch.empty)
 		recorded := false
 		defer func() {
 			if recorded {
@@ -332,15 +333,18 @@ func startBatchSummaries(store *storage.SQLiteStore, sessionIDs []string) (batch
 }
 
 // completeEmptySummaries completes, empty, the summary of each session whose
-// text was empty, under its claim, as completeEmptySummary does. One a newer
-// start took, or whose text a deletion changed since, is left to that run;
-// one that could not be stored otherwise is pending again
-// (endSummaryAttempt).
-func completeEmptySummaries(store *storage.SQLiteStore, empty []claimedRead) {
+// text was empty, under its claim, as completeEmptySummary does, and
+// announces each one stored on hub and hands it to publish
+// (announceEmptySummary). One a newer start took, or whose text a deletion
+// changed since, is left to that run and announced by it; one that could not
+// be stored otherwise is pending again (endSummaryAttempt).
+func completeEmptySummaries(store *storage.SQLiteStore, hub summaryBroadcaster, publish func(sessionID string), empty []claimedRead) {
 	for _, e := range empty {
 		if !completeEmptySummary(store, e.claim, e.read) {
 			endSummaryAttempt(context.Background(), store, e.claim)
+			continue
 		}
+		announceEmptySummary(store, hub, publish, e.claim.SessionID())
 	}
 }
 

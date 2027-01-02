@@ -1350,6 +1350,8 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		}
 	}
 
+	// Check if session meets minimum segment threshold, on the count read
+	// before the hook.
 	if minSegs > 0 && countErr == nil && count < minSegs {
 		warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
 		m.publishSessionEnded(sessionID, test)
@@ -2027,7 +2029,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 		// session's summary as it is and leaves it owed, so the first backlog
 		// with a summarizer makes it: it is stored as a read of no transcript
 		// revision (storage.SummaryReadAt), which owedEmptySummary takes.
-		stored = m.completeEmptySummary(sessionID, claim, storage.SummaryReadAt(read.Generation), transcript, syncer)
+		stored = m.completeEmptySummary(sessionID, claim, storage.SummaryReadAt(read.Generation), transcript, syncer, publisher)
 		return
 	case strings.TrimSpace(transcript) == "":
 		// A session with no words gets an empty completed summary, as a
@@ -2035,7 +2037,7 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 		// summary is made up for it. It is the summary of the revision read,
 		// so it is owed again (owedEmptySummary) only once a refinement
 		// replaces that text.
-		stored = m.completeEmptySummary(sessionID, claim, read, transcript, syncer)
+		stored = m.completeEmptySummary(sessionID, claim, read, transcript, syncer, publisher)
 		return
 	}
 
@@ -2108,15 +2110,16 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 }
 
 // completeEmptySummary completes, empty, the summary claim started, as the
-// summary of the text read with read (storage's UpdateSummary), then indexes
-// and syncs the session, and reports whether the store took it. An empty
-// write leaves the summary version and Envoy delivery state alone, so a
-// summary Envoy already has is not sent again. Once a newer start took the
+// summary of the text read with read (storage's UpdateSummary), announces it
+// as a completed summary is announced, with publisher (announceEmptySummary),
+// then indexes and syncs the session, and reports whether the store took it.
+// An empty write leaves the summary version and Envoy delivery state alone,
+// so a summary Envoy already has is not sent again. Once a newer start took the
 // summary, or the text changed since it was read, it stores nothing: that
 // run completes and syncs it. A write the store refused otherwise still runs
 // the Drive sync this path owes, with what the session has; nothing was
 // stored, so nothing is indexed (D8).
-func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryClaim, read storage.SummaryRead, transcript string, syncer SessionSyncer) bool {
+func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryClaim, read storage.SummaryRead, transcript string, syncer SessionSyncer, publisher EventPublisher) bool {
 	if err := m.db().UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			m.logger.Warn("discarded an empty summary: a newer attempt took the session's summary, or its transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
@@ -2126,9 +2129,41 @@ func (m *Manager) completeEmptySummary(sessionID string, claim storage.SummaryCl
 		m.triggerDriveSync(syncer, sessionID)
 		return false
 	}
+	m.announceEmptySummary(sessionID, publisher)
 	m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
 	m.triggerDriveSync(syncer, sessionID)
 	return true
+}
+
+// sessionReader is a store that reads a session's row
+// (storage.SQLiteStore.GetSession).
+type sessionReader interface {
+	GetSession(id string) (storage.Session, error)
+}
+
+// announceEmptySummary announces session sessionID's summary, which an
+// empty write just completed, as a completed summary is announced: with the
+// title, summary and preset the session keeps, which an empty write does not
+// change, so an open page shows it completed with no reload. Then it hands
+// it to publisher (PublishSummaryReady, which sends only a summary Envoy does
+// not have). A store that reads no row announces no title.
+func (m *Manager) announceEmptySummary(sessionID string, publisher EventPublisher) {
+	var title, summaryText, preset string
+	if reader, ok := m.store.(sessionReader); ok {
+		if sess, err := reader.GetSession(sessionID); err == nil {
+			title, summaryText, preset = sess.Title, sess.Summary, sess.SummaryPreset
+		} else {
+			m.logger.Warn("failed to read the session to announce its empty summary; it is announced with no title", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		}
+	}
+	m.broadcastSummaryStatus(sessionID, title, summaryText, storage.SummaryCompleted, preset)
+	if publisher != nil {
+		m.Go(func(ctx context.Context) {
+			if err := publisher.PublishSummaryReady(ctx, sessionID); err != nil {
+				m.logger.Error("envoy publish failed", "operation", "publish_summary_ready", "session_id", sessionID, "error", err)
+			}
+		})
+	}
 }
 
 // failSummary records, under claim, that making session sessionID's summary
@@ -2263,6 +2298,14 @@ func (m *Manager) SetSummarizer(s Summarizer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.summarizer = s
+}
+
+// Summarizes reports whether the manager has a summarizer now: summaries
+// are on (SetSummarizer).
+func (m *Manager) Summarizes() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.summarizer != nil
 }
 
 func (m *Manager) SetSyncer(s SessionSyncer) {

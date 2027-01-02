@@ -129,6 +129,7 @@ func rtStart(t *testing.T, dbPath, dir string, o *rtOptions) *rtUnit {
 		t.Fatal(err)
 	}
 	u.recovery.retryRefused = u.runner.automaticRetryRefused // as main wires it
+	u.recovery.summarizeOwed = u.runner.summarizeOwedAfterRetry
 	if o.ensure != nil {
 		u.runner.ensureRecordings = o.ensure
 	}

@@ -2001,6 +2001,12 @@ func (r *orderRun) fixture(u *orderUnit) {
 		if _, err := db.DB().Exec(`UPDATE sessions SET refinement_resume = 'pending', refinement_resume_generation = deletion_generation WHERE id = ?`, r.id); err != nil {
 			t.Fatal(err)
 		}
+		// The start's recovery reads the retries the start owes (storage's
+		// StartRetries), as main runs it before any pass; it leaves this
+		// failed row's mark as it is.
+		if err := db.RecoverStaleRefinements(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if c.removed && c.older != orderKept && c.older != orderEnd {
 		r.removeRecording(db)
@@ -3680,18 +3686,19 @@ func orderRecoverAtStart(db *storage.SQLiteStore, _ *warningsRegistry) *stopReco
 }
 
 // orderRetryAtStart starts the start's automatic retries (stopRecovery.retry),
-// with the runner's entry check, as main wires them; recovery.retries waits
-// for them. Step 5 drops the warnings registry.
+// with the runner's entry check and owed summary, as main wires them;
+// recovery.retries waits for them. Step 5 drops the warnings registry.
 func orderRetryAtStart(ctx context.Context, recovery *stopRecovery, warnings *warningsRegistry, runner *segmentDeleteRunner) {
 	recovery.retryRefused = runner.automaticRetryRefused
+	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
 	recovery.retry(ctx, warnings, runner.retryRefinement)
 }
 
 // orderResumeStopped is the start's automatic retry of the refinements a stop
-// cut off (resumeStoppedRefinementsChecked, with the runner's entry check as
-// main wires it), run to its end.
+// cut off (resumeStoppedRefinementsChecked, with the runner's entry check
+// and owed summary as main wires them), run to its end.
 func orderResumeStopped(ctx context.Context, db *storage.SQLiteStore, _ *warningsRegistry, runner *segmentDeleteRunner) {
-	resumeStoppedRefinementsChecked(ctx, db, runner.retryRefinement, runner.automaticRetryRefused)
+	resumeStoppedRefinementsChecked(ctx, db, runner.retryRefinement, runner.automaticRetryRefused, runner.summarizeOwedAfterRetry)
 }
 
 // orderRefineUnfinishedDeletion is the start's recovery of session id's refinement after a

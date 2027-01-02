@@ -237,7 +237,7 @@ func TestAnEmptyBatchSummaryLeavesARunStartedSinceRunning(t *testing.T) {
 		t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 	}
 	deleteAndStartNewerSummary(t, store, id, segments[1].ID)
-	completeEmptySummaries(store, batch.empty)
+	completeEmptySummaries(store, nil, nil, batch.empty)
 
 	sess, err := store.GetSession(id)
 	if err != nil {
@@ -295,7 +295,7 @@ func TestEmptySummaryWritesStartAtTheDeletionGeneration(t *testing.T) {
 			if err != nil || len(batch.sessions) != 0 || len(batch.empty) != 1 {
 				t.Fatalf("batch input: %+v, %v; want one empty transcript", batch, err)
 			}
-			completeEmptySummaries(store, batch.empty)
+			completeEmptySummaries(store, nil, nil, batch.empty)
 		}},
 	} {
 		t.Run(writer.name, func(t *testing.T) {
@@ -351,7 +351,7 @@ func TestAStaleEmptyCompletionLeavesANewerCompletedSummary(t *testing.T) {
 	if err := store.UpdateSummary(newer, storage.SummaryReadAt(generation), storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
 		t.Fatalf("complete newer empty summary: %v", err)
 	}
-	completeEmptySummaries(store, batch.empty)
+	completeEmptySummaries(store, nil, nil, batch.empty)
 	session, err := store.GetSession(id)
 	if err != nil {
 		t.Fatal(err)

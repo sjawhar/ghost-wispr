@@ -102,6 +102,13 @@ func withTestDefaults(r *segmentDeleteRunner) *segmentDeleteRunner {
 	if r.summarize == nil {
 		r.summarize = func(context.Context, string, time.Time) error { return nil }
 	}
+	if r.summarizes == nil {
+		// A test unit has summaries on unless it says otherwise.
+		r.summarizes = func() bool { return true }
+	}
+	// Its start runs the summary backfill when summaries are on then, as
+	// main decides it.
+	r.backfillAtStart = r.summarizes()
 	if r.transcribeCut == nil {
 		r.transcribeCut = cleanCutTranscriber
 	}

@@ -40,6 +40,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
@@ -935,7 +936,9 @@ type mergedSessionHookStore interface {
 // attempt that gave way (refinementGaveWay: a newer attempt began, or
 // another attempt's refinement runs) makes no summary, since that attempt's
 // commit makes it, and a failure the attempt recorded
-// (session.ErrRefinementFailed) made the summary already. A merge that
+// (session.ErrRefinementFailed) made the summary already. One the stop cut
+// off (stopping.ErrStopped) makes none: the refinement stays owed, and the
+// next start's retry of it makes the summary with its commit. A merge that
 // started no attempt (ctx carries no claim: this unit refines no recording,
 // or the merged session has none, or its start failed) makes its summary at
 // once, and so does one whose refinement ended in an error before any
@@ -960,6 +963,9 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 			return
 		case errors.Is(err, session.ErrRefinementFailed):
 			slog.Info("merged refinement failed; its failure and the summary are recorded", "session_id", sessionID, "error", err)
+			return
+		case errors.Is(err, stopping.ErrStopped):
+			slog.Info("merged refinement cut off by the stop; the next start retries it, and its commit makes the summary", "session_id", sessionID, "error", err)
 			return
 		}
 		slog.Warn("refine merged session", "session_id", sessionID, "error", err)
@@ -1643,10 +1649,16 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// Summarize recovered sessions (and any with pending/empty summaries), as
 	// work the stop cuts off and waits for, each with the summarizer of the
 	// settings saved last. It leaves the sessions the start's deletion
-	// recovery (deletion.recoverAtStart, below) owns to that recovery, which
-	// makes their summaries (storage's GetSessionsForStartBackfill). Neither
-	// waits for the other.
-	if summaries.get() != nil {
+	// recovery (deletion.recoverAtStart, below) owns to that recovery, and
+	// those the start's automatic retries (recovery.retry, below) owe to
+	// them, which make their summaries (storage's
+	// GetSessionsForStartBackfill). None waits for another. Whether this
+	// start runs it is decided here, once: the deletion recovery leaves a
+	// summary to the backfill only if it runs (backfillAtStart), whatever
+	// the setting later.
+	backfillAtStart := summaries.get() != nil
+	deletion.backfillAtStart = backfillAtStart
+	if backfillAtStart {
 		startSummaryBackfill(ctx, manager, summaryBackfill{
 			store:     store,
 			batchJobs: cfg.Summarization.BatchJobs,
@@ -2096,6 +2108,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// The refinements a stop cut off (recoverAtStart above) are retried, after
 	// the cleanup above, since a retry may restore recordings.
 	recovery.retryRefused = deletion.automaticRetryRefused
+	recovery.summarizeOwed = deletion.summarizeOwedAfterRetry
 	recovery.retry(ctx, warningRegistry, deletion.retryRefinement)
 	if cfg.GCEnabled {
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: voiceHooks.SessionsDeleted}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)

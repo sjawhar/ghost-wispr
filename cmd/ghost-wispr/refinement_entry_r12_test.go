@@ -367,12 +367,18 @@ func TestAnAutomaticRetryWaitsForNoDriveSync(t *testing.T) {
 				"2026-11-20T09:00:00Z", test.folder, storage.SyncPending, storage.RefinementFailed, s.id); err != nil {
 				t.Fatal(err)
 			}
+			// The start's recovery reads the retries the start owes
+			// (storage's StartRetries); it leaves this failed row's mark as
+			// it is.
+			if err := s.db.RecoverStaleRefinements(); err != nil {
+				t.Fatal(err)
+			}
 			runner := withTestDefaults(&segmentDeleteRunner{store: s.db, audioDir: func() string { return s.dir }})
 			var retried []string
 			resumeStoppedRefinementsChecked(context.Background(), s.db, func(_ context.Context, id string) error {
 				retried = append(retried, id)
 				return nil
-			}, runner.automaticRetryRefused)
+			}, runner.automaticRetryRefused, nil)
 			after := marksOf(t, s.db, s.id)
 			t.Logf("retried %v; the row %+v", retried, after)
 			if got := len(retried) == 1; got != test.retried {

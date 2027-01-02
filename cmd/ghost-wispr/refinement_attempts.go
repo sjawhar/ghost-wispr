@@ -94,3 +94,14 @@ func withClaimOf(ctx, from context.Context, sessionID string) context.Context {
 func refinementGaveWay(err error) bool {
 	return errors.Is(err, session.ErrRefinementSuperseded) || errors.Is(err, session.ErrRefinementWaitEnded) || errors.Is(err, storage.ErrRefinementRunning)
 }
+
+// refinementAttemptFailed reports whether err, from failRefinement, is the
+// attempt's own failure (session.ErrRefinementFailed), whether the session
+// manager recorded it or the store refused its write: not an attempt that
+// gave way, whose outcome is another attempt's, nor one the stop cut off,
+// which the next start retries. A refused write records nothing: the
+// attempt's mark and the refinement stay as they were, and the next start's
+// recovery fails the refinement (storage's RecoverStaleRefinements).
+func refinementAttemptFailed(err error) bool {
+	return errors.Is(err, session.ErrRefinementFailed)
+}

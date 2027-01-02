@@ -14,6 +14,7 @@ import (
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -460,7 +461,8 @@ var errRestoreSuperseded = fmt.Errorf("another attempt at the session's refineme
 // holds (refinementHeld) is another attempt's to record: its error then
 // wraps session.ErrRefinementSuperseded, so its caller (a merge) makes no
 // fallback summary either. A retry that gave way (refinementGaveWay)
-// failed nothing.
+// failed nothing, and neither did one the stop cut off (stopping.ErrStopped):
+// the next start retries it.
 func retryOutcome(ctx context.Context, store refinementHeldStore, sessionID string, retry func(context.Context, string) error) error {
 	err := retry(ctx, sessionID)
 	switch {
@@ -468,6 +470,9 @@ func retryOutcome(ctx context.Context, store refinementHeldStore, sessionID stri
 		return nil
 	case refinementGaveWay(err):
 		slog.Info("retry refinement gave way: another attempt's outcome stands, or the wait for the sealed lines ended and the refinement stays owed", "session_id", sessionID, "error", err)
+		return err
+	case errors.Is(err, stopping.ErrStopped):
+		slog.Info("retry refinement cut off by the stop; the next start retries it", "session_id", sessionID, "error", err)
 		return err
 	case !refinementHeld(ctx, store, sessionID):
 		slog.Info("retry refinement failed, but another attempt at the session's refinement began since it started; its outcome stands", "session_id", sessionID, "error", err)

@@ -501,23 +501,33 @@ func (s *SQLiteStore) OldestPendingSplice(sessionID string) (time.Time, bool, er
 // segmentDeleteRunner.recoverPendingSplices): one that a segment deletion or
 // "Delete text" changed, not merged or active, with audio to refine, whose
 // refinement is still pending, as the deletion set it, or whose summary is
-// pending or was cut off running. The deletion runner refines and summarizes
+// pending. A summary running now is not the recovery's: the pass that
+// started it makes it (the start's backfill, online or as a batch job), and
+// one the last run left running is pending again before either pass
+// (RecoverInterruptedSummaries). The deletion runner refines and summarizes
 // the session after its splice, or after "Delete text", so a stop between
 // the two leaves such a session. The recovery finishes a splice still
 // pending first (PendingSplices), then takes the rest (DeletionsToRefine).
 // The start's summary backfill leaves these sessions to it
 // (GetSessionsForStartBackfill), so each summary has one maker at the start.
-// One with no audio to refine is the backfill's.
+// One with no audio to refine is the backfill's. One whose refinement a stop
+// cut off, which the start's automatic retry owns (StartRetryOwns, as the
+// start's recovery read it), is that retry's: the retry refines it, and its
+// refinement's commit or its end makes the summary. This condition reads
+// the row; the recovery's lists leave the retry's sessions out
+// (DeletionRecoveryOwns, DeletionsToRefine), and the start's backfill
+// leaves out both.
 const deletionRecoveryOwns = `status NOT IN ('` + SessionActive + `', '` + SessionMerged + `')
 	AND (EXISTS (SELECT 1 FROM deleted_segments WHERE deleted_segments.session_id = sessions.id)
 	     OR EXISTS (SELECT 1 FROM deleted_text_spans WHERE deleted_text_spans.session_id = sessions.id))
 	AND audio_path != '' AND refinement_status != '` + RefinementNoAudio + `'
-	AND (refinement_status = '` + RefinementPending + `' OR summary_status IN ('` + SummaryPending + `', '` + SummaryRunning + `'))`
+	AND (refinement_status = '` + RefinementPending + `' OR summary_status = '` + SummaryPending + `')`
 
 // DeletionsToRefine returns the sessions the start's deletion recovery owns
-// (deletionRecoveryOwns) whose recording has no splice pending: their
-// refinement or summary has not run since the deletion. The Drive
-// replacement waits for both, so the startup recovery runs them.
+// (deletionRecoveryOwns, but the start's automatic retry's: StartRetryOwns)
+// whose recording has no splice pending: their refinement or summary has
+// not run since the deletion. The Drive replacement waits for both, so the
+// startup recovery runs them.
 func (s *SQLiteStore) DeletionsToRefine() ([]string, error) {
 	rows, err := s.db.Query(`SELECT id FROM sessions
 		WHERE ` + deletionRecoveryOwns + `
@@ -538,7 +548,24 @@ func (s *SQLiteStore) DeletionsToRefine() ([]string, error) {
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate segment deletions to refine: %w", err)
 	}
-	return ids, nil
+	return s.withoutStartRetries(ids), nil
+}
+
+// DeletionRecoveryOwns reports whether the start's deletion recovery owns
+// session id (deletionRecoveryOwns, but the start's automatic retry's:
+// StartRetryOwns): whether it, and not the start's summary backfill
+// (GetSessionsForStartBackfill) or its retry, makes the session's summary.
+// The recovery reads it before it makes the summary of a session whose cut
+// it could not finish.
+func (s *SQLiteStore) DeletionRecoveryOwns(id string) (bool, error) {
+	if s.StartRetryOwns(id) {
+		return false, nil
+	}
+	var owns bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND `+deletionRecoveryOwns+`)`, id).Scan(&owns); err != nil {
+		return false, fmt.Errorf("read whether the start's deletion recovery owns session %s: %w", id, err)
+	}
+	return owns, nil
 }
 
 // dropSupersededEvents removes, for each session in sessionIDs (the sessions

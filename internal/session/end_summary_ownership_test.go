@@ -28,17 +28,23 @@ func (s *countingSummaries) Summarize(_ context.Context, _ string, text string) 
 // commit makes the summary, so a call by the end would be a second model call
 // whose result is never stored. The end's attempt is started on the row as
 // endSession starts it (storage's StartRefinement), and its summary is
-// endSummary under that claim. The controls: the end's attempt held the
+// endSummary under that claim. The Retry is pressed once an end that did not
+// wait would have called the summarizer (its first call, or 1 s, well inside
+// the end's 10 s wait), so such an end is caught every time, not only when it
+// wins a race with the Retry. The controls: the end's attempt held the
 // refinement before the Retry began, and the Retry's summary is stored; and
 // with no Retry, the end's fallback summarizes once the wait ends.
 func TestAnEndThatLostItsRefinementMakesNoSummarizerCall(t *testing.T) {
 	db := openStore(t, "end-summary.db")
 	const id = "20261120080131"
-	audio := endedWithRecording(t, db, id)
+	// The session has words: the summary of one with none calls no
+	// summarizer (summarizeUnder), so with none an end that did not wait for
+	// its refinement's commit would make no call either, and pass.
+	audio := endedWithWords(t, db, id, "the live words")
 	summaries := &countingSummaries{}
 	manager := NewManager(db, nil, summaries, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the retry's transcript"})
-	manager.SetRefinementWaitTimeout(2 * time.Second)
+	manager.SetRefinementWaitTimeout(10 * time.Second)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 
 	// The end's attempt, waiting for the sealed lines, and its summary.
@@ -55,7 +61,12 @@ func TestAnEndThatLostItsRefinementMakesNoSummarizerCall(t *testing.T) {
 		manager.endSummary(context.Background(), id, time.Time{}, &end)
 	}()
 
-	// A person's Retry, during the end's wait.
+	// A person's Retry, during the end's wait, once an end that did not wait
+	// would have called the summarizer.
+	pressAt := time.Now().Add(time.Second)
+	for summaries.calls.Load() == 0 && time.Now().Before(pressAt) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
 		t.Fatalf("the Retry: %v", err)
 	}

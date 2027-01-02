@@ -67,9 +67,13 @@ func TestR13MergeRouteRefinesBeforeDeletion(t *testing.T) {
 	if merge.Code != http.StatusOK {
 		t.Fatalf("merge = %d %s", merge.Code, merge.Body.String())
 	}
+	// The hook runs in its own goroutine and writes the store. On a loaded
+	// machine under -race its work took up to 4.7 s after the response, so a
+	// 1 s wait failed a route that did refine. A route that never calls the
+	// hook still fails here.
 	select {
 	case <-refined:
-	case <-time.After(time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("merge route did not refine the merged session")
 	}
 	mergedID := started.UTC().Format("20060102150405") + "-merged"
