@@ -1291,7 +1291,9 @@ key `KEY_MICMUTE`, and the HID LED usage Mute (page 0x08, usage 0x09) as the lig
 Ghost Wispr finds the input device whose name starts with `Jabra ` and which has both (on the
 office Pi, `/dev/input/event1`), reads the key there and writes the light there. With two such
 Jabras plugged in, it uses the first one the kernel lists. The service user is in the `input`
-group, and `99-ghost-wispr.rules` gives the Jabra's input nodes mode 0660 and group `input`.
+group, and `99-ghost-wispr.rules` gives the Jabra's input nodes and the power button's node mode
+0660 and group `input`. The service only reads the power button; the group's write lets
+`ghost-wispr press power`, which the acceptance driver runs as the service user, inject a press.
 While the Jabra is missing or not accessible, or its input node refuses the monotonic clock, the
 button is off, `/api/status` warns and names which, and Ghost Wispr looks for it again every 10
 seconds; the other controls still work.
@@ -2422,8 +2424,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    pick. They need more inputs than the question:
    - for `wake-sound`, `playback-cancel`, `ask-agent` and `pause-closes-vendors`, a USB microphone
      about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
-     steps play through the Jabra, so run them with the room empty. The step asks you to confirm
-     that, measures the room and sets its sound threshold 10 dB above the room's peak;
+     steps play through the Jabra, so run them with the room empty. Before any change the step
+     checks the rig itself, with no person: `arecord -l` must list its card, the room must peak
+     low enough with the voice silent, and the Jabra's start sound (`ghost-wispr play-sound start`)
+     must reach the rig at least 20 dB over the room's peak; else it prints `UNKNOWN` naming the
+     levels and changes nothing. Then it measures the room again and sets its sound threshold
+     10 dB above the room's peak;
    - for `ask-agent`, a question WAV that asks "Ghost Wispr test agent", a `--go-ahead` WAV of
      "Wispr, go ahead", which asks for a held result, and `--request-words` containing words from
      that question. The step opens its own test agent, checks the message and reply, LED 2 and
@@ -2561,15 +2567,24 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    for `/api/status` to read `listener_ready` true: a pause before the spotter has loaded and the
    Jabra's button is attached closes the microphone, which then stays closed. A listener not ready
    in that time, or a build whose `/api/status` does not say, makes the step `UNKNOWN`. The steps:
-   - `--step states --phrase start.wav --speech stop.wav` needs a person at the Pi. It moves the
-     unit through every cell of the control table with the page's controls, `POST /api/close`,
-     the phrase played in, and the person's presses of the power button and the Jabra's mute
-     button, which it asks for on the terminal. After each move it reads `/api/status`, the light
-     (`ghost-wispr light-state`), the saved state, whether the loopback's capture device is open,
-     and asks the person whether the Jabra's ring shows Muted. In listening it checks that the
-     service holds no socket to Deepgram or OpenAI, by the certificate each port-443 peer serves,
-     and that its sockets to the Envoy hub send at most 2048 bytes while `--speech` plays for
-     `--hub-seconds`. It also reads `LimitCORE=0` and `MemorySwapMax=0` from the unit.
+   - `--step states --phrase start.wav --speech stop.wav` needs no person. It moves the unit
+     through every cell of the control table with the page's controls, `POST /api/close`, the
+     phrase played in, and presses of the power button and the Jabra's mute button, which the
+     unit's own binary injects at the kernel's input layer on the input node the service reads
+     (`ghost-wispr press power` and `ghost-wispr press jabra`, each after a wait past the service's
+     press windows): the service takes each as a press, and the device never sees it. After each
+     move it reads `/api/status`, the light (`ghost-wispr light-state`), the saved state, whether
+     the loopback's capture device is open, and the Jabra's ring from the kernel
+     (`ghost-wispr jabra-ring`, `muted` or `unmuted`: the mute light the kernel last sent to the
+     Jabra, not what a person sees on it). In listening it checks that the service holds no socket
+     to Deepgram or OpenAI, by the certificate each port-443 peer serves, and that its sockets to
+     the Envoy hub send at most 2048 bytes while `--speech` plays for `--hub-seconds`. It also
+     reads `LimitCORE=0` and `MemorySwapMax=0` from the unit. An injected power key reaches logind
+     as a real one does, so before it changes anything the step reads logind's `HandlePowerKey`
+     (`busctl get-property`, or, when busctl fails, the installed
+     `/etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf`); any value but `ignore` is
+     `UNKNOWN`, with nothing pressed. `--press-node PATH` sends the Jabra's presses to the input
+     node PATH instead, with a `NOTE` saying so: the check's control, below.
    - `--step listener-cpu --speech speech.wav` reads the whole process's CPU time from
      `/proc/<MainPID>/stat` for `--cpu-seconds` (600 by default) in listening and again in closed,
      each quiet and with `--speech` played in, and passes when the listener's share of one core is
@@ -2580,7 +2595,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    that is not red: the branch `INFRA-7461-m-states-control`, never merged, whose recorder lights
    LED 1 at (200, 0, 0) while it records and accepts that colour back. Run steps 1 to 3 and 5 from a
    tailnet member device, in a checkout, with `gh` signed in, as "Run a pull request's build" says,
-   and the driver on the Pi, with a person there:
+   and the driver on the Pi; no person needs to be there:
 
    1. Open a draft pull request of the branch, only so that the Release workflow builds it:
 
@@ -2610,7 +2625,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
         --env GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1
       ```
 
-      On the Pi, in the driver's directory, with a person there to answer its first question:
+      On the Pi, in the driver's directory:
 
       ```bash
       bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
@@ -2640,6 +2655,20 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       ```bash
       gh pr close -R sjawhar/ghost-wispr NUMBER --comment 'The control of check c-states-pi has run. Never merged.'
       ```
+
+   The control of the injected presses runs the step on the release with `--press-node` aimed at
+   a file the service does not read, which the driver's user makes first:
+
+   ```bash
+   : >"$HOME/not-the-jabra"
+   bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --press-node "$HOME/not-the-jabra"
+   rm -- "$HOME/not-the-jabra"
+   ```
+
+   It must print the `NOTE` naming that file, and stop at the first Jabra press with
+   `FAIL: states: the Jabra button from recording: /api/status reads capture_state capturing, want paused within 60 s`
+   (the default `--event-timeout`), then put the unit back. A `PASS` of that press means the step
+   passes a press the service never read.
 7. The speaker labels' measurement scores Deepgram's speaker labels on a recorded meeting against
    hand labels. Run it on the Pi as `ghost-wispr`, with the unit paused and no session active. The
    command below runs it in the directory and with the environment that

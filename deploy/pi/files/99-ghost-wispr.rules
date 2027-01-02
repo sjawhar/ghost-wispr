@@ -1,3 +1,5 @@
 KERNEL=="hidraw*", ATTRS{idVendor}=="27b8", ATTRS{idProduct}=="01ed", MODE="0660", GROUP="plugdev"
-SUBSYSTEM=="input", ATTRS{name}=="pwr_button", MODE="0640", GROUP="input"
+# The input group writes the power button's node, as it writes the Jabra's: ghost-wispr press power,
+# run as the service's user, injects a press there for the acceptance checks (deploy/pi/accept-voice.sh).
+SUBSYSTEM=="input", ATTRS{name}=="pwr_button", MODE="0660", GROUP="input"
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Jabra *", MODE="0660", GROUP="input"
