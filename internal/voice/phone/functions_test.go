@@ -604,10 +604,11 @@ func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
 
 // TestRoutesAreFoundByWords fails if dispatch_routes does not find, among
 // Dispatch's own, the route that the words describe, or lists one with none of
-// them.
+// them. A short word is one of them only as a word of its own: "PR" is not in
+// "priority".
 func TestRoutesAreFoundByWords(t *testing.T) {
 	f := testFunctions(t, newStandIn())
-	for _, query := range []string{"change an issue's status", "change an issue's priority"} {
+	for _, query := range []string{"change an issue's status", "change an issue's priority", "or"} {
 		r := call(t, f, "dispatch_routes", `{"query":"`+query+`"}`)
 		var out struct{ Routes []route }
 		if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
@@ -620,8 +621,8 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
 		}
 	}
-	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); !strings.Contains(r.Output, `"PATCH"`) {
-		t.Errorf("PR: dispatch_routes = %+v, want the routes that a short word alone finds", r)
+	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Status == tools.StatusError || strings.Contains(r.Output, `"PATCH"`) {
+		t.Errorf("PR: dispatch_routes = %+v, want no route that names only a priority", r)
 	}
 }
 

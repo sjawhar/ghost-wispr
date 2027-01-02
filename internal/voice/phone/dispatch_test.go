@@ -361,7 +361,7 @@ func TestDispatchAPIKeepsToTheServedAddresses(t *testing.T) {
 	})}
 	f := NewFunctions(&FunctionsConfig{Logf: t.Logf, Dispatch: NewDispatch("https://dispatch.example.test", "token", client)})
 	defer f.Close()
-	for _, path := range []string{"/api/v1/issues/WORK-7", "/api/v2/../v1/issues/WORK-7", "/api/v20/issues", "/healthz", "https://dispatch.example.test/api/v2/issues/WORK-7", "x.example.test:/api/v2/issues/WORK-7"} {
+	for _, path := range []string{"/api/v1/issues/WORK-7", "/api/v2/../v1/issues/WORK-7", "/api/v20/issues", "/api/v1/issues#/../../../api/v2/issues", "/healthz", "//dispatch.example.test/api/v2/issues", "https://dispatch.example.test/api/v2/issues/WORK-7", "x.example.test:/api/v2/issues/WORK-7"} {
 		r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"` + path + `"}`)})
 		if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "dispatch_routes") || len(asked) != 0 {
 			t.Errorf("%s = %+v and asked for %q, want it refused", path, r, asked)

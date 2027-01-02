@@ -603,7 +603,7 @@ func TestPhoneFilingInAnotherProjectKeepsItsReceipt(t *testing.T) {
 }
 
 func TestPhoneDispatchAPICannotFileAnIssue(t *testing.T) {
-	for _, route := range []string{"/api/v2/issues", "/api/v2/issues?from=phone", "/api/v2/i%73sues", "/api/v2//issues/", "/api/v1/issues"} {
+	for _, route := range []string{"/api/v2/issues", "/api/v2/issues?from=phone", "/api/v2/i%73sues", "/api/v2//issues/", "/api/v2/issues#x", "/api/v1/issues"} {
 		t.Run(route, func(t *testing.T) {
 			s := newStandIn()
 			f := testFunctions(t, s)

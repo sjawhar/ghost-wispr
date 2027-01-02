@@ -231,7 +231,9 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	if err := decode(call, &args); err != nil {
 		return refused("method and path are required")
 	}
-	request, err := url.ParseRequestURI(args.Path)
+	// The client parses the address with url.Parse too. ParseRequestURI keeps
+	// a # in the path, where the request ends before it.
+	request, err := url.Parse(args.Path)
 	if err != nil {
 		return refused("path is not a valid API request path")
 	}
@@ -297,9 +299,16 @@ func (f *Functions) dispatchRoutes(ctx context.Context, call *tools.Call) tools.
 		f.mu.Unlock()
 	}
 	words := strings.Fields(norm(args.Query))
-	// "an" stands in "change" and "handoffs" too, and finds them all.
+	// "an" says nothing beside a longer word. Alone, "pr" is a word of its own
+	// and not the start of "priority".
 	if long := slices.DeleteFunc(slices.Clone(words), func(w string) bool { return len(w) < 3 }); len(long) > 0 {
 		words = long
+	}
+	has := func(text, w string) bool {
+		if len(w) < 3 {
+			return slices.Contains(strings.Fields(text), w)
+		}
+		return strings.Contains(text, w)
 	}
 	type hit struct {
 		route
@@ -312,10 +321,10 @@ func (f *Functions) dispatchRoutes(ctx context.Context, call *tools.Call) tools.
 		path, first := norm(strings.ReplaceAll(r.Path, "/", " ")), norm(cut(r.Description, 200))
 		score := 0
 		for _, w := range words {
-			if strings.Contains(path, w) {
+			if has(path, w) {
 				score += 3
 			}
-			if strings.Contains(first, w) {
+			if has(first, w) {
 				score += 2
 			}
 		}
