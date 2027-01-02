@@ -1,0 +1,157 @@
+name: Heavy
+
+# Runs one bash command at one commit on GitHub's runners, in 1 to 20 jobs side by side: a test run
+# too heavy for a shared machine, such as a -race run of a whole package or a high -count. Each job
+# runs the command once at the root of the commit's tree, with HEAVY_SHARD (0 to runs - 1) and
+# HEAVY_SHARDS (runs) set, so the command can split its work between the jobs, and uploads what the
+# command printed as the artifact log-shard-<shard>, kept 3 days. The run is named for the token,
+# so the caller that dispatched it finds it among the others.
+#
+# The inputs reach a run: script only through env:, never as ${{ }} text in the script.
+run-name: heavy ${{ inputs.token }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The commit to run the command at, in full (40 hex digits), pushed to a branch of this repository
+        required: true
+        type: string
+      cmd:
+        description: The bash command each job runs at the root of the commit's tree
+        required: true
+        type: string
+      runs:
+        description: How many jobs run the command side by side, 1 to 20
+        required: false
+        default: 1
+        type: number
+      token:
+        description: The run's name, so the caller finds the run
+        required: false
+        default: ''
+        type: string
+      timeout:
+        description: Minutes the command may run in each job, 1 to 330
+        required: false
+        default: 60
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Check the inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      job-timeout: ${{ steps.plan.outputs.job-timeout }}
+    steps:
+      - name: Check the inputs
+        id: plan
+        env:
+          REF: ${{ inputs.ref }}
+          RUNS: ${{ inputs.runs }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          printf 'ref %q, runs %q, timeout %q\n' "$REF" "$RUNS" "$TIMEOUT"
+          failed=0
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a commit named in full: 40 lowercase hex digits"
+            failed=1
+          fi
+          if [[ ! $RUNS =~ ^([1-9]|1[0-9]|20)$ ]]; then
+            echo "::error::runs must be a whole number from 1 to 20"
+            failed=1
+          fi
+          if [[ ! $TIMEOUT =~ ^[1-9][0-9]{0,2}$ ]] || ((TIMEOUT > 330)); then
+            echo "::error::timeout must be a whole number of minutes from 1 to 330"
+            failed=1
+          fi
+          if ((failed)); then
+            exit 1
+          fi
+          echo "shards=$(jq -nc --argjson n "$RUNS" '[range($n)]')" >>"$GITHUB_OUTPUT"
+          # The command's timeout, and 30 minutes for the checkouts, Go and the packages (whose
+          # install has 10 minutes); at most 360, the longest a job on a GitHub-hosted runner runs.
+          echo "job-timeout=$((TIMEOUT + 30))" >>"$GITHUB_OUTPUT"
+
+  run:
+    name: shard ${{ matrix.shard }} of ${{ inputs.runs }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.job-timeout) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      # A uses: ./ path names a directory of the workspace, so the workspace holds this workflow's
+      # own actions, from its own commit: the commit under test can predate them. That commit is
+      # checked out in repo/.
+      - name: Check out this workflow's actions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: /.github/actions/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          path: repo
+          persist-credentials: false
+
+      - name: Check that the checkout is the commit
+        working-directory: repo
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          head=$(git rev-parse HEAD)
+          echo "HEAD is $head"
+          if [[ $head != "$REF" ]]; then
+            echo "::error::the checkout is at $head, not at the ref $REF"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: repo/go.mod
+          cache-dependency-path: repo/go.sum
+
+      - name: Install system dependencies
+        uses: ./.github/actions/system-packages
+
+      # As in CI's Go job: cmd/ghost-wispr embeds static/, which only a web build fills.
+      - name: Create embed placeholder
+        working-directory: repo
+        run: mkdir -p cmd/ghost-wispr/static && touch cmd/ghost-wispr/static/.gitkeep
+
+      - name: Run the command
+        id: cmd
+        working-directory: repo
+        timeout-minutes: ${{ inputs.timeout }}
+        env:
+          CMD: ${{ inputs.cmd }}
+          HEAVY_SHARD: ${{ matrix.shard }}
+          HEAVY_SHARDS: ${{ inputs.runs }}
+          LOG: ${{ runner.temp }}/heavy.log
+        run: |
+          echo "shard $HEAVY_SHARD of $HEAVY_SHARDS"
+          set -o pipefail
+          bash -c "$CMD" 2>&1 | tee "$LOG"
+
+      # Also after the command failed, timed out or was cancelled.
+      - name: Upload what the command printed
+        if: ${{ always() && steps.cmd.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/heavy.log
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true

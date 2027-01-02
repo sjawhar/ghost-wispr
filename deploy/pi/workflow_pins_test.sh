@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Every GitHub Action the workflows use is pinned by full commit SHA, with its tag as a comment.
 # The release workflow builds the binary the Pi's nightly update installs, so a moved tag must not
-# change what runs there.
+# change what runs there. A workflow can also use an action of this repository
+# (uses: ./.github/actions/<name>), which the commit itself pins: it must name an action that is
+# there, and that action's own uses: lines must be pinned as a workflow's are.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -13,30 +15,45 @@ if ((${#workflows[@]} == 0)); then
   printf 'UNKNOWN: no workflow files under %s/.github/workflows\n' "$repo_root" >&2
   exit 1
 fi
+actions=("$repo_root"/.github/actions/*/action.yml "$repo_root"/.github/actions/*/action.yaml)
 
 checked=0
+local_actions=0
 failed=0
-for workflow in "${workflows[@]}"; do
+for file in "${workflows[@]}" "${actions[@]}"; do
   line_number=0
   while IFS= read -r line; do
     line_number=$((line_number + 1))
     [[ $line =~ ^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*(.*)$ ]] || continue
     checked=$((checked + 1))
     reference=${BASH_REMATCH[1]}
+    if [[ $reference =~ ^\./\.github/actions/([A-Za-z0-9_-]+)$ ]]; then
+      action_dir=$repo_root/.github/actions/${BASH_REMATCH[1]}
+      if [[ -f $action_dir/action.yml || -f $action_dir/action.yaml ]]; then
+        local_actions=$((local_actions + 1))
+      else
+        printf '%s:%d: names no action of this repository (no action.yml in %s): %s\n' \
+          "${file#"$repo_root"/}" "$line_number" "${action_dir#"$repo_root"/}" "$reference" >&2
+        failed=$((failed + 1))
+      fi
+      continue
+    fi
     if [[ ! $reference =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}[[:space:]]+#[[:space:]]+v[0-9]+(\.[0-9]+)*$ ]]; then
       printf '%s:%d: not pinned by full commit SHA with its tag as a comment: %s\n' \
-        "${workflow#"$repo_root"/}" "$line_number" "$reference" >&2
+        "${file#"$repo_root"/}" "$line_number" "$reference" >&2
       failed=$((failed + 1))
     fi
-  done <"$workflow"
+  done <"$file"
 done
 
 if ((checked == 0)); then
-  printf 'UNKNOWN: no uses: lines found in %d workflow files\n' "${#workflows[@]}" >&2
+  printf 'UNKNOWN: no uses: lines found in %d workflow files and %d actions\n' \
+    "${#workflows[@]}" "${#actions[@]}" >&2
   exit 1
 fi
 if ((failed > 0)); then
-  printf '%d of %d action references are not pinned\n' "$failed" "$checked" >&2
+  printf '%d of %d action references are not pinned or name no action here\n' "$failed" "$checked" >&2
   exit 1
 fi
-printf 'workflow pin test passed: %d action references pinned\n' "$checked"
+printf 'workflow pin test passed: %d action references in %d workflow files and %d actions, %s\n' \
+  "$checked" "${#workflows[@]}" "${#actions[@]}" "$local_actions to this repository's actions, the rest pinned"

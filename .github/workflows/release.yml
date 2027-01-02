@@ -55,13 +55,13 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # The same apt package cache as CI's Go job (ci.yml), which says why; copied, since the pin
-      # test (deploy/pi/workflow_pins_test.sh) admits no local composite action. This install
-      # timed out six times on 2026-11-11. This runner image gets packages from ports.ubuntu.com
-      # alone, with no mirror to fail over to, and keeps apt's 3 retries of 30 s: 5 retries give a
-      # host that answers 503 for a while 31 s of growing pauses to recover, not 7 s. As in CI,
-      # apt-get update reads only the Ubuntu archive's sources, so packages.microsoft.com, which the
-      # image also lists, cannot fail it.
+      # The same apt package cache as CI's Go job, whose action (.github/actions/system-packages)
+      # says why, with this job's own install, which does not run apt again as CI's does. This
+      # install timed out six times on 2026-11-11. This runner image gets packages from
+      # ports.ubuntu.com alone, with no mirror to fail over to, and keeps apt's 3 retries of 30 s:
+      # 5 retries give a host that answers 503 for a while 31 s of growing pauses to recover, not
+      # 7 s. As in CI, apt-get update reads only the Ubuntu archive's sources, so
+      # packages.microsoft.com, which the image also lists, cannot fail it.
       - name: Name the apt package cache
         id: apt-key
         run: |
