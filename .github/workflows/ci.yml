@@ -158,11 +158,13 @@ jobs:
 
       # go test runs as many packages at once, and as many parallel tests in each, as the runner
       # has CPUs; the first line says how many. The test of the microphone path through ALSA's rate
-      # converter runs in the next step instead.
+      # converter runs in the next step instead. Under -race, internal/audio and cmd/ghost-wispr
+      # take 350 to 520 s each on these runners, near go test's default of 10 minutes a package,
+      # so the steps that run them allow 20.
       - name: Test
         run: |
           echo "$(nproc) CPUs"
-          go test -race -tags kws -skip '^TestMicStreamCountsWholePeriodsThroughTheRateConverter$' ./...
+          go test -race -timeout 20m -tags kws -skip '^TestMicStreamCountsWholePeriodsThroughTheRateConverter$' ./...
 
       # The unit's microphone path through ALSA's rate converter, on a card the test builds as an
       # ALSA plugin. It skips on a machine with a sound card, so it runs alone and verbose here, and
@@ -184,7 +186,7 @@ jobs:
       # both steps because the two builds differ: the callfault build names another build in its
       # hello and serves another /call table (fault_callfault.go, fault_release.go).
       - name: Test the callfault builds
-        run: go test -race -tags kws,callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/
+        run: go test -race -timeout 20m -tags kws,callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/
 
   # The speaker writes its traces with the unit's Go (speaker_trace_dir), and a Go release that
   # changes the trace format needs a newer golang.org/x/exp to read them (internal/speakertrace).
