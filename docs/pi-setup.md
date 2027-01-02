@@ -2298,13 +2298,14 @@ recorded; measurement 1 (point 8) is the one step of the driver that records the
 takes of point 9 record it through the unit. For both, tell the people in the room that a test
 recording is running; nobody has to agree to it. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
-`/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
-(each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
-mode the `.env` has: "The release and its deploy set"):
+`/api/version`), with `recording-times.awk`, `pi-lib.sh` and `seal-hold.sql`, which the driver
+reads beside itself (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s
+`durable_rename`, in the mode the `.env` has: "The release and its deploy set"; `seal-retry` puts
+the hold in `seal-hold.sql` in the unit's database):
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
-scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
+scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh deploy/pi/seal-hold.sql "ghost-wispr@ghost-wispr:$d/" &&
 printf '%s\n' "$d"
 ```
 
@@ -2430,7 +2431,14 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      answer sound, then checks an unsolicited message from the test agent;
    - for `write-acts`, a scratch Dispatch project (`--project KEY`) and its JSON fixture of spoken
      clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
-     fields.
+     fields;
+   - for `seal-retry`, `--speech`, a WAV of several seconds of speech. The step needs no person: it
+     restarts the unit on the loopback, and for each of `--runs` meetings (3 by default) plays the
+     speech in, has a test agent join, puts a hold in the unit's database that keeps that agent's
+     join open, so the end's refinement waits for the sealed lines, pauses, stops and starts the
+     unit once the journal shows the wait, and reads the refinement until it completes, for at most
+     15 minutes. It first waits for any other meeting's refinement to end, and deletes each meeting
+     it recorded, on the unit and on Drive.
 
    `reach` writes nothing on the unit, and `agent-send-state` sends it one message and writes
    nothing; the others restore it as in point 4. `agent-send-state` needs no clip and no rig

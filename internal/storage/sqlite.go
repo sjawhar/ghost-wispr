@@ -2635,48 +2635,86 @@ const (
 // was itself cut off, by a crash or
 // a hang in it or by another stop, is owed no more: it is exhausted, so a
 // refinement that crashes the process is not run again at every restart.
+//
+// After the commit it logs one line for each refinement it now owes a retry,
+// with whether the stop cut it off while it ran or while it was owed and not
+// yet claimed (refinement_was "running" or "owed"), and one summary line
+// that counts what this start found owed and exhausted, 0 and 0 included,
+// so that a reader of the journal can tell a start that owed nothing from a
+// release that writes no such line (deploy/pi/accept-voice.sh, step
+// seal-retry).
 func (s *SQLiteStore) RecoverStaleRefinements() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("recover stale refinements: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, stmt := range []struct {
-		query string
-		args  []any
-	}{
-		// An automatic retry that had not ended: a stop cut it off, while it
-		// ran, or before it started, as when its restore of the recording
-		// made the refinement pending and it then waited for the sealed
-		// lines (RestoreAudioForRefinement), or GC then took that
-		// recording again (no_audio, which keeps its Retry).
-		// It records why, so the session warns of it: a no_audio one, cut
-		// off in its restore, is no less exhausted.
-		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status IN ('running', 'pending') THEN 'failed' ELSE refinement_status END,
-				refinement_resume = 'exhausted', refinement_error = 'its automatic retry was cut off',
-				refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
-			WHERE refinement_resume = 'attempted' AND refinement_status IN ('running', 'failed', 'pending', 'no_audio')`, nil},
-		// One that completed, before the stop recorded its end.
-		{`UPDATE sessions SET refinement_resume = '', refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
-			WHERE refinement_resume = 'attempted'`, nil},
-		// Every other refinement the stop cut off, running or owed and not
-		// yet claimed, is owed one, for its transcript as it is now. A mark
-		// on a session merged or discarded is not, nor a seal_wait on one
-		// whose recording is gone (no_audio): its Retry restores it. An
-		// attempt cut off while it restored its recording (restoring) is
-		// owed one also on a no_audio session: it was restoring that
-		// recording.
-		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status = 'no_audio' THEN refinement_status ELSE 'failed' END,
-				refinement_error = CASE WHEN refinement_status = 'no_audio' THEN refinement_error ELSE 'a stop cut it off' END,
-				refinement_resume = 'pending', refinement_resume_generation = deletion_generation,
-				refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
-			WHERE refinement_status = 'running'
-			   OR (refinement_resume = 'seal_wait' AND refinement_status != 'no_audio' AND status NOT IN ('merged', 'discarded'))
-			   OR (refinement_resume = 'restoring' AND status NOT IN ('merged', 'discarded'))`, nil},
-	} {
-		if _, err := tx.Exec(stmt.query, stmt.args...); err != nil {
+	// An automatic retry that had not ended: a stop cut it off, while it
+	// ran, or before it started, as when its restore of the recording
+	// made the refinement pending and it then waited for the sealed
+	// lines (RestoreAudioForRefinement), or GC then took that
+	// recording again (no_audio, which keeps its Retry).
+	// It records why, so the session warns of it: a no_audio one, cut
+	// off in its restore, is no less exhausted.
+	res, err := tx.Exec(`UPDATE sessions SET refinement_status = CASE WHEN refinement_status IN ('running', 'pending') THEN 'failed' ELSE refinement_status END,
+			refinement_resume = 'exhausted', refinement_error = 'its automatic retry was cut off',
+			refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
+		WHERE refinement_resume = 'attempted' AND refinement_status IN ('running', 'failed', 'pending', 'no_audio')`)
+	if err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	exhausted, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	// One that completed, before the stop recorded its end.
+	if _, err := tx.Exec(`UPDATE sessions SET refinement_resume = '', refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
+		WHERE refinement_resume = 'attempted'`); err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	// Every other refinement the stop cut off, running or owed and not
+	// yet claimed, is owed one, for its transcript as it is now. A mark
+	// on a session merged or discarded is not, nor a seal_wait on one
+	// whose recording is gone (no_audio): its Retry restores it. An
+	// attempt cut off while it restored its recording (restoring) is
+	// owed one also on a no_audio session: it was restoring that
+	// recording. The refinements it owes are read first, in the same
+	// transaction, since the write marks each of them owed: each one's
+	// id, and whether it ran (running) or was owed and unclaimed (owed).
+	const cutOff = `refinement_status = 'running'
+		   OR (refinement_resume = 'seal_wait' AND refinement_status != 'no_audio' AND status NOT IN ('merged', 'discarded'))
+		   OR (refinement_resume = 'restoring' AND status NOT IN ('merged', 'discarded'))`
+	type owedRetry struct{ id, was string }
+	var owed []owedRetry
+	rows, err := tx.Query(`SELECT id, refinement_status FROM sessions WHERE ` + cutOff + ` ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			_ = rows.Close()
 			return fmt.Errorf("recover stale refinements: %w", err)
 		}
+		was := "owed"
+		if status == RefinementRunning {
+			was = "running"
+		}
+		owed = append(owed, owedRetry{id, was})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE sessions SET refinement_status = CASE WHEN refinement_status = 'no_audio' THEN refinement_status ELSE 'failed' END,
+			refinement_error = CASE WHEN refinement_status = 'no_audio' THEN refinement_error ELSE 'a stop cut it off' END,
+			refinement_resume = 'pending', refinement_resume_generation = deletion_generation,
+			refinement_attempt = refinement_attempt + 1, summary_attempt = summary_attempt + 1
+		WHERE ` + cutOff); err != nil {
+		return fmt.Errorf("recover stale refinements: %w", err)
 	}
 	// The start's one answer to which sessions its automatic retry owns
 	// (startRetries), read with the marks above.
@@ -2690,6 +2728,10 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 	s.startRetriesMu.Lock()
 	s.startRetries = retries
 	s.startRetriesMu.Unlock()
+	for _, o := range owed {
+		slog.Info("the start owes one automatic retry to a refinement the last stop cut off", "session_id", o.id, "refinement_was", o.was)
+	}
+	slog.Info("the start recovered the refinements the last stop cut off", "owed", len(owed), "exhausted", exhausted)
 	return nil
 }
 
