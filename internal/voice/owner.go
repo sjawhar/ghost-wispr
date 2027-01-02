@@ -317,8 +317,9 @@ func (l *Loop) startedLocked(f *meeting.Started) {
 // words, as a seed takes only its own meeting's (seedLocked). A conversation
 // of it joins no saved conversation. A kept one that serves the
 // open exchange goes on as any other conversation does once its exchange
-// ends, so an answer under way reaches the room; any other kept one closes,
-// and so does one still opening, which has said nothing yet.
+// ends, so an answer under way reaches the room, and so does one still
+// opening for a wake of the meeting: the room asked it; any other kept one
+// closes.
 // Its exchange ends: its calls run on until they are done, and it joins
 // nothing. What is not decided yet stays: its epoch's fact decides it.
 func (l *Loop) endedLocked(sessionID string) {
@@ -347,9 +348,7 @@ func (l *Loop) endedLocked(sessionID string) {
 			continue
 		}
 		tk.ended = true
-		// One still opening has said nothing: it closes with its meeting, as
-		// it does at its exchange's end if it serves the open one (checkTalk).
-		if !tk.inExchange && (tk.keeps || tk.conv == nil) {
+		if tk.keeps && !tk.inExchange {
 			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
 		}
 	}
