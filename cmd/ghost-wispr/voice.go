@@ -337,9 +337,14 @@ func projectReviewClient(store interface{ Get() config.Config }) (llm.Client, er
 	if model == "" {
 		return nil, errors.New("set voice.backend_model to the model that reviews a filing's project")
 	}
-	p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+	ref := cfg.Voice.GPTLive.Model
+	p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, ref)
 	if err != nil {
 		return nil, err
+	}
+	if !signsIn(&cfg, config.RoleGPTLive, ref) {
+		m, _ := cfg.ResolveModel(config.RoleGPTLive, ref)
+		return nil, fmt.Errorf("provider %q signs in with a key from %s, which is not set", m.Provider, m.Config.Auth.Env)
 	}
 	return llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
 }
@@ -370,7 +375,8 @@ func requestStands(store interface{ Get() config.Config }) func(context.Context,
 
 // offerFileIssue takes file_issue from functions, whichever voice runs, when
 // the model that reviews each filing (projectReviewClient) does not resolve
-// at start: every filing would fail. It logs the setting to fix, once.
+// at start, or its provider has no key: every filing would fail. It logs the
+// setting to fix, once.
 func offerFileIssue(functions *tools.Set, store interface{ Get() config.Config }, logger *slog.Logger) {
 	var others []string
 	offered := false
@@ -386,7 +392,7 @@ func offerFileIssue(functions *tools.Set, store interface{ Get() config.Config }
 	}
 	if _, err := projectReviewClient(store); err != nil {
 		functions.Only(others)
-		logger.Warn("the voice files no issues: the model that reviews each filing, voice.backend_model on the provider of voice.gptlive.model, does not resolve; fix it and restart", "error", err)
+		logger.Warn("the voice files no issues: the model that reviews each filing, voice.backend_model on the provider of voice.gptlive.model, is not set up; fix it and restart", "error", err)
 	}
 }
 

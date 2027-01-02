@@ -309,7 +309,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 
 // TestFileIssueIsOfferedOnlyWithItsReview fails if, under either voice, the
 // unit offers file_issue while the model that reviews each filing does not
-// resolve, takes another function with it, or does not log one line that names
+// resolve or its provider has no key, takes another function with it, or does not log one line that names
 // the setting to fix; or, with the review, takes file_issue or logs at all.
 func TestFileIssueIsOfferedOnlyWithItsReview(t *testing.T) {
 	runParallel(t)
@@ -325,6 +325,7 @@ func TestFileIssueIsOfferedOnlyWithItsReview(t *testing.T) {
 			{"the review resolves", func(*config.Config) {}, ""},
 			{"no backend model", func(c *config.Config) { c.Voice.BackendModel = " " }, "voice.backend_model"},
 			{"GPT-Live's provider undefined", func(c *config.Config) { c.Voice.GPTLive.Model = "absent/gpt-live-example" }, "voice.gptlive.model"},
+			{"no key for GPT-Live's provider", func(c *config.Config) { c.ProviderKeys = nil }, keyEnv},
 		} {
 			t.Run(engine+", "+tc.name, func(t *testing.T) {
 				cfg := config.Config{
