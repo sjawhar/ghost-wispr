@@ -1440,3 +1440,77 @@ func TestAHeldFiledLeavesNoNeedOfTheKey(t *testing.T) {
 		t.Fatalf("the tap after that: %s; want the question, and no key asked for", r.Output)
 	}
 }
+
+// The room's last no stays the one that its key has to follow, also when a call
+// that read the meeting before it is judged after it: that call's older line
+// does not let a key said before the no count. First each way in which the
+// older call ends with the project's key needed, then the controls: with the
+// key said and no no after it, the next call files.
+func TestAnOlderJudgmentDoesNotMoveTheRoomsNoBack(t *testing.T) {
+	const tap, lamp, wait, goOn = "The tap leaks", "The lamp is out", "Hmm, hold on.", "Okay, go on."
+	for _, tc := range []struct {
+		name   string
+		tap    func(*ProjectQuestion) ProjectVerdict // the review of the older call
+		stands StandsVerdict                         // its request check
+		more   []string                              // what the room says during its first review, for the check before its write
+	}{
+		{"refused", func(*ProjectQuestion) ProjectVerdict { return ProjectRefused }, Stands, nil},
+		{"does not stand", yesToAll, Falls, nil},
+		{"unsure before the write", func(q *ProjectQuestion) ProjectVerdict {
+			if holds(q, wait) {
+				return ProjectUnsure
+			}
+			return ProjectNamed
+		}, Stands, []string{wait}},
+		{"unsure before the room's last words", func(q *ProjectQuestion) ProjectVerdict {
+			if holds(q, wait) && !holds(q, goOn) {
+				return ProjectUnsure
+			}
+			return ProjectNamed
+		}, Stands, []string{wait, goOn}},
+	} {
+		for _, no := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, a later no %v", tc.name, no), func(t *testing.T) {
+				g := newFiledRig(func(q *ProjectQuestion) ProjectVerdict {
+					if q.Title == lamp {
+						return ProjectRefused
+					}
+					return tc.tap(q)
+				}, func(_ context.Context, q *ProjectQuestion) (StandsVerdict, error) {
+					if q.Title == lamp {
+						return Stands, nil
+					}
+					return tc.stands, nil
+				})
+				later := func(m *meeting) {
+					m.room("Garden.")
+					if no {
+						m.room("No, leave it.")
+						g.file(context.Background(), "call-lamp", lamp)
+					}
+				}
+				g.during = later
+				if tc.more != nil {
+					g.during = func(m *meeting) {
+						for _, words := range tc.more {
+							m.room(words)
+						}
+						g.mu.Lock()
+						defer g.mu.Unlock()
+						g.during = later
+					}
+				}
+				g.m.room("Wispr, the tap leaks.")
+				g.m.room("File it there.")
+				if r := g.file(context.Background(), "call-tap", tap); r.Status != StatusRefused || g.during != nil {
+					t.Fatalf("the older call: %+v, %q", r, g.m.all())
+				}
+				g.use(yesToAll, standsToAll)
+				r := g.file(context.Background(), "call-again", tap)
+				if filed := len(g.writer.titles()) == 1; filed == no {
+					t.Fatalf("the next call: %+v, filed %q after %s; want a filing %v", r, g.writer.titles(), g.m.all(), !no)
+				}
+			})
+		}
+	}
+}

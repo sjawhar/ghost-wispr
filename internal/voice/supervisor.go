@@ -3023,6 +3023,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 		ex.waiting = nil
+		ex.finals, ex.interim, ex.heard = nil, "", nil // settling can keep ex, and a delete no longer reaches it
 	}
 	tk.shutAudio()
 	conv := tk.conv

@@ -158,7 +158,7 @@ func (st *projectState) unansweredLocked(exchange int, t Talk) (key string, ok b
 		return "", false
 	}
 	st.told = nil
-	st.needKey[told.id] = max(st.needKey[told.id], lastSeq(t))
+	st.needKeyFrom(told.id, lastSeq(t))
 	// The voice's notice that only the key files the issue is the unit's
 	// line, as a key result is: the key said after it answers it.
 	st.toldKeyLocked(told.project, t, true)
@@ -424,7 +424,5 @@ func voiceSpokeLast(t Talk, seq int) bool {
 			last = i
 		}
 	}
-	return last >= 0 && !slices.ContainsFunc(t.Lines[last+1:], func(l Line) bool {
-		return l.Speaker != SpeakerWispr && strings.TrimSpace(l.Words) != ""
-	})
+	return last >= 0 && !slices.ContainsFunc(t.Lines[last+1:], heardSaid)
 }

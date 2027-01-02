@@ -304,6 +304,13 @@ func (st *projectState) keyNeeded(project string) (seq int, needed bool) {
 	return 0, true
 }
 
+// needKeyFrom has project need its key, said by the room after line seq,
+// before anything files in it (keyNotSaid). A call that read the meeting before
+// another one did never moves it back.
+func (st *projectState) needKeyFrom(project string, seq int) {
+	st.needKey[project] = max(st.needKey[project], seq)
+}
+
 // stateLocked is session's projectState. s.mu is held.
 func (s *Set) stateLocked(session string) *projectState {
 	st := s.reviews[session]
@@ -316,8 +323,9 @@ func (s *Set) stateLocked(session string) *projectState {
 
 // review is what reviewProject judges for a call: a filing of title in the
 // project key, by the call with ID call, and the meeting's words from exchange
-// from on. judged is what it read when it let the call pass; the check before
-// the write (recheck) compares it with what was said by then.
+// from on. judged is what the review read when it let the call pass; the check
+// before the write (recheck) compares it with what was said by then. yesOn is
+// what judge last gave its yes on, and so the next judged.
 type review struct {
 	session, call, key, title string
 	issue                     issueKey
@@ -325,7 +333,7 @@ type review struct {
 	exchange, from            int
 	talk                      func(from int) Talk
 	heard                     string
-	judged                    Talk
+	judged, yesOn             Talk
 	filed                     []string // the titles of the issues filed from what r reads when judged was judged (filedInLocked)
 	took                      []int    // the questions in projectState.asks whose answer r took
 	// yes is the first review's yes on the reading of the whole meeting: every
@@ -361,6 +369,18 @@ func (r *review) read() (t Talk, heard int) {
 	t.Lines = lines
 	return t, heard
 }
+
+// kept is nil while the words of t, read before, are all still in the meeting,
+// and errErased once any was deleted. Each request to a model asks it right
+// before it goes out, so that none carries deleted words.
+func (r *review) kept(t Talk) error {
+	if now, _ := r.read(); now.Erased != t.Erased {
+		return errErased
+	}
+	return nil
+}
+
+var errErased = errors.New("words of this meeting were deleted before the check of them went out")
 
 // question is the review's question on t; without echoes, the lines that can be
 // the voice's own words heard back are left out.
@@ -437,7 +457,7 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 		s.mu.Unlock()
 		return told
 	}
-	r.judged = talk
+	r.judged = r.yesOn
 	c.review = r
 	return passes
 }
@@ -508,6 +528,10 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 	}
 	verdict, kept, whole, cut, reviewErr := s.askAll(ctx, r, t, cuts, own)
 	wg.Wait()
+	if errors.Is(reviewErr, errErased) || errors.Is(standsErr, errErased) {
+		f.decided, f.deleted = true, true
+		return erasedResult(r.key), false
+	}
 	if !last && reviewErr == nil {
 		r.yes = whole == ProjectNamed
 	}
@@ -554,6 +578,10 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 	yesThere := false
 	if theirs != nil && (verdict == ProjectNotNamed || verdict == ProjectRefused) {
 		v, _, _, err := s.ask(ctx, theirs, t, asSaid(own))
+		if errors.Is(err, errErased) {
+			f.deleted = true
+			return erasedResult(r.key), false
+		}
 		yesThere = err == nil && v == ProjectNamed
 		if err != nil && ctx.Err() == nil {
 			s.logError("voice: review the other project of an issue", "", err)
@@ -586,11 +614,11 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 	// room's leaves nothing in the project.
 	for i, v := range cut {
 		if v != ProjectNamed && verdict != ProjectUnasked && (!held || stands != RequestFiled) {
-			st.needKey[r.issue.project] = max(st.needKey[r.issue.project], lastSeq(cuts[i]))
+			st.needKeyFrom(r.issue.project, lastSeq(cuts[i]))
 		}
 	}
 	if held && stands != RequestFiled {
-		st.needKey[r.issue.project] = max(st.needKey[r.issue.project], lastHeard(t))
+		st.needKeyFrom(r.issue.project, lastHeard(t))
 	}
 	// Another call can have judged a refusal meanwhile, words were deleted,
 	// or a reading before the room's later words was no yes: then neither a
@@ -607,13 +635,14 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 		if held && stands == RequestFiled {
 			// An issue that the request check was told of, and that the room
 			// has had undone since or has an undo of open, counts no more:
-			// the call is judged again with the issues filed now. Each round
-			// needs one more undo, so it ends.
+			// the call is judged again, with the issues filed now and the
+			// meeting as it is now. Each round needs one more undo, so it ends.
 			if slices.ContainsFunc(filed, func(fl *filing) bool { return !s.filedLocked(fl) && !fl.unanswered }) {
 				f.decided = false // the judgment again keeps what held the write
 				s.mu.Unlock()
 				defer s.mu.Lock()
-				return s.judge(ctx, r, t, last)
+				again, _ := r.read()
+				return s.judge(ctx, r, again, last)
 			}
 			takeAsks(st, r, t)
 			if q != nil && q.id == r.issue.project && (q.title == r.issue.title && q.seq < lastSeq(t) || slices.Contains(r.took, q.ask)) {
@@ -632,13 +661,13 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 		}
 		if !stop && verdict == ProjectNamed && !doubt(st, r, t) {
 			takeAsks(st, r, t)
-			r.filed = titlesOf(filed)
+			r.filed, r.yesOn = titlesOf(filed), t
 			return Result{Status: StatusOK}, true
 		}
 		// An unsure right before the write ends the project's question and
 		// has the room say the key, also when it has to say it anyway.
 		if doubted {
-			st.needKey[r.issue.project] = max(st.needKey[r.issue.project], lastSeq(t))
+			st.needKeyFrom(r.issue.project, lastSeq(t))
 			if q != nil && q.id == r.issue.project {
 				st.question = nil
 			}
@@ -657,13 +686,13 @@ func (s *Set) judge(ctx context.Context, r *review, t Talk, last bool) (told Res
 			// question ends, unless the room's answer is a yes to that
 			// project. A question the voice has not said has no answer.
 			if !pending(q, t) && !yesThere {
-				st.needKey[q.id] = max(st.needKey[q.id], lastSeq(t))
+				st.needKeyFrom(q.id, lastSeq(t))
 				st.question = nil
 			}
 			answered = false
 		}
 		if _, needed := st.keyNeeded(r.issue.project); verdict == ProjectRefused || needed || answered {
-			st.needKey[r.issue.project] = max(st.needKey[r.issue.project], lastSeq(t))
+			st.needKeyFrom(r.issue.project, lastSeq(t))
 			if ours && q.id == r.issue.project {
 				st.question = nil
 			}
@@ -729,9 +758,10 @@ func (f *heldFacts) reason() string {
 
 // seeLocked notes a delete in t that no call has seen yet. In a session with
 // state, a yes or a refusal can then be to words that are gone, so every
-// project needs its key and the question goes. s.mu is held.
+// project needs its key and the question goes. A t read before the last delete
+// that a call saw tells nothing new. s.mu is held.
 func seeLocked(st *projectState, t Talk) {
-	if t.Erased != st.erased {
+	if t.Erased > st.erased {
 		if st.seen {
 			st.allNeedKey, st.question = true, nil
 		}
@@ -852,7 +882,7 @@ func unsureLocked(st *projectState, r *review, now Talk) Result {
 		st.timesIn = r.exchange
 	}
 	if st.times[r.issue.project]++; st.times[r.issue.project] > maxProjectAsks {
-		st.needKey[r.issue.project] = max(st.needKey[r.issue.project], lastSeq(now))
+		st.needKeyFrom(r.issue.project, lastSeq(now))
 		if q := st.question; q != nil && q.id == r.issue.project {
 			st.question = nil
 		}
@@ -898,23 +928,24 @@ func voiceAt(t Talk, seq, open int, key string) int {
 	return -1
 }
 
+// roomSaid reports whether l is the room's, with words.
+func roomSaid(l Line) bool { return l.Speaker == SpeakerRoom && strings.TrimSpace(l.Words) != "" }
+
+// heardSaid reports whether l is not the voice's, with words: the room's, or
+// words that can be Wispr's own heard back.
+func heardSaid(l Line) bool { return l.Speaker != SpeakerWispr && strings.TrimSpace(l.Words) != "" }
+
 // roomBetween reports whether the room speaks in t between its lines at places
 // i and j.
-func roomBetween(t Talk, i, j int) bool {
-	return slices.ContainsFunc(t.Lines[i+1:j], func(l Line) bool { return l.Speaker == SpeakerRoom && strings.TrimSpace(l.Words) != "" })
-}
+func roomBetween(t Talk, i, j int) bool { return slices.ContainsFunc(t.Lines[i+1:j], roomSaid) }
 
 // roomAfter reports whether the room speaks in t after its line at place i.
-func roomAfter(t Talk, i int) bool {
-	return slices.ContainsFunc(t.Lines[i+1:], func(l Line) bool { return l.Speaker == SpeakerRoom && strings.TrimSpace(l.Words) != "" })
-}
+func roomAfter(t Talk, i int) bool { return roomBetween(t, i, len(t.Lines)) }
 
 // quietSince reports whether t holds no words of the room, and none that can
 // be Wispr's own, after q was sent.
 func quietSince(q *projectAsk, t Talk) bool {
-	return !slices.ContainsFunc(t.Lines, func(l Line) bool {
-		return l.Speaker != SpeakerWispr && l.Seq > q.seq && strings.TrimSpace(l.Words) != ""
-	})
+	return !slices.ContainsFunc(t.Lines, func(l Line) bool { return l.Seq > q.seq && heardSaid(l) })
 }
 
 func askResult(q *projectAsk) Result {
@@ -1025,7 +1056,11 @@ func (s *Set) ask(ctx context.Context, r *review, t Talk, own map[int]string) (l
 	verdicts, errs := make([]ProjectVerdict, len(readings)), make([]error, len(readings))
 	var wg sync.WaitGroup
 	for i, q := range readings {
-		wg.Go(func() { verdicts[i], errs[i] = s.actConfig.NamesProject(ctx, q) })
+		wg.Go(func() {
+			if errs[i] = r.kept(t); errs[i] == nil {
+				verdicts[i], errs[i] = s.actConfig.NamesProject(ctx, q)
+			}
+		})
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -1086,7 +1121,11 @@ func (s *Set) requestStands(ctx context.Context, r *review, t Talk, own map[int]
 	for i := range verdicts {
 		q := standsQuestion(readings[i/asks])
 		q.Filed = filed
-		wg.Go(func() { verdicts[i], errs[i] = s.actConfig.RequestStands(ctx, q) })
+		wg.Go(func() {
+			if errs[i] = r.kept(t); errs[i] == nil {
+				verdicts[i], errs[i] = s.actConfig.RequestStands(ctx, q)
+			}
+		})
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -1254,7 +1293,7 @@ func ownWords(asks []sentAsk, told []toldKey, results []toldResult, r *review, t
 func roomLines(t Talk) int {
 	n := 0
 	for _, l := range t.Lines {
-		if l.Speaker == SpeakerRoom && strings.TrimSpace(l.Words) != "" {
+		if roomSaid(l) {
 			n++
 		}
 	}
@@ -1265,7 +1304,7 @@ func roomLines(t Talk) int {
 func lastHeard(t Talk) int {
 	last := 0
 	for _, l := range t.Lines {
-		if l.Speaker != SpeakerWispr && strings.TrimSpace(l.Words) != "" {
+		if heardSaid(l) {
 			last = max(last, l.Seq)
 		}
 	}
@@ -1311,7 +1350,7 @@ func laterWordsCuts(st *projectState, r *review, t, said Talk) []Talk {
 	}
 	var room []int // the room's lines after the question, by their place in t
 	for i, l := range t.Lines[since+1:] {
-		if l.Speaker == SpeakerRoom && strings.TrimSpace(l.Words) != "" {
+		if roomSaid(l) {
 			room = append(room, since+1+i)
 		}
 	}
@@ -1343,7 +1382,7 @@ func newWordsCuts(r *review, t Talk) []Talk {
 	}
 	var cuts []Talk
 	for i, l := range t.Lines {
-		if l.Speaker == SpeakerRoom && judged[l.Seq] != fmt.Sprint(l.Speaker, ":", plainWords(l.Words)) && strings.TrimSpace(l.Words) != "" && roomAfter(t, i) {
+		if roomSaid(l) && judged[l.Seq] != fmt.Sprint(l.Speaker, ":", plainWords(l.Words)) && roomAfter(t, i) {
 			cut := t
 			cut.Lines = t.Lines[:i+1]
 			cuts = append(cuts, cut)
@@ -1406,7 +1445,7 @@ func (s *Set) recheck(ctx context.Context, a *Act) error {
 	if !yes {
 		return &writeStopped{told}
 	}
-	r.judged = now
+	r.judged = r.yesOn
 	return nil
 }
 
@@ -1441,7 +1480,7 @@ func sameWords(a, b Talk) bool {
 func roomSince(t Talk, seq int) string {
 	var words []string
 	for _, l := range t.Lines {
-		if l.Speaker == SpeakerRoom && l.Seq > seq && strings.TrimSpace(l.Words) != "" {
+		if l.Seq > seq && roomSaid(l) {
 			words = append(words, l.Words)
 		}
 	}

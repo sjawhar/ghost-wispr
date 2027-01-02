@@ -321,6 +321,46 @@ func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
 	}
 }
 
+// A delete reaches the exchanges of the conversations that are left. One that
+// is gone can leave its exchange with the loop, until its late words are written
+// (settling), so the close forgets what the room said in it: the finals, and an
+// interim that no final ended, with its line. The control: until the close, the
+// exchange holds both.
+func TestADeleteLeavesNoWordsOfAGoneConversation(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, true, func(cfg *LoopConfig, r *loopRig) { cfg.Recorder = &heldRecorder{fakeLoopRecorder: r.rec} })
+	c := r.wake("post a note on XYZ-37")
+	c.barrier(t) // wake returns before the loop has the conversation
+	c.toldAtOpen(t)
+	r.hear("about the kestrel", false)
+	kept := func(ex *loopExchange) (words string, line bool) {
+		words, _, _ = ex.heardText()
+		return words, ex.heard != nil
+	}
+	r.l.mu.Lock()
+	words, line := kept(r.l.ex)
+	r.l.mu.Unlock()
+	if words != "Wispr, post a note on XYZ-37 about the kestrel" || !line {
+		t.Fatalf("control: the open exchange holds %q, and the interim's line %v", words, line)
+	}
+	c.setPending(1)
+	r.quietPastWork()
+	sayUndecided(t, c, 741, "Posted")
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	r.l.SegmentsDeleted("sess-1")
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	if len(r.l.settling) != 1 {
+		t.Fatalf("control: settling keeps %d exchanges of the gone conversation, want 1", len(r.l.settling))
+	}
+	for ex := range r.l.settling {
+		if words, line := kept(ex); words != "" || line {
+			t.Errorf("after the delete the exchange holds %q, and an interim's line %v", words, line)
+		}
+	}
+}
+
 // The loop's notes for the next wake hold no word of a deleted session, whether
 // the conversation that left the word undecided is gone at the deletion or still
 // closes, whether its words were written by then, and whether the loop knows by

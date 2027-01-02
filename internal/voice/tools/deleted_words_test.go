@@ -1,0 +1,295 @@
+package tools
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+)
+
+// heldChecks holds the checks of a rig's calls, the review and the request
+// check, until open, and keeps those that go out after it.
+type heldChecks struct {
+	mu           sync.Mutex
+	isOpen       bool
+	gate         chan struct{}
+	first, later []*ProjectQuestion // the checks that went out before open, and after
+}
+
+// holdChecks has g's checks wait in a heldChecks and then answer as review and
+// stands.
+func holdChecks(g *filedRig, review func(*ProjectQuestion) ProjectVerdict, stands func(context.Context, *ProjectQuestion) (StandsVerdict, error)) *heldChecks {
+	h := &heldChecks{gate: make(chan struct{})}
+	wait := func(q *ProjectQuestion) {
+		h.mu.Lock()
+		if h.isOpen {
+			h.later = append(h.later, q)
+		} else {
+			h.first = append(h.first, q)
+		}
+		h.mu.Unlock()
+		<-h.gate
+	}
+	g.use(func(q *ProjectQuestion) ProjectVerdict { wait(q); return review(q) },
+		func(ctx context.Context, q *ProjectQuestion) (StandsVerdict, error) { wait(q); return stands(ctx, q) })
+	return h
+}
+
+func (h *heldChecks) open() {
+	h.mu.Lock()
+	h.isOpen = true
+	h.mu.Unlock()
+	close(h.gate)
+}
+
+// sent is how many checks went out.
+func (h *heldChecks) sent() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.first) + len(h.later)
+}
+
+// withMark is how many of qs hold mark in the words that were said.
+func withMark(qs []*ProjectQuestion, mark string) (n int) {
+	for _, q := range qs {
+		if slices.ContainsFunc(q.Conversation, func(s Said) bool { return strings.Contains(s.Words, mark) }) {
+			n++
+		}
+	}
+	return n
+}
+
+// Words deleted while a call is judged go to no model after that: the reading
+// with the other project of an open question, and the judgment again after an
+// undo, read the meeting as it is then. What the room says after the delete is
+// judged and files. The controls: with no delete, those checks do go out, with
+// the words.
+func TestNoLaterCheckCarriesDeletedWords(t *testing.T) {
+	const mark = "KESTREL"
+	for _, deleted := range []bool{false, true} {
+		name := "control: nothing is deleted"
+		if deleted {
+			name = "the words are deleted"
+		}
+		t.Run("the other project, "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				unsureOfGarden := func(q *ProjectQuestion) ProjectVerdict {
+					if q.Chosen == "GARDEN" {
+						return ProjectUnsure
+					}
+					return ProjectNotNamed
+				}
+				g := newFiledRig(unsureOfGarden, standsToAll)
+				g.m.room("Wispr, the sink drips, " + mark + ". Please file an issue.")
+				if r := g.file(context.Background(), "call-1", "The sink drips"); !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+					t.Fatalf("control: the first call: %s; want the question", r.Output)
+				}
+				g.m.room("No, docs.")
+				h := holdChecks(g, unsureOfGarden, standsToAll)
+				done := make(chan Result, 1)
+				go func() { done <- g.set.Run(context.Background(), g.m.call("call-2", "DOCS", "The sink drips")) }()
+				synctest.Wait() // the checks of the call for DOCS are out
+				if deleted {
+					g.m.erase()
+				}
+				h.open()
+				if r := <-done; r.Status != StatusRefused || len(g.writer.titles()) != 0 || strings.Contains(r.Output, "words of this meeting were deleted") != deleted {
+					t.Errorf("%+v, filed %q; want nothing filed, and the delete named %v", r, g.writer.titles(), deleted)
+				}
+				if log := g.log(); slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, "review the other project") }) {
+					t.Errorf("the log holds a model that failed: %q", log)
+				}
+				if withMark(h.first, mark) == 0 {
+					t.Errorf("control: no check held the words before the delete")
+				}
+				if later := withMark(h.later, mark); (later == 0) != deleted {
+					t.Errorf("%d later checks hold the words; deleted %v", later, deleted)
+				}
+			})
+		})
+		t.Run("judged again after an undo, "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, _ := newUndoRig(sameThing)
+				ctx := context.Background()
+				g.m.room("Wispr, file an issue in garden: the gate squeaks.")
+				first := g.set.Run(ctx, g.m.call("call-1", "GARDEN", "The gate squeaks"))
+				act := actRe.FindStringSubmatch(first.Output)
+				if first.Status != StatusOK || act == nil {
+					t.Fatalf("control: the gate: %s; want it filed", first.Output)
+				}
+				g.m.room("Undo that, and file it in garden as: " + mark + " gate")
+				h := holdChecks(g, yesToAll, sameThing)
+				done := make(chan Result, 1)
+				go func() { done <- g.set.Run(ctx, g.m.call("call-2", "GARDEN", "Squeaky gate")) }()
+				synctest.Wait() // the checks are out, told of the issue filed
+				if u := g.set.Run(ctx, undoCall("undo-1", act[1])); u.Status != StatusOK {
+					t.Fatalf("control: the undo: %s", u.Output)
+				}
+				if deleted {
+					g.m.erase()
+					g.m.room("Wispr, file it in garden: the squeaky gate.")
+				}
+				h.open()
+				r := <-done
+				if want := []string{"The gate squeaks", "Squeaky gate"}; r.Status != StatusOK || !slices.Equal(g.writer.titles(), want) {
+					t.Errorf("%+v, filed %q; want %q", r, g.writer.titles(), want)
+				}
+				if withMark(h.first, mark) == 0 {
+					t.Errorf("control: no check held the words before the delete")
+				}
+				if later := withMark(h.later, mark); (later == 0) != deleted || len(h.later) == 0 {
+					t.Errorf("%d of %d later checks hold the words; deleted %v", later, len(h.later), deleted)
+				}
+			})
+		})
+	}
+}
+
+// Words deleted after a call read them and before its first check goes out are
+// in no check: neither the review nor the request check. The control: with no
+// delete, both go out with the words.
+func TestNoFirstCheckCarriesDeletedWords(t *testing.T) {
+	const mark = "KESTREL"
+	// play files with the meeting deleted right after the call's read number
+	// after, or never; reads is how often the call read the meeting before its
+	// first checks went out, less the read that each check makes itself.
+	play := func(t *testing.T, after int) (reviews, checks, reads int) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newFiledRig(yesToAll, standsToAll)
+			g.m.room("Wispr, the sink drips, " + mark + ".")
+			g.m.room("File it in garden.")
+			h := holdChecks(g, yesToAll, standsToAll)
+			c := g.m.call("call-1", "GARDEN", "The sink drips")
+			talk, n := c.Talk, 0
+			var mu sync.Mutex
+			c.Talk = func(from int) Talk {
+				mu.Lock()
+				defer mu.Unlock()
+				read := talk(from)
+				if n++; n == after {
+					g.m.erase()
+				}
+				return read
+			}
+			done := make(chan Result, 1)
+			go func() { done <- g.set.Run(context.Background(), c) }()
+			synctest.Wait()
+			mu.Lock()
+			reads = n - len(h.first)
+			mu.Unlock()
+			h.open()
+			r := <-done
+			if filed := len(g.writer.titles()) == 1; filed != (after == 0) || (r.Status == StatusOK) != filed || strings.Contains(r.Output, "words of this meeting were deleted") == filed {
+				t.Errorf("deleted after read %d: %+v, filed %q", after, r, g.writer.titles())
+			}
+			asked, stands := g.asked("The sink drips")
+			reviews, checks = withMark(asked, mark), withMark(stands, mark)
+		})
+		return reviews, checks, reads
+	}
+	reviews, checks, reads := play(t, 0)
+	if reviews == 0 || checks == 0 || reads == 0 {
+		t.Fatalf("control: %d reviews and %d request checks hold the words, after %d reads; want some of each", reviews, checks, reads)
+	}
+	for after := 1; after <= reads; after++ {
+		if reviews, checks, _ := play(t, after); reviews != 0 || checks != 0 {
+			t.Errorf("deleted after read %d of %d: %d reviews and %d request checks hold the words", after, reads, reviews, checks)
+		}
+	}
+}
+
+// A call that read the meeting before a delete does not take back that another
+// call saw it.
+func TestAnOlderReadDoesNotTakeADeleteBack(t *testing.T) {
+	st := &projectState{seen: true, erased: 1, needKey: map[string]int{}}
+	seeLocked(st, Talk{Erased: 2})
+	if st.erased != 2 || !st.allNeedKey {
+		t.Fatalf("control: after the delete: %d, every project needs its key %v", st.erased, st.allNeedKey)
+	}
+	if seeLocked(st, Talk{Erased: 1}); st.erased != 2 {
+		t.Errorf("after an older read the last delete seen is %d, want 2", st.erased)
+	}
+}
+
+// A line of the room's whose words were deleted is no line of the room's: one
+// request with no other words asks no request check, as in a quiet room. The
+// control: with its words, the line has the check asked.
+func TestALineWithNoWordsIsNotSaid(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		g := newFiledRig(yesToAll, standsToAll)
+		g.m.room("Lunch was good.")
+		if deleted {
+			g.m.deleteLast()
+		}
+		g.m.room("Wispr, the tap leaks, file it in garden.")
+		r := g.file(context.Background(), "call-1", "The tap leaks")
+		if _, checks := g.asked("The tap leaks"); r.Status != StatusOK || (len(checks) == 0) != deleted {
+			t.Errorf("deleted %v: %+v with %d request checks", deleted, r, len(checks))
+		}
+	}
+	for _, speaker := range []Speaker{SpeakerRoom, SpeakerEcho, SpeakerWispr} {
+		said := Line{Speaker: speaker, Words: "Yes."}
+		if roomSaid(said) != (speaker == SpeakerRoom) || heardSaid(said) != (speaker != SpeakerWispr) {
+			t.Errorf("control: speaker %v with words: the room's %v, heard %v", speaker, roomSaid(said), heardSaid(said))
+		}
+		for _, words := range []string{"", "  "} {
+			if l := (Line{Speaker: speaker, Words: words}); roomSaid(l) || heardSaid(l) {
+				t.Errorf("speaker %v with the words %q counts as said", speaker, words)
+			}
+		}
+	}
+}
+
+// The room undoes the issue that the check before the write was told of, and
+// says more, so the call is judged once more, on what was said by then. When
+// Dispatch then refuses its parent and nothing was said since, the write
+// without the parent goes out with no further check.
+func TestTheWriteWithoutTheParentComparesWithTheJudgmentAfterAnUndo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, _ := newUndoRig(standsToAll)
+		ctx := context.Background()
+		g.m.room("Wispr, file an issue in garden: the gate squeaks.")
+		act := actRe.FindStringSubmatch(g.set.Run(ctx, g.m.call("call-1", "GARDEN", "The gate squeaks")).Output)
+		if act == nil {
+			t.Fatal("control: the gate is not filed")
+		}
+		g.m.room("Undo that, and file it in garden as: squeaky gate")
+		review := holdChecks(g, yesToAll, standsToAll)
+		refusedAt := 0
+		c := g.m.call("call-2", "GARDEN", "Squeaky gate")
+		c.Args = []byte(`{"project":"GARDEN","title":"Squeaky gate","parent":"GARDEN-2"}`)
+		done := make(chan Result, 1)
+		go func() { done <- g.set.Run(ctx, c) }()
+		synctest.Wait() // the review is out
+		g.m.room("It is loud.")
+		last := holdChecks(g, yesToAll, sameThing)
+		g.writer.hooks["Squeaky gate"] = func(context.Context) error {
+			if refusedAt == 0 {
+				refusedAt = last.sent()
+				return dispatch.ErrParentRefused
+			}
+			return nil
+		}
+		review.open()
+		synctest.Wait() // the check before the write is out, told of the gate
+		if u := g.set.Run(ctx, undoCall("undo-1", act[1])); u.Status != StatusOK {
+			t.Fatalf("control: the undo: %s", u.Output)
+		}
+		g.m.room("The gate by the shed.")
+		last.open()
+		r := <-done
+		if want := []string{"The gate squeaks", "Squeaky gate"}; r.Status != StatusOK || !slices.Equal(g.writer.titles(), want) {
+			t.Fatalf("%+v, filed %q; want %q", r, g.writer.titles(), want)
+		}
+		if len(last.first) == 0 || len(last.later) == 0 || refusedAt == 0 {
+			t.Fatalf("control: %d checks before the undo, %d after it, the parent refused after %d", len(last.first), len(last.later), refusedAt)
+		}
+		if sent := last.sent(); sent != refusedAt {
+			t.Errorf("%d checks went out after the parent was refused; want none", sent-refusedAt)
+		}
+	})
+}
