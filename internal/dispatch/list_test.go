@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
-	"time"
 )
 
 // TestEveryListIsReadAsProductionAnswersIt reads answers recorded from
@@ -42,18 +41,6 @@ func TestEveryListIsReadAsProductionAnswersIt(t *testing.T) {
 				{Kind: "issue", IssueKey: "ABC-1", Title: "text 1", Status: "in_progress", Snippet: "the words 2", Href: "/issues/ABC-1/comments/c-1", Score: 0.032266459495966696},
 				{Kind: "document", IssueKey: "ABC-1", Title: "text 1", Status: "in_progress", Document: "notes-md", Snippet: "the words 2", Href: "/issues/ABC-1/comments/c-2", Score: 0.032266458495966696},
 			},
-		},
-		{
-			"Events", "/api/v2/issues/ABC-1/events", "events", "items",
-			func(c *Client) (any, error) {
-				events, err := c.Events(ctx, "ABC-1", 0, 2)
-				var heads []string
-				for _, event := range events {
-					heads = append(heads, fmt.Sprintf("%d %s %s %s %t", event.Seq, event.Type, event.CreatedAt.Format(time.RFC3339), event.Actor.Title(), json.Valid(event.Payload)))
-				}
-				return heads, err
-			},
-			[]string{"86 comment.delivery 2027-01-02T06:28:43Z text 3 true", "85 comment.created 2027-01-02T06:28:43Z text 3 true"},
 		},
 		{
 			"RoleHolders", "/api/v2/issues/ABC-1/runs", "runs", "holders",

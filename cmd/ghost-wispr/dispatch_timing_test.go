@@ -182,9 +182,7 @@ func TestDispatchRoutes(t *testing.T) {
 	for call, want := range map[string]string{
 		"GET /api/v2/projects?limit=200":                             "projects",
 		"GET /api/v2/search-results?q=x&limit=5":                     "search",
-		"GET /api/v2/search-results?keywords_only=true&q=x":          "search_keywords",
 		"GET /api/v2/issues/ABC-12?include=reach":                    "issue",
-		"GET /api/v2/issues/ABC-12/events":                           "events",
 		"GET /api/v2/issues/ABC-12/runs":                             "role_holders",
 		"GET /api/v2/issues/ABC-12/artifacts?slug=s&include=text":    "document",
 		"GET /api/v2/projects/ABC/artifacts?issue=none&slug=s":       "document",

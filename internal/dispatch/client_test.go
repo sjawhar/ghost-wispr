@@ -29,9 +29,8 @@ type fakeDispatch struct {
 // client calls declares; a route that is not here takes none.
 var queryKeys = map[*regexp.Regexp][]string{
 	regexp.MustCompile(`^/api/v2/(projects|users)$`):                   {"limit", "offset"},
-	regexp.MustCompile(`^/api/v2/search-results$`):                     {"limit", "offset", "q", "keywords_only"},
+	regexp.MustCompile(`^/api/v2/search-results$`):                     {"limit", "offset", "q"},
 	regexp.MustCompile(`^/api/v2/issues/[^/]+$`):                       {"include"},
-	regexp.MustCompile(`^/api/v2/issues/[^/]+/events$`):                {"limit", "offset", "before", "sort"},
 	regexp.MustCompile(`^/api/v2/issues/[^/]+/comment-threads$`):       {"limit", "offset"},
 	regexp.MustCompile(`^/api/v2/issues/[^/]+/artifacts$`):             {"limit", "offset", "slug", "include"},
 	regexp.MustCompile(`^/api/v2/projects/[^/]+/artifacts$`):           {"limit", "offset", "slug", "include", "issue"},
@@ -215,11 +214,6 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	if got := request.URL.Query().Get("limit"); got != "5" {
 		t.Errorf("limit = %q", got)
 	}
-	// A search is Dispatch's normal one, words and meaning: the unit sends
-	// it the question said in the room (searchQuestion).
-	if _, set := request.URL.Query()["keywords_only"]; set {
-		t.Errorf("keywords_only = %q, want Dispatch's normal search", request.URL.Query().Get("keywords_only"))
-	}
 	if len(hits) != 3 {
 		t.Fatalf("hits = %+v, want 3", hits)
 	}
@@ -231,24 +225,6 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	}
 	if hits[2].IssueKey != "" {
 		t.Errorf("a hit with no issue names one: %+v", hits[2])
-	}
-}
-
-// TestSearchKeywordsAsksForWordsOnly: the keyword-only search asks Dispatch
-// for its words leg alone, which reaches no embedding model.
-func TestSearchKeywordsAsksForWordsOnly(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/search-results", `{"items":[{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"backlog"},"rank":0.5}]}`)
-	hits, err := client.SearchKeywords(context.Background(), "realtime voice", 5)
-	if err != nil {
-		t.Fatalf("SearchKeywords: %v", err)
-	}
-	query := fake.last().URL.Query()
-	if query.Get("keywords_only") != "true" || query.Get("q") != "realtime voice" || query.Get("limit") != "5" {
-		t.Errorf("query = %v, want keywords_only=true with q and limit", query)
-	}
-	if len(hits) != 1 || hits[0].IssueKey != "ABC-12" || hits[0].Score != 0.5 {
-		t.Errorf("hits = %+v", hits)
 	}
 }
 
@@ -311,46 +287,6 @@ func TestAnIssueKeyMustLookLikeOne(t *testing.T) {
 	}
 	if len(fake.requests) != 0 {
 		t.Errorf("a bad key reached Dispatch: %d requests", len(fake.requests))
-	}
-}
-
-func TestEventsAsksForTheNewestFirst(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/issues/ABC-12/events", `{"items":[
-		{"seq":7,"type":"comment.created","created_at":"2026-11-19T05:44:31Z","actor":{"kind":"session","id":"s-2","origin":{"session_title":"Worker"},"owner":"person@example.com"},"payload":{"body":"Merged PR 80."}},
-		{"seq":6,"type":"issue.updated","created_at":"2026-11-19T05:40:00Z","actor":{"kind":"user","id":"person@example.com"},"payload":{}}
-	],"total":7,"limit":20,"offset":0}`)
-
-	events, err := client.Events(context.Background(), "ABC-12", 0, 20)
-	if err != nil {
-		t.Fatalf("Events: %v", err)
-	}
-	query := fake.last().URL.Query()
-	if query.Get("sort") != "-seq" || query.Get("limit") != "20" || query.Has("before") {
-		t.Errorf("events query = %v", query)
-	}
-	if len(events) != 2 || events[0].Type != "comment.created" || events[0].Actor.ID != "s-2" || events[0].Actor.Kind != "session" || events[1].Actor.Kind != "user" {
-		t.Fatalf("events = %+v", events)
-	}
-	if events[0].Seq != 7 || events[1].Seq != 6 {
-		t.Errorf("sequence numbers = %d, %d, want 7, 6", events[0].Seq, events[1].Seq)
-	}
-	if !strings.Contains(string(events[0].Payload), "Merged PR 80.") {
-		t.Errorf("payload = %s", events[0].Payload)
-	}
-}
-
-// TestEventsPagesBeforeASequenceNumber fails if a read of the events older
-// than an event does not ask Dispatch for those before its sequence number,
-// newest first, as GET /api/v2/issues/{key}/events pages them.
-func TestEventsPagesBeforeASequenceNumber(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.answer("/api/v2/issues/ABC-12/events", `{"items":[],"total":0,"limit":50,"offset":0}`)
-	if _, err := client.Events(context.Background(), "ABC-12", 51, 50); err != nil {
-		t.Fatalf("Events: %v", err)
-	}
-	if query := fake.last().URL.Query(); query.Get("sort") != "-seq" || query.Get("limit") != "50" || query.Get("before") != "51" {
-		t.Errorf("events query = %v, want sort -seq, limit 50, before 51", query)
 	}
 }
 
@@ -465,7 +401,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = unreachable.Events(context.Background(), "LAST-24", 0, 5)
+	_, err = unreachable.Issue(context.Background(), "LAST-24")
 	if !errors.Is(err, ErrUnreachable) || strings.Contains(err.Error(), "LAST") {
 		t.Fatalf("an unreachable read of LAST-24 = %v", err)
 	}

@@ -151,24 +151,9 @@ func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
 // limit hits, best first. Its meaning leg sends the query to Dispatch's
 // embedding model, outside Dispatch.
 func (c *Client) Search(ctx context.Context, query string, limit int) ([]SearchHit, error) {
-	return c.search(ctx, query, limit, false)
-}
-
-// SearchKeywords runs Dispatch's words leg alone, which reaches no embedding
-// model and answers in about 0.15 s, against 1 to 6 s for Search.
-func (c *Client) SearchKeywords(ctx context.Context, query string, limit int) ([]SearchHit, error) {
-	return c.search(ctx, query, limit, true)
-}
-
-func (c *Client) search(ctx context.Context, query string, limit int, keywordsOnly bool) ([]SearchHit, error) {
 	params := url.Values{"q": {query}}
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
-	}
-	route := "search"
-	if keywordsOnly {
-		params.Set("keywords_only", "true")
-		route = "search_keywords"
 	}
 	type searchResult struct {
 		Kind  string `json:"kind"`
@@ -184,7 +169,7 @@ func (c *Client) search(ctx context.Context, query string, limit int, keywordsOn
 		Href    string  `json:"href"`
 		Rank    float64 `json:"rank"`
 	}
-	results, err := onePage[searchResult](ctx, c, route, apiRoot+"search-results?"+params.Encode())
+	results, err := onePage[searchResult](ctx, c, "search", apiRoot+"search-results?"+params.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -306,34 +291,6 @@ func (c *Client) issue(ctx context.Context, key string, into any, include ...str
 		return fmt.Errorf("dispatch: decode the issue answer: %w", err)
 	}
 	return nil
-}
-
-// Event is one event of an issue's log. Seq is its place in the issue's
-// event sequence, from 1.
-type Event struct {
-	Seq       int64           `json:"seq"`
-	Type      string          `json:"type"`
-	CreatedAt time.Time       `json:"created_at"`
-	Actor     Actor           `json:"actor"`
-	Payload   json.RawMessage `json:"payload"`
-}
-
-// Events reads an issue's newest limit events, newest first, before the
-// event whose sequence number is before; 0 is the newest of all. Dispatch
-// gives at most 200 a read.
-func (c *Client) Events(ctx context.Context, key string, before int64, limit int) ([]Event, error) {
-	key, err := NormalizeIssueKey(key)
-	if err != nil {
-		return nil, err
-	}
-	params := url.Values{"sort": {"-seq"}}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	if before > 0 {
-		params.Set("before", strconv.FormatInt(before, 10))
-	}
-	return onePage[Event](ctx, c, "events", apiRoot+"issues/"+key+"/events?"+params.Encode())
 }
 
 // RoleHolder is the session that holds one Legion role of an issue

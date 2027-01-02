@@ -109,8 +109,7 @@ func envoyRoute(request *http.Request) string {
 }
 
 // dispatchRoute names a read of Dispatch by its route, as dispatch.APIError
-// does: projects, search, search_keywords, issue, events, role_holders,
-// document, else other, as each write is.
+// does: projects, search, issue, role_holders, document, else other, as each write is.
 func dispatchRoute(request *http.Request) string {
 	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
 	if request.Method != http.MethodGet || len(parts) < 3 || parts[0] != "api" || parts[1] != "v2" {
@@ -120,9 +119,6 @@ func dispatchRoute(request *http.Request) string {
 	case len(parts) == 3 && parts[2] == "projects":
 		return "projects"
 	case len(parts) == 3 && parts[2] == "search-results":
-		if request.URL.Query().Get("keywords_only") == "true" {
-			return "search_keywords"
-		}
 		return "search"
 	case parts[2] == "artifacts", len(parts) == 5 && parts[4] == "artifacts":
 		return "document"
@@ -130,8 +126,6 @@ func dispatchRoute(request *http.Request) string {
 		return "other"
 	case len(parts) == 4:
 		return "issue"
-	case len(parts) == 5 && parts[4] == "events":
-		return "events"
 	case len(parts) == 5 && parts[4] == "runs":
 		return "role_holders"
 	}
