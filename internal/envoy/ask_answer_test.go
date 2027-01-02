@@ -20,7 +20,10 @@ import (
 // host is given that line from the answer itself, never the summary, and
 // the summary only where the answer holds neither labels nor text. The
 // message answers the ask: the envelope's in_reply_to, which Dispatch sets
-// to the ask's id, and else the id of the ask the payload carries.
+// to the ask's id, and else the id of the ask the payload carries. It fails
+// too if such an answer, in an event frame with a delivery too, is not an
+// event the session only follows, or names an address to answer: the voice
+// cannot tell the person who answered (INFRA-9984).
 func TestAPersonsAnswerToAnAskIsGivenWholeInReplyToTheAsk(t *testing.T) {
 	_, server := newFakeListener(t)
 	var got []Message
@@ -32,7 +35,7 @@ func TestAPersonsAnswerToAnAskIsGivenWholeInReplyToTheAsk(t *testing.T) {
 	// in it, so a cut by bytes or by runes would show.
 	const typed = "Either day works, but only after lunch: the morning is taken by the release review, " +
 		"and the second half of the week is shorter than it looks because of the holiday. " +
-		"Please book ninety minutes, not sixty, and send the agenda first — Zoë and Søren will join late."
+		"Please book ninety minutes, not sixty, and send the agenda first — the naïve estimate of the café break runs long."
 	if n := len([]rune(typed)); n <= 160 {
 		t.Fatalf("control: the typed text is %d runes, want more than 160, past both of Dispatch's cuts", n)
 	}
@@ -101,6 +104,9 @@ func TestAPersonsAnswerToAnAskIsGivenWholeInReplyToTheAsk(t *testing.T) {
 		}
 		if m.InReplyTo != row.wantReplyTo {
 			t.Errorf("%s: the message is in reply to %q, want %q", row.name, m.InReplyTo, row.wantReplyTo)
+		}
+		if row.wantReplyTo != "" && (m.Dispatch != nil || !m.Followed) {
+			t.Errorf("%s: the answer names the address %+v and is followed %v, want no address and followed", row.name, m.Dispatch, m.Followed)
 		}
 	}
 }

@@ -798,15 +798,20 @@ func askAnswered(event json.RawMessage) (askID, line string) {
 
 // dispatchFrame reads a payload of Dispatch's: the delivery it names, nil
 // where it names none, and whether it is an event the session only follows,
-// which is a payload of Dispatch's that names no delivery at all. A delivery
-// whose fields the reader cannot use gives no address, but is still a
-// delivery: someone addressed the session. The address names the target the
-// delivery was for, which Dispatch's reply route takes for every answer: the
-// delivery's target, or, for a direct message, whose delivery names none, the
-// message's own target.
+// which is a payload of Dispatch's that names no delivery at all, or a
+// person's answer to an ask in any frame: nobody addressed the session, and
+// the voice cannot tell the person who answered. A delivery whose fields the
+// reader cannot use gives no address, but is still a delivery: someone
+// addressed the session. The address names the target the delivery was for,
+// which Dispatch's reply route takes for every answer: the delivery's
+// target, or, for a direct message, whose delivery names none, the message's
+// own target.
 func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
 	if source != "dispatch" || !frameShaped(payload) {
 		return nil, false
+	}
+	if dispatchAskID(source, payload) != "" {
+		return nil, true
 	}
 	var frame struct {
 		Event struct {
