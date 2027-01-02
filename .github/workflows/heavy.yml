@@ -1,0 +1,227 @@
+name: Heavy
+
+# Runs one bash command at one commit on GitHub's runners, in 1 to 20 jobs side by side: a test run
+# too heavy for a shared machine, such as a -race run of a whole package or a high -count. Each job
+# runs the command once at the root of the commit's tree, with HEAVY_SHARD (0 to runs - 1) and
+# HEAVY_SHARDS (runs) set, so the command can split its work between the jobs. Each job uploads its
+# log, which says how far the job got, holds what the command printed and says how the command
+# ended, as the artifact log-shard-<shard>, kept 3 days. The run is named for the token, so the
+# caller that dispatched it finds it among the others. The repository is public, and so are a
+# run's inputs, logs and artifacts.
+#
+# GitHub shows each job as a check on the commit at the tip of the branch the run was dispatched on
+# (main, unless the caller names another branch), not on the commit under test. So dispatch it on a
+# scratch branch whose tip is an empty commit of its own, as the README shows: then a command that
+# fails leaves its failed Heavy check on that commit, not on main's newest commit or a pull request's.
+#
+# The inputs reach a run: script only through env:, never as ${{ }} text in the script.
+run-name: heavy ${{ inputs.token }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The commit to run the command at, in full (40 hex digits), pushed to a branch of this repository
+        required: true
+        type: string
+      cmd:
+        description: The bash command each job runs at the root of the commit's tree
+        required: true
+        type: string
+      runs:
+        description: How many jobs run the command side by side, 1 to 20
+        required: false
+        default: 1
+        type: number
+      token:
+        description: The run's name, so the caller finds the run
+        required: false
+        default: ''
+        type: string
+      timeout:
+        description: Minutes the command may run in each job, 1 to 330
+        required: false
+        default: 60
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Check the inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      job-timeout: ${{ steps.plan.outputs.job-timeout }}
+    steps:
+      - name: Check the inputs
+        id: plan
+        env:
+          REF: ${{ inputs.ref }}
+          RUNS: ${{ inputs.runs }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          printf 'ref %q, runs %q, timeout %q\n' "$REF" "$RUNS" "$TIMEOUT"
+          failed=0
+          if [[ ! $REF =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a commit named in full: 40 lowercase hex digits"
+            failed=1
+          fi
+          if [[ ! $RUNS =~ ^([1-9]|1[0-9]|20)$ ]]; then
+            echo "::error::runs must be a whole number from 1 to 20"
+            failed=1
+          fi
+          if [[ ! $TIMEOUT =~ ^[1-9][0-9]{0,2}$ ]] || ((TIMEOUT > 330)); then
+            echo "::error::timeout must be a whole number of minutes from 1 to 330"
+            failed=1
+          fi
+          if ((failed)); then
+            exit 1
+          fi
+          echo "shards=$(jq -nc --argjson n "$RUNS" '[range($n)]')" >>"$GITHUB_OUTPUT"
+          # The command's timeout, and 30 minutes for the checkouts, Go and the packages (whose
+          # install has 10 minutes); at most 360, the longest a job on a GitHub-hosted runner runs.
+          echo "job-timeout=$((TIMEOUT + 30))" >>"$GITHUB_OUTPUT"
+
+  run:
+    name: shard ${{ matrix.shard }} of ${{ inputs.runs }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.job-timeout) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      # The job's log, uploaded at the job's end even when a step fails or the run is cancelled (a
+      # runner that is lost uploads nothing): how far the job got, then what the command printed.
+      - name: Start the job's log
+        env:
+          REF: ${{ inputs.ref }}
+          HEAVY_SHARD: ${{ matrix.shard }}
+          HEAVY_SHARDS: ${{ inputs.runs }}
+        run: |
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          echo "shard $HEAVY_SHARD of $HEAVY_SHARDS at $REF, in run $run_url" | tee "$RUNNER_TEMP/heavy.log"
+
+      # A uses: ./ path names a directory of the workspace, so the workspace holds this workflow's
+      # own actions, from its own commit: the commit under test can predate them. This file is there
+      # too, for the Go cache's key. The commit under test is checked out in repo/.
+      - name: Check out this workflow's actions
+        id: workflow-checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            /.github/actions/
+            /.github/workflows/heavy.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check out the commit
+        id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          path: repo
+          persist-credentials: false
+
+      - name: Check that the checkout is the commit
+        id: head
+        working-directory: repo
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          head=$(git rev-parse HEAD)
+          echo "HEAD is $head" | tee -a "$RUNNER_TEMP/heavy.log"
+          if [[ $head != "$REF" ]]; then
+            echo "the checkout is at $head, not at the ref $REF" >>"$RUNNER_TEMP/heavy.log"
+            echo "::error::the checkout is at $head, not at the ref $REF"
+            exit 1
+          fi
+
+      # The Go cache's key covers this file too, so Heavy never saves a cache under a key CI's Go job
+      # looks up: at a commit whose go.sum main does not have yet, that cache would hold only what
+      # the command built, and CI, finding the key, would not save its own.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        id: go
+        with:
+          go-version-file: repo/go.mod
+          cache-dependency-path: |
+            repo/go.sum
+            .github/workflows/heavy.yml
+
+      - name: Install system dependencies
+        id: packages
+        uses: ./.github/actions/system-packages
+
+      # As in CI's Go job: cmd/ghost-wispr embeds static/, which only a web build fills.
+      - name: Create embed placeholder
+        id: placeholder
+        working-directory: repo
+        run: mkdir -p cmd/ghost-wispr/static && touch cmd/ghost-wispr/static/.gitkeep
+
+      # At the step's timeout, or when the run is cancelled, the runner stops only the step's shell
+      # (SIGINT, then SIGTERM 7.5 s later), not the command: the command and its tee may go on
+      # writing to the log after the line that says how the command ended. That line starts with a
+      # newline, so it starts a line of its own when the command's last line has none.
+      - name: Run the command
+        id: cmd
+        working-directory: repo
+        timeout-minutes: ${{ fromJSON(inputs.timeout) }}
+        env:
+          CMD: ${{ inputs.cmd }}
+          HEAVY_SHARD: ${{ matrix.shard }}
+          HEAVY_SHARDS: ${{ inputs.runs }}
+        run: |
+          set +e
+          log=$RUNNER_TEMP/heavy.log
+          bash -c "$CMD" 2>&1 | tee -a "$log"
+          codes=("${PIPESTATUS[@]}")
+          printf '\nthe command exited %s\n' "${codes[0]}" | tee -a "$log"
+          ending_tee=${PIPESTATUS[1]}
+          if ! echo "${codes[0]}" >"$RUNNER_TEMP/heavy.exit"; then
+            echo "::error::the command's exit code could not be written to heavy.exit"
+            exit 1
+          fi
+          if ((codes[1] != 0 || ending_tee != 0)); then
+            echo "::error::tee exited ${codes[1]} for the output and $ending_tee for the line after it, so the log may lack some of the output or how the command ended"
+            exit 1
+          fi
+          exit "${codes[0]}"
+
+      # The step above writes the command's exit code to heavy.exit once the command ends, and can
+      # fail all the same: the command may end in the 7.5 s after the step's timeout, or the log may
+      # not be writable. So this step logs the step's outcome whenever it is not success.
+      - name: Say where the job stopped
+        if: ${{ always() }}
+        env:
+          CMD_OUTCOME: ${{ steps.cmd.outcome }}
+          TIMEOUT: ${{ inputs.timeout }}
+          STEPS: >-
+            workflow checkout ${{ steps.workflow-checkout.outcome }}, commit checkout ${{ steps.checkout.outcome }},
+            HEAD check ${{ steps.head.outcome }}, Go ${{ steps.go.outcome }},
+            packages ${{ steps.packages.outcome }}, placeholder ${{ steps.placeholder.outcome }}
+        run: |
+          log=$RUNNER_TEMP/heavy.log
+          if [[ $CMD_OUTCOME == skipped ]]; then
+            echo "the command did not run; the steps before it: $STEPS" | tee -a "$log"
+          elif [[ ! -s $RUNNER_TEMP/heavy.exit ]]; then
+            printf '\nthe command did not end, or its exit code could not be written: its step stopped (%s) at its timeout of %s minutes or because the run was cancelled, or the write failed\n' \
+              "$CMD_OUTCOME" "$TIMEOUT" | tee -a "$log"
+          elif [[ $CMD_OUTCOME != success ]]; then
+            echo "the command's step ended as $CMD_OUTCOME, and the exit code it wrote for the command is $(<"$RUNNER_TEMP/heavy.exit")" |
+              tee -a "$log"
+          fi
+
+      - name: Upload the job's log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/heavy.log
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
