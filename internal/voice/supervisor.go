@@ -167,6 +167,7 @@ const (
 	refusedErased     = "words of its meeting were deleted"
 	refusedLost       = "words of its meeting were not stored"
 	refusedDuplicate  = "a function call with this ID is already running"
+	refusedStopped    = "it was said before the capture stopped"
 )
 
 // A call row's status beyond the function's own (tools.Status).
@@ -239,10 +240,11 @@ type Loop struct {
 	closed         bool
 	off            bool
 	closings       int
-	ex             *loopExchange // the open exchange; at most one is
-	floor          chan struct{} // closed once no exchange is open
-	talks          []*talk       // the voice's conversations, open or closing
-	unstarted      []*talk       // those that are gone and whose answers wait for a start (awaitStartLocked)
+	ex             *loopExchange   // the open exchange; at most one is
+	woke           []*loopExchange // those opened in the last recentKept, whose wakes a late final repeats (staleWakeLocked)
+	floor          chan struct{}   // closed once no exchange is open
+	talks          []*talk         // the voice's conversations, open or closing
+	unstarted      []*talk         // those that are gone and whose answers wait for a start (awaitStartLocked)
 	numbers        map[string]int
 	recent         []recentTurn
 	saved          []SeedTurn // the saved conversation of savedFor
@@ -1144,12 +1146,18 @@ func (l *Loop) Heard(t *Transcript) {
 		panic(noKind(t.Placement.Meeting))
 	}
 	// A Finalize reply, or a result that arrived while the gate was closed,
-	// is about audio from before a stop.
-	if t.FromFinalize || !t.GateOpen || strings.TrimSpace(t.Text) == "" {
+	// is about audio from before a stop. A wake in it opens nothing, and is
+	// refused out loud (staleWakeLocked).
+	if strings.TrimSpace(t.Text) == "" {
 		return
 	}
 	l.mu.Lock()
-	if l.closed || t.Closings < l.closings || l.offLocked() {
+	if l.closed || l.offLocked() {
+		l.unlock()
+		return
+	}
+	if t.FromFinalize || !t.GateOpen || t.Closings < l.closings {
+		l.staleWakeLocked(t)
 		l.unlock()
 		return
 	}
@@ -1257,6 +1265,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	}
 	ex := &loopExchange{meeting: t.Placement.Meeting, openedAt: now, lastRoom: now, notified: map[string]bool{}}
 	l.ex = ex
+	l.woke = append(slices.DeleteFunc(l.woke, func(w *loopExchange) bool { return now.Sub(w.openedAt) >= recentKept }), ex)
 	l.floor = make(chan struct{})
 	if out := l.cfg.Output; out != nil {
 		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
@@ -1406,6 +1415,25 @@ func (l *Loop) keptLocked() *talk {
 // meeting did not end. One whose meeting ended goes on as any other conversation
 // once its exchange ends, and closes once its work is done.
 func (tk *talk) kept() bool { return tk.keeps && !tk.ended }
+
+// staleWakeLocked refuses the wake in t, a result about audio from before a
+// stop, as it opens nothing: the error sound plays, and the journal line holds
+// no word. The final or Finalize reply of the wake that opened an exchange is
+// not refused: that wake was heard.
+func (l *Loop) staleWakeLocked(t *Transcript) {
+	m, wake := l.wakeOf(t)
+	if !wake || l.ownLocked(t.Words, t.saidBy()) {
+		return
+	}
+	for _, ex := range l.woke {
+		if ex.isOwnWake(t, m) {
+			return
+		}
+	}
+	id, _ := l.meetingOfLocked(t.Placement.Meeting)
+	l.logf(wakeRefused, id, refusedStopped)
+	l.errorSoundLocked()
+}
 
 // wakeRefusedLocked refuses a wake in o's exchange, whose wake word is of part,
 // when its words are no meeting's any more: no meeting

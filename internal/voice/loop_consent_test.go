@@ -647,6 +647,96 @@ func TestWakeDroppedAfterAClosing(t *testing.T) {
 	})
 }
 
+// TestAWakeFromBeforeAStopIsRefusedOutLoud fails if a wake in a result about
+// audio from before a stop (a Finalize reply, a result that arrived while the
+// gate was closed, or one from before the latest closing) opens nothing in
+// silence: the error sound plays, and the journal says the wake was refused,
+// with no word of it. The final of a wake that opened an exchange before the
+// stop repeats a wake that was heard: it is not refused.
+func TestAWakeFromBeforeAStopIsRefusedOutLoud(t *testing.T) {
+	runParallel(t)
+	const words = "Wispr, what is happening?"
+	refused := func(r *loopRig) []string {
+		var got []string
+		for _, line := range r.logsNow() {
+			if strings.Contains(line, "refused a wake") {
+				got = append(got, line)
+			}
+		}
+		return got
+	}
+	for _, c := range []struct {
+		name   string
+		change func(r *loopRig, tr *Transcript)
+	}{
+		{"a Finalize reply", func(_ *loopRig, tr *Transcript) { tr.FromFinalize = true }},
+		{"gate closed", func(_ *loopRig, tr *Transcript) { tr.GateOpen = false }},
+		{"older closings", func(r *loopRig, tr *Transcript) {
+			r.closeGate()
+			tr.Closings = 0
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newLoopRig(t, false, nil)
+			tr := r.result(words, true)
+			c.change(r, tr)
+			r.l.Heard(tr)
+			eventually(t, "the error sound", func() bool { return r.count("error_sound") == 1 })
+			eventually(t, "the refusal in the journal", func() bool { return len(refused(r)) == 1 })
+			if line := refused(r)[0]; strings.Contains(line, "Wispr") || strings.Contains(line, "happening") {
+				t.Errorf("the journal line %q holds the wake's words", line)
+			}
+			if r.exchangeOpen() || r.count("wake_heard") > 0 {
+				t.Errorf("the wake opened an exchange: timing lines %v", r.timingEvents())
+			}
+		})
+	}
+	t.Run("the final of a wake heard before the stop", func(t *testing.T) {
+		r := newLoopRig(t, false, nil)
+		interim := r.result(words, false)
+		r.l.Heard(interim)
+		r.waitOpen()
+		final := r.result(words, true)
+		for i := range final.Words {
+			final.Words[i].At = interim.Words[i].At
+		}
+		final.From = interim.From
+		r.closeGate()
+		r.l.Heard(final) // its closings are from before the stop
+		r.clock.Advance(2 * time.Second)
+		other := r.result("Wispr, and the budget?", true)
+		other.Closings = 0
+		r.l.Heard(other) // control: a wake from before the stop that opened nothing
+		eventually(t, "the control's refusal", func() bool { return len(refused(r)) >= 1 && r.count("error_sound") >= 1 })
+		drainRecord(t, r)
+		if n, lines := r.count("error_sound"), refused(r); n != 1 || len(lines) != 1 {
+			t.Errorf("%d error sounds and refusals %q, want the control's one", n, lines)
+		}
+	})
+	t.Run("Wispr's own words, heard back from before the stop", func(t *testing.T) {
+		r := newLoopRig(t, false, nil)
+		c := r.wake("what is happening?")
+		const line = "Wispr here: the voice issue is in review."
+		id := c.startSpeaking(t)
+		if !c.send(TalkEvent{Kind: Said, Text: line, Speech: id}) {
+			t.Fatal("the loop did not take the voice's words")
+		}
+		c.endSpeaking(t, id)
+		r.clock.Advance(time.Second)
+		echo := r.result(line, true) // the Jabra's echo of it, captured before the stop
+		r.closeGate()
+		r.l.Heard(echo)
+		other := r.result("Wispr, and the budget?", true)
+		other.Closings = 0
+		r.l.Heard(other) // control: a wake from before the stop that opened nothing
+		eventually(t, "the control's refusal", func() bool { return len(refused(r)) >= 1 && r.count("error_sound") >= 1 })
+		drainRecord(t, r)
+		if n, lines := r.count("error_sound"), refused(r); n != 1 || len(lines) != 1 {
+			t.Errorf("%d error sounds and refusals %q, want the control's one", n, lines)
+		}
+	})
+}
+
 // TestOwnSpeechWakesNothing fails if Wispr's own words, heard back, count as
 // the room's: as a wake, in the exchange's heard text, or as room speech that
 // keeps the input open.
