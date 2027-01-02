@@ -3658,7 +3658,8 @@ def binary(args):
 SPEECH_MS = 1000
 # A session that ends with fewer segments than this is discarded, as the unit discards a short one
 # (session.Manager's minSessionSegments): GET /api/sessions lists it only with include_discarded=true.
-MIN_SEGMENTS = 2
+# keep-short: a unit whose min_session_segments is 0, the config's default, which keeps every session.
+MIN_SEGMENTS = 0 if "keep-short" in SCENARIO else 2
 
 
 def sessions_state(fn):
@@ -3852,7 +3853,9 @@ def echo_api(method, path, body, answer):
                 segments = list(s["segments"])
                 if "slow-session-end" in SCENARIO and status == "ended":
                     segments.append({"text": "final delayed transcript"})
-                folder = "" if s.get("test") else "folder-" + s["id"]
+                # A test session, and one the unit discarded as short, is never synced to Drive:
+                # session.Manager.endSession returns before the summary, which syncs a meeting.
+                folder = "" if s.get("test") or status == "discarded" else "folder-" + s["id"]
                 # join-drive-late: the sync records the folder on the third read after the meeting
                 # ended, as a sync that is still uploading when the step's cleanup runs has
                 # recorded none yet; a cleanup that reads once takes such a meeting for one with no
@@ -8730,9 +8733,18 @@ run_agent_join_cases() {
     launch_person "join-$scenario" "agent-join,join-$scenario" -- $join_args
   done
   # A Drive that refuses the delete, in a case that ends at its first read of the page: the cleanup
-  # must still delete the meeting on the unit, and say which folder it left.
+  # must still delete the meeting on the unit, and say which folder it left. Its unit keeps the
+  # meeting of one reading (keep-short), so that the unit syncs it and it has a folder to refuse.
   # shellcheck disable=SC2086
-  launch_person join-drive-refuses 'agent-join,join-no-route,join-drive-refuses' -- $join_args
+  launch_person join-drive-refuses 'agent-join,join-no-route,join-drive-refuses,keep-short' -- $join_args
+  # join-no-route's unit discards the meeting of one reading as short, so it never syncs it: the
+  # cleanup must delete it on the unit, say why it deleted no Drive folder, and not wait for one.
+  # shellcheck disable=SC2086
+  launch_person join-discarded 'agent-join,join-no-route,join-discarded' -- $join_args
+  # A unit whose paused listener is on, which the step found closed: each pause, the cleanup's too,
+  # leaves it listening, so the cleanup must close it again (POST /api/close), as restore does.
+  # shellcheck disable=SC2086
+  launch_person join-listener-closed 'agent-join,join-listener-closed' "$echo_listener_env" -- $join_args
   # join-late-over on a step that first reads the meeting's lines 30 s after the unit stored the
   # first one: the control that the step measures from the store and not from its own read.
   # shellcheck disable=SC2086
@@ -9046,6 +9058,21 @@ check_agent_join_cases() {
   expect_line join-drive-refuses 'FAIL: agent-join: cleanup: the Drive folder of recorder session echo-1 is still there'
   [[ ! -s $root/join-drive-refuses/state/drive-deleted.log ]] \
     || check_failed 'join-drive-refuses: Drive deleted a folder it refused'
+  # A meeting the unit discarded as short, which it never syncs: the cleanup deletes it on the unit,
+  # says why it deleted no folder, and reads it once, not for drive_folder_wait_s.
+  expect_rc join-discarded 1
+  expect_line join-discarded 'PASS: agent-join: cleanup: deleted recorder session echo-1 on the unit'
+  expect_line join-discarded 'NOTE: agent-join: cleanup: recorder session echo-1 is a session the unit discarded as short, which the unit never syncs to Drive, so the step deleted no Drive folder'
+  expect_no_line join-discarded 'named no Drive folder within'
+  [[ ! -s $root/join-discarded/state/drive-deleted.log ]] \
+    || check_failed "join-discarded: the step deleted the Drive folders $(tr '\n' ' ' <"$root/join-discarded/state/drive-deleted.log"), want none"
+  [[ $(grep -c '^echo-1 discarded$' "$root/join-discarded/state/session-reads.log" 2>/dev/null) == 1 ]] \
+    || check_failed "join-discarded: the cleanup read the discarded echo-1 $(grep -c '^echo-1 discarded$' "$root/join-discarded/state/session-reads.log" 2>/dev/null) times, want once"
+  # The unit found closed, whose pauses leave it listening: the whole step passes, and the cleanup
+  # closes capture again, so that it is as the step found it.
+  expect_rc join-listener-closed 0
+  expect_line join-listener-closed 'PASS: agent-join: cleanup: capture closed (POST /api/close), as the step found it'
+  expect_line join-listener-closed 'PASS: agent-join: capture is paused again, as the step found it'
   # A's first pointer 85 s after the unit stored the meeting's first line: inside R3's 90 s, and
   # the whole step passes. The fixture's own control: the fake held the pointer 85 s from the
   # store, and the step measured that, not a time from its own first read.
@@ -9104,7 +9131,7 @@ check_agent_join_cases() {
   expect_no_words join-wall-step
   # No case prints a word of the meeting, restarts the unit or writes .env, and each leaves the
   # saved capture state as it found it.
-  for name in join join-drive-refuses "${join_scenarios[@]/#/join-}"; do
+  for name in join join-drive-refuses join-discarded join-listener-closed "${join_scenarios[@]/#/join-}"; do
     expect_no_words "$name"
     expect_units_kept "$name"
     [[ $(saved_row "$root/$name") == 1 ]] \

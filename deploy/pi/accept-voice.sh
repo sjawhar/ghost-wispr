@@ -1789,6 +1789,36 @@ restore() {
   return "$result"
 }
 
+# capture_back PREFIX CURRENT: put capture, CURRENT (/api/status capture_state) after a pause, back
+# to the state the run found (found_capture) through the API: close it (POST /api/close) when the
+# run found it closed (paused) and it is not, as a pause leaves a unit whose paused listener is on
+# listening; resume and pause it again when the run found it listening and it is not, as the Jabra's
+# button leaves it closed. Each change prints its line, PREFIX first. It returns 1 if a change
+# failed, and 2 with nothing changed when the unit was replaced (unit_was_replaced).
+# shellcheck disable=SC2329 # The EXIT trap calls it, through restore_attached and join_cleanup.
+capture_back() {
+  if [[ $found_capture == paused && $2 != paused ]]; then
+    # The unit is read again right before each change: a request above may have outlived it.
+    unit_was_replaced "$1" && return 2
+    if api_post /api/close >/dev/null; then
+      pass "$1 capture closed (POST /api/close), as the step found it"
+    else
+      printf 'FAIL: %s POST /api/close failed\n' "$1"
+      return 1
+    fi
+  elif [[ $found_capture == listening && $2 != listening ]]; then
+    # Closed, as by the Jabra's button: a resume and a pause bring it back to listening.
+    unit_was_replaced "$1" && return 2
+    if api_post /api/resume >/dev/null && api_post /api/pause >/dev/null; then
+      pass "$1 capture resumed and paused again (POST /api/resume, POST /api/pause), to listening as the step found it"
+    else
+      printf 'FAIL: %s POST /api/resume then POST /api/pause failed\n' "$1"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # restore_attached: with --unit, put capture back as the run found it through the API alone, never
 # with a start, stop or restart of the unit or a write of its .env: pause capture, then close it, or
 # resume and pause it again, to the state the run found (closed or listening); then read that
@@ -1815,25 +1845,11 @@ restore_attached() {
       status_json=$(api_status 2>/dev/null)
     fi
     current=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
-    if [[ $found_capture == paused && $current != paused ]]; then
-      # The unit is read again right before each change: a request above may have outlived it.
-      unit_was_replaced 'restore:' && return 1
-      if api_post /api/close >/dev/null; then
-        pass 'restore: capture closed (POST /api/close), as the step found it'
-      else
-        printf 'FAIL: restore: POST /api/close failed\n'
-        result=1
-      fi
-    elif [[ $found_capture == listening && $current != listening ]]; then
-      # Closed, as by the Jabra's button: a resume and a pause bring it back to listening.
-      unit_was_replaced 'restore:' && return 1
-      if api_post /api/resume >/dev/null && api_post /api/pause >/dev/null; then
-        pass 'restore: capture resumed and paused again (POST /api/resume, POST /api/pause), to listening as the step found it'
-      else
-        printf 'FAIL: restore: POST /api/resume then POST /api/pause failed\n'
-        result=1
-      fi
-    fi
+    capture_back 'restore:' "$current"
+    case $? in
+      1) result=1 ;;
+      2) return 1 ;;
+    esac
   fi
   unit_as_found 'restore:' || result=1
   return "$result"
@@ -7034,19 +7050,27 @@ drive_credentials() {
 # SESSION into, which must be read before the session is deleted. The unit records the folder while
 # it syncs the meeting, which begins once the meeting's recording is saved, so a unit that holds
 # the Google identity its sync signs in with is waited on for drive_folder_wait_s: a meeting whose
-# folder the step never learns is one it leaves on Drive. It returns 0 with the folder, or with
-# none when the unit has no identity to sync with; 1 when the session cannot be read, and 2 when
-# the unit recorded no folder in that time.
+# folder the step never learns is one it leaves on Drive. A session the unit discarded as short, or
+# a test session, is never synced: session.Manager.endSession returns before the summary, which
+# syncs a meeting, so no folder ever comes, and drive_never says which it is. It returns 0 with the
+# folder, or with none when the unit has no identity to sync with or never syncs the session; 1
+# when the session cannot be read, and 2 when the unit recorded no folder in that time.
 drive_folder=
+drive_never=
 # shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
 drive_folder_of() {
   local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail
   while :; do
     drive_folder=
+    drive_never=
     detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
     drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
     valid_drive_id "$drive_folder" && return 0
     drive_folder=
+    drive_never=$(jq -r 'if .session.test_session == true then "a test session"
+      elif .session.status == "discarded" then "a session the unit discarded as short"
+      else empty end' <<<"$detail" 2>/dev/null)
+    [[ -z $drive_never ]] || return 0
     [[ -r $(drive_credentials) ]] || return 0
     (($(now_ms) < deadline)) || return 2
     sleep 1
@@ -7106,25 +7130,30 @@ stop_agents() {
 }
 
 # join_cleanup: on every exit once the step has begun to record: end the test Envoy sessions; pause
-# capture, which ends the meeting the person started; delete each meeting the step recorded and
-# each ordinary session that started during it, which its own presses opened, on the unit and then
-# its Drive folder with the Pi's own identity; and read that capture, the saved capture state, the
-# .env and the unit's process are as the step found them. Each part prints its line and the next
-# runs whatever happened; it returns 1 if any failed. It uses no fail or unknown, which would end
-# the exit.
+# capture, which ends the meeting the person started, and put it back as the step found it
+# (capture_back); delete each meeting the step recorded and each ordinary session that started
+# during it, which its own presses opened, on the unit and then its Drive folder with the Pi's own
+# identity, unless the unit never syncs it (drive_folder_of); and read that capture, the saved
+# capture state, the .env and the unit's process are as the step found them. Each part prints its
+# line and the next runs whatever happened; it returns 1 if any failed. It uses no fail or unknown,
+# which would end the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 join_cleanup() {
-  local result=0 id folder folder_read left=() status_json
+  local result=0 id folder folder_read never left=() status_json
   stop_agents
   if status_json=$(api_status 2>/dev/null); then
     if jq -e '.paused == false' >/dev/null <<<"$status_json"; then
       if api_post /api/pause >/dev/null; then
         pass "$step: cleanup: capture paused (POST /api/pause), which ends the meeting"
+        status_json=$(api_status 2>/dev/null) || status_json=
       else
         printf 'FAIL: %s: cleanup: POST /api/pause failed\n' "$step"
         result=1
       fi
     fi
+    # A pause leaves a unit whose paused listener is on listening, where the step may have found
+    # capture closed.
+    capture_back "$step: cleanup:" "$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)" || result=1
   else
     printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status\n' "$step" "$unit" "$api"
     result=1
@@ -7146,7 +7175,7 @@ join_cleanup() {
   for id in "${join_sessions[@]}"; do
     drive_folder_of "$id"
     folder_read=$?
-    folder=$drive_folder
+    folder=$drive_folder never=$drive_never
     if delete_session "$id"; then
       deleted_sessions=$((deleted_sessions + 1))
       pass "$step: cleanup: deleted recorder session $id on the unit"
@@ -7162,6 +7191,8 @@ join_cleanup() {
       printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit holds the Google identity its sync signs in with (%s): the sync may have made one since; look for it on Drive and delete it by hand\n' \
         "$step" "$id" "$drive_folder_wait_s" "$(drive_credentials)"
       result=1
+    elif [[ -z $folder && -n $never ]]; then
+      note "$step: cleanup: recorder session $id is $never, which the unit never syncs to Drive, so the step deleted no Drive folder"
     elif [[ -z $folder ]]; then
       note "$step: cleanup: the unit holds no Google identity to sync with, and recorder session $id names no Drive folder, so the step deleted none"
     elif drive_delete "$folder"; then
