@@ -197,8 +197,8 @@ func TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice(t *testing.T) {
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
 		output: out, link: &link, recorder: store, notices: notices,
-		enabled: func() bool { return true }, session: func() string { return "" },
-	}); err != nil {
+		enabled: func() bool { return true },
+	}, oneMeeting("")); err != nil {
 		t.Fatal(err)
 	}
 	defer link.Close()

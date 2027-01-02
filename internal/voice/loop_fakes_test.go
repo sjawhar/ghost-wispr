@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -219,8 +220,9 @@ type fakeTalk struct {
 	mutes        []bool
 	contexts     []string
 	contextError string
-	answers      []fakeAnswer
+	answers      []fakeAnswer // every Answer the loop began, those turned down too
 	delivered    []fakeAnswer // answers completed without cancellation
+	calls        map[string]*fakeCall
 	held         bool
 	holds        []bool
 	pending      int
@@ -236,13 +238,30 @@ type fakeTalk struct {
 	speaking     chan struct{} // closed to end play's tone
 	answerGate   chan struct{} // while set, each Answer waits for it to close
 	answering    chan struct{} // gets a value as each gated Answer begins to wait
-	answerDone   chan struct{} // when set, gets a value after each Answer returns
+	answerDone   chan struct{} // when set, gets a value after each Answer that was not turned down returns
 	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
 	closeGate    chan struct{} // while set, Close waits for it to close
+	contextGate  chan struct{} // while set, each Context waits for it to close, its text taken
+	pendingGate  chan struct{} // the next Pending takes it, and waits for it to close
+	askedPending chan struct{} // closed once that Pending waits
+}
+
+// fakeCall is the answer of one call the voice made. As both voices do
+// (gptlive's and dgagent's session.Answer), a call takes no other answer
+// while one is under way or once one was delivered; a failed one leaves it
+// open. A call the voice makes again with its ID is a new one.
+type fakeCall struct{ answering, answered bool }
+
+// callLocked is call id's answer state. The caller holds c.mu.
+func (c *fakeTalk) callLocked(id string) *fakeCall {
+	if c.calls[id] == nil {
+		c.calls[id] = &fakeCall{}
+	}
+	return c.calls[id]
 }
 
 func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {
-	c := &fakeTalk{start: s, events: make(chan TalkEvent), stop: make(chan struct{}), lingers: lingers}
+	c := &fakeTalk{start: s, events: make(chan TalkEvent), stop: make(chan struct{}), lingers: lingers, calls: map[string]*fakeCall{}}
 	go func() {
 		if gate != nil {
 			<-gate
@@ -286,6 +305,15 @@ func (c *fakeTalk) gate(set func(chan struct{})) (release func()) {
 
 func (c *fakeTalk) Context(_ context.Context, text string) error {
 	c.mu.Lock()
+	gate := c.contextGate
+	defer func() { // once c.mu is free
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-time.After(testWait):
+			}
+		}
+	}()
 	defer c.mu.Unlock()
 	c.contexts = append(c.contexts, text)
 	if c.contextError != "" && strings.Contains(text, c.contextError) {
@@ -295,11 +323,25 @@ func (c *fakeTalk) Context(_ context.Context, text string) error {
 	return nil
 }
 
+// Answer turns down an answer to a call whose answer is under way or was
+// delivered (fakeCall). An answer stays under way until Answer returns, after
+// its value on answerDone.
 func (c *fakeTalk) Answer(ctx context.Context, callID string, r tools.Result) error {
 	c.mu.Lock()
 	c.answers = append(c.answers, fakeAnswer{callID: callID, result: r})
+	call := c.callLocked(callID)
+	if call.answering || call.answered {
+		c.mu.Unlock()
+		return fmt.Errorf("call %s is already answered", callID)
+	}
+	call.answering = true
 	gate, answering, done := c.answerGate, c.answering, c.answerDone
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		call.answering = false
+		c.mu.Unlock()
+	}()
 	if done != nil {
 		defer func() { done <- struct{}{} }()
 	}
@@ -316,6 +358,7 @@ func (c *fakeTalk) Answer(ctx context.Context, callID string, r tools.Result) er
 	}
 	c.mu.Lock()
 	c.delivered = append(c.delivered, fakeAnswer{callID: callID, result: r})
+	call.answered = true
 	c.mu.Unlock()
 	return nil
 }
@@ -369,6 +412,14 @@ func (c *fakeTalk) HoldAudio(hold bool) {
 func (c *fakeTalk) Events() <-chan TalkEvent { return c.events }
 
 func (c *fakeTalk) Pending() int {
+	c.mu.Lock()
+	gate, asked := c.pendingGate, c.askedPending
+	c.pendingGate, c.askedPending = nil, nil
+	c.mu.Unlock()
+	if gate != nil {
+		close(asked)
+		<-gate
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pending
@@ -439,10 +490,16 @@ func (c *fakeTalk) send(e TalkEvent) bool {
 }
 
 // deliver hands e to the loop's reader, and reports whether it took it. The
-// reader takes an event only once it handled the one before.
+// reader takes an event only once it handled the one before. A call is a new
+// one to answer (fakeCall).
 //
 //nolint:gocritic // hugeParam: the events channel carries TalkEvent by value.
 func (c *fakeTalk) deliver(e TalkEvent) bool {
+	if e.Kind == Call {
+		c.mu.Lock()
+		c.calls[e.Call.ID] = &fakeCall{}
+		c.mu.Unlock()
+	}
 	c.sendMu.RLock()
 	defer c.sendMu.RUnlock()
 	select {
@@ -629,6 +686,15 @@ func (c *fakeTalk) answersNow() []fakeAnswer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.answers)
+}
+
+// wantAsked fails t unless the loop began n answers of c. Those that c took
+// (deliveredAnswersNow) cannot show a second answer to one call: c turns it down.
+func (c *fakeTalk) wantAsked(t *testing.T, n int) {
+	t.Helper()
+	if asked := c.answersNow(); len(asked) != n {
+		t.Errorf("the voice was asked to answer %+v, want %d answer(s)", asked, n)
+	}
 }
 
 func (c *fakeTalk) isHeld() bool {
@@ -834,7 +900,16 @@ func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, er
 			out = append(out, r.items[i])
 		}
 	}
+	SortVoiceItems(out)
 	return out, nil
+}
+
+// SortVoiceItems puts a session's rows in the order the store lists them in:
+// by exchange, then time, then id.
+func SortVoiceItems(items []storage.VoiceItem) {
+	slices.SortFunc(items, func(a, b storage.VoiceItem) int {
+		return cmp.Or(cmp.Compare(a.Exchange, b.Exchange), a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
+	})
 }
 
 func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
@@ -928,6 +1003,7 @@ type loopRig struct {
 	session  string
 	seq      uint64
 	starts   map[uint64]string
+	settled  map[uint64]time.Time // when each of starts settled, on clock; none for one before the test
 	start    float64
 	lines    []timingLine
 	notes    []string
@@ -945,6 +1021,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	r := &loopRig{
 		t: t, clock: fakeclock.New(t, loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
 		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
+		settled: map[uint64]time.Time{},
 	}
 	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
@@ -969,6 +1046,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 			return r.session, r.seq
 		},
 		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
+		StartSettledAt: func(seq uint64) time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.settled[seq] },
 		Timing:         r.timing,
 		Notify: func(kind, sessionID string) {
 			r.mu.Lock()
@@ -1158,7 +1236,7 @@ func (r *loopRig) setSession(id string) {
 	r.session = id
 	if id != "" {
 		r.seq++
-		r.starts[r.seq] = id
+		r.starts[r.seq], r.settled[r.seq] = id, r.clock.Now()
 	}
 }
 
@@ -1242,6 +1320,36 @@ func (r *loopRig) wake(question string) *fakeTalk {
 	r.t.Helper()
 	r.hear("Wispr, "+question, true)
 	return r.waitOpen()
+}
+
+// talkOf is the loop's conversation of c, waited for: a voice opens c before
+// the loop has it.
+func (r *loopRig) talkOf(t *testing.T, c *fakeTalk) *talk {
+	t.Helper()
+	var tk *talk
+	eventually(t, "the loop to have c as a conversation", func() bool {
+		r.l.mu.Lock()
+		defer r.l.mu.Unlock()
+		if i := slices.IndexFunc(r.l.talks, func(x *talk) bool { return x.conv == c }); i >= 0 {
+			tk = r.l.talks[i]
+		}
+		return tk != nil
+	})
+	return tk
+}
+
+// opsDone waits until c's conversation has run all that is in its operation
+// queue, such as a wake's telling, which writes what waits before it reads the
+// record.
+func (r *loopRig) opsDone(t *testing.T, c *fakeTalk) {
+	t.Helper()
+	done := make(chan struct{})
+	r.talkOf(t, c).ops.push(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(testWait):
+		t.Fatal("c's conversation did not run what is in its operation queue")
+	}
 }
 
 // exchangeOpen reports whether an exchange is open.

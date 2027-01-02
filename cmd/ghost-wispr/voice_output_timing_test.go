@@ -25,7 +25,6 @@ func TestTheVoiceTimesEachOfItsSpeechesOnce(t *testing.T) {
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &link,
-		session: func() string { return "meeting" },
 		timing: func(event, _ string, _ monoclock.Stamp, kv ...any) {
 			if event != "speech_end" {
 				return
@@ -38,7 +37,7 @@ func TestTheVoiceTimesEachOfItsSpeechesOnce(t *testing.T) {
 				}
 			}
 		},
-	}); err != nil {
+	}, oneMeeting("meeting")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)

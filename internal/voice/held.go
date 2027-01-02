@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -29,16 +30,24 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		return err
 	}
 	l.heldMu.Lock()
+	l.mu.Lock()
+	l.heldChanged = map[string]bool{}
+	l.mu.Unlock()
+	// The map is let go while heldMu is still held, so the next delivery's
+	// map is never the one let go.
+	release := func() {
+		l.mu.Lock()
+		l.heldChanged = nil
+		l.mu.Unlock()
+		l.heldMu.Unlock()
+	}
 	locked := true
 	defer func() {
 		if locked {
-			l.heldMu.Unlock()
+			release()
 		}
 	}()
-	unlock := func() { locked = false; l.heldMu.Unlock() }
-	l.mu.Lock()
-	epoch := l.heldEpoch
-	l.mu.Unlock()
+	unlock := func() { locked = false; release() }
 
 	rec := l.cfg.Recorder
 	if rec != nil && message.EventID != "" {
@@ -50,7 +59,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			return fmt.Errorf("voice: find delivered reply: %w", err)
 		}
 		if found {
-			if err := l.announceReply(&existing, epoch); err != nil {
+			if err := l.announceReply(&existing); err != nil {
 				return err
 			}
 			unlock()
@@ -172,7 +181,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 				l.cfg.Unheard.SendSoon()
 				return nil
 			}
-			if err := l.announceReply(&item, epoch); err != nil {
+			if err := l.announceReply(&item); err != nil {
 				return err
 			}
 		}
@@ -191,7 +200,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		if !found {
 			return errors.New("voice: stored reply disappeared")
 		}
-		if err := l.announceReply(&existing, epoch); err != nil {
+		if err := l.announceReply(&existing); err != nil {
 			return err
 		}
 		unlock()
@@ -305,8 +314,9 @@ type pendingReplyAnnouncement struct {
 // announceReply schedules the notification before persisting its marker, so
 // consent never waits on storage. A failed marker write is retried without a
 // second notification in this process; a crash before that write can repeat it.
-// The caller holds heldMu, which serializes delivery of replies in this loop.
-func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
+// The caller holds heldMu, which serializes delivery of replies in this loop,
+// and heldChanged is its delivery's.
+func (l *Loop) announceReply(item *storage.VoiceItem) error {
 	l.mu.Lock()
 	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
 	if !alreadyScheduled {
@@ -314,7 +324,7 @@ func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
 			l.unlock()
 			return nil
 		}
-		if l.heldEpoch != epoch {
+		if l.heldChanged[item.SessionID] {
 			l.unlock()
 			return errors.New("voice: meeting changed while reading the held reply")
 		}
@@ -337,6 +347,17 @@ func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
 	return nil
 }
 
+// heldChangedLocked records, for the delivery under way, that sessionIDs
+// ended or were deleted: its reply in one of them is then not announced.
+func (l *Loop) heldChangedLocked(sessionIDs ...string) {
+	if l.heldChanged == nil {
+		return
+	}
+	for _, id := range sessionIDs {
+		l.heldChanged[id] = true
+	}
+}
+
 func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
 	for id, pending := range l.pendingAnnouncements {
 		if pending.sessionID == sessionID {
@@ -346,21 +367,14 @@ func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
 }
 
 // cancelHeldSessionLocked cuts queued answer sounds and the waiting light
-// belonging to this session, without waiting for the recorder.
+// belonging to this session, without waiting for the recorder, and no other
+// session's sound.
 func (l *Loop) cancelHeldSessionLocked(sessionID string) {
 	if l.heldFor == sessionID {
 		l.clearHeldLightLocked()
 	}
-	cancelled := false
-	for sound := range l.sounds {
-		if sound.sessionID == sessionID && sessionID != "" {
-			sound.cancel()
-			delete(l.sounds, sound)
-			cancelled = true
-		}
-	}
-	if cancelled && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if sessionID != "" {
+		l.cutSoundsLocked(func(s *loopSound) bool { return s.sessionID == sessionID })
 	}
 }
 
@@ -427,14 +441,12 @@ type heardFragment struct {
 	text string
 }
 
-// heardStatus and saidStatus say which of the voice's runs count, by their
-// delivery status. The room heard the runs it confirmed. The voice said
-// those, the runs whose hearing it never confirmed (unknown), and the runs
-// not decided yet (pending): GPT-Live confirms words only after 2 s with no
-// sound, so a meeting can end, or the unit stop, before it decides the last
-// words. A held run's words never played.
-func heardStatus(status string) bool { return status == "" }
-
+// saidStatus says which of the voice's runs count as said, by their delivery
+// status: the runs the room heard (confirmed), the runs whose hearing it
+// never confirmed (unknown), and the runs not decided yet (pending): GPT-Live
+// confirms words only after 2 s with no sound, so a meeting can end, or the
+// unit stop, before it decides the last words. A held run's words never
+// played.
 func saidStatus(status string) bool {
 	return status == "" || status == storage.VoiceDeliveryUnknown || status == storage.VoiceDeliveryPending
 }
@@ -489,31 +501,69 @@ func holdsMessage(runs [][]heardFragment, text string, at time.Time) bool {
 	return holdsContent(said, contentWords(text))
 }
 
+// heardSpeech is what the room heard of one speech of the voice, and when the
+// voice began the speech, with words that the room heard or not.
+type heardSpeech struct {
+	began time.Time
+	words []heardFragment
+}
+
 // heardHeldLocked ends, once the writes queued before are done, each held
 // result of ex's recorder session that the room has now heard from the
-// voice: the words of ex confirmed heard that came after the result was held
-// hold its content (holdsMessage), whether the voice said it on "Wispr, go
-// ahead" or told it in an answer. An ended result waits for nobody: the
-// voice is no longer told of it, and with none left waiting LED 2 stops.
+// voice: the words of ex confirmed heard hold its content (heardRows), whether
+// the voice said it on "Wispr, go ahead" or told it in an answer. An ended
+// result waits for nobody: the voice is no longer told of it, and with none
+// left waiting LED 2 stops.
+// Adjacent confirmed runs of one speech are one run: GPT-Live decides each
+// fragment on its own, and a word can span two.
 func (l *Loop) heardHeldLocked(ex *loopExchange) {
-	rec := l.cfg.Recorder
-	if rec == nil || !ex.bound || ex.sessionID == "" || ex.deleted {
+	rec, sessionID := l.cfg.Recorder, l.sessionOfExchangeLocked(ex)
+	if rec == nil || sessionID == "" || ex.deleted {
 		return
 	}
-	heard := voiceRuns(ex.said, heardStatus)
+	began := make(map[uint64]time.Time)
+	var heard []heardSpeech
+	var last *loopSaid // the run before, if the next can go on in it
+	for _, said := range ex.said {
+		if _, ok := began[said.speech]; !ok {
+			began[said.speech] = said.at
+		}
+		if said.status != "" || len(said.fragments) == 0 {
+			last = nil
+			continue
+		}
+		if last == nil || last.speech != said.speech {
+			heard = append(heard, heardSpeech{began: began[said.speech]})
+		}
+		last = said
+		for _, f := range said.fragments {
+			words := &heard[len(heard)-1].words
+			*words = append(*words, heardFragment{at: f.at, text: f.text})
+		}
+	}
 	if len(heard) == 0 {
 		return
 	}
-	sessionID := ex.sessionID
-	l.effects.push(func() { l.endHeardResults(rec, sessionID, heard) })
+	told := ex.talk.tellings
+	l.effects.push(func() {
+		l.storeOwed()
+		l.endHeardResults(rec, sessionID, heard, told)
+	})
 }
 
-// endHeardResults ends each held result of sessionID (storage.HeldResults)
-// whose content the runs in heard hold (holdsMessage), and stops LED 2 when
-// no result of the session waits any more and none was announced meanwhile.
-func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
+// endHeardResults ends each held result of sessionID (storage.HeldResults) that
+// the speeches in heard, of one exchange, told the room (heardRows), and stops
+// LED 2 when no announced result of the session waits any more and none was
+// announced meanwhile. The room can hear a result before its voice has said all
+// of it: then only what it heard ends, and the rest waits. told are the reads of
+// the record for that exchange's conversation, nil for none known.
+func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard []heardSpeech, told *tellings) {
 	l.mu.Lock()
 	generation := l.heldGeneration
+	var reads []*telling
+	if told != nil {
+		reads = slices.Clone(told.reads)
+	}
 	l.mu.Unlock()
 	items, err := rec.VoiceItems(sessionID)
 	if err != nil {
@@ -522,11 +572,33 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 	}
 	ended, waiting := false, false
 	for _, result := range storage.HeldResults(items) {
-		if !holdsMessage(heard, result.Text, result.At) {
-			waiting = true
+		var rows, answer []*storage.VoiceItem // result's rows, and with those of its answer that ended
+		for i := range items {
+			if slices.Contains(result.IDs, items[i].ID) {
+				rows = append(rows, &items[i])
+			}
+		}
+		for i := range items {
+			if it := &items[i]; it.ID == rows[0].ID || it.Kind == "said" && rows[0].Kind == "said" &&
+				it.Exchange == rows[0].Exchange && it.Speech == rows[0].Speech {
+				answer = append(answer, it)
+			}
+		}
+		n := 0 // how many of rows end
+		// One that begins no word goes with the row before it, which ended.
+		if i := slices.Index(answer, rows[0]); i > 0 && answer[i-1].Status == storage.VoiceDeliveryHeld && !beginsWord(answer[i-1].Text, rows[0].Text) {
+			n = 1
+		}
+		for more := 1; more > 0 && n < len(rows); n += more {
+			more = heardRows(rows[n:], answer, heard, reads)
+		}
+		// LED 2 is not lit for an answer with nothing decided: it lights when
+		// the answer is decided to wait.
+		waiting = waiting || slices.ContainsFunc(rows[n:], func(row *storage.VoiceItem) bool { return row.Status != storage.VoiceDeliveryPending })
+		if n == 0 {
 			continue
 		}
-		if err := rec.ClearHeldResult(result.IDs); err != nil {
+		if err := rec.ClearHeldResult(result.IDs[:n]); err != nil {
 			l.logf("voice: end a held result the room heard: %v", err)
 			waiting = true
 			continue
@@ -642,6 +714,78 @@ func (l *Loop) markSaid(rec Recorder, sessionID string, exchanges [][][]heardFra
 	return rec.SetHeldSaid(sessionID, said)
 }
 
+// heardRows is how many of rows, the rows of one answer that wait in their
+// order, the room heard: the first ones whose content the words in heard hold
+// (holdsContent), of the speeches whose voice can have said them. A voice says
+// what it was told: of an answer that it was told (told) before it began a
+// speech, the speech can end the words that the last such telling had, and none
+// that the answer's own voice said later. A voice that was not told any word of
+// answer can give the same answer by itself: its speech can end the rows that
+// came before its first word after the answer began. The words that one speech
+// can end are judged together: most of them end them all.
+func heardRows(rows, answer []*storage.VoiceItem, heard []heardSpeech, told []*telling) int {
+	began := answer[0].At
+	content := false // answer has words that carry content
+	for _, row := range answer {
+		if row.At.Before(began) {
+			began = row.At
+		}
+		content = content || len(contentWords(row.Text)) > 0
+	}
+	ends := make([]int, len(heard)) // how many of rows each speech can end
+	for i := range heard {
+		can := heard[i].canEnd(answer, began, told)
+		for n := ends[i]; n < len(rows) && (can(rows[n]) || n > 0 && !beginsWord(rows[n-1].Text, rows[n].Text)); n++ {
+			ends[i] = n + 1
+		}
+	}
+	for n := slices.Max(ends); n > 0; n-- {
+		if !slices.Contains(ends, n) {
+			continue
+		}
+		var said, text strings.Builder
+		for i := range heard {
+			if ends[i] < n {
+				continue
+			}
+			for _, f := range heard[i].words {
+				if f.at.After(began) {
+					said.WriteString(f.text)
+				}
+			}
+			said.WriteString(" ")
+		}
+		for _, row := range rows[:n] {
+			text.WriteString(row.Text)
+		}
+		held := contentWords(text.String())
+		if len(held) == 0 && content {
+			// The rest of an answer that says more: "at" alone has to be heard.
+			held = spokenWords(text.String())
+		}
+		if holdsContent(spokenWords(said.String()), held) {
+			return n
+		}
+	}
+	return 0
+}
+
+// canEnd reports which rows of answer, which began at began, the speech can end
+// when the room hears it: what its voice was told of answer by the last telling
+// before the speech, or else what came before its first word after began.
+func (speech *heardSpeech) canEnd(answer []*storage.VoiceItem, began time.Time, told []*telling) func(row *storage.VoiceItem) bool {
+	for _, read := range slices.Backward(told) {
+		if read.at.After(speech.began) {
+			continue
+		}
+		if slices.ContainsFunc(answer, func(row *storage.VoiceItem) bool { _, ok := read.rows[row.ID]; return ok }) {
+			return func(row *storage.VoiceItem) bool { return read.told(answer, row) }
+		}
+	}
+	first := slices.IndexFunc(speech.words, func(f heardFragment) bool { return f.at.After(began) })
+	return func(row *storage.VoiceItem) bool { return first >= 0 && row.At.Before(speech.words[first].at) }
+}
+
 // holdsContent reports whether said holds more than half of held's words,
 // or any word when held has none: no words can hold most of none.
 func holdsContent(said, held map[string]bool) bool {
@@ -657,16 +801,23 @@ func holdsContent(said, held map[string]bool) bool {
 	return 2*matched > len(held)
 }
 
-// contentWords are the words of text that carry its content: in lower case,
-// split at whatever is no letter or digit, each digit spelled as a word of
-// its own ("4592" is four, five, nine and two, as the voice writes a key it
-// says), and none of the words any sentence has (fillerWords).
+// contentWords are the words of text (spokenWords) that carry its content: none
+// of the words any sentence has (fillerWords).
 func contentWords(text string) map[string]bool {
+	words := spokenWords(text)
+	maps.DeleteFunc(words, func(w string, _ bool) bool { return fillerWords[w] })
+	return words
+}
+
+// spokenWords are the words of text in lower case, split at whatever is no
+// letter or digit, each digit spelled as a word of its own ("4592" is four,
+// five, nine and two, as the voice writes a key it says).
+func spokenWords(text string) map[string]bool {
 	words := make(map[string]bool)
 	var word strings.Builder
 	flush := func() {
-		if w := word.String(); w != "" && !fillerWords[w] {
-			words[w] = true
+		if word.Len() > 0 {
+			words[word.String()] = true
 		}
 		word.Reset()
 	}
@@ -685,9 +836,29 @@ func contentWords(text string) map[string]bool {
 	return words
 }
 
+// beginsWord reports whether a word begins in text, which comes after before in
+// an answer: not in a full stop, nor in the end of a word that before begins, as
+// "oke," after " artich".
+func beginsWord(before, text string) bool {
+	inWord := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	last, _ := utf8.DecodeLastRuneInString(before)
+	in := inWord(last)
+	for _, r := range text {
+		if r == '\'' || r == '\u2019' { // "'s" goes on in the word before
+			continue
+		}
+		if inWord(r) && !in {
+			return true
+		}
+		in = inWord(r)
+	}
+	return false
+}
+
 var digitWords = [...]string{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
 
-// fillerWords are words a sentence has whatever it says.
+// fillerWords are words a sentence has whatever it says: they carry none of its
+// content.
 var fillerWords = map[string]bool{
 	"a": true, "an": true, "the": true, "and": true, "or": true, "but": true, "so": true, "of": true,
 	"to": true, "in": true, "on": true, "at": true, "by": true, "for": true, "with": true, "from": true,

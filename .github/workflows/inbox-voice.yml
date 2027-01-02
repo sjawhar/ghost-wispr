@@ -1,0 +1,54 @@
+name: inbox-voice
+
+# Builds cmd/inbox-voice for linux-amd64 on each push to an INFRA-10431
+# branch, so it runs where no Go build is allowed (a shared pod's end-to-end
+# runs) or no Go toolchain is installed (the devbox). The tests are CI's.
+on:
+  push:
+    branches: ['INFRA-10431-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build inbox-voice
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      # The audio package links PortAudio and ALSA through cgo. Only the Ubuntu
+      # archive's sources are read (as ci.yml does): another source the image
+      # adds can fail the update. Three tries, 25 s apart.
+      - name: Install PortAudio and ALSA headers
+        timeout-minutes: 10
+        run: |
+          apt_get=(sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3)
+          for try in 1 2 3; do
+            if "${apt_get[@]}" -o Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources \
+                 -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0 update &&
+               "${apt_get[@]}" install -y --no-install-recommends portaudio19-dev libasound2-dev; then
+              exit 0
+            fi
+            echo "try $try failed"
+            sleep 25
+          done
+          exit 1
+
+      - name: Build
+        run: go build -trimpath -ldflags "-X main.revision=${GITHUB_SHA}" -o inbox-voice ./cmd/inbox-voice && cp deploy/inbox/inbox.yaml .
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inbox-voice-linux-amd64
+          path: |
+            inbox-voice
+            inbox.yaml
+          retention-days: 14

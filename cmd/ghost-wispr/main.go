@@ -1169,9 +1169,6 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
-	store.SetVoiceRecordErased(func(sessionID string) {
-		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
-	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 
@@ -1498,7 +1495,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		pollSummaryBatch:   pollSummaryBatch,
 	})
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
-	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
+	wireVoiceRecordErased(store, hub, &voiceHooks)
 
 	// A refinement that cannot use the model a "Delete text" was recorded
 	// under publishes nothing and says so here, until the session refines.
@@ -1977,6 +1974,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
+			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
+		}
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -1987,15 +1987,12 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
 			timing:      voiceTiming(appLogger),
-			session:     manager.SettledSession,
-			mark:        manager.SessionMark,
-			ofStart:     manager.SessionOfStart,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
 			notices:     notices,
 			waiting:     waitingLED{hardware},
-		}); err != nil {
+		}, manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}

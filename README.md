@@ -701,8 +701,11 @@ GPT-Live answers on OpenAI's `voice.gptlive.model`, through its backend model
 (`voice.backend_model`), which has OpenAI's web search and the unit's functions. A wake opens
 GPT-Live's session, seeded with the conversation the unit saved of this recording session and the
 last 2 minutes of the transcript, or unmutes the session already open. As the session opens and at
-each wake, GPT-Live is told the held results the room has not heard, word for word, or that none is
-held, and that the room heard everything else it said: on "Wispr, go ahead" it says only those.
+each wake, GPT-Live is told the held results that the room is not known to have heard, word for
+word, as the unit's record holds them: on "Wispr, go ahead" it says only those. When none is held,
+it is told that, and that its earlier answers are finished. It is told not to say again anything
+else it said unless someone asks for it, and nothing of what the room heard: the record cannot show
+that of every word the voice said.
 The room's audio reaches it only once it was told. GPT-Live sends silence between its answers; the
 unit plays an answer from just before its first voiced audio to 2 s after its last, and plays none
 of the silence between, and the exchange's 10 s count from GPT-Live's last voiced audio. GPT-Live's
@@ -746,14 +749,64 @@ LED 2 flashes green for 60 seconds (see "Recording light"). The voice says a hel
 someone asks for it: ask "Wispr, go ahead" to hear one. Held results stay available until the
 recording session ends, or until the room hears one: once the words of Wispr that the room heard
 after a result was held hold most of the result's words, on "Wispr, go ahead" or in another answer,
-the result waits no more. The words of one answer that the room did not hear are one result,
-however many pieces the voice said them in, also within a word; two late answers of one question
-are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes them
-one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
+the result waits no more. The room can hear the start of a late answer from another session of the
+voice while the first one still says it: then the start waits no more, and what comes after it does.
+The unit judges what the room heard by what that session was told: when the unit told it some of the
+answer, what it says can end only the words that it was told before it began to speak. So when it reads
+the end with `wispr_state` in the middle of its speech, or says the end from what it knows, the next
+"Wispr, go ahead" says the end once more. The words of one answer that the room did not hear are one
+result, however many pieces the voice said them in, also within a word; two late answers of one
+question are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes
+them one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
 words after it, and a reply counts from when it reached the unit. `wispr_state` no longer lists
-it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. Every gate
-closing, a pause or a light hold, ends the recording session, and an ended session's held results
-are never spoken: they stay in writing on that session's page.
+it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. An answer that
+the unit has not decided yet (below) does not keep it flashing. Every gate closing, a pause or a light
+hold, ends the recording session, and an ended session's held results are never spoken: they stay in
+writing on that session's page.
+
+The unit decides whether the room heard a late answer only after its last word: with GPT-Live some
+seconds after it, with Deepgram once all of the reply's audio has come (below). A wake before then
+tells the voice every word that came before it and that the unit's record holds (a write can fail),
+and that it may have been in the middle of its last answer. The unit tries an answer that it could
+not add to the record again each time before it reads the record. Until that works, GPT-Live is told
+nothing at a wake, and `wispr_state` gives an error: neither is told that no result is held. A
+session that opens then, with either voice, is not told that answer; a wake after it is stored is.
+With GPT-Live, that wake also lets the
+rest of the answer play, so the unit cannot tell which words around it the room heard. The words that
+came before the wake stay a held result, so "Wispr, go ahead" can say a word or two twice. A word
+whose text comes after the wake, and that the unit cannot place either, does not wait: it plays
+aloud, and the unit cannot tell it from the voice's reply to the wake. (In the recorded stream, none
+of 742 words started its audio before the last of its text came, and each started it 114 ms or more
+after the first.) The answer sound of an answer that a wake found undecided can come about 2 s after
+the reply that gave the answer.
+
+When the voice's own session ends before that decision, the words that had come stay a held result
+too, with either voice: OpenAI or Deepgram can end the session, its connection can be lost, or a wake
+can close it because `voice.engine` changed. The answer sound plays then, and the next session is told
+those words as it opens. It is also told that it may have been in the middle of its last answer,
+unless a session that is still open was told that or is about to be. The words that had not come are
+lost. A close by a pause, a light hold or the Jabra's Mute button plays no sound, and it ends the
+recording session as well. A line deleted from the meeting's transcript ends the voice's session too.
+The words that had come of an answer stay a held result then as well, unless they were deleted with
+that line.
+
+An answer can also come while no recording session has started. It becomes a held result when one
+starts. A wake before the start tells the voice nothing of it. When the voice's own session closes
+before the start, the answer waits on, for a recording that starts before 2 minutes have passed. Else
+it is dropped: it is on no page, and the journal says that an answer was dropped, without its words. A
+pause, a light hold, the Jabra's Mute button or a stop of the unit before the start drops it at once,
+in the same way. A full journal queue can lose that line, as it can any other, and then only counts it
+in the line `voice: journal dropped N lines`. What the room heard before the start ends the answer only
+while the voice session that said it is open, or has an answer that waits for the start itself. After
+that, a wake can tell the answer again.
+
+Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
+journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
+and `held`, how many are held. It gives none of their words. A wake that could not tell the voice
+writes none, and neither does a wake that opens a session while an answer that waits cannot be
+stored: the count would leave that answer out. A full journal queue can drop the line, as it can any
+timing line, so a missing line does not say that a wake told the voice nothing. (On the Pi:
+`sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep wake_told`.)
 
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
 open an ask for a person, when a person asks. For an ask, the Pi resolves the person's
@@ -814,18 +867,22 @@ its status, and messages with their replies. GPT-Live's words appear under what 
 the unit has confirmed their audio played: once their answer has gone 2 s with no audio and no
 text, a median of about 9 s after a word plays and longer in a long answer. Until then they read
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
-the room read "not confirmed heard" and do not enter the next session. A late
-answer's words appear under held; after the recording session ends they read "held, not played".
+the room read "not confirmed heard" and do not enter the next session, except a late answer's that
+wait. A late answer's words appear under held once decided; after the recording session ends they
+read "held, not played". Those that a wake or the end of the voice's session left undecided read
+"not confirmed heard" and still wait as a held result, which the voice is told at the next wake.
 After a reconnect, the page clears its cached voice record before reading it again.
 With the Deepgram voice, a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
-the room read "not confirmed heard" and do not enter the next session. A reply that the room
-speaks over before Deepgram has sent all of its
+the room read "not confirmed heard" and do not enter the next session, except a late answer's that
+wait. A reply that the room speaks over before Deepgram has sent all of its
 audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
 session either: Deepgram's text is not aligned to its audio. A reply that never gets its
 AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
-in part, appear under held; after the recording session ends they read "held, not played".
+in part, appear under held; after the recording session ends they read "held, not played". Those that
+the end of Deepgram's session left undecided read "not confirmed heard" and still wait as a held
+result, which the voice is told at the next wake.
 Deepgram names no reply in its text, so text that can belong to more than one reply since the
 room's last turn takes the worst outcome of those replies: after a reply that never gets its
 AgentAudioDone, the voice's later words read "not confirmed heard" until the room's next turn.
@@ -851,9 +908,11 @@ are unknown rather than assigned to either speech. A fragment of text takes the 
 the words it holds. Audio with no transcript has no recorded words. GPT-Live's own stop on a
 barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
 session's words unknown. A word still undecided 10 minutes after its audio could start is
-unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
-makes every pending row written so far "not confirmed heard", and so does a restart of the
-service; each row keeps the words it already had. An old held row whose recording session ended
+unknown, and the session's close makes every undecided word unknown. A deletion of a meeting's
+words makes every pending row of that meeting written so far "not confirmed heard", and a restart
+of the service makes every pending row so; each row keeps the words it already had. A delete in a
+merged session reaches the meeting each deleted word was recorded in, and a cut of a line with a
+recording time reaches every source of the merged session. An old held row whose recording session ended
 before delivery status was recorded cannot be distinguished from a heard row and still reads as
 said.
 
@@ -867,6 +926,13 @@ What the voice hears, and where the room's words go:
 - Every pause, light hold, press of the Jabra's Mute button and shutdown closes the voice's sessions
   at once, cuts its speech and its sounds, and refuses every function call after it. A gate closing
   also clears the two minutes of transcript the voice keeps.
+- A recording session's end or delete cuts only that meeting's sounds and refuses only that
+  meeting's held reply. It clears the transcript and the saved conversation the voice keeps, except
+  the words the voice can prove belong to a later meeting: a later conversation of that meeting
+  still gets them, while it is the latest start the voice has learned and has not ended. A line
+  delete in a merged session first names the merged session alone, which the voice cannot place,
+  so that notice clears all the words and turns it kept, and no later end keeps the rest of the
+  saved conversation.
 - GPT-Live (`voice.engine: gptlive`) sends room audio to OpenAI's GPT-Live during an exchange only,
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
   When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of
@@ -1012,8 +1078,11 @@ What the voice hears, and where the room's words go:
   session starts only at the question's first final transcript. The exchange loop sends
   `voice_record_updated` after each record write, including exchange-end room and Wispr words,
   late transcript fragments and call status changes, so an open session page reads the record again.
-  A held answer's late fragments are written together once 250 ms pass with no new fragment, so
-  each burst is one write and one `voice_record_updated`, not one page reload per fragment.
+  A held answer's late fragments wait until 250 ms pass with no new fragment and no decision on
+  whether the room heard one, or until the next wake, the conversation's close, or a reading of the
+  record to tell a voice what is held, if that comes sooner. Then each run of fragments decided
+  together is one write and one `voice_record_updated`; a reading that comes during a burst adds
+  one more.
   After a segment deletion commits, `voice_record_erased` tells every open page to drop cached words,
   reject reads already in progress and refresh the affected sessions' records.
 - A speech vendor's error message that quotes the text to speak is left out of the journal; the
@@ -1025,13 +1094,18 @@ What the voice hears, and where the room's words go:
 | `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` | The voice: `gptlive` (OpenAI GPT-Live, which the unit's log and warnings call voice B) or `dgagent` (Deepgram's Voice Agent, voice C there). A change takes effect at the next wake; an exchange already open ends on the voice it began with |
 | `voice.dgagent.think_model` | `open_ai/gpt-5.6-luna` | The Deepgram voice's model as Deepgram's provider/model; `google/gemini-3.5-flash` stands behind it if it fails. `deepgram/think-fast` is refused: it needs Deepgram's model training, which the Deepgram voice opts out of |
 | `voice.wake_phrases` | `[Wispr, Ghost Wispr]` | The phrases that call Wispr; the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms, with "Whisper" right after "Wispr", since Nova-3 knows how that word sounds. Besides "Whisper", the wake phrase reads "Lispr" and a few other spellings Deepgram writes for the name; never "Mister" and the like |
+| `voice.instructions` | the meeting's, in [`internal/config/meeting.yaml`](internal/config/meeting.yaml) | What the voice is told: what it is, and how it works and speaks; blank, the meeting's. [`deploy/inbox/inbox.yaml`](deploy/inbox/inbox.yaml) has the text of the voice on a phone |
+| `voice.tools` | the meeting's, in the same file | The functions the voice has, by name; `[]` leaves it none. The unit's log names those it has no access for |
+| `voice.keyterms` | — | Words the speech-to-text of the voice on a phone listens for, beside the names of the agents that run |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
 | `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
 | `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
 | `voice.gptlive.reasoning_effort` (`GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT`) | `low` | GPT-Live's backend model's reasoning effort, `none`, `low`, `medium` or `high`; lower answers sooner. Another value warns at start and uses `low` |
 | `voice.gptlive.service_tier` (`GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER`) | `auto` | GPT-Live's backend model's OpenAI service tier, `auto` (the OpenAI project's setting), `default`, `flex` or `priority` (Fast mode, at twice the price). Another value warns at start and uses `auto` |
+| `voice.gptlive.backend_instructions` | the meeting's, in `internal/config/meeting.yaml` | What the backend model is told; blank, `voice.instructions`. A file that sets `voice.instructions` sets or blanks this too |
 | `voice.dgagent.provider` | `deepgram` with no `providers` | The Deepgram voice's provider, a `deepgram` one, whose key opens the Voice Agent |
 | `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
+| `voice.dispatch_token_env` | `GHOST_WISPR_DISPATCH_TOKEN` | The variable that holds the Dispatch token, and so whom the voice acts as |
 | `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
 
 ### Agents that speak up
@@ -1077,7 +1151,10 @@ release run; to keep the Pi on an older release, revert the change on main.
   release's binary and config together, and puts the whole previous set back when the new release
   does not answer. A launcher runs it under a 45-minute time limit. The update prints a line for each
   install, hold and failure, and a drift line when a provisioning file or Tailscale Serve differs
-  from the release.
+  from the release. A run that finds the release current reads its files from the copy of the
+  release's tarball that the update keeps, and downloads them only when it has no such copy. Once a
+  run of the timer installs the release or finds it current, the timer's later runs that night end
+  before they ask GitHub anything, as long as the installed files are still the verified set.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).

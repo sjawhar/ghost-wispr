@@ -16,10 +16,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/providers"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
+	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -181,7 +180,8 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript after a segment delete.
+// SegmentsDeleted tells the voice that a line delete erased words of
+// sessionID's meeting.
 func (l *voiceLink) SegmentsDeleted(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SegmentsDeleted(sessionID)
@@ -254,14 +254,20 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string           // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
-	red         func() bool             // the light reads red and audio passes the gate
+	red         func() bool // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
 	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
+}
+
+// recordingSessions is what the voice reads of the recorder's sessions: the
+// session.Manager.
+type recordingSessions interface {
+	SettledSession() string
+	SessionMark() (sessionID string, starts uint64)
+	SessionOfStart(seq uint64) string
+	StartSettledAt(seq uint64) time.Time
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -296,14 +302,22 @@ func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySessi
 	return notices
 }
 
-// startVoice starts the exchange loop over the speaker output, and sets it on
-// deps.link. voice.enabled and voice.engine are read at each wake, so it
-// starts whatever they say; it returns why it cannot start.
-func startVoice(deps *voiceDeps) error {
+// startVoice starts the exchange loop over the speaker output and the
+// recorder's sessions, and sets it on deps.link. voice.enabled and voice.engine
+// are read at each wake, so it starts whatever they say; it returns why it
+// cannot start.
+func startVoice(deps *voiceDeps, recordings recordingSessions) error {
 	if deps.output == nil {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
-	deps.link.set(voice.NewLoop(&voice.LoopConfig{
+	deps.link.set(voice.NewLoop(voiceLoopConfig(deps, recordings)))
+	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
+	return nil
+}
+
+// voiceLoopConfig is the exchange loop's configuration from deps and recordings.
+func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopConfig {
+	return &voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
 		Tools:          deps.functions,
@@ -311,18 +325,17 @@ func startVoice(deps *voiceDeps) error {
 		Tap:            deps.tap,
 		Output:         deps.output,
 		Detector:       transcript.New(deps.wakePhrases),
-		Session:        deps.session,
-		SessionMark:    deps.mark,
-		SessionOfStart: deps.ofStart,
+		Session:        recordings.SettledSession,
+		SessionMark:    recordings.SessionMark,
+		SessionOfStart: recordings.SessionOfStart,
+		StartSettledAt: recordings.StartSettledAt,
 		Waiting:        deps.waiting,
 		Red:            deps.red,
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
 		Unheard:        deps.notices,
-	}))
-	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
-	return nil
+	}
 }
 
 // unitDispatch is the Dispatch client of voice.dispatch_url with the unit's
@@ -488,12 +501,10 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 	}
 }
 
-// newVoiceB builds voice B: GPT-Live on the OpenAI provider
-// voice.gptlive.model names, signed in as that provider signs in (by OpenAI
-// workload identity on the office Pi), which hands each turn to
-// voice.backend_model through Responses delegation.
+// newVoiceB builds voice B, GPT-Live (engines.GPTLive), signed in as its
+// provider signs in: by OpenAI workload identity on the office Pi.
 func newVoiceB(cfg *config.Config) (voice.Voice, error) {
-	conf, _, err := voiceBConfig(cfg)
+	conf, _, err := engines.GPTLive(cfg, unitProviders.of(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -504,38 +515,11 @@ func newVoiceB(cfg *config.Config) (voice.Voice, error) {
 	return live, nil
 }
 
-// voiceBConfig is voice B's GPT-Live configuration, and the provider it signs
-// in to: what newVoiceB builds, and ghost-wispr measure gptlive-timeline too.
-func voiceBConfig(cfg *config.Config) (gptlive.Config, *providers.Provider, error) {
-	if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
-		return gptlive.Config{}, nil, errors.New("voice B: set voice.backend_model to the model GPT-Live hands its turns to")
-	}
-	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-	if err != nil {
-		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
-	}
-	if err := p.Ready(); err != nil {
-		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
-	}
-	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel),
-		ReasoningEffort: cfg.Voice.GPTLive.ReasoningEffort, ServiceTier: cfg.Voice.GPTLive.ServiceTier, Token: p.Credential}, p, nil
-}
-
-// socketURL is the WebSocket URL of path on a provider that names a url
-// (providers.Provider.SocketURL); "" when it names none, for the client's
-// default.
-func socketURL(p *providers.Provider, path string) string {
-	if p.URL == "" {
-		return ""
-	}
-	return p.SocketURL() + path
-}
-
-// newVoiceC builds the Deepgram Voice Agent for the exchange loop.
+// newVoiceC builds voice C, Deepgram's Voice Agent, for the exchange loop.
 func newVoiceC(cfg *config.Config) (voice.Voice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("voice C: %w", err)
+		return nil, err
 	}
 	agent, err := dgagent.New(c)
 	if err != nil {
@@ -544,29 +528,10 @@ func newVoiceC(cfg *config.Config) (voice.Voice, error) {
 	return agent, nil
 }
 
-// voiceCConfig is voice C's configuration: the key of the Deepgram provider
-// voice.dgagent.provider names (Deepgram has no workload identity), the wake
-// phrases as keyterms, so Flux hears the name the room calls the voice by,
-// and the model voice.dgagent.think_model names.
+// voiceCConfig is voice C's configuration, with the wake phrases as
+// keyterms, so Flux hears the name the room calls the voice by.
 func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
-	m, err := cfg.ResolveProvider(config.RoleVoiceAgent, cfg.Voice.DGAgent.Provider)
-	if err != nil {
-		return nil, err
-	}
-	p, err := unitProviders.of(cfg).Get(m.Provider)
-	if err != nil {
-		return nil, err
-	}
-	key, err := p.Credential(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return &dgagent.Config{
-		APIKey:     key,
-		URL:        socketURL(p, "/v1/agent/converse"),
-		Keyterms:   transcript.Keyterms(cfg.Voice.WakePhrases, nil),
-		ThinkModel: cfg.Voice.DGAgent.ThinkModel,
-	}, nil
+	return engines.Deepgram(cfg, unitProviders.of(cfg), transcript.Keyterms(cfg.Voice.WakePhrases, nil))
 }
 
 // wireVoiceSessionHooks makes every session start and end reach the voice,
@@ -583,18 +548,16 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
-	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
-		deleteSegment := *hook
-		if deleteSegment == nil {
-			continue
-		}
-		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
-			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
-			return err
-		}
-	}
+// wireVoiceRecordErased makes the store's notice that a line delete erased
+// meeting words reach the /ws clients and the voice. The store sends it after
+// the delete commits, once for each session that held the words: a merged
+// session and each source the delete scrubbed, so the voice forgets the words
+// under the session it keeps them in.
+func wireVoiceRecordErased(store interface{ SetVoiceRecordErased(func(string)) }, hub interface {
+	BroadcastVoiceEvent(kind, sessionID string)
+}, link *voiceLink) {
+	store.SetVoiceRecordErased(func(sessionID string) {
+		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
+		link.SegmentsDeleted(sessionID)
+	})
 }
