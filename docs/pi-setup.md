@@ -3069,8 +3069,10 @@ or `--window SECONDS`.
 
 The `tell_agent` part runs once, with no person: the driver plays the request into the Pi's ALSA
 loopback. The Pi must have the loopback loaded (`sudo modprobe snd-aloop`, as in "Inject speech for
-acceptance"), and the unit must record nothing, with capture paused; otherwise the driver stops as
-`UNKNOWN` and changes nothing.
+acceptance") and `aplay`, `curl`, `python3` and `systemctl`. The unit must record nothing, with
+capture off (paused, or the paused listener), and the capture state it saved (`capture_paused`) must
+be 1 or 2, on which a restart starts paused. Otherwise the driver stops as `UNKNOWN` and changes
+nothing.
 
 ```bash
 GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock \
@@ -3079,24 +3081,36 @@ GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock \
 
 The driver makes two clips on the device with `--tts COMMAND` (or `GHOST_WISPR_JOIN_TTS`;
 `espeak-ng --stdout` by default), which it runs as `COMMAND TEXT` and which must print a WAV file:
-the request, "Wispr, ask TITLE to join this meeting", with the title that Dispatch gives the
-session, and a filler clip with no wake word. On the Pi it saves a copy of `.env`, writes `.env`
-with the microphone and the speaker on the loopback (`GHOST_WISPR_MIC_DEVICE=Loopback`,
-`GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1`), restarts the unit, and starts an
-ordinary session with a plain `POST /api/resume`, as a press of the power button does. It plays the
-request into the microphone's side of the loopback (`plughw:CARD=Loopback,DEV=1`) and waits for the
+the request, "Whisper, ask TITLE to join this meeting", with the title that Dispatch gives the
+session, and a filler clip with no wake word. The request spells the name as it sounds: the unit
+sends Deepgram "Whisper" as the name's keyterm, and its wake matcher takes "Whisper" before a comma
+or a request word such as "ask". No synthesizer has run this on a unit yet, so the first run on the
+Pi shows whether the one you use says the name so that the unit hears it.
+
+On the Pi it saves a copy of `.env`, writes `.env` with the microphone and the speaker on the
+loopback (`GHOST_WISPR_MIC_DEVICE=Loopback`,
+`GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1`), restarts the unit, and checks
+that it runs with both settings and starts paused with the meeting voice on. A voice that is off
+because the build lacks its engine is `UNKNOWN`; off for any other reason, a `FAIL` that names the
+reason. Then a plain `POST /api/resume`, as a press of the power button sends, turns capture on. The
+unit opens an ordinary session only once it hears words, so the Pi's side plays the filler into the
+microphone's side of the loopback (`plughw:CARD=Loopback,DEV=1`), again every 30 s
+(`GHOST_WISPR_JOIN_FILLER_S`), until the unit names the session it records. A unit that opens none
+within 300 s (`GHOST_WISPR_JOIN_OPEN_S`) is a `FAIL`. Then it plays the request and waits for the
 session in the list; then it sends the session the leave request, and the list must drop it. Until
-then the filler plays every 45 s (`GHOST_WISPR_JOIN_FILLER_S`), so that the unit's silence timeout
-does not end the meeting. Nothing plays aloud. The output names the mode (`MODE: loopback`)
-and gives counts and times, never the words of a clip.
+then the filler plays every 30 s, so that the unit's silence timeout does not end the meeting.
+Nothing plays aloud. The output names the mode (`MODE: loopback`) and gives counts and times, never
+the words of a clip.
 
 After the check, and also after a failure, an interrupt or a lost connection to the Pi, the Pi's
-side puts the unit back: it pauses capture; deletes each session the run started, and its Drive
-folder with the Pi's own Google identity, by id, and no other session; writes `.env` back byte for
-byte; restarts the unit; and reads it paused. It prints each step on a `loopback: cleanup:` line. A
-step that fails is a `FAIL`, whose line says what to put back by hand. A driver that lost its
-connection cannot print those lines: then read `.env`, the capture state and the sessions on the
-Pi.
+side puts the unit back: it pauses capture (`POST /api/pause`) whenever the unit does not read
+paused; deletes each session the run started, and its Drive folder with the Pi's own Google
+identity, by id, and no other session (a session the unit discarded as short, or a test session,
+has no Drive folder, which is a `NOTE`); stops the unit; writes `.env` back byte for byte and the
+saved capture state as it found it; starts the unit; and reads it paused, off the loopback's
+microphone. It prints each step on a `loopback: cleanup:` line. A step that fails is a `FAIL`, whose
+line says what to put back by hand. A driver that lost its connection cannot print those lines:
+then read `.env`, the capture state and the sessions on the Pi.
 
 Each run prints `PASS`, `FAIL`, `UNKNOWN`, `REFUSED` and `NOTE` lines and one `RESULT` line. Exit
 status: 0 all passed, 1 a check failed (a step of the `tell_agent` cleanup too) or the driver
