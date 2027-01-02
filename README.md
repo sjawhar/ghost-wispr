@@ -849,15 +849,17 @@ An issue is filed once in a meeting. When the voice calls again for a project an
 there, nothing more is filed, and the voice gets the first issue's key to tell the room. Nothing more is filed
 either when Dispatch gave no clear answer to the first filing: the voice then tells the room to look in Dispatch. For a second issue,
 the room gives another title, or has the first one undone.
+Deleting a transcript line or the whole recording clears its pending project questions and
+duplicate-filing history.
 
 Once the voice was sent to ask the room about a project in a meeting, only a key that the room says after a "no"
 counts: "Garden. No, docs." files nothing in GARDEN, and neither does "No." and then "Yes." in the next exchange.
 A request like "in WEB: the page has no title" gets a question then. Before the first question the review alone
 weighs a "no".
 
-A "no" in a later exchange stops each call that is still being reviewed then, whatever it is about, and the
-voice asks again. An issue that is already written stays, and the room can have it undone. When the same title
-then goes to another project, the voice gets both keys to tell the room.
+A "no" in a later exchange of the same recording stops each filing still under review, and the
+voice asks again. An issue that is already written stays, and the room can have it undone. When
+the same title then goes to another project, the voice gets both keys to tell the room.
 
 The unit checks the words itself too. When the review says yes, but the room's words have the key only as the
 start of a longer word, the voice asks as well: "the Smokehouse project" can be one that Dispatch does not

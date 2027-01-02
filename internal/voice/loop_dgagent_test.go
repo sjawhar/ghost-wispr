@@ -78,8 +78,9 @@ func (f *heldTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	}
 }
 
-func (*heldTools) Sending() bool { return false }
-func (*heldTools) Cancel(string) {}
+func (*heldTools) Sending() bool        { return false }
+func (*heldTools) Cancel(string)        {}
+func (*heldTools) ForgetSession(string) {}
 
 // answer releases call id with an ok result.
 func (f *heldTools) answer(id string) {

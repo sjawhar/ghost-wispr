@@ -82,6 +82,7 @@ type Tools interface {
 	Run(context.Context, tools.Call) tools.Result
 	Sending() bool
 	Cancel(string)
+	ForgetSession(string)
 }
 
 // The loop's waits (R5, R16).
@@ -742,6 +743,13 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 			ex.dropHeard()
 		}
 	}
+	for ex := range l.settling {
+		if ex.sessionID == sessionID {
+			// A closed conversation may still owe a reply row. Keep its
+			// timing span so the recorder can decide whether to keep it.
+			ex.finals, ex.interim, ex.next = nil, "", nil
+		}
+	}
 	l.deleteTalksLocked(sessionID, refusedErased)
 }
 
@@ -805,10 +813,18 @@ func (l *Loop) deleteTalksLocked(sessionID, refusal string) {
 		// opening has said nothing, and its Open is cancelled now.
 		if tk.keeps && tk.inExchange && tk.conv != nil {
 			tk.closeAtEnd = refusal
+			for _, c := range tk.calls {
+				if c.call.Name == "file_issue" && !c.queued && c.cancel != nil {
+					c.cancel()
+				}
+			}
 			continue
 		}
 		tk.refusal = refusal
 		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: refusal, now: true})
+	}
+	if l.cfg.Tools != nil {
+		l.cfg.Tools.ForgetSession(sessionID)
 	}
 }
 
@@ -3120,6 +3136,11 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		l.answerRefusedLocked(c, refusedDeleted)
 		return
 	}
+	if tk.closeAtEnd != "" && c.call.Name == "file_issue" {
+		c.settled = true
+		l.answerRefusedLocked(c, tk.closeAtEnd)
+		return
+	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
 	words := ex.roomWords
 	c.call.HeardNow = func() string {
@@ -3132,11 +3153,11 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		var said []string
-		for later := ex.next; later != nil; later = later.next {
+		for later := ex.next; later != nil && later.sessionID == ex.sessionID; later = later.next {
 			text, _, _ := later.heardText()
 			said = append(said, text)
 		}
-		return strings.Join(said, " "), ex.next != nil
+		return strings.Join(said, " "), len(said) != 0
 	}
 	l.bindLocked(ex)
 	tk.calls[c.call.ID] = c
@@ -3185,6 +3206,9 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 // c reads the record as a wake does (recordOfCall); without one the loop writes
 // no record, and the function set reads its own store.
 func (l *Loop) startCallLocked(c *loopCall) {
+	if c.talk.noRows && c.call.Name == "file_issue" {
+		return // the deletion refuses it when the conversation closes
+	}
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
 	if l.cfg.Recorder != nil {
@@ -3260,7 +3284,7 @@ func (l *Loop) recordOfCall(c *loopCall, sessionID string) func(context.Context)
 // answered, unless the call settled meanwhile. A kept session's answer to a
 // call of an ended exchange waits while a newer exchange is open.
 func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
-	if c.settled {
+	if c.settled || c.talk.closeAtEnd != "" && c.call.Name == "file_issue" {
 		return
 	}
 	c.result = r
@@ -3883,10 +3907,13 @@ func (w *roomWords) heardText() (string, time.Time, time.Time) {
 	return strings.Join(parts, " "), w.heardFrom, w.heardTo
 }
 
-// dropHeard forgets what the room said in ex.
+// dropHeard forgets ex's room words and releases its link to later exchanges.
 func (ex *loopExchange) dropHeard() {
 	*ex.roomWords = roomWords{}
-	ex.said = nil
+	ex.next = nil
+	for _, c := range ex.waiting {
+		c.call.Heard, c.call.HeardFrom, c.call.HeardTo = "", time.Time{}, time.Time{}
+	}
 }
 
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {

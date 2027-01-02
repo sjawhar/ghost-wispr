@@ -268,7 +268,13 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 				q.Asked = keyQuestion
 			}
 		}
+		if ctx.Err() != nil {
+			return Result{Status: StatusCancelled}
+		}
 		verdict, err := s.actConfig.NamesProject(ctx, q)
+		if ctx.Err() != nil {
+			return Result{Status: StatusCancelled}
+		}
 		if err != nil {
 			if ctx.Err() == nil {
 				s.logError("voice: review the project of an issue", "", err)
@@ -331,16 +337,19 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 		}
 		switch verdict {
 		case ProjectNamed:
-			if q.Asked != "" && !s.takeAsked(c.SessionID, asked, title, c.Exchange, room) {
+			if q.Asked != "" && !s.takeAsked(ctx, c.SessionID, asked, title, c.Exchange, room) {
 				return refusedResult("This call filed nothing: another call has already taken the room's answer to that question.")
 			}
 			return passes
 		case ProjectNotNamed:
-			s.markAsked(c.SessionID, c.Exchange)
+			s.markAsked(ctx, c.SessionID, c.Exchange)
 			return refusedResult("The room did not name that project. Ask the room which project they mean.")
 		case ProjectUnsure:
 			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, heardNow: c.HeardNow, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), waits: make(map[[2]string]string), keys: make(map[string]*projectAsk)}
-			first, byKey := s.openAsk(c.SessionID, ask, givenUp, later)
+			first, byKey := s.openAsk(ctx, c.SessionID, ask, givenUp, later)
+			if first == nil {
+				return Result{Status: StatusCancelled}
+			}
 			if byKey {
 				why := "it is not clear that the room means the " + key + " project. Do not ask for a yes: it could be the answer to another question."
 				if first == ask {
@@ -364,8 +373,8 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 // project: "no, the other one" names none. So another issue is reviewed on the
 // room's words alone, or, once the room was told that its key files it, with that.
 func (s *Set) askedAbout(session, project, title string) *projectAsk {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
 	asked := s.asked[session]
 	if asked != nil && asked.project != project && asked.title != title {
 		asked = asked.keys[project]
@@ -392,9 +401,12 @@ func (s *Set) askedAbout(session, project, title string) *projectAsk {
 // byKey too. A second call before the room has spoken is the same question. The
 // counts hold for the exchange, and go on in the next one with a question that is
 // still open.
-func (s *Set) openAsk(session string, ask, givenUp *projectAsk, later bool) (first *projectAsk, byKey bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Set) openAsk(ctx context.Context, session string, ask, givenUp *projectAsk, later bool) (first *projectAsk, byKey bool) {
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	last := s.asked[session]
 	open := last != nil && !*last.taken
 	if later || last != nil && ask.exchange < last.exchange {
@@ -443,8 +455,8 @@ func (s *Set) openAsk(session string, ask, givenUp *projectAsk, later bool) (fir
 // counts, until the voice was told to ask about this project again. room is
 // what the call, of exchange, has read.
 func (s *Set) oneMeaning(asked *projectAsk, key, answer string, exchange int, room string) (yes, said bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
 	yes = answer != "" && asked.project == key && !asked.byKey
 	for n := asked.next; n != nil; n = n.next {
 		switch {
@@ -472,10 +484,10 @@ func (s *Set) oneMeaning(asked *projectAsk, key, answer string, exchange int, ro
 // does this one when it was sent again since: the voice can still ask it. What
 // this call has read, room, is no answer to it, and if it was for title too, which
 // files now, no yes is.
-func (s *Set) takeAsked(session string, asked *projectAsk, title string, exchange int, room string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if *asked.taken {
+func (s *Set) takeAsked(ctx context.Context, session string, asked *projectAsk, title string, exchange int, room string) bool {
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
+	if ctx.Err() != nil || *asked.taken {
 		return false
 	}
 	*asked.taken = true
@@ -504,10 +516,10 @@ func noQuestion(exchange int) *projectAsk {
 
 // markAsked records that the voice was sent to ask the room, in exchange of
 // session, which project an issue goes in (hasAsked).
-func (s *Set) markAsked(session string, exchange int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.asked[session] == nil {
+func (s *Set) markAsked(ctx context.Context, session string, exchange int) {
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
+	if ctx.Err() == nil && s.asked[session] == nil {
 		s.asked[session] = noQuestion(exchange)
 	}
 }
@@ -515,8 +527,8 @@ func (s *Set) markAsked(session string, exchange int) {
 // hasAsked reports whether the voice was ever sent to ask the room about a
 // project in session: an answer can come some exchanges later.
 func (s *Set) hasAsked(session string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
 	return s.asked[session] != nil
 }
 

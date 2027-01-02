@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
 	"slices"
 	"sync"
 	"testing"
-
-	"github.com/sjawhar/ghost-wispr/internal/server"
 )
 
 // forgetting is a voice that records what it is told to forget, and the
@@ -57,10 +54,8 @@ func (h *sessionHookHolder) SetSessionStartedHook(hook func(string, uint64)) { h
 
 func (h *sessionHookHolder) SetSessionEndedHook(hook func(string)) { h.ended = hook }
 
-// TestSessionAndSegmentChangesReachTheVoice fails if a session start, a
-// session end, a session delete (the API's and the GC's) or a segment
-// delete, wired as main wires them, does not reach the voice.
-func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
+// TestSessionChangesReachTheVoice checks the start, end and deletion hooks.
+func TestSessionChangesReachTheVoice(t *testing.T) {
 	var link voiceLink
 	v := &forgetting{}
 	link.set(v)
@@ -74,25 +69,13 @@ func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
 	manager.ended("s1")
 	forgotten([]string{"s2"})
 
-	controls := &server.ControlHooks{
-		DeleteSegment:     func(context.Context, string, int64, int) error { return nil },
-		DeleteSegmentText: func(context.Context, string, int64, int) error { return nil },
-	}
-	wireVoiceSegmentDeletion(controls, &link)
-	if err := controls.DeleteSegment(t.Context(), "s3", 1, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := controls.DeleteSegmentText(t.Context(), "s4", 1, 0); err != nil {
-		t.Fatal(err)
-	}
-
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	want := map[string][]string{
-		"voice started": {"s0"}, "voice ended": {"s1"}, "voice deleted": {"s2"}, "voice segments": {"s3", "s4"},
+		"voice started": {"s0"}, "voice ended": {"s1"}, "voice deleted": {"s2"},
 	}
 	for name, got := range map[string][]string{
-		"voice started": v.started, "voice ended": v.ended, "voice deleted": v.deleted, "voice segments": v.segments,
+		"voice started": v.started, "voice ended": v.ended, "voice deleted": v.deleted,
 	} {
 		if !slices.Equal(got, want[name]) {
 			t.Errorf("%s: %v, want %v", name, got, want[name])

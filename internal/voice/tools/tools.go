@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"sync"
@@ -38,8 +39,8 @@ type Call struct {
 	// the room's current exchange and any stored project question.
 	ReviewTurns []string
 	// HeardNow is Heard with the room's words that came since the call; nil:
-	// none came. HeardLater is what the room has said in later exchanges, and
-	// whether there is one, open or ended; nil: there is none.
+	// none came. HeardLater is what the room has said in later exchanges of
+	// this recording and whether there is one, open or ended; nil: there is none.
 	HeardNow       func() string
 	HeardLater     func() (said string, followed bool)
 	act            string
@@ -243,6 +244,11 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
+
+	// projectMu protects the project questions and filings. Take it after mu
+	// when both are needed. Erasure takes only projectMu so it can run under
+	// the voice loop's lock without waiting for act storage.
+	projectMu sync.Mutex
 	// asked holds, by session, the question whether the room means a project
 	// (reviewProject), until a yes or, by its key, a filing of the same
 	// issue, and then how often each question was sent.
@@ -306,6 +312,17 @@ func (s *Set) Functions() []Function {
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
 	return s.endFiling(&call, s.runCall(ctx, &call))
+}
+
+// ForgetSession drops the session's project questions and duplicate-filing
+// history. The loop cancels its old filing calls before forgetting them.
+func (s *Set) ForgetSession(sessionID string) {
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
+	delete(s.asked, sessionID)
+	maps.DeleteFunc(s.filings, func(issue issueKey, _ *filing) bool {
+		return issue.session == sessionID
+	})
 }
 
 // Writes reports whether the named function makes an act.

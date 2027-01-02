@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
@@ -82,6 +83,44 @@ func TestAnIssueIsFiledOnceInAMeeting(t *testing.T) {
 				t.Errorf("issues %+v, the last call: %+v; want %d issues, status %s and %s", tc.writer.issues, last, tc.filed, tc.status, tc.key)
 			}
 		})
+	}
+}
+
+func TestForgettingFilingsDoesNotWaitForActStorage(t *testing.T) {
+	set := New(&Config{Writer: &countingWriter{}, Store: &runnerStore{}, NamesProject: roomNamedIt})
+	first := fileCall("first", "GARDEN", "The gate sticks", 1)
+	other := first
+	other.ID, other.SessionID = "other", "meeting-2"
+	for _, call := range []Call{first, other} {
+		if result := set.Run(t.Context(), call); result.Status != StatusOK {
+			t.Fatalf("initial filing in %s: %+v", call.SessionID, result)
+		}
+	}
+
+	// Act admission can hold this lock while writing to the recorder.
+	set.mu.Lock()
+	started, forgotten := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		set.ForgetSession(first.SessionID)
+		close(forgotten)
+	}()
+	<-started
+	select {
+	case <-forgotten:
+		set.mu.Unlock()
+	case <-time.After(500 * time.Millisecond):
+		set.mu.Unlock()
+		<-forgotten
+		t.Fatal("forgetting filings waited for the act lock")
+	}
+
+	first.ID, other.ID = "first again", "other again"
+	if result := set.Run(t.Context(), first); result.Status != StatusOK {
+		t.Errorf("filing after deletion: %+v, want a new filing", result)
+	}
+	if result := set.Run(t.Context(), other); result.Status != StatusRefused || !strings.Contains(result.Output, "already_filed") {
+		t.Errorf("other recording's filing: %+v, want its existing issue", result)
 	}
 }
 
