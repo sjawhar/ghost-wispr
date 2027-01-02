@@ -20,8 +20,10 @@ const heldReplyNamesNobodyLine = "the end clears a held message that names nobod
 // voice opened comes as: it names no Envoy session and no Dispatch delivery,
 // so the unit cannot tell anyone that nobody heard it, and the journal is the
 // only place that says so. The line names the session and the event, never
-// the words. A held message with an agent to tell, in the same meeting, is
-// the control: its notice is queued and no such line names it.
+// the words. Two held messages in the same meeting are the controls, one with
+// an agent to tell and one from a Dispatch delivery, which names no agent but
+// is answered in Dispatch: each gets its notice, and no such line names
+// either.
 func TestAHeldReplyThatNamesNobodyIsLoggedAndQueuesNoNotice(t *testing.T) {
 	// No runParallel: the journal is the process's default logger.
 	store := newTestSQLiteStore(t)
@@ -30,12 +32,16 @@ func TestAHeldReplyThatNamesNobodyIsLoggedAndQueuesNoNotice(t *testing.T) {
 	const words = "Thursday, Friday - either day works, but only after lunch."
 	addVoiceItem(t, store, VoiceItem{SessionID: "sess-1", Kind: "reply", At: recordStarted, Text: words, EventID: nobody, Held: true})
 	holdReply(t, store, "sess-1", "agent-1", "evt-agent")
+	const person = "2f1e0d9c-8b7a-4695-a483-72615f4e3d2c"
+	addVoiceItem(t, store, VoiceItem{SessionID: "sess-1", Kind: "reply", At: recordStarted, Text: "We can start now.", EventID: person, Held: true,
+		Dispatch: &DispatchAddress{ID: "7c6b5a49-3827-4165-9e0d-fc1b2a394857", Attempt: 1}})
 	text, lines := journalOf(t, slog.LevelInfo)
 	endRecorded(t, store, "sess-1")
 
 	owed := owedNotices(t, store)
-	if len(owed) != 1 || owed[0].Target != "agent-1" || owed[0].EventID != "evt-agent" {
-		t.Fatalf("the store owes %+v, want only the agent's notice", owed)
+	if len(owed) != 2 || owed[0].Target != "agent-1" || owed[0].EventID != "evt-agent" ||
+		owed[1].EventID != person || owed[1].Dispatch == nil || owed[1].Dispatch.ID != "7c6b5a49-3827-4165-9e0d-fc1b2a394857" {
+		t.Fatalf("the store owes %+v, want the agent's notice and the Dispatch sender's", owed)
 	}
 	if held := heldKinds(t, store, "sess-1"); len(held) != 0 {
 		t.Fatalf("the end left %v held, want nothing", held)
