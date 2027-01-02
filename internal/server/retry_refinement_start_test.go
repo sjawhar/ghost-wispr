@@ -23,6 +23,7 @@ import (
 // 503, a session that is gone 404, any other error 500. A start that
 // succeeds answers 202, and its work runs once through GoStoreWork.
 func TestRetryRefinementAnswersItsStart(t *testing.T) {
+	t.Parallel()
 	const id = "20261231093000"
 	for _, test := range []struct {
 		name   string

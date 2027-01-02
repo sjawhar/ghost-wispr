@@ -35,6 +35,7 @@ func (s *countingSummaries) Summarize(_ context.Context, _ string, text string) 
 // refinement before the Retry began, and the Retry's summary is stored; and
 // with no Retry, the end's fallback summarizes once the wait ends.
 func TestAnEndThatLostItsRefinementMakesNoSummarizerCall(t *testing.T) {
+	runParallel(t)
 	db := openStore(t, "end-summary.db")
 	const id = "20261120080131"
 	// The session has words: the summary of one with none calls no
@@ -93,6 +94,7 @@ func TestAnEndThatLostItsRefinementMakesNoSummarizerCall(t *testing.T) {
 // is still pending when the wait ends summarizes the session's live text
 // under its own attempt (D4).
 func TestAnEndWhoseRefinementOutlastsTheWaitSummarizesItsLiveText(t *testing.T) {
+	runParallel(t)
 	db := openStore(t, "end-summary-fallback.db")
 	const id = "20261120080131"
 	endedWithWords(t, db, id, "the live words")

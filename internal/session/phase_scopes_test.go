@@ -17,6 +17,7 @@ import (
 // verdict. Sol's probe of the review of 4e6c5d47, with a deadline in place
 // of go test's own timeout.
 func TestReviewPhaseScopesTerminatesForBuildAlternatives(t *testing.T) {
+	runParallel(t)
 	fset := token.NewFileSet()
 	a := parsePhaseFile(t, fset, "other/phase_linux.go", `//go:build linux
 package other
@@ -86,6 +87,7 @@ func reads` + tag + `(phase session.Phase) bool {
 // built with, so the constant names no phase there, and the reader fails
 // unless it names every phase itself.
 func TestTheBuildAlternativesOfAReaderAreEachReadWithTheirOwnConstant(t *testing.T) {
+	runParallel(t)
 	const allButNone = "session.PhaseStarting, session.PhaseRecording, session.PhaseEnding, session.PhaseEndFailedRecording, session.PhaseEndFailedSealed"
 	const allButStarting = "session.PhaseNone, session.PhaseRecording, session.PhaseEnding, session.PhaseEndFailedRecording, session.PhaseEndFailedSealed"
 	const allButStartingAndSealed = "session.PhaseNone, session.PhaseRecording, session.PhaseEnding, session.PhaseEndFailedRecording"
