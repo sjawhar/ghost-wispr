@@ -182,10 +182,12 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   measure labels     score Deepgram's speaker labels on a meeting WAV against hand labels (-audio FILE -vendors deepgram [-labels FILE]; recorder paused; -status-url URL)
   measure cut-phrases  cut a 16 kHz mono WAV of one person saying the start phrase N times into DIR/01.wav ... one clip a phrase, for measure wake -phrases (-audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]; reads FILE alone)
   measure corpus     build the 10 h corpus of measure wake -mode listener or -mode transcript from WAV speech a person supplies (-mode, -out; reads nothing of the room)
+  measure reading-clip  build measure-echo's reading clip from two LibriSpeech readers, a paragraph each in turn, with its text and manifest (-out DIR [-paragraphs 8] [-paragraph-seconds 20] [-gap 800ms] SPEAKER_DIR_A SPEAKER_DIR_B; reads nothing of the room)
   agent-probe        exercise Envoy agent messaging
   voice replay       replay recorded meetings' audio through the ALSA loopback into the meeting voice's exchange loop, dry, and report each request of a corpus useful or not (--session, --corpus, --engine, --dry-run-acts)
   play-sound NAME    play one of Wispr's sounds (wake, answer, start or error) once on the speaker
   call-click         play one click on the speaker and print when it plays, from the speaker's ALSA delay (CALL-CLICK played_at_us=)
+  tts-clip           speak each line of TEXT_FILE with the unit's text-to-speech (its tts.model, in -voice or tts.voice) into a 16 kHz mono WAV (-out FILE.wav [-voice NAME] [-gap 600ms] TEXT_FILE)
   kws-selftest CLIP  check the paused listener's spotter hears the start phrase in each WAV clip (-tags kws builds)
   speaker-trace      print the slow mixer cycles in each FILE the speaker trace saved, and what held each (-slow D)
   light-off          turn the recording light off

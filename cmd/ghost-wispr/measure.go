@@ -10,7 +10,8 @@ const measureUsage = `usage: ghost-wispr measure wake [flags]
        ghost-wispr measure labels -audio FILE -vendors deepgram [-labels FILE]
        ghost-wispr measure cut-phrases -audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]
        ` + timelineUsageLine + `
-       ` + corpusUsageLines
+       ` + corpusUsageLines + `
+       ` + readingClipUsageLine
 
 func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 1 {
@@ -21,6 +22,8 @@ func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
 			return runMeasureCorpus(args[2:], stdout, stderr)
 		case "gptlive-timeline":
 			return runMeasureGPTLiveTimeline(args[2:], stdout, stderr)
+		case "reading-clip":
+			return runMeasureReadingClip(args[2:], stdout, stderr)
 		}
 	}
 	if len(args) > 1 && args[1] == "cut-phrases" {

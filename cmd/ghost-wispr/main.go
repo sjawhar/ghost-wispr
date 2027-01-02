@@ -1059,6 +1059,11 @@ func main() {
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runPlaySoundCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "tts-clip" {
+		// Its stderr is for why it failed, as play-sound's.
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
+		os.Exit(runTTSClipCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "call-click" {
 		// Its stderr is for why it failed, as play-sound's.
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
