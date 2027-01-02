@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -35,7 +36,25 @@ type segmentDeleteRunner struct {
 	duration         func(context.Context, string) (float64, error)
 	splice           func(context.Context, string, float64, float64) (string, error)
 	refine           func(context.Context, string, string, time.Time) error
-	summarize        func(context.Context, string, time.Time) error
+	// refines reports whether this unit refines a recording at all
+	// (session.Manager.RefinesRecordings). The restore a person's Retry
+	// makes marks the refinement it leaves pending only then
+	// (restoreRefinementRecording, storage.OwesRefinement): on a unit that
+	// refines none the row is left as the restore found it.
+	refines   func() bool
+	summarize func(context.Context, string, time.Time) error
+	// summarizes reports whether summaries are on now (session.Manager's
+	// Summarizes): the start's deletion recovery then also makes a summary
+	// that failed, or an empty one still owed (summarizeOwedAfterDeletion),
+	// which needs a summarizer when it is made.
+	summarizes func() bool
+	// backfillAtStart says whether this start runs the summary backfill,
+	// as main decided it before any of the start's passes ran (summaries
+	// on then): the start's deletion recovery leaves the summary of a
+	// session it does not own to that backfill only then
+	// (recoverPendingSplices). The setting may change after; the backfill
+	// ran or did not.
+	backfillAtStart bool
 	// transcribeCut transcribes a cut copy of a recording with the model the
 	// session was refined with, for the check after each cut of "Delete text
 	// and audio" (cutAndCheck).
@@ -48,7 +67,11 @@ type segmentDeleteRunner struct {
 	warnings *warningsRegistry
 	// background admits the runner's own background work, and Retry
 	// refinement and the start's recovery whoever calls them, as work the
-	// stop cuts off and waits for (the session manager).
+	// stop cuts off and waits for (the session manager). A Retry, and each
+	// refinement the start's recovery runs, is a caller's attempt at the
+	// session's refinement that the manager starts (refinementAttempts,
+	// startRefinement), and a failure before its refinement is committed
+	// under that attempt's claim (failRefinement).
 	background backgroundWork
 
 	locks sessionDeletionLocks
@@ -66,7 +89,9 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 		"duration":         r.duration == nil,
 		"splice":           r.splice == nil,
 		"refine":           r.refine == nil,
+		"refines":          r.refines == nil,
 		"summarize":        r.summarize == nil,
+		"summarizes":       r.summarizes == nil,
 		"transcribeCut":    r.transcribeCut == nil,
 		"refused":          r.refused == nil,
 		"warnings":         r.warnings == nil,
@@ -86,11 +111,14 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 // newAppDeleteRunner makes the app's runner. Each action reads the
 // configuration as it is then: its audio directory, its Drive folder and the
 // batch transcription that checks a cut. Batch transcription has already
-// persisted the exact word spans, so deleting never creates a locator.
-func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, background backgroundWork, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
+// persisted the exact word spans, so deleting never creates a locator. The
+// session manager admits the runner's background work, refines and
+// summarizes, and says whether this unit refines a recording at all
+// (session.Manager.RefinesRecordings), which the runner reads at each Retry.
+func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, manager *session.Manager, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
 	return newSegmentDeleteRunner(&segmentDeleteRunner{
 		store:      store,
-		background: background,
+		background: manager,
 		audioDir:   func() string { return cfgStore.Get().AudioDir },
 		ensureRecordings: func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
 			cfg := cfgStore.Get()
@@ -105,10 +133,12 @@ func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, back
 				return syncer, nil
 			})
 		},
-		duration:  audio.Duration,
-		splice:    audio.Splice,
-		refine:    refine,
-		summarize: summarize,
+		duration:   audio.Duration,
+		splice:     audio.Splice,
+		refine:     manager.RefineSession,
+		refines:    manager.RefinesRecordings,
+		summarize:  manager.SummarizeSession,
+		summarizes: manager.Summarizes,
 		transcribeCut: func(ctx context.Context, model, path string) ([]transcribe.TimestampedWord, error) {
 			cfg := cfgStore.Get()
 			transcriber, err := makeBatchTranscriber(&cfg)

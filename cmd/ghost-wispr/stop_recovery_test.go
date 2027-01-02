@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/stopping"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/storeguard"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -80,14 +82,19 @@ func endedResumeSession(t *testing.T, store *storage.SQLiteStore, dir, id string
 }
 
 // cutOffRefinement leaves session id's refinement running, as a stop inside
-// it does.
-func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string) int {
+// it does: an attempt's start and its claim of the recording at path. It
+// returns the claim.
+func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string) storage.RefinementClaim {
 	t.Helper()
-	generation, claimed, err := store.ClaimRefinement(id, path)
+	claim, err := store.StartRefinement(id, storage.OwesRefinement)
+	if err != nil {
+		t.Fatalf("start the refinement of %s: %v", id, err)
+	}
+	claim, claimed, err := store.ClaimRefinement(claim, path)
 	if err != nil || !claimed {
 		t.Fatalf("claim the refinement of %s: claimed=%t, %v", id, claimed, err)
 	}
-	return generation
+	return claim
 }
 
 // app is one run of the app's start and stop on a store, as main makes them:
@@ -96,6 +103,8 @@ func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string)
 // and the stop recovery main drives.
 type app struct {
 	t        *testing.T
+	store    *storage.SQLiteStore
+	dir      string
 	recovery *stopRecovery
 	manager  *session.Manager
 	warnings *warningsRegistry
@@ -107,22 +116,34 @@ type app struct {
 // The recordings are on this unit, so the Retry action restores none.
 func start(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder) *app {
 	t.Helper()
-	return startWith(ctx, t, store, dir, transcriber, recorder, func(context.Context, storage.Session) (deletionRecordingSet, error) {
-		return deletionRecordingSet{}, errors.New("the recording is on this unit: nothing to restore")
-	})
+	return startWith(ctx, t, store, dir, transcriber, recorder, nothingToRestore, nil)
 }
 
-// startWith is start with the Retry action restoring recordings with restore.
-func startWith(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder, restore func(context.Context, storage.Session) (deletionRecordingSet, error)) *app {
+// nothingToRestore is the Retry action's restore on a unit that holds its
+// recordings: it restores none.
+func nothingToRestore(context.Context, storage.Session) (deletionRecordingSet, error) {
+	return deletionRecordingSet{}, errors.New("the recording is on this unit: nothing to restore")
+}
+
+// startWith is start with the Retry action restoring recordings with
+// restore, and with sealed, unless nil, set as the manager's sealed hook
+// before the start's retries begin, as main sets the roster's
+// (startJoinedAgents).
+func startWith(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder, restore func(context.Context, storage.Session) (deletionRecordingSet, error), sealed func(string) error) *app {
 	t.Helper()
 	recovery := recoverAtStart(store)
 	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
+	manager.SetSessionSealedHook(sealed)
 	warnings := newWarningsRegistry()
 	retry := retryRunner(store, func() string { return dir }, restore, manager.RefineSession, warnings).retryRefinement
-	ctx, cancel := context.WithCancel(ctx)
+	// The app's context, which the stop ends with stopping.ErrStopped, as
+	// main's does (newAppContext): a retry the stop cuts off reads as
+	// stopped, and not as failed.
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(stopping.ErrStopped) }
 	recovery.retry(ctx, warnings, retry)
-	a := &app{t: t, recovery: recovery, manager: manager, warnings: warnings, cancel: cancel}
+	a := &app{t: t, store: store, dir: dir, recovery: recovery, manager: manager, warnings: warnings, cancel: cancel}
 	t.Cleanup(cancel)
 	return a
 }
@@ -154,13 +175,14 @@ func (a *app) settle() {
 
 // stop runs the stop's part, as main does: it cancels the run, then stops
 // with the given shutdown deadline and lifecycle wait, and returns how long
-// the stop took.
+// the stop took, from the cancel: work the cancel ends starts to give up
+// then, so a clock started after it can miss part of that work's wait.
 func (a *app) stop(deadline, lifecycleWait time.Duration) time.Duration {
 	a.t.Helper()
+	began := time.Now()
 	a.cancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
-	began := time.Now()
 	a.recovery.stop(shutdownCtx, a.manager, lifecycleWait)
 	return time.Since(began)
 }
@@ -174,13 +196,22 @@ func refinementOf(t *testing.T, store *storage.SQLiteStore, id string) storage.S
 	return got
 }
 
-func retryWarning(warnings *warningsRegistry, id string) string {
-	for _, text := range warnings.List() {
-		if strings.HasPrefix(text, "Retry refinement failed for session "+id+":") {
+// retryWarning is the warning GET /api/status lists for session id's
+// refinement in app a (apiStatusWarnings, which reads it from the session's
+// row), or "" if it lists none.
+func retryWarning(a *app, id string) string {
+	for _, text := range apiStatusWarnings(a.warnings, newRefusedCuts(a.store), func() string { return a.dir })() {
+		if strings.HasPrefix(text, "Session "+id+" ") {
 			return text
 		}
 	}
 	return ""
+}
+
+// cutOffWarning is the warning of session id, whose automatic retry a stop
+// cut off, with its recording on the unit (decision D3).
+func cutOffWarning(id string) string {
+	return "Session " + id + " is not refined: its automatic retry was cut off. Press Retry refinement."
 }
 
 // TestARefinementAStopCutOffRunsAgainOnce fails if a refinement the app was
@@ -199,8 +230,11 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 	cutOff, done := "20261120080131", "20261120000356"
 	cutOffRefinement(t, store, cutOff, endedResumeSession(t, store, dir, cutOff))
 	endedResumeSession(t, store, dir, done)
-	if err := store.UpdateRefinementAtGeneration(done, "", storage.RefinementCompleted, "", 0); err != nil {
-		t.Fatal(err)
+	// A completed refinement, whose commit's summary is left pending, as
+	// the session's summary was.
+	_, summary := storagetest.Refine(t, store, done, "", "", nil, nil)
+	if released, err := store.ReleaseSummary(summary); err != nil || !released {
+		t.Fatalf("release the summary the refinement started: %t, %v", released, err)
 	}
 
 	transcriber := &transcriptions{}
@@ -224,7 +258,7 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 				t.Fatalf("after run %d session %s refinement is %q, want completed", run, id, got)
 			}
 		}
-		if warning := retryWarning(a.warnings, cutOff); warning != "" {
+		if warning := retryWarning(a, cutOff); warning != "" {
 			t.Fatalf("after run %d the app shows %q", run, warning)
 		}
 	}
@@ -241,7 +275,7 @@ func TestARefinementAStopCutOffRunsAgainOnce(t *testing.T) {
 // deadline was spent. The hung refinement is the app's background work too
 // (session.Manager.RefineSession runs inside Run), so the stop warns that this
 // work did not end, as well as the retries. The next start leaves the
-// refinement failed, with Retry's warning, and transcribes nothing.
+// refinement failed, with its row's warning, and transcribes nothing.
 func TestAStopDuringARetryEndsOnTimeAndTheRetryIsNotRunAgain(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "stop.db")
@@ -313,14 +347,17 @@ func TestAStopDuringARetryEndsOnTimeAndTheRetryIsNotRunAgain(t *testing.T) {
 	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementFailed {
 		t.Fatalf("the refinement is %q after the next start, want failed", got)
 	}
-	if warning := retryWarning(next.warnings, id); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Fatalf("the next start shows %q, want Retry's warning that the automatic retry was cut off", warning)
+	if warning := retryWarning(next, id); warning != cutOffWarning(id) {
+		t.Fatalf("the next start shows %q, want %q", warning, cutOffWarning(id))
 	}
 }
 
 // TestTheStopWaitsForARetryItCancels fails if the stop returns while a retry
-// it cancelled is still writing: the database closes after the stop, under
-// it. The retry's transcription takes 100 ms to give up once cancelled.
+// it cancelled is still running: the database closes after the stop, under
+// it. The retry's transcription takes 100 ms to give up once cancelled. The
+// stop cut the retry off, so it writes nothing, and the refinement stays
+// running for the next start's recovery, as a process that exits inside it
+// leaves it.
 func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	runParallel(t)
 	dir := t.TempDir()
@@ -329,10 +366,12 @@ func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	cutOffRefinement(t, store, id, endedResumeSession(t, store, dir, id))
 	entered := make(chan struct{})
 	var once sync.Once
+	var gaveUp atomic.Bool
 	slow := batchFunc(func(ctx context.Context, _ string) (transcribe.BatchResult, error) {
 		once.Do(func() { close(entered) })
 		<-ctx.Done()
 		time.Sleep(100 * time.Millisecond)
+		gaveUp.Store(true)
 		return transcribe.BatchResult{}, ctx.Err()
 	})
 	a := start(t.Context(), t, store, dir, slow, nil)
@@ -344,8 +383,11 @@ func TestTheStopWaitsForARetryItCancels(t *testing.T) {
 	if took := a.stop(2*time.Second, lifecyclePublishWait); took < 100*time.Millisecond || took > time.Second {
 		t.Fatalf("the stop took %v, want it to wait the 100 ms its cancelled retry takes, and no longer", took)
 	}
-	if got := refinementOf(t, store, id).RefinementStatus; got == storage.RefinementRunning {
-		t.Fatal("the stop returned with the retry's refinement still running")
+	if !gaveUp.Load() {
+		t.Fatal("the stop returned while the retry it cancelled was still transcribing")
+	}
+	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementRunning {
+		t.Fatalf("the refinement is %q after the stop; want running: the retry the stop cut off writes nothing, and the next start recovers it", got)
 	}
 }
 
@@ -435,6 +477,9 @@ func TestTheStopWaitsForASessionEndsSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A session with no words gets an empty summary and no summarizer call
+	// (summarizeUnder): each session here has a line, so its end calls it.
+	lineSpoken(t, store, id)
 	if err := manager.ForceEndSession(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -457,9 +502,11 @@ func TestTheStopWaitsForASessionEndsSummary(t *testing.T) {
 		t.Fatalf("the next start's backfill takes %v, want session %s", ids, id)
 	}
 
-	if _, err := manager.ManualStartSession(t.Context(), ""); err != nil {
+	after, err := manager.ManualStartSession(t.Context(), "")
+	if err != nil {
 		t.Fatal(err)
 	}
+	lineSpoken(t, store, after)
 	summarizer.entered = make(chan struct{})
 	summarizer.once = sync.Once{}
 	if err := manager.ForceEndSession(t.Context()); err != nil {
@@ -482,6 +529,14 @@ func (s *heldSummarizer) SummarizeReported(ctx context.Context, sessionID, trans
 func (s *heldSummarizer) SummarizeWithPreset(ctx context.Context, sessionID, transcript, _ string) (string, string, string, error) {
 	title, summary, _, speakers, err := s.Summarize(ctx, sessionID, transcript)
 	return title, summary, speakers, err
+}
+
+// lineSpoken stores one line of words in session id, which is open.
+func lineSpoken(t *testing.T, store *storage.SQLiteStore, id string) {
+	t.Helper()
+	if err := store.AppendSegment(id, transcribe.Segment{Text: "synthetic words, no room audio", StartTime: 0, EndTime: 1, Timestamp: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // endedSessionWithWords is session id, ended, with one segment of words and
@@ -690,7 +745,7 @@ func TestTheStopWaitsForTheSummarysEnvoyPublish(t *testing.T) {
 		}},
 		{"a requested summary", storage.SummaryCompleted, func(manager *session.Manager, store *storage.SQLiteStore, publish func(string), id string) {
 			hook := resummarizeUntilStop(manager, store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, publish)
-			go func() { _ = hook(context.Background(), id, "") }() // as the API runs it
+			go func() { _ = requestSummary(context.Background(), hook, manager.Go, id, "") }() // as the API runs it
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -746,32 +801,40 @@ func TestTheStopWaitsForARequestedSummary(t *testing.T) {
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	summarizer := &heldSummarizer{entered: make(chan struct{}), stall: 100 * time.Millisecond}
 	hook := resummarizeUntilStop(manager, store, fixedSummarizerOf(summarizer), &recordingBroadcaster{}, func(string) {})
-	go func() { _ = hook(context.Background(), id, "minutes") }() // as the API runs it
+	go func() { _ = requestSummary(context.Background(), hook, manager.Go, id, "minutes") }() // as the API runs it
 	stopDuringSummary(t, store, manager, summarizer, id, nil)
-	if err := hook(context.Background(), id, ""); !errors.Is(err, stopping.ErrStopped) {
+	if err := requestSummary(context.Background(), hook, manager.Go, id, ""); !errors.Is(err, stopping.ErrStopped) {
 		t.Fatalf("a requested summary after the stop = %v, want %v", err, stopping.ErrStopped)
 	}
 }
 
+// idleRecorder is the part of a recorder a test does not watch: a start and
+// a test start that record nothing, nothing unsaved, no preroll or lookback,
+// nothing pending, and a recording closed long ago. A test recorder embeds
+// it and defines EndSession.
+type idleRecorder struct{}
+
+func (idleRecorder) StartSession(string) error         { return nil }
+func (idleRecorder) StartTestSession(string) error     { return nil }
+func (idleRecorder) DiscardUnsaved() string            { return "" }
+func (idleRecorder) HoldPreroll(time.Duration)         {}
+func (idleRecorder) ReleasePreroll()                   {}
+func (idleRecorder) SetLookback(time.Duration)         {}
+func (idleRecorder) Pending() time.Duration            { return 0 }
+func (idleRecorder) SinceClose() (time.Duration, bool) { return 0, true }
+
 // heldEndRecorder is a recorder whose first EndSession waits until release
 // closes, as a recorder saving a long recording does.
 type heldEndRecorder struct {
+	idleRecorder
 	held, release chan struct{}
 	once          sync.Once
 }
 
-func (*heldEndRecorder) StartSession(string) error     { return nil }
-func (*heldEndRecorder) StartTestSession(string) error { return nil }
 func (r *heldEndRecorder) EndSession(string) (string, error) {
 	r.once.Do(func() { close(r.held); <-r.release })
 	return "", nil
 }
-func (*heldEndRecorder) DiscardUnsaved() string            { return "" }
-func (*heldEndRecorder) HoldPreroll(time.Duration)         {}
-func (*heldEndRecorder) ReleasePreroll()                   {}
-func (*heldEndRecorder) SetLookback(time.Duration)         {}
-func (*heldEndRecorder) Pending() time.Duration            { return 0 }
-func (*heldEndRecorder) SinceClose() (time.Duration, bool) { return 0, true }
 
 // crashChildDB names the database TestAutomaticRefinementRetryCrashChild
 // starts on.
@@ -858,8 +921,8 @@ func TestAnAutomaticRetryThatCrashesTheProcessRunsOnce(t *testing.T) {
 	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementFailed {
 		t.Fatalf("refinement %q after the crash in its retry, want failed", got)
 	}
-	if warning := retryWarning(a.warnings, id); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Fatalf("the start shows %q for the session, want Retry's warning that the automatic retry was cut off", warning)
+	if warning := retryWarning(a, id); warning != cutOffWarning(id) {
+		t.Fatalf("the start shows %q for the session, want %q", warning, cutOffWarning(id))
 	}
 
 	// A person presses Retry, and the next start shows no warning.
@@ -874,7 +937,7 @@ func TestAnAutomaticRetryThatCrashesTheProcessRunsOnce(t *testing.T) {
 	a.stop(2*time.Second, lifecyclePublishWait)
 	next := start(t.Context(), t, store, dir, transcriber, nil)
 	next.settle()
-	if warning := retryWarning(next.warnings, id); warning != "" {
+	if warning := retryWarning(next, id); warning != "" {
 		t.Fatalf("after a person's Retry the next start still shows %q", warning)
 	}
 }
@@ -933,8 +996,8 @@ func TestAStopDuringTheStartsRetriesKeepsTheRest(t *testing.T) {
 	if got := refinementOf(t, store, first).RefinementStatus; got != storage.RefinementFailed {
 		t.Errorf("the first session's refinement %q, want failed", got)
 	}
-	if warning := retryWarning(next.warnings, first); !strings.Contains(warning, errRefinementRetryCutOff.Error()) {
-		t.Errorf("the first session shows %q, want Retry's warning that its automatic retry was cut off", warning)
+	if warning := retryWarning(next, first); warning != cutOffWarning(first) {
+		t.Errorf("the first session shows %q, want %q", warning, cutOffWarning(first))
 	}
 }
 
@@ -1007,8 +1070,8 @@ func TestTheStartsRetryKeepsATextDeletion(t *testing.T) {
 				{RecordingPath: path, RecordingSHA256: hash, Ordinal: 1, Text: "synthetic-secret", Speaker: 1, Start: 1, End: 1.5},
 				{RecordingPath: path, RecordingSHA256: hash, Ordinal: 2, Text: "neighbor", Speaker: 0, Start: 2, End: 2.5},
 			}
-			generation := cutOffRefinement(t, store, "recorded", path)
-			if _, err := store.PublishRefinementAtGeneration("recorded", storage.RefinedTranscript(words), "fixture", words, storage.BuildRefinedSegments(words), generation); err != nil {
+			claim := cutOffRefinement(t, store, "recorded", path)
+			if _, _, err := store.PublishRefinement(claim, storage.RefinedTranscript(words), "fixture", words, storage.BuildRefinedSegments(words)); err != nil {
 				t.Fatal(err)
 			}
 			if deleteText {
@@ -1140,7 +1203,7 @@ func TestAnOwedRetryRunsAfterGCTookTheRecording(t *testing.T) {
 					return deletionRecordingSet{}, err
 				}
 				return deletionRecordingSet{Paths: []string{copied}, Downloaded: []string{copied}}, nil
-			}).settle()
+			}, nil).settle()
 			wantRestored := 0
 			if collected {
 				wantRestored = 1

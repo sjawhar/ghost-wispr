@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"sync/atomic"
@@ -10,13 +9,15 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/summary"
 )
 
 // errSummariesOff is why a summary path does nothing: no summarization model
-// names a provider that can sign in (canSummarize).
-var errSummariesOff = errors.New("summarization not configured")
+// names a provider that can sign in (canSummarize). It is the API's
+// server.ErrSummariesOff, which the summary routes answer 503.
+var errSummariesOff = server.ErrSummariesOff
 
 // summarizers holds the summarizer of the summarization settings saved last,
 // or none while summaries cannot run (canSummarize). Every summary path reads

@@ -25,6 +25,9 @@ import (
 var (
 	ErrDeepgramNotConfigured = errors.New("deepgram not configured")
 
+	// ErrSummariesOff is what Resummarize returns when no summarization model
+	// is configured: no summary starts.
+	ErrSummariesOff = errors.New("summarization not configured")
 	// ErrSyncNotConfigured is what RetrySync returns when Google Drive sync is off.
 	ErrSyncNotConfigured = errors.New("google drive sync is not configured")
 	// ErrDriveUnavailable is what RetrySync wraps when Google Drive did not
@@ -164,6 +167,22 @@ func envoyOffNotice(cfg *config.Config) string {
 	return notice
 }
 
+// JoinedAgent is an agent that joined a meeting, as the meeting's page lists
+// it: its Envoy session, that session's title, when it joined, and, once it
+// has left, when and why. A page lists an agent for the one recorder session
+// it listens to, so a reader of a past meeting sees who listened to it.
+//
+// Every key is written, open join or not: left_at is null and leave_reason
+// empty while the agent still listens, so a reader tells an open join from
+// one whose fields a change left out.
+type JoinedAgent struct {
+	Agent       string     `json:"agent"`
+	Title       string     `json:"title"`
+	JoinedAt    time.Time  `json:"joined_at"`
+	LeftAt      *time.Time `json:"left_at"`
+	LeaveReason string     `json:"leave_reason"`
+}
+
 type ControlHooks struct {
 	// Pause stops capture. A non-nil error means capture stopped but the
 	// stopped state was not persisted.
@@ -204,7 +223,16 @@ type ControlHooks struct {
 	UnitOnlySessions func() int
 	ActiveSession    func() (string, time.Time)
 	Presets          func() map[string]config.Preset
-	Resummarize      func(ctx context.Context, sessionID, preset string) error
+	// Resummarize starts session sessionID's summary again, with preset (""
+	// for the one the summarizer picks), as work the app's stop waits for,
+	// and returns the summary's work, which reads the text and makes the
+	// summary under the start's claim, or the start's error: ErrSummariesOff
+	// when summaries are off, stopping.ErrStopped once the stop has run,
+	// sql.ErrNoRows when the session is merged or gone, or a store error. A
+	// failed start writes nothing and calls no model. The resummarize and
+	// retry-summary routes answer with that error, or run the work after
+	// the answer (GoStoreWork).
+	Resummarize      func(ctx context.Context, sessionID, preset string) (summarize func(ctx context.Context), err error)
 	OnSessionDeleted func(sessionIDs []string) // the deleted session, then those merged into it
 	// HoldSessionAudio keeps the app's own writers off the audio files of
 	// sessionIDs (a session and those merged into it) until release is
@@ -252,9 +280,18 @@ type ControlHooks struct {
 	// handler, and its result serves the route: a test lists the routes the
 	// server registers, and which of them it reached. nil serves each route
 	// as registered.
-	RouteHandler            func(pattern string, handler http.Handler) http.Handler
-	OnSessionsMerged        func(sessionIDs []string)
-	OnSessionMerged         func(ctx context.Context, sessionID string)
+	RouteHandler     func(pattern string, handler http.Handler) http.Handler
+	OnSessionsMerged func(sessionIDs []string)
+	OnSessionMerged  func(ctx context.Context, sessionID string)
+	// RefinesRecordings reports whether this unit refines a recording it
+	// keeps (session.Manager.RefinesRecordings). The two merges, the merge
+	// route and the automatic merge, read it: their write leaves the merged
+	// session's refinement pending, and it says whether that refinement is
+	// owed to the next start (storage.OwesRefinement). nil refines nothing,
+	// and such a refinement stays pending with no retry owed. Each response
+	// that carries a session reads it too (readRefinements): on a unit that
+	// does not refine, a pending refinement no attempt holds reads off.
+	RefinesRecordings       func() bool
 	EndSession              func(ctx context.Context) error
 	StartSession            func(ctx context.Context, titleHint string) (string, error)
 	StopSession             func(ctx context.Context, sessionID string) error
@@ -269,9 +306,16 @@ type ControlHooks struct {
 	// start for the session.
 	RetrySync                    func(ctx context.Context, sessionID string) error
 	RefinementRecordingAvailable func(ctx context.Context, sessionID string) error
-	RetryRefinement              func(ctx context.Context, sessionID string) error
-	RepairSummaries              func(ctx context.Context) (int, error)
-	DiagnoseMic                  func(ctx context.Context) (map[string]any, error)
+	// StartRetryRefinement is a person's press of Retry refinement
+	// (decision D2): it starts the attempt at the session's refinement now
+	// and returns the start's error (storage.ErrRefinementRunning while
+	// another attempt's refinement runs, stopping.ErrStopped once the app
+	// stops, sql.ErrNoRows for a session that is gone), or else the rest of
+	// the retry, the restore and the refinement, which the route runs as
+	// store work (GoStoreWork).
+	StartRetryRefinement func(ctx context.Context, sessionID string) (retry func(ctx context.Context), err error)
+	RepairSummaries      func(ctx context.Context) (int, error)
+	DiagnoseMic          func(ctx context.Context) (map[string]any, error)
 	// DeleteSegment is "Delete text and audio" (mode=text_and_audio) for a
 	// specific batch transcript revision.
 	DeleteSegment func(ctx context.Context, sessionID string, segmentID int64, revision int) error
@@ -296,6 +340,19 @@ type ControlHooks struct {
 	// sign-in and its last check, checked again when older than maxAge
 	// (maxAge 0 checks every one now). Unset, the route answers 501.
 	ProviderStatuses func(ctx context.Context, maxAge time.Duration) []providers.Status
+	// JoinedAgents are the agents that listen or listened to a recorder
+	// session, as its page lists them. An error is a list the unit could
+	// not read, which a page must say rather than show as empty. The read
+	// asks Envoy whether each agent still listening is there (Envoy sends
+	// no event when an agent's session ends), each ask for at most 15 s,
+	// and ends with ctx: the route passes its request's context.
+	//
+	// The unit must set it: a nil hook is a fault, not an empty list, and
+	// the route that reads it must answer 500 when it is nil. A page that
+	// shows "no agents" because nobody wired the reader tells its reader
+	// the opposite of the truth, and no check can see the difference; an
+	// answer of 500 makes the omission loud wherever it happens.
+	JoinedAgents func(ctx context.Context, sessionID string) ([]JoinedAgent, error)
 }
 
 func Handler(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) (http.Handler, error) {

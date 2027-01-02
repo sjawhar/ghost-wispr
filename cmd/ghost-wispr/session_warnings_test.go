@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,27 +24,21 @@ import (
 
 // sessionWarningFamilies is how many warnings setEverySessionWarning sets for
 // one session.
-const sessionWarningFamilies = 6
+const sessionWarningFamilies = 3
 
 // setEverySessionWarning sets on registry, as the app sets each, every
 // warning keyed to session id that GET /api/status lists from the registry:
-// a recording that does not match its Drive copy, a failed "Retry
-// refinement", a refinement that could not use the deleted text's model, a
-// Drive replacement owed too long, a segment deletion that needs audio
-// recovery, and a refinement after a segment deletion that failed.
+// a recording that does not match its Drive copy, a Drive replacement owed
+// too long, and a segment deletion that needs audio recovery. A failed
+// refinement's warning is not in the registry: GET /api/status reads it from
+// the session's row (refinementWarnings).
 func setEverySessionWarning(t *testing.T, registry *warningsRegistry, id string) {
 	t.Helper()
 	registry.WithRecordingMismatch(func() {
 		registry.Set(recordingMismatchWarningPrefix+id, fmt.Sprintf("Recording for session %s does not match its Google Drive copy; local audio is retained.", id))
 	})
-	failed := errors.New("batch transcription not configured")
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, id, func(context.Context, string) error { return failed }); !errors.Is(err, failed) {
-		t.Fatalf("retry refinement of %s = %v, want %v", id, err, failed)
-	}
-	refinementModelWarningHook(registry)(id, "the model the deleted text was recorded under cannot be used")
 	registry.Set(driveReplacementWarningKeyPrefix+id, fmt.Sprintf("Google Drive still holds the words of a deleted segment of session %s (owed for 2h0m0s). The sync sweep keeps retrying.", id))
 	setPendingSpliceWarning(registry, id, id+".mp3", errors.New("ffmpeg failed"))
-	registry.Set(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, id, ""), refinementWarningText(id, errors.New("refinement failed")))
 }
 
 // naming returns the warnings that contain id.
@@ -62,9 +55,9 @@ func naming(warnings []string, id string) []string {
 // TestADeletedSessionLeavesNoStatusWarningNamingIt: GET /api/status lists
 // warnings about one session, keyed to its id. Once DELETE /api/sessions/{id}
 // has deleted a merged session, no warning names it or a session merged into
-// it: not one from the registry, not the raw capture a restore could not put
-// back, not a cut "Delete text and audio" refused. Another session's warnings
-// stay.
+// it: not one from the registry, not a failed refinement's (read from the
+// row), not the raw capture a restore could not put back, not a cut "Delete
+// text and audio" refused. Another session's warnings stay.
 func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 	runParallel(t)
 	const (
@@ -102,6 +95,10 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 		setEverySessionWarning(t, registry, id)
 	}
 	for _, id := range []string{merged, kept} {
+		// A failed refinement, which warns from its row.
+		if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ?, refinement_error = 'batch transcription not configured' WHERE id = ?`, storage.RefinementFailed, id); err != nil {
+			t.Fatal(err)
+		}
 		reservation, err := erase.Reserve(filepath.Join(audioDir, id+".pcm"))
 		if err != nil {
 			t.Fatal(err)
@@ -126,7 +123,7 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 	}
 	hooks := &server.ControlHooks{
 		OnSessionDeleted: sessionsDeletedHook(store, registry),
-		Warnings:         apiStatusWarnings(registry, newRefusedCuts(store)),
+		Warnings:         apiStatusWarnings(registry, newRefusedCuts(store), func() string { return audioDir }),
 	}
 	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil, cfgStore)
 	if err != nil {
@@ -148,8 +145,8 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 		return response.Warnings
 	}
 	// Each session has every registry warning; the merged session and the
-	// kept one also a raw capture and a refused cut.
-	want := map[string]int{merged: sessionWarningFamilies + 2, sourceB: sessionWarningFamilies, kept: sessionWarningFamilies + 2}
+	// kept one also a failed refinement, a raw capture and a refused cut.
+	want := map[string]int{merged: sessionWarningFamilies + 3, sourceB: sessionWarningFamilies, kept: sessionWarningFamilies + 3}
 	before := status()
 	for id, n := range want {
 		if got := naming(before, id); len(got) != n {
@@ -178,8 +175,8 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 			t.Errorf("after the delete the registry still holds a warning naming deleted session %s: %q", id, warning)
 		}
 	}
-	// Work that was running at the delete (a "Retry refinement" that then
-	// fails) sets its warning after it; GET /api/status lists none of those.
+	// Work that was running at the delete sets its warning after it;
+	// GET /api/status lists none of those.
 	for _, id := range []string{merged, sourceA} {
 		setEverySessionWarning(t, registry, id)
 	}
@@ -199,15 +196,12 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 // session's.
 func TestWarningSessionReadsTheSessionOfEachKey(t *testing.T) {
 	for key, want := range map[string]string{
-		recordingMismatchWarningPrefix + "20261116140449-merged":                                 "20261116140449-merged",
-		refinementRetryWarningKeyPrefix + "20261116140449":                                       "20261116140449",
-		refinementModelWarningKeyPrefix + "20261116140449":                                       "20261116140449",
-		driveReplacementWarningKeyPrefix + "20261116140449":                                      "20261116140449",
-		segmentDeletionWarningKey(pendingSpliceWarningKeyPrefix, "20261116140449", "a.mp3"):      "20261116140449",
-		segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, "20261116140449-merged", ""): "20261116140449-merged",
-		pendingSpliceCleanupWarningKey:                                                           "",
-		pendingSpliceRecoveryWarningKey:                                                          "",
-		rawEraseReservationWarningKeyPrefix + "20261116140449-/audio/.erasing-x":                 "",
+		recordingMismatchWarningPrefix + "20261116140449-merged":                            "20261116140449-merged",
+		driveReplacementWarningKeyPrefix + "20261116140449":                                 "20261116140449",
+		segmentDeletionWarningKey(pendingSpliceWarningKeyPrefix, "20261116140449", "a.mp3"): "20261116140449",
+		pendingSpliceCleanupWarningKey:                                                      "",
+		pendingSpliceRecoveryWarningKey:                                                     "",
+		rawEraseReservationWarningKeyPrefix + "20261116140449-/audio/.erasing-x":            "",
 		"microphone":           "",
 		"recording-light":      "",
 		captureStateWarningKey: "",

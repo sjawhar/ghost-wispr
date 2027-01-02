@@ -70,6 +70,33 @@ CREATE TABLE erase_directories (
 	device INTEGER NOT NULL,
 	PRIMARY KEY (path, device)
 );
+CREATE TABLE joined_agent_order (
+	agent TEXT,
+	stream_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	PRIMARY KEY (agent)
+);
+CREATE TABLE joined_agents (
+	id INTEGER,
+	agent TEXT NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	joined_at TEXT NOT NULL,
+	left_at TEXT,
+	leave_reason TEXT NOT NULL DEFAULT '',
+	since_ms INTEGER NOT NULL DEFAULT 0,
+	owed INTEGER NOT NULL DEFAULT 0,
+	owed_since_ms INTEGER NOT NULL DEFAULT 0,
+	owed_to_ms INTEGER NOT NULL DEFAULT 0,
+	owed_lines INTEGER NOT NULL DEFAULT 0,
+	checked INTEGER NOT NULL DEFAULT 0,
+	flight INTEGER NOT NULL DEFAULT 0,
+	flight_since_ms INTEGER NOT NULL DEFAULT 0,
+	flight_to_ms INTEGER NOT NULL DEFAULT 0,
+	flight_lines INTEGER NOT NULL DEFAULT 0,
+	flight_ended INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (id)
+);
 CREATE TABLE mcp_events (
 	id INTEGER,
 	event_type TEXT NOT NULL,

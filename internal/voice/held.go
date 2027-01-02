@@ -30,6 +30,34 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// A join and a leave are read before every other rule for a message:
+	// before the no-recording notice, so an agent can join while nothing
+	// records, and before the reply path, so a join sent as a reply to the
+	// voice's own request is still a join. Neither is a held result: no
+	// sound plays, LED 2 does not flash, and the meeting record keeps no
+	// row of it.
+	//
+	// Only an agent's own session can join, so a message that names no
+	// sender takes the ordinary path: a person's Dispatch message names
+	// none (internal/envoy, dispatchText), and the room is meant to hear
+	// it, whatever its words are.
+	//
+	// The sender names itself in source_session, and the Envoy listener
+	// checks that name only for some callers (theorem-labs/legion,
+	// packages/envoy/cmd/listener, brokerauth.go sessionNotBound, as of
+	// 3b112e3c): a caller that proves a broker access token may send only
+	// as the session the token names. A caller the listener admits by its
+	// shared token, by OIDC or Google, or with no credential where it allows
+	// that, may name any session, and this unit cannot tell which kind of
+	// caller sent a message. So a join is as trusted as the least-checked
+	// way onto the Envoy network: whoever takes it can join as any session,
+	// or end that session's join with a LEAVE. The unit has no other
+	// identity to use, and nothing here is a secret: a pointer holds no word
+	// of the meeting, and the lines it names are served by the unit's API,
+	// whose own rules decide who may read them.
+	if command, ok := joinCommand(message.Text); ok && message.SourceSession != "" {
+		return l.cfg.Joined.deliver(ctx, command, message.SourceSession, storage.MessageOrder{StreamID: message.StreamID, Seq: message.Seq})
+	}
 	l.heldMu.Lock()
 	locked := true
 	defer func() {

@@ -65,15 +65,11 @@ func TestABatchJobThatEndsUnsuccessfullyFailsItsSessions(t *testing.T) {
 			store, _, _ := newDeletionTestStore(t, "recording.mp3")
 			// The session the job holds, claimed and recorded as the batch
 			// submit claims and records it.
-			_, generation, err := store.Canonicalize("session")
+			claim, err := store.StartBatchSummary("session")
 			if err != nil {
 				t.Fatal(err)
 			}
-			attempt, err := store.StartBatchSummary("session")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.RecordSummaryBatch(batchName, "gemini", map[string]storage.SummaryClaim{"session": {Generation: generation, Attempt: attempt}}); err != nil {
+			if err := store.RecordSummaryBatch(batchName, "gemini", []storage.SummaryClaim{claim}); err != nil {
 				t.Fatal(err)
 			}
 			hub := &recordingBroadcaster{}

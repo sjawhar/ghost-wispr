@@ -1,0 +1,100 @@
+package outcomeguard
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// expectedViolations are the guard's findings that the change under way has
+// not fixed yet. A finding on this list is logged, not failed, so the guard
+// runs in report mode while the writers move to the rule one by one; any
+// finding not on the list fails. When the change is complete the list is
+// empty, and every finding fails. An entry no test reports fails an unfiltered
+// run (TestMain). OUTCOME_GUARD_STRICT=1 ignores the list.
+//
+// An entry is the finding's text with line and column numbers and the root
+// directory removed (keyOf), so it survives edits above it. Run the guard
+// with OUTCOME_GUARD_KEYS=1 to print the key of every finding.
+var expectedViolations = []string{}
+
+var (
+	positions = regexp.MustCompile(`(\.go):\d+(?::\d+)?`)
+	seenMu    sync.Mutex
+	seen      = map[string]bool{}
+)
+
+// keyOf is the finding without positions and without the root directory.
+func keyOf(msg string) string {
+	root := guardRoot()
+	prefixes := []string{root + string(filepath.Separator)}
+	if abs, err := filepath.Abs(root); err == nil {
+		prefixes = append(prefixes, abs+string(filepath.Separator))
+	}
+	for _, p := range prefixes {
+		msg = strings.ReplaceAll(msg, p, "")
+	}
+	return positions.ReplaceAllString(msg, "$1")
+}
+
+// violation reports a finding: logged when it is on expectedViolations,
+// failed otherwise.
+func violation(t *testing.T, format string, args ...any) {
+	t.Helper()
+	msg := fmt.Sprintf(format, args...)
+	key := keyOf(msg)
+	if os.Getenv("OUTCOME_GUARD_KEYS") != "" {
+		t.Logf("KEY %q", key)
+	}
+	if os.Getenv("OUTCOME_GUARD_STRICT") == "" && slices.Contains(expectedViolations, key) {
+		seenMu.Lock()
+		seen[key] = true
+		seenMu.Unlock()
+		t.Logf("expected while the change is under way: %s", msg)
+		return
+	}
+	t.Error(msg)
+}
+
+// TestMain fails an unfiltered run in which an expected finding was not
+// reported: it is fixed, and its entry must go, or it would hide a later
+// finding with the same key. A filtered run did not run every test, and
+// OUTCOME_GUARD_STRICT=1 reads no entry, so neither checks the list.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if f := flag.Lookup("test.run"); (f != nil && f.Value.String() != "") || os.Getenv("OUTCOME_GUARD_STRICT") != "" {
+		os.Exit(code)
+	}
+	var fixed []string
+	for _, k := range expectedViolations {
+		if !seen[k] {
+			fixed = append(fixed, k)
+		}
+	}
+	sort.Strings(fixed)
+	if len(fixed) > 0 {
+		fmt.Printf("FAIL: %d expected findings were not reported (fixed; remove them from expectedViolations):\n", len(fixed))
+		for _, k := range fixed {
+			fmt.Printf("  %q\n", k)
+		}
+		if code == 0 {
+			code = 1
+		}
+	}
+	if len(expectedViolations) > 0 && testingVerbose() {
+		fmt.Printf("report mode: %d findings expected, %d reported\n", len(expectedViolations), len(expectedViolations)-len(fixed))
+	}
+	os.Exit(code)
+}
+
+func testingVerbose() bool {
+	f := flag.Lookup("test.v")
+	return f != nil && f.Value.String() != "false"
+}

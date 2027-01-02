@@ -50,6 +50,10 @@ export enum RefinementStatus {
   Failed = 'failed',
   // The session ended without a saved recording, so it can never be refined.
   NoAudio = 'no_audio',
+  // The server's reading of a pending refinement on a unit that does not
+  // refine recordings (no batch transcription): nothing will refine it. The
+  // row itself still holds pending.
+  Off = 'off',
 }
 
 export enum HealthStatus {
@@ -57,6 +61,12 @@ export enum HealthStatus {
   Degraded = 'degraded',
   Error = 'error',
   Loading = 'loading',
+}
+
+export enum LeaveReason {
+  Message = 'leave message',
+  MeetingEnded = 'meeting ended',
+  SessionGone = 'session gone',
 }
 
 export interface BaseEvent {

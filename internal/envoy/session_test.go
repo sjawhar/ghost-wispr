@@ -301,6 +301,39 @@ func TestLookupReadsTheRegistry(t *testing.T) {
 	}
 }
 
+// TestLookupOfAGoneSessionSaysWhenItLastRegistered fails if Lookup drops the
+// last_seen of the listener's 404 for a session it has no live entry for
+// (listenerwire.NoLiveSessionRefusal): the roster dates a gone agent's leave
+// from it. Every such 404 is StateGone with no error, and one that names no
+// time, names 0, or carries no JSON gives the zero time.
+func TestLookupOfAGoneSessionSaysWhenItLastRegistered(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want time.Time
+	}{
+		{"last_seen", `{"error":"no live session agent-9","state":"gone","last_seen":1795066288022}`, time.UnixMilli(1795066288022)},
+		{"no last_seen", `{"error":"no live session agent-9; this listener does not know when it last registered","state":"gone"}`, time.Time{}},
+		{"last_seen 0", `{"error":"no live session agent-9","state":"gone","last_seen":0}`, time.Time{}},
+		{"no body", ``, time.Time{}},
+		{"no JSON", `404 page not found`, time.Time{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake, server := newFakeListener(t)
+			fake.answer("/v1/registry/agent-9", http.StatusNotFound, c.body)
+			listener, err := NewListener(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := listener.Lookup(context.Background(), "agent-9")
+			if err != nil || info.SessionID != "agent-9" || info.State != StateGone || !info.LastSeen.Equal(c.want) {
+				t.Fatalf("Lookup of a session answered 404 %q = %+v, %v; want it gone, last seen %v", c.body, info, err, c.want)
+			}
+		})
+	}
+}
+
 // frame builds a relay frame's headers.
 func frame(seq, streamID string) nats.Header {
 	header := nats.Header{}
@@ -603,6 +636,23 @@ func TestANakedFrameHoldsTheResumePointBelowIt(t *testing.T) {
 	session.handle(frame("5", "stream-A"), []byte(`{"event_id":"e5","payload_summary":"x"}`), ignore)
 	if last := saved[len(saved)-1]; last != (ResumePoint{StreamID: "stream-A", Seq: 6}) {
 		t.Fatalf("resume point once frame 5 is written = %+v, want stream-A at 6", last)
+	}
+}
+
+// TestAMessageNamesItsPlaceInTheStream: a reader that must apply messages in
+// the order they were sent reads it from here, since a frame answered nak
+// comes again after later ones (TestANakedFrameHoldsTheResumePointBelowIt).
+func TestAMessageNamesItsPlaceInTheStream(t *testing.T) {
+	_, server := newFakeListener(t)
+	var saved []ResumePoint
+	var got []Message
+	session := testSession(t, server, func(_ context.Context, message *Message) error {
+		got = append(got, *message)
+		return nil
+	}, &saved)
+	session.handle(frame("7", "stream-A"), []byte(`{"event_id":"e7","payload_summary":"x"}`), func(string) {})
+	if len(got) != 1 || got[0].StreamID != "stream-A" || got[0].Seq != 7 {
+		t.Fatalf("delivered %+v, want one message at stream-A 7", got)
 	}
 }
 

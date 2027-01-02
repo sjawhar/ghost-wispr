@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
@@ -468,4 +470,32 @@ func TestLiveOptionsCarryTheWakeKeyterms(t *testing.T) {
 // reaches a real speaker (ALSA's "default" can be a sound server elsewhere).
 func noSpeaker(string) (audio.PlaybackStream, int, error) {
 	return nil, 0, context.Canceled
+}
+
+// failingJoinedStore is a store whose read of the joined agents fails.
+type failingJoinedStore struct{ err error }
+
+func (s failingJoinedStore) JoinedAgentsOf(string) ([]storage.JoinedAgent, error) {
+	return nil, s.err
+}
+
+// TestTheMeetingsAgentsReportAReadTheUnitCouldNotMake fails if the page's
+// list turns a store failure into an empty list. A page that shows "no
+// agents" for a list the unit could not read tells the reader the opposite
+// of the truth, and the sibling route for the meeting record answers 500
+// for the same fault.
+func TestTheMeetingsAgentsReportAReadTheUnitCouldNotMake(t *testing.T) {
+	broken := errors.New("the database is locked")
+
+	agents, err := joinedAgentsOf(failingJoinedStore{err: broken}, nil)(context.Background(), "sess-1")
+
+	if !errors.Is(err, broken) {
+		t.Fatalf("a failed read gave the error %v, want the store's own", err)
+	}
+	if !strings.Contains(err.Error(), "sess-1") {
+		t.Errorf("the error is %q and does not name the meeting it read", err)
+	}
+	if agents != nil {
+		t.Errorf("a failed read gave the list %+v, want none", agents)
+	}
 }

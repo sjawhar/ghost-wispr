@@ -25,7 +25,7 @@ import (
 // sessions whose audio is left to erase (storage.SQLiteStore).
 type keptRecordingStore interface {
 	GetSession(id string) (storage.Session, error)
-	RecordKeptRecording(id, audioPath string, place func() error) (bool, error)
+	RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (*storage.RefinementClaim, bool, error)
 	// NamedAudio lists every audio file a session names, the recordings a
 	// restored session's Drive folder holds included, so a file a session
 	// names is never erased with a deleted session's nor given to another.
@@ -43,6 +43,18 @@ type keptRecordingStore interface {
 type keptRecordingSaver interface {
 	KeptRawSessions() []string
 	SaveKept(ctx context.Context, sessionID string, test bool) (string, error)
+}
+
+// keptRecordingRefiner refines a recording given to a session that ended
+// without one, as a session end does (the batch refinement, then the
+// summary and the Drive sync), and says whether this unit refines a
+// recording at all (session.Manager). The write that gives the session the
+// recording reads that, since it leaves the session's refinement pending:
+// only a unit that refines one owes it to the next start
+// (storage.OwesRefinement).
+type keptRecordingRefiner interface {
+	RefinesRecordings() bool
+	RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error
 }
 
 // keptRecordings saves the raw recordings kept for sessions that ended
@@ -78,7 +90,7 @@ type keptRecordingSaver interface {
 //
 // A save writes under a temporary name (recording.KeptTempPaths) and renames
 // the file into place only in the transaction that gives it to the session,
-// once the session is found to take it (storage.RecordKeptRecording). A
+// once the session is found to take it (storage.SQLiteStore.RecordKeptRecording). A
 // session delete holds the session (Hold), which stops a save of it under
 // way. A temporary file found as a pass starts is a save a stop cut off, and
 // is erased.
@@ -95,8 +107,10 @@ type keptRecordings struct {
 	recorder keptRecordingSaver
 	audioDir string
 	// drive is the app's Drive sync; nil, or one with no syncer, is sync off.
-	drive  *driveSync
-	finish func(ctx context.Context, sessionID, audioPath string, startedAt time.Time)
+	drive *driveSync
+	// finish refines a recording this gives a session, as a session end
+	// does, and says whether this unit refines one; nil refines none.
+	finish keptRecordingRefiner
 
 	// running keeps two passes (the start's and a sweep's) from saving one
 	// raw recording at once.
@@ -116,7 +130,7 @@ type keptSave struct {
 	done   chan struct{}
 }
 
-func newKeptRecordings(store keptRecordingStore, recorder keptRecordingSaver, audioDir string, drive *driveSync, finish func(context.Context, string, string, time.Time)) *keptRecordings {
+func newKeptRecordings(store keptRecordingStore, recorder keptRecordingSaver, audioDir string, drive *driveSync, finish keptRecordingRefiner) *keptRecordings {
 	return &keptRecordings{store: store, recorder: recorder, audioDir: audioDir, drive: drive, finish: finish, held: map[string]int{}, saving: map[string]*keptSave{}}
 }
 
@@ -230,17 +244,46 @@ func (k *keptRecordings) census() server.KeptRawRecordings {
 	return c
 }
 
-// refineRecoveredRecording starts, for a recording saved from a kept raw
-// recording, what a session end starts after saving its recording: the batch
-// refinement, then the summary and the Drive sync. Without batch
+// owed is what the write that gives a session the recording saved from its
+// kept raw recording records about the refinement it leaves pending: on a
+// unit that refines a recording, the refinement is owed to the next start
+// (storage.OwesRefinement), so a process exit or a stop before refine
+// claims it leaves the next start's automatic retry. With no refiner, or
+// on a unit that refines none, it is owed nothing.
+func (k *keptRecordings) owed() []storage.EndOption {
+	return storage.RefinementOwed(k.finish != nil && k.finish.RefinesRecordings())
+}
+
+// refine starts, for a recording saved from a kept raw recording, what a
+// session end starts after saving its recording: the batch refinement, then
+// the summary and the Drive sync. The refinement is the attempt whose claim
+// the recording's write started (claim, storage's RecordKeptRecording), or
+// one RefineSession starts when that write started none. Without batch
 // transcription it starts nothing; the Drive sync sweep uploads the
-// recording.
-func refineRecoveredRecording(manager *session.Manager) func(context.Context, string, string, time.Time) {
-	return func(ctx context.Context, sessionID, audioPath string, startedAt time.Time) {
-		if err := manager.RefineSession(ctx, sessionID, audioPath, startedAt); err != nil {
-			log.Printf("the recording saved for session %s is not refined: %v", sessionID, err)
-		}
+// recording. A refinement that gave way to another attempt at it
+// (refinementGaveWay) is no failure: that attempt refines the session; nor
+// is one whose wait for the session's sealed lines the stop ended
+// (session.ErrRefinementWaitEnded), which stays owed.
+func (k *keptRecordings) refine(sess *storage.Session, saved string, claim *storage.RefinementClaim) {
+	if k.finish == nil {
+		return
 	}
+	ctx := context.Background()
+	if claim != nil {
+		ctx = session.WithRefinementClaim(ctx, sess.ID, *claim)
+	}
+	go func() {
+		err := k.finish.RefineSession(ctx, sess.ID, saved, sess.StartedAt)
+		switch {
+		case err == nil:
+		case errors.Is(err, session.ErrRefinementSuperseded), errors.Is(err, storage.ErrRefinementRunning):
+			slog.Info("the refinement of the recording saved for the session gave way to a newer attempt, or to one whose refinement runs; that attempt's outcome stands", "session_id", sess.ID, "error", err)
+		case errors.Is(err, session.ErrRefinementWaitEnded):
+			slog.Info("the refinement of the recording saved for the session did not start: the stop ended its wait for the session's sealed lines, and it stays owed", "session_id", sess.ID, "error", err)
+		default:
+			log.Printf("the recording saved for session %s is not refined: %v", sess.ID, err)
+		}
+	}()
 }
 
 // run is one pass. It returns at once while another pass runs, and stops
@@ -509,7 +552,7 @@ func (k *keptRecordings) adopt(sess *storage.Session, saved string) {
 	if named, err := k.namedFiles(); err != nil || k.claimedElsewhere(sess.ID, named) {
 		return
 	}
-	recorded, err := k.store.RecordKeptRecording(sess.ID, saved, nil)
+	claim, recorded, err := k.store.RecordKeptRecording(sess.ID, saved, nil, k.owed()...)
 	if err != nil {
 		slog.Warn("a session ended without naming its saved recording, and it could not be given it; the next pass tries again", "session_id", sess.ID, "recording", saved, "error", err)
 		return
@@ -518,9 +561,7 @@ func (k *keptRecordings) adopt(sess *storage.Session, saved string) {
 		return
 	}
 	log.Printf("session %s ended without naming its saved recording %s; it is the session's recording now", sess.ID, saved)
-	if k.finish != nil {
-		go k.finish(context.Background(), sess.ID, saved, sess.StartedAt)
-	}
+	k.refine(sess, saved, claim)
 }
 
 // save saves the raw recording kept for sess under a temporary name, as WAV
@@ -562,14 +603,14 @@ func (k *keptRecordings) save(parent context.Context, sess *storage.Session) boo
 	}
 	saved := filepath.Join(k.audioDir, sess.ID+filepath.Ext(temp))
 	placed := false
-	recorded, err := k.store.RecordKeptRecording(sess.ID, saved, func() error {
+	claim, recorded, err := k.store.RecordKeptRecording(sess.ID, saved, func() error {
 		if err := erase.Replace(temp, saved); err != nil && !errors.Is(err, erase.ErrLeftover) {
 			return err
 		}
 		placed = true
 		// The rename is on disk before the row names the file.
 		return syncRecordingDirectory(saved)
-	})
+	}, k.owed()...)
 	if err != nil || !recorded {
 		k.eraseFile(temp, "a recording no session took")
 		if placed {
@@ -580,9 +621,7 @@ func (k *keptRecordings) save(parent context.Context, sess *storage.Session) boo
 		return false
 	}
 	log.Printf("saved the raw recording kept for session %s as %s", sess.ID, saved)
-	if k.finish != nil {
-		go k.finish(context.Background(), sess.ID, saved, sess.StartedAt)
-	}
+	k.refine(sess, saved, claim)
 	return true
 }
 

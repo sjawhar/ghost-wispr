@@ -15,8 +15,8 @@ import (
 )
 
 func suiteTwoWordRefine(store *storage.SQLiteStore) func(context.Context, string, string, time.Time) error {
-	return func(_ context.Context, sessionID, audioPath string, _ time.Time) error {
-		gen, claimed, err := store.ClaimRefinement(sessionID, audioPath)
+	return func(ctx context.Context, sessionID, audioPath string, _ time.Time) error {
+		claim, claimed, err := claimForTestRefine(ctx, store, sessionID, audioPath)
 		if err != nil || !claimed {
 			return err
 		}
@@ -27,7 +27,7 @@ func suiteTwoWordRefine(store *storage.SQLiteStore) func(context.Context, string
 				storage.RefinedWord{RecordingPath: path, RecordingSHA256: base, RecordingOrdinal: i, Ordinal: 0, Text: "first-" + base + ".", Start: 0, End: 1},
 				storage.RefinedWord{RecordingPath: path, RecordingSHA256: base, RecordingOrdinal: i, Ordinal: 1, Text: "second-" + base + ".", Start: 20, End: 21, Speaker: 1})
 		}
-		_, err = store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "stub", words, storage.BuildRefinedSegments(words), gen)
+		_, _, err = store.PublishRefinement(claim, storage.RefinedTranscript(words), "stub", words, storage.BuildRefinedSegments(words))
 		return err
 	}
 }
@@ -77,12 +77,16 @@ func suiteProvenanceDelete(t *testing.T, refinedFirst bool) string {
 	}
 	source := &r11FolderDrive{files: map[string][]*drive.File{"folder-s": {{Name: recordingname.FileName(sPath), MimeType: "audio/mpeg"}}}, downloads: map[string][]byte{"folder-s/" + recordingname.FileName(sPath): []byte("s")}}
 	refine := suiteTwoWordRefine(store)
-	retry := retryRunner(store, func() string { return dir }, func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &session, dir, source, "")
-	}, refine, newWarningsRegistry()).retryRefinement
+	}, refine, newWarningsRegistry())
 
-	onSessionMerged(context.Background(), store, refine, func(context.Context, string, time.Time) error { return nil }, retry,
-		func(_ context.Context, _ string, cause error) { t.Fatalf("hook failed: %v", cause) }, "merged")
+	// The merge hook starts the merge's attempt first (mergedSessionHook).
+	ctx, err := runner.startRefinement(context.Background(), "merged")
+	if err != nil {
+		t.Fatalf("start the merge's attempt: %v", err)
+	}
+	onSessionMerged(ctx, store, refine, func(context.Context, string, time.Time) error { return nil }, runner.retryRefinement, "merged")
 	merged, err := store.GetSession("merged")
 	if err != nil {
 		t.Fatal(err)

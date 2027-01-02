@@ -161,7 +161,7 @@ func TestARecordingTheAppStoppedInsideIsSavedSyncedThenErased(t *testing.T) {
 	syncer := &driveSync{}
 	syncer.Set(orchestrator)
 	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
-	kept := newKeptRecordings(store, recorder, audioDir, syncer, refineRecoveredRecording(manager))
+	kept := newKeptRecordings(store, recorder, audioDir, syncer, manager)
 
 	// As the app starts: the recording is saved and becomes the session's,
 	// which goes back to sync in its folder. Drive does not have it yet, so
@@ -316,8 +316,8 @@ func TestAKeptRecordingIsErasedOnceSavedWhenDriveCannotTakeIt(t *testing.T) {
 // for a session deleted, or given a recording, while it was being saved.
 type refusingKeptStore struct{ *storage.SQLiteStore }
 
-func (refusingKeptStore) RecordKeptRecording(string, string, func() error) (bool, error) {
-	return false, nil
+func (refusingKeptStore) RecordKeptRecording(string, string, func() error, ...storage.EndOption) (*storage.RefinementClaim, bool, error) {
+	return nil, false, nil
 }
 
 // A recording saved for a session that changed meanwhile (deleted while its
@@ -332,7 +332,7 @@ func TestARecordingSavedForASessionThatChangedIsErased(t *testing.T) {
 	raw := keptSession(t, store, audioDir, id, 1)
 	finished := false
 	kept := newKeptRecordings(refusingKeptStore{store}, audio.NewRecorder(audioDir), audioDir, nil,
-		func(context.Context, string, string, time.Time) { finished = true })
+		refinerFunc(func(context.Context, string, string, time.Time) { finished = true }))
 
 	kept.run(context.Background())
 
@@ -419,11 +419,11 @@ func TestASavedRecordingNoSessionNamesIsGivenToItsSession(t *testing.T) {
 	}
 	finished := map[string]string{}
 	var mu sync.Mutex
-	kept := newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, func(_ context.Context, id, audioPath string, _ time.Time) {
+	kept := newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, refinerFunc(func(_ context.Context, id, audioPath string, _ time.Time) {
 		mu.Lock()
 		defer mu.Unlock()
 		finished[id] = audioPath
-	})
+	}))
 
 	kept.run(context.Background())
 
@@ -827,9 +827,20 @@ type orderStore struct {
 	flushed bool
 }
 
-func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error) (bool, error) {
+func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (*storage.RefinementClaim, bool, error) {
 	s.flushed = len(*s.synced) > 0
-	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place)
+	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place, opts...)
+}
+
+// refinerFunc is a unit that refines the recording given to a session which
+// ended without one, with f (keptRecordingRefiner).
+type refinerFunc func(context.Context, string, string, time.Time)
+
+func (refinerFunc) RefinesRecordings() bool { return true }
+
+func (f refinerFunc) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
+	f(ctx, sessionID, audioPath, startedAt)
+	return nil
 }
 
 // Re-review of #76, P3: the saved recording is on the disk before it takes
@@ -924,7 +935,11 @@ func TestARestoredBackupKeepsTheAudioRecordedSinceIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = first.Close()
-	store, err := storage.NewSQLiteStore(dbPath) // takes the backup
+	// The package's stores take no pre-migration backup
+	// (storage.SkipPreMigrationBackupsForTests): this is the copy of the
+	// database the next start's backup would be.
+	copyFile(t, dbPath, dbPath+".pre-migrate.bak")
+	store, err := storage.NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1002,11 +1017,16 @@ func TestKeptRawCensusTellsTheKindsApart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Each raw recording is on disk before the restart, as it is in life: the
+	// start ends such a session, and discards one with nothing of a meeting
+	// (storage.SQLiteStore.RecoverStaleSessions).
+	raw(unsaved, 1000)
+	awaitingRaw := raw(awaiting, 2000)
+	raw(merged, 4000)
+	raw(deleted, 16000) // a recorded delete: the next pass erases it
 	if _, err := store.RecoverStaleSessions(audioDir, ""); err != nil {
 		t.Fatal(err)
 	}
-	raw(unsaved, 1000)
-	awaitingRaw := raw(awaiting, 2000)
 	if err := os.WriteFile(filepath.Join(audioDir, awaiting+".mp3"), []byte("saved"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1016,9 +1036,7 @@ func TestKeptRawCensusTellsTheKindsApart(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET status = ?, merged_into = 'elsewhere' WHERE id = ?`, storage.SessionMerged, merged); err != nil {
 		t.Fatal(err)
 	}
-	raw(merged, 4000)
 	raw(unrecorded, 8000) // no row, and no delete recorded it: a person's
-	raw(deleted, 16000)   // a recorded delete: the next pass erases it
 	if _, err := store.DeleteSession(deleted, audioDir); err != nil {
 		t.Fatal(err)
 	}

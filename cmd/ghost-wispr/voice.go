@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -17,6 +18,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -53,6 +56,16 @@ type voiceControl interface {
 type voiceLink struct {
 	mu sync.RWMutex
 	v  voiceControl
+	// roster is the roster of the agents that joined the meeting, once it
+	// is built (setRoster); nil before, and on a unit with no voice.
+	roster atomic.Pointer[voice.JoinedAgents]
+}
+
+// setRoster makes each session end and delete reach the roster of joined
+// agents too, whether or not the exchange loop runs: the end and the delete
+// are events that end joins and start their last pointers.
+func (l *voiceLink) setRoster(roster *voice.JoinedAgents) {
+	l.roster.Store(roster)
 }
 
 func (l *voiceLink) set(v voiceControl) {
@@ -157,17 +170,26 @@ func (l *voiceLink) SessionStarted(sessionID string, seq uint64) {
 	}
 }
 
-// SessionEnded drops the held results of an ended session.
+// SessionEnded drops the held results of an ended session, and ends the
+// joins of the agents that listened to it, each of which then gets its last
+// pointer (voice.JoinedAgents.SessionEnded).
 func (l *voiceLink) SessionEnded(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SessionEnded(sessionID)
 	}
+	if roster := l.roster.Load(); roster != nil {
+		roster.SessionEnded(sessionID)
+	}
 }
 
-// SessionsDeleted forgets deleted sessions.
+// SessionsDeleted forgets deleted sessions, and ends each join still open on
+// one of them (voice.JoinedAgents.SessionsDeleted).
 func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	if v := l.get(); v != nil {
 		v.SessionsDeleted(sessionIDs)
+	}
+	if roster := l.roster.Load(); roster != nil {
+		roster.SessionsDeleted(sessionIDs)
 	}
 }
 
@@ -247,7 +269,8 @@ type voiceDeps struct {
 	red         func() bool // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
+	joined      *voice.JoinedAgents // the roster the voice's JOIN and LEAVE reach; nil takes neither
+	waiting     voice.WaitingLight  // shows that something waits for a person; nil shows nothing
 }
 
 // recordingSessions is what the voice reads of the recorder's sessions: the
@@ -298,6 +321,7 @@ func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopC
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
+		Joined:         deps.joined,
 	}
 }
 
@@ -507,6 +531,164 @@ func wireVoiceSessionHooks(manager interface {
 	manager.SetSessionStartedHook(link.SessionStarted)
 	manager.SetSessionEndedHook(link.SessionEnded)
 	return link.SessionsDeleted
+}
+
+// meetingPhaseOf is the recorder's phase as the roster names it. The roster
+// declares its own MeetingPhase rather than importing session.Phase, since
+// internal/session's own tests import internal/voice and the import back is
+// a cycle; this switch is the one place the two meet. It names every
+// session.Phase and has no default, so a phase added there is read by this
+// wiring as no other (TestTheRostersPhasesNameEverySessionPhase), and it
+// panics on a value that is no phase at all rather than naming one.
+func meetingPhaseOf(phase session.Phase) voice.MeetingPhase {
+	switch phase {
+	case session.PhaseNone:
+		return voice.PhaseNone
+	case session.PhaseStarting:
+		return voice.PhaseStarting
+	case session.PhaseRecording:
+		return voice.PhaseRecording
+	case session.PhaseEnding:
+		return voice.PhaseEnding
+	case session.PhaseEndFailedRecording:
+		return voice.PhaseEndFailedRecording
+	case session.PhaseEndFailedSealed:
+		return voice.PhaseEndFailedSealed
+	}
+	panic(fmt.Sprintf("ghost-wispr: the roster has no phase for %s", phase))
+}
+
+// joinedMeeting is the one read of the recorder's meeting the roster makes:
+// the current session, its phase and, while an end runs, the time that end
+// ends the session at, under one hold of the manager's lock. The roster asks
+// that phase its own two questions (voice.joinTarget, voice.liveMeeting):
+// which meeting a JOIN made now binds to, and which meeting's lines are
+// stored now. Neither is the plain "a session is current": an end under way
+// holds its session until it is cleared, and an end that failed after it
+// stored the close time goes on recording. The end's time tells a waiting
+// join made before the end from one made after it, which the store cannot
+// for a moment after the claim (voice, bindWaitingThroughEndLocked).
+func joinedMeeting(manager interface {
+	MeetingPhase() (sessionID string, phase session.Phase, endsAt time.Time)
+}) func() (string, voice.MeetingPhase, time.Time) {
+	return func() (string, voice.MeetingPhase, time.Time) {
+		id, phase, endsAt := manager.MeetingPhase()
+		return id, meetingPhaseOf(phase), endsAt
+	}
+}
+
+// joinedManager is the recorder's manager as the roster is wired to it.
+type joinedManager interface {
+	MeetingPhase() (sessionID string, phase session.Phase, endsAt time.Time)
+	EarliestPendingAppend() time.Time
+	SetSessionSealedHook(hook func(sessionID string) error)
+	SetLinesStoredHook(hook func(sessionID string))
+	Go(f func(ctx context.Context))
+}
+
+// joinedEnvoyLifetime holds the unit's Envoy session while the meeting voice
+// is on: envoyLifetime is one. The roster sends only while it has one; what
+// it could not send while it had none goes when it opens (whenOpened). The
+// roster drops a JOIN that names the unit's own session (sessionID): the
+// unit would join itself, and each of its pointers would come back to it
+// as a held result.
+type joinedEnvoyLifetime interface {
+	current() envoySession
+	whenOpened(hook func())
+	sessionID() string
+}
+
+// startJoinedAgents builds the roster of the agents that joined the meeting,
+// wires it to the events that start its sends, and starts it as work the
+// unit's stop waits for. It builds and starts, so it is no constructor:
+// nothing else starts the roster, and a unit that never calls this sends no
+// pointer, ends no join and never reads which agents Envoy still has.
+//
+// No timer runs the roster's rounds at intervals. Events start each round:
+// the manager's store of new lines (SetLinesStoredHook), the open of the
+// unit's Envoy session (whenOpened), the end of the start's own sweep
+// (Serve), and a meeting's end and delete, which reach it through the
+// voice's link (voiceLink.setRoster). An agent's JOIN, the end of its LEAVE's
+// hold and the end of its interval while it is owed a pointer are events of
+// the roster's own; a page read asks Envoy about the agents it lists.
+//
+// A flush stamps a line before it stores it, so the store can gain a line
+// older than one it already holds: the roster reads the manager's oldest
+// stamped and unstored line (Appends) and caps each pointer below it, which
+// is the only way a cursor it hands an agent cannot be overtaken. And each
+// join's last range is fixed on the manager's own end path, before anything
+// that replaces a meeting's lines can start: SessionSealed takes no context
+// and writes only the store, since the unit's stop waits for that hook and
+// a send in it would hold a meeting's end for as long as Envoy took.
+//
+// It must run before the lifetime first follows voice.enabled, which is
+// when the lifetime's open hooks must all be added.
+//
+// clock is the roster's time and timer; the unit passes nil, which is the
+// wall clock. A test passes a clock it moves itself, which is how an agent's
+// interval can be read at all: the roster keeps it privately, and a test
+// that waited a real interval for it would wait a minute.
+//
+// timing writes the roster's pointer_round lines to the voice timing log;
+// the unit passes voiceTiming, the loop's own writer, so they reach the
+// journal as every voice timing line does. The line is plain logging, which
+// no acceptance step reads (spec v17, #pointer-budget): it shows where an
+// agent's round spent its time. nil writes none.
+func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, cfg *config.Config, lifetime joinedEnvoyLifetime, clock voice.LoopTime, timing func(event, sessionID string, at monoclock.Stamp, kv ...any)) *voice.JoinedAgents {
+	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
+		Store:     store,
+		Envoy:     agents,
+		Meeting:   joinedMeeting(manager),
+		Appends:   manager,
+		PublicURL: cfg.PublicURL,
+		Interval:  cfg.ParsedJoinPointerInterval(),
+		EnvoyOpen: func() bool { return lifetime.current() != nil },
+		Self:      lifetime.sessionID,
+		Clock:     clock,
+		Timing:    timing,
+	})
+	manager.SetSessionSealedHook(joined.SessionSealed)
+	manager.SetLinesStoredHook(joined.LinesStored)
+	lifetime.whenOpened(joined.EnvoyOpened)
+	manager.Go(joined.Serve)
+	return joined
+}
+
+// joinedAgentsOf is the meeting page's list of the agents that listen or
+// listened to it. Once the roster runs (voiceLink.setRoster), it reads the
+// list through the roster, which first asks Envoy whether each agent still
+// listening there is still there (voice.JoinedAgents.Listed); before, and
+// on a unit with no voice, it reads the table, so a past meeting's page
+// lists its agents whether or not the voice runs now.
+//
+// A read it could not make is an error, never an empty list: a page that
+// shows "no agents" for a list the unit failed to read tells the reader the
+// opposite of the truth.
+func joinedAgentsOf(store interface {
+	JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error)
+}, link *voiceLink) func(context.Context, string) ([]server.JoinedAgent, error) {
+	return func(ctx context.Context, sessionID string) ([]server.JoinedAgent, error) {
+		read := store.JoinedAgentsOf
+		if link != nil {
+			if roster := link.roster.Load(); roster != nil {
+				read = func(sessionID string) ([]storage.JoinedAgent, error) { return roster.Listed(ctx, sessionID) }
+			}
+		}
+		rows, err := read(sessionID)
+		if err != nil {
+			return nil, fmt.Errorf("the agents that joined the meeting %q: %w", sessionID, err)
+		}
+		agents := make([]server.JoinedAgent, 0, len(rows))
+		for i := range rows {
+			agent := server.JoinedAgent{Agent: rows[i].Agent, Title: rows[i].Title, JoinedAt: rows[i].JoinedAt}
+			if !rows[i].LeftAt.IsZero() {
+				left := rows[i].LeftAt
+				agent.LeftAt, agent.LeaveReason = &left, rows[i].LeaveReason
+			}
+			agents = append(agents, agent)
+		}
+		return agents, nil
+	}
 }
 
 // wireVoiceSegmentDeletion makes the voice forget its recent transcript after

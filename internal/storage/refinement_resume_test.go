@@ -36,13 +36,22 @@ func recoverRefinements(t *testing.T, store *SQLiteStore) {
 	}
 }
 
+// claimResume starts the start's automatic retry of session id's
+// refinement (ClaimRefinementResume) and reports whether it did.
 func claimResume(t *testing.T, store *SQLiteStore, id string) bool {
 	t.Helper()
-	claimed, err := store.ClaimRefinementResume(id)
+	_, claimed := resumeClaim(t, store, id)
+	return claimed
+}
+
+// resumeClaim is claimResume, and returns the retry's claim.
+func resumeClaim(t *testing.T, store *SQLiteStore, id string) (RefinementClaim, bool) {
+	t.Helper()
+	claim, claimed, err := store.ClaimRefinementResume(id)
 	if err != nil {
 		t.Fatalf("ClaimRefinementResume(%s): %v", id, err)
 	}
-	return claimed
+	return claim, claimed
 }
 
 // TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts fails if a
@@ -60,14 +69,15 @@ func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
 
 	recoverRefinements(t, store) // the start after the stop
 	expectResumes(t, store, "after the stop", []string{"20261120080131"}, nil)
-	if !claimResume(t, store, "20261120080131") {
+	retry, ok := resumeClaim(t, store, "20261120080131")
+	if !ok {
 		t.Fatal("the automatic retry of a refinement a stop cut off was not claimed")
 	}
 	if claimResume(t, store, "20261120080131") {
 		t.Fatal("the automatic retry was claimed twice")
 	}
 	// The retry claims the refinement, and the process dies inside it.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+	if _, claimed, err := store.ClaimRefinement(retry, "/audio/a.mp3"); err != nil || !claimed {
 		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
 	}
 	if err := store.Close(); err != nil {
@@ -84,9 +94,9 @@ func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
 	recoverRefinements(t, store) // and every start after it
 	expectResumes(t, store, "at a third start", nil, []string{"20261120080131"})
 
-	// A person presses Retry: its claim ends the exhaustion.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the pressed Retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	// A person presses Retry: its start ends the exhaustion.
+	if _, err := startAndClaimRefinementForTest(store, "20261120080131"); err != nil {
+		t.Fatalf("the pressed Retry's start and claim: %v", err)
 	}
 	expectResumes(t, store, "after a pressed Retry", nil, nil)
 }
@@ -124,15 +134,22 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	endedWith(t, store, "20261120081500", "/audio/b.mp3", RefinementRunning)
 	recoverRefinements(t, store)
+	retries := map[string]RefinementClaim{}
 	for _, id := range []string{"20261120080131", "20261120081500"} {
-		if !claimResume(t, store, id) {
+		retry, ok := resumeClaim(t, store, id)
+		if !ok {
 			t.Fatalf("the automatic retry of %s was not claimed", id)
 		}
-		if err := store.UpdateRefinementAtGeneration(id, "", RefinementCompleted, "", 0); err != nil {
+		retry, claimed, err := store.ClaimRefinement(retry, rowForTest(t, store, id, "audio_path"))
+		if err != nil || !claimed {
+			t.Fatalf("the retry's claim of %s: claimed=%t, %v", id, claimed, err)
+		}
+		if _, _, err := store.PublishRefinement(retry, "", "", nil, nil); err != nil {
 			t.Fatal(err)
 		}
+		retries[id] = retry
 	}
-	if err := store.FinishRefinementResume("20261120080131"); err != nil {
+	if err := store.FinishRefinementResume(retries["20261120080131"]); err != nil {
 		t.Fatal(err)
 	}
 	// The second completed, and the process stopped before its end was
@@ -140,6 +157,46 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 	recoverRefinements(t, store)
 	expectResumes(t, store, "after two completed retries", nil, nil)
 	expectAudio(t, store, "20261120081500", "/audio/b.mp3", "", RefinementCompleted)
+}
+
+// TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked fails if an
+// automatic retry that completed, with the stop coming before its end was
+// recorded (FinishRefinementResume), still reads as a retry under way after
+// the next start's recovery, or if a later attempt of the same session, as
+// a person's Retry, is not marked by its start while it waits for its
+// sealed lines, so a stop during that wait leaves the refinement owed
+// nothing. It breaks if RecoverStaleRefinements does not clear the mark of
+// a retry that completed.
+func TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	const id = "20261120080131"
+	endedWith(t, store, id, "/audio/a.mp3", RefinementRunning)
+	recoverRefinements(t, store) // a stop cut the refinement off: one retry owed
+	retry, ok := resumeClaim(t, store, id)
+	if !ok {
+		t.Fatal("control: the automatic retry was not claimed")
+	}
+	retry, claimed, err := store.ClaimRefinement(retry, "/audio/a.mp3")
+	if err != nil || !claimed {
+		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	}
+	// The retry's publication; the stop comes before the retry records its
+	// end. The publication clears the mark itself, so the mark is put back
+	// as a build that cleared it only at the end left it.
+	if _, _, err := store.PublishRefinement(retry, "", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	setRowForTest(t, store, id, `refinement_resume = ?`, refinementResumeAttempted)
+	recoverRefinements(t, store) // the retry completed; the stop came before its end was recorded
+	expectResumes(t, store, "after a completed retry whose end the stop missed", nil, nil)
+
+	// A person's Retry of the session starts and waits for the sealed
+	// lines, and a stop cuts the wait off.
+	startAttempt(t, store, id)
+	recoverRefinements(t, store)
+	expectResumes(t, store, "after a stop during a later wait for the sealed lines", []string{id}, nil)
+	expectAudio(t, store, id, "/audio/a.mp3", "", RefinementFailed)
 }
 
 // TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry fails if the start's
@@ -150,9 +207,10 @@ func TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	recoverRefinements(t, store)
-	// The person's Retry runs and completes before the start reaches it.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the pressed Retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	// The person's Retry starts and claims the refinement before the start
+	// reaches it.
+	if _, err := startAndClaimRefinementForTest(store, "20261120080131"); err != nil {
+		t.Fatalf("the pressed Retry's start and claim: %v", err)
 	}
 	expectResumes(t, store, "once a pressed Retry claimed the refinement", nil, nil)
 	if claimResume(t, store, "20261120080131") {

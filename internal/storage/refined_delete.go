@@ -88,6 +88,7 @@ func (s *SQLiteStore) deleteUntimedSegmentText(sessionID string, segmentID int64
 		SET title = '', summary = '', summary_model = '', speaker_names = '{}',
 			refined_transcript = ?, canonical_transcript = ?, transcript_source = ?,
 			refinement_status = CASE WHEN refinement_status = ? THEN ? ELSE refinement_status END,
+			refinement_error = CASE WHEN refinement_status = 'running' THEN 'a segment deletion changed the text while it was refined' ELSE refinement_error END,
 			summary_status = ?, summary_error = '', summary_version = summary_version + 1,
 			deletion_generation = deletion_generation + 1,
 			refinement_generation = deletion_generation + 1,

@@ -17,12 +17,37 @@ func newDispatchHTTP(logger *slog.Logger) *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: timedCalls{msg: "dispatch call", route: dispatchRoute, next: http.DefaultTransport, logger: logger}}
 }
 
-// newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
-// bound and its hub transport, presenting credential's broker token when
+// envoyCallBound is the Envoy HTTP client's own bound on one call. It is a
+// backstop for a caller that gives its call no deadline, and never the bound
+// that decides for a caller that gives one: it is longer than the longest
+// deadline any caller of this client sets, which is the 30 s one agent's
+// whole pointer round has (internal/voice, agentRoundWait).
+//
+// It was 10 s, shorter than that round, and so decided every call in the
+// round's place: a registry read of 1 s and a store of 14 s, 15 s of the
+// round's 30 s, was cut at 10 s and Envoy stored the pointer nowhere
+// (joined_client_bound_test.go). It stays a bound, and does not become no
+// bound at all, because the callers below set none of their own.
+//
+// These callers set a deadline, which is shorter than this bound and decides
+// for them: the roster's registry read (registryReadWait, 15 s) and its
+// sends (what the agent's round has left of its 30 s), the session's first
+// registration (envoy.openTimeout, 15 s), each registration the heartbeat
+// and a NATS reconnect make (15 s), and the deregistration behind a close
+// that passed its own deadline (5 s).
+//
+// For these this bound is the only one: the voice's ask_agent and tell_agent
+// and the notice that answers a message no meeting heard, whose calls carry
+// a cancel and no deadline (internal/voice, supervisor.go startCallLocked),
+// and the agents function's session list and role lookup.
+const envoyCallBound = 35 * time.Second
+
+// newEnvoyHTTP is the Envoy listener's HTTP client: envoyCallBound and the
+// envoy package's hub transport, presenting credential's broker token when
 // there is one (envoyHubTransport) and then following no redirect, with the
 // voice's registry reads and sends timed (timedCalls).
 func newEnvoyHTTP(logger *slog.Logger, credential *brokertoken.Source) *http.Client {
-	client := &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
+	client := &http.Client{Timeout: envoyCallBound, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
 	if credential != nil {
 		client.CheckRedirect = noRedirect
 	}

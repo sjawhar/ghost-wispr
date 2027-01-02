@@ -56,7 +56,7 @@ func newBatchClaimUnit(t *testing.T) *batchClaimUnit {
 // submit sends the session's summary as batch job batches/b-1.
 func (u *batchClaimUnit) submit(t *testing.T) string {
 	t.Helper()
-	batch, count, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held)(t.Context(), []string{"session"})
+	batch, count, err := newSummaryBatchSubmitter(u.store, u.hub, u.summaries, u.held, nil)(t.Context(), []string{"session"})
 	if err != nil || batch != "batches/b-1" || count != 1 {
 		t.Fatalf("the batch submit = %q, %d sessions, %v; want batches/b-1 holding the session", batch, count, err)
 	}
@@ -131,7 +131,7 @@ func capturedLog(t *testing.T) *cliOutput {
 // failed. The job's result must be dropped with a log line naming the job and
 // the session, and its claim marked discarded. The control: polled after the
 // restart with no summary made since, the job's result is still its claim's,
-// and is stored.
+// and is stored; and so it is with no restart.
 func TestAnOldBatchJobLeavesTheSummaryMadeAfterARestart(t *testing.T) {
 	if runInOwnProcess(t) {
 		return
@@ -194,6 +194,19 @@ func TestAnOldBatchJobLeavesTheSummaryMadeAfterARestart(t *testing.T) {
 		u.poll(t, batch)
 		if got := u.session(t); got.Summary != "The batch summary of the bridge." || got.SummaryStatus != storage.SummaryCompleted {
 			t.Errorf("the job's result, with no summary made since it claimed the session: %q (%s); want it stored", got.Summary, got.SummaryStatus)
+		}
+		if state := u.claimState(t, batch); state != storage.SummaryCompleted {
+			t.Errorf("the job's claim is %q, want completed", state)
+		}
+	})
+
+	t.Run("control: no restart", func(t *testing.T) {
+		u := newBatchClaimUnit(t)
+		batch := u.submit(t)
+
+		u.poll(t, batch)
+		if got := u.session(t); got.Summary != "The batch summary of the bridge." || got.SummaryStatus != storage.SummaryCompleted {
+			t.Errorf("the job's result, with no restart and no summary made since it claimed the session: %q (%s); want it stored", got.Summary, got.SummaryStatus)
 		}
 		if state := u.claimState(t, batch); state != storage.SummaryCompleted {
 			t.Errorf("the job's claim is %q, want completed", state)

@@ -85,18 +85,18 @@ func TestRetryEndpoints(t *testing.T) {
 	var summaryCalled, syncCalled, refinementCalled atomic.Bool
 
 	controls := &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			summaryCalled.Store(true)
-			return nil
+			return func(context.Context) {}, nil
 		},
 		RetrySync: func(ctx context.Context, sessionID string) error {
 			syncCalled.Store(true)
 			return nil
 		},
-		RetryRefinement: func(ctx context.Context, sessionID string) error {
+		StartRetryRefinement: retryHook(func(ctx context.Context, sessionID string) error {
 			refinementCalled.Store(true)
 			return nil
-		},
+		}),
 	}
 
 	mux := http.NewServeMux()
@@ -193,10 +193,10 @@ func TestRetryRefinementStartsRestoreForASessionWithNoRecording(t *testing.T) {
 		sess := cases[name]
 		t.Run(name, func(t *testing.T) {
 			var called atomic.Bool
-			controls := &ControlHooks{RetryRefinement: func(context.Context, string) error {
+			controls := &ControlHooks{StartRetryRefinement: retryHook(func(context.Context, string) error {
 				called.Store(true)
 				return nil
-			}}
+			})}
 			store := &apiStoreStub{sessions: map[string]storage.Session{sess.ID: sess}}
 			mux := http.NewServeMux()
 			registerAPIRoutes(mux, store, controls, nil, nil, nil)

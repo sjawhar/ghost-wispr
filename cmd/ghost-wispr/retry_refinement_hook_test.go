@@ -42,10 +42,10 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 	}
 	registry := newWarningsRegistry()
 	refined := make(chan struct{}, 1)
-	hook := retryRunner(store, func() string { return dir }, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, current storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &current, dir, drive, "")
-	}, func(_ context.Context, id, audioPath string, at time.Time) error {
-		generation, claimed, err := store.ClaimRefinement(id, audioPath)
+	}, func(ctx context.Context, id, audioPath string, at time.Time) error {
+		claim, claimed, err := claimForTestRefine(ctx, store, id, audioPath)
 		if err != nil {
 			return err
 		}
@@ -53,12 +53,12 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 			return context.Canceled
 		}
 		words := []storage.RefinedWord{{RecordingPath: audioPath, RecordingSHA256: "audio", Ordinal: 0, Text: "Restored words.", Start: 0, End: 1}}
-		_, err = store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), generation)
+		_, _, err = store.PublishRefinement(claim, storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words))
 		if err == nil {
 			refined <- struct{}{}
 		}
 		return err
-	}, registry).retryRefinement
+	}, registry)
 
 	deleted := make(chan struct{}, 1)
 	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
@@ -69,7 +69,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 			}
 			return refinementRecordingAvailable(&current, dir)
 		},
-		RetryRefinement: hook,
+		StartRetryRefinement: runner.pressRetryRefinement,
 		DeleteSegmentText: func(context.Context, string, int64, int) error {
 			deleted <- struct{}{}
 			return nil
@@ -134,7 +134,7 @@ func TestRetryRefinementHookWarnsWhenRestoreFails(t *testing.T) {
 	if err := hook(context.Background(), "restored"); err == nil {
 		t.Fatal("retry succeeded after the Drive restoration failed")
 	}
-	warnings := strings.Join(statusWarnings(t, registry), "\n")
+	warnings := strings.Join(apiStatusWarnings(registry, newRefusedCuts(store), t.TempDir)(), "\n")
 	if !strings.Contains(warnings, "restored") || !strings.Contains(warnings, "Drive listing timed out") {
 		t.Fatalf("retry warning = %q", warnings)
 	}

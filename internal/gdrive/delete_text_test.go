@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 const textSecret = "bravo text secret"
@@ -65,11 +66,7 @@ func publishRefinedSegmentsForTest(t *testing.T, store *storage.SQLiteStore, ses
 	if index < 0 {
 		t.Fatalf("live segment %d not found", liveSegmentID)
 	}
-	generation, err := store.DeletionGeneration(sessionID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), "test", words, refined, generation)
+	revision, _, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +147,7 @@ func TestDeleteTextUpdatesTheDriveDocumentsInPlace(t *testing.T) {
 			store := openStore(t)
 			const id = "20261112090000"
 			recording, _ := round2Session(t, store, id, []string{"alpha stays.", textSecret + ".", "charlie stays."})
-			if err := store.UpdateSummaryAtGeneration(id, "Standup", "The summary names the "+textSecret+".", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+			if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Standup", Summary: "The summary names the " + textSecret + ".", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 				t.Fatal(err)
 			}
 			wire, syncer := newWireDrive(t)
@@ -213,7 +210,7 @@ func TestDeleteTextRenamesTheDriveFolderForTheRegeneratedTitle(t *testing.T) {
 	store := openStore(t)
 	const id = "20261112100000"
 	recording, _ := round2Session(t, store, id, []string{"alpha stays.", textSecret + "."})
-	if err := store.UpdateSummaryAtGeneration(id, "About "+textSecret, "summary "+textSecret, storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "About " + textSecret, Summary: "summary " + textSecret, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	wire, syncer := newWireDrive(t)
@@ -242,7 +239,7 @@ func TestDeleteTextRenamesTheDriveFolderForTheRegeneratedTitle(t *testing.T) {
 func TestDeleteTextUpdatesMergedSourceFoldersInPlace(t *testing.T) {
 	store := openStore(t)
 	recA, _ := round2Session(t, store, "20261112080000", []string{"alpha stays.", textSecret + "."})
-	if err := store.UpdateSummaryAtGeneration("20261112080000", "About "+textSecret, "The summary names the "+textSecret+".", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "20261112080000", storage.SummaryFields{Title: "About " + textSecret, Summary: "The summary names the " + textSecret + ".", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = round2Session(t, store, "20261112083000", []string{"charlie stays."})
@@ -265,7 +262,7 @@ func TestDeleteTextUpdatesMergedSourceFoldersInPlace(t *testing.T) {
 	if _, _, err := store.Canonicalize(merged); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(merged, "Merged", "merged summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, merged, storage.SummaryFields{Title: "Merged", Summary: "merged summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	mergedFolder := syncedSession(t, store, o, merged)

@@ -23,8 +23,16 @@ func (s *resolvedPathsRestoreStore) GetSession(string) (storage.Session, error) 
 	return s.session, nil
 }
 
-func (s *resolvedPathsRestoreStore) RestoreAudioForRefinement(_, before, restored string) (bool, error) {
+func (s *resolvedPathsRestoreStore) RestoreAudioUnrefined(_, before, restored string) (bool, error) {
 	s.called, s.before, s.restored = true, before, restored
+	return true, nil
+}
+
+func (s *resolvedPathsRestoreStore) RestoreAudioForRefinement(_ storage.RefinementClaim, before, restored string) (bool, error) {
+	return s.RestoreAudioUnrefined("", before, restored)
+}
+
+func (*resolvedPathsRestoreStore) RefinementHeld(storage.RefinementClaim) (bool, error) {
 	return true, nil
 }
 

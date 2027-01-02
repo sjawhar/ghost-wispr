@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -281,8 +282,8 @@ func TestSQLiteCRUD(t *testing.T) {
 		t.Fatalf("AppendSegment failed: %v", err)
 	}
 
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Meeting Notes", "## Summary\n- done", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration failed: %v", err)
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Meeting Notes", Summary: "## Summary\n- done", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 
 	if err := store.EndSession(sessionID, startedAt.Add(30*time.Second), "data/audio/20260226100000.mp3", ""); err != nil {
@@ -341,8 +342,8 @@ func TestUpdateSummaryWithPreset(t *testing.T) {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
 
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Concise Notes", "## Summary\n- done", SummaryCompleted, "concise", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration failed: %v", err)
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Concise Notes", Summary: "## Summary\n- done", Preset: "concise", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 
 	session, err := store.GetSession(sessionID)
@@ -378,22 +379,23 @@ func TestSummaryVersionIncrements(t *testing.T) {
 	}
 
 	// The first summary keeps version 1.
-	if _, err := store.StartSummary(sessionID); err != nil {
+	claim, err := store.StartSummary(sessionID, nil)
+	if err != nil {
 		t.Fatalf("StartSummary first: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "First", "First summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration first: %v", err)
+	if err := store.UpdateSummary(claim, SummaryReadAt(0), SummaryFields{Title: "First", Summary: "First summary", Preset: "default", SpeakerNames: "{}"}); err != nil {
+		t.Fatalf("UpdateSummary first: %v", err)
 	}
 	if got := version("after first summary"); got != 1 {
 		t.Fatalf("first summary version = %d, want 1", got)
 	}
 
-	// A regeneration through StartSummary bumps it once.
-	if _, err := store.StartSummary(sessionID); err != nil {
+	// A regeneration bumps it once.
+	if claim, err = store.StartSummary(sessionID, nil); err != nil {
 		t.Fatalf("StartSummary regenerated: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Corrected", "Corrected summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration regenerated: %v", err)
+	if err := store.UpdateSummary(claim, SummaryReadAt(0), SummaryFields{Title: "Corrected", Summary: "Corrected summary", Preset: "default", SpeakerNames: "{}"}); err != nil {
+		t.Fatalf("UpdateSummary regenerated: %v", err)
 	}
 	if got := version("after regenerated summary"); got != 2 {
 		t.Fatalf("regenerated summary version = %d, want 2", got)
@@ -402,9 +404,14 @@ func TestSummaryVersionIncrements(t *testing.T) {
 		t.Fatalf("mark regenerated summary published: %v", err)
 	}
 
-	// A completed summary rewritten without StartSummary (the batch path) bumps it too.
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Batched", "Batched summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration batched: %v", err)
+	// Each summary a run stores after a published one bumps it, and queues
+	// it for Envoy.
+	batch, err := store.StartSummary(sessionID, nil)
+	if err != nil {
+		t.Fatalf("StartSummary batched: %v", err)
+	}
+	if err := store.UpdateSummary(batch, SummaryReadAt(0), SummaryFields{Title: "Batched", Summary: "Batched summary", Preset: "default", SpeakerNames: "{}"}); err != nil {
+		t.Fatalf("UpdateSummary batched: %v", err)
 	}
 	if got := version("after batched summary"); got != 3 {
 		t.Fatalf("batched summary version = %d, want 3", got)
@@ -427,9 +434,10 @@ func TestSummaryVersionIncrements(t *testing.T) {
 		t.Fatalf("mark batched summary published: %v", err)
 	}
 
-	// Re-reading the completed batch result is not a regeneration.
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Batched", "Batched summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration repeated batch result: %v", err)
+	// Re-reading the completed result is not a regeneration: its claim
+	// wrote once, and writes nothing more.
+	if err := store.UpdateSummary(batch, SummaryReadAt(0), SummaryFields{Title: "Batched", Summary: "Batched summary", Preset: "default", SpeakerNames: "{}"}); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("UpdateSummary repeated batch result = %v, want ErrSuperseded", err)
 	}
 	if got := version("after repeated batch result"); got != 3 {
 		t.Fatalf("repeated batch summary version = %d, want 3", got)
@@ -460,8 +468,8 @@ func TestSummaryVersionIncrements(t *testing.T) {
 			}
 			summary, preset, speakers := current.Summary, current.SummaryPreset, current.SpeakerNames
 			change.apply(&current, &summary, &preset, &speakers)
-			if err := store.UpdateSummaryAtGeneration(sessionID, current.Title, summary, SummaryCompleted, preset, speakers, "", 0); err != nil {
-				t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+			if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: current.Title, Summary: summary, Preset: preset, SpeakerNames: speakers, Model: ""}); err != nil {
+				t.Fatalf("store the summary: %v", err)
 			}
 			updated, err := store.GetSession(sessionID)
 			if err != nil {
@@ -491,8 +499,8 @@ func TestSummaryVersionMigratesExistingSessions(t *testing.T) {
 	if err := store.EndSession("existing", startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("existing", "Existing", "Existing summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storeSummaryForTest(store, "existing", SummaryFields{Title: "Existing", Summary: "Existing summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close current store: %v", err)
@@ -573,10 +581,10 @@ func TestSpeakerNames(t *testing.T) {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
 
-	t.Run("UpdateSummaryAtGeneration persists speaker_names", func(t *testing.T) {
+	t.Run("a stored summary persists speaker_names", func(t *testing.T) {
 		speakerNames := `{"1":{"name":"Ben","confidence":"mentioned"}}`
-		if err := store.UpdateSummaryAtGeneration(sessionID, "Speaker notes", "## Summary\n- discussed", SummaryCompleted, "default", speakerNames, "", 0); err != nil {
-			t.Fatalf("UpdateSummaryAtGeneration failed: %v", err)
+		if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Speaker notes", Summary: "## Summary\n- discussed", Preset: "default", SpeakerNames: speakerNames, Model: ""}); err != nil {
+			t.Fatalf("store the summary: %v", err)
 		}
 
 		session, err := store.GetSession(sessionID)
@@ -622,12 +630,17 @@ func TestBatchRefinement_StoreStatusAndTranscript(t *testing.T) {
 		t.Fatalf("expected default refinement_status pending, got %q", session.RefinementStatus)
 	}
 
-	if err := store.UpdateRefinementAtGeneration(sessionID, "", "running", "", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration running failed: %v", err)
+	// A refinement runs on an ended session with a recording: its start and
+	// its claim make it running, and its publication completes it.
+	if err := store.EndSession(sessionID, startedAt.Add(time.Minute), "/audio/"+sessionID+".mp3", ""); err != nil {
+		t.Fatalf("EndSession failed: %v", err)
 	}
-
-	if err := store.UpdateRefinementAtGeneration(sessionID, "refined canonical transcript", "completed", "", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration completed failed: %v", err)
+	claim := claimedRefinementForTest(t, store, sessionID)
+	if got := rowForTest(t, store, sessionID, "refinement_status"); got != RefinementRunning {
+		t.Fatalf("expected refinement_status running after the claim, got %q", got)
+	}
+	if _, _, err := store.PublishRefinement(claim, "refined canonical transcript", "", nil, nil); err != nil {
+		t.Fatalf("PublishRefinement failed: %v", err)
 	}
 
 	session, err = store.GetSession(sessionID)
@@ -678,6 +691,7 @@ func TestRecoverStaleSessionsMarksRefinementNoAudio(t *testing.T) {
 	if err := store.CreateSession("20261106140930", time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
+	withALine(t, store, "20261106140930") // a meeting: the start would discard one with no line
 	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil {
 		t.Fatalf("RecoverStaleSessions: %v", err)
 	}
@@ -711,6 +725,7 @@ func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
 		if err := store.CreateSession(id, started); err != nil {
 			t.Fatal(err)
 		}
+		withALine(t, store, id) // a meeting: the start would discard one with no line and no raw recording
 	}
 	for id, at := range written {
 		raw := filepath.Join(audioDir, id+".pcm")
@@ -829,9 +844,9 @@ func TestOpeningTheStoreMarksEarlierSessionsWithoutRecordingNoAudio(t *testing.T
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = 'pending'`); err != nil {
 		t.Fatalf("reset refinement status: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("20261106140200", "refined", RefinementCompleted, "", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration: %v", err)
-	}
+	// No refinement starts without a recording now, so the row is written
+	// as that build left it.
+	setRowForTest(t, store, "20261106140200", `refinement_status = ?, refined_transcript = ?`, RefinementCompleted, "refined")
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -892,9 +907,7 @@ func TestRecordings(t *testing.T) {
 		t.Fatalf("DiscardSession: %v", err)
 	}
 	end("20261106140600", 6*time.Minute, "/audio/refining.mp3", SyncStateSynced)
-	if err := store.UpdateRefinementAtGeneration("20261106140600", "", RefinementRunning, "", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration: %v", err)
-	}
+	claimedRefinementForTest(t, store, "20261106140600")
 	if err := store.CreateSession("20261106140700", started.Add(7*time.Minute)); err != nil { // still recording
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -916,8 +929,12 @@ func TestRecordings(t *testing.T) {
 	}
 }
 
-// endedWith ends a new session id with audioPath and refinement status
-// refinement.
+// endedWith ends a new session id with audioPath and leaves its refinement
+// refinement, as the app's writers leave it: pending (the end's own),
+// no_audio (an end with no recording), running (an attempt's start and its
+// claim of the recording), completed (the attempt's publication, of no
+// words) or failed (the attempt's failure after its claim). A summary the
+// attempt's commit started is put back to pending, as the session's was.
 func endedWith(t *testing.T, store *SQLiteStore, id, audioPath, refinement string) {
 	t.Helper()
 	started := time.Date(2026, 11, 6, 14, 0, 0, 0, time.UTC)
@@ -927,8 +944,31 @@ func endedWith(t *testing.T, store *SQLiteStore, id, audioPath, refinement strin
 	if err := store.EndSession(id, started.Add(time.Minute), audioPath, ""); err != nil {
 		t.Fatalf("EndSession %s: %v", id, err)
 	}
-	if err := store.UpdateRefinementAtGeneration(id, "", refinement, "", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration %s: %v", id, err)
+	var summary SummaryClaim
+	switch refinement {
+	case RefinementPending, RefinementNoAudio:
+		if got := rowForTest(t, store, id, "refinement_status"); got != refinement {
+			t.Fatalf("the end of session %s with recording %q left its refinement %s, want %s", id, audioPath, got, refinement)
+		}
+		return
+	case RefinementRunning:
+		claimedRefinementForTest(t, store, id)
+		return
+	case RefinementCompleted:
+		var err error
+		if _, summary, err = store.PublishRefinement(claimedRefinementForTest(t, store, id), "", "", nil, nil); err != nil {
+			t.Fatalf("publish the refinement of session %s: %v", id, err)
+		}
+	case RefinementFailed:
+		var err error
+		if summary, _, err = store.FailRefinement(claimedRefinementForTest(t, store, id), "the transcription failed"); err != nil {
+			t.Fatalf("record the failed refinement of session %s: %v", id, err)
+		}
+	default:
+		t.Fatalf("endedWith: no app path leaves a refinement %s", refinement)
+	}
+	if _, err := store.ReleaseSummary(summary); err != nil {
+		t.Fatalf("put the summary of session %s back to pending: %v", id, err)
 	}
 }
 
@@ -1093,10 +1133,10 @@ func TestRestoreAudio(t *testing.T) {
 	expectAudio(t, store, "20261106140300", "/audio/g.mp3", marker, RefinementNoAudio)
 }
 
-// ClaimRefinement marks a refinement running only while the session still
-// names the recording it will read; once GC has taken that recording, the
-// refinement does not start. And GC takes nothing from a session whose
-// refinement is running.
+// ClaimRefinement marks an attempt's refinement running only while the
+// session still names the recording it will read; once GC has taken that
+// recording, the refinement does not start. And GC takes nothing from a
+// session whose refinement is running. A missing session starts no attempt.
 func TestClaimRefinement(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -1107,8 +1147,8 @@ func TestClaimRefinement(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET refined_transcript = 'stale' WHERE id = ?`, "20261106140000"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimRefinement("20261106140000", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement = %v, %v; want claimed", claimed, err)
+	if _, err := startAndClaimRefinementForTest(store, "20261106140000"); err != nil {
+		t.Fatalf("the attempt's start and claim: %v; want claimed", err)
 	}
 	if transcript, status, err := store.GetRefinement("20261106140000"); err != nil || transcript != "" || status != RefinementRunning {
 		t.Errorf("claimed refinement: %q, %q, %v; want no transcript and running", transcript, status, err)
@@ -1121,14 +1161,15 @@ func TestClaimRefinement(t *testing.T) {
 	if _, ok, err := store.MarkAudioRemoved("20261106140100", "/audio/b.mp3", "", false, removedAt); err != nil || !ok {
 		t.Fatalf("MarkAudioRemoved = %v, %v", ok, err)
 	}
+	attempt := startAttempt(t, store, "20261106140100")
 	for _, audioPath := range []string{"/audio/b.mp3", ""} {
-		if _, claimed, err := store.ClaimRefinement("20261106140100", audioPath); err != nil || claimed {
+		if _, claimed, err := store.ClaimRefinement(attempt, audioPath); err != nil || claimed {
 			t.Errorf("ClaimRefinement(%q) after GC removed the audio = %v, %v; want not claimed", audioPath, claimed, err)
 		}
 	}
 	expectAudio(t, store, "20261106140100", "", removedAt.Format(time.RFC3339Nano), RefinementNoAudio)
-	if _, claimed, err := store.ClaimRefinement("20261106990000", "/audio/z.mp3"); err != nil || claimed {
-		t.Errorf("ClaimRefinement of a missing session = %v, %v; want not claimed", claimed, err)
+	if _, err := store.StartRefinement("20261106990000", OwesRefinement); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("StartRefinement of a missing session = %v; want sql.ErrNoRows", err)
 	}
 }
 
@@ -1140,12 +1181,10 @@ func TestClaimRefinementClearsTheRefinementModel(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	endedWith(t, store, id, "/audio/a.mp3", RefinementPending)
-	if err := store.UpdateRefinementAtGeneration(id, "The refined transcript.", RefinementCompleted, "nova-3", 0); err != nil {
+	if _, _, err := store.PublishRefinement(claimedRefinementForTest(t, store, id), "The refined transcript.", "nova-3", nil, nil); err != nil {
 		t.Fatalf("store a refinement: %v", err)
 	}
-	if _, claimed, err := store.ClaimRefinement(id, "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement = %v, %v; want claimed", claimed, err)
-	}
+	claimedRefinementForTest(t, store, id)
 	sess, err := store.GetSession(id)
 	if err != nil {
 		t.Fatalf("GetSession: %v", err)
@@ -1196,8 +1235,8 @@ func TestMarkSynced(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261106140000", "/audio/a.mp3,/mnt/b.mp3", RefinementPending)
-	if err := store.UpdateSummaryAtGeneration("20261106140000", "", "The current summary.", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storeSummaryForTest(store, "20261106140000", SummaryFields{Title: "", Summary: "The current summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 	if err := store.AppendSegment("20261106140000", transcribe.Segment{Text: "said", EndTime: 1, Timestamp: time.Now().UTC()}); err != nil {
 		t.Fatalf("AppendSegment: %v", err)
@@ -1420,7 +1459,7 @@ func TestSyncStatusTracking(t *testing.T) {
 	if err := store.EndSession(sessionID, started.Add(30*time.Second), "data/audio/sync-test-1.mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Test Title", "Test summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Test Title", Summary: "Test summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary: %v", err)
 	}
 
@@ -1466,7 +1505,7 @@ func TestEnvoyPublishStatusTracking(t *testing.T) {
 	if err := store.EndSession(sessionID, started.Add(30*time.Second), "data/audio/envoy-test-1.mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Test Title", "Test summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Test Title", Summary: "Test summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary: %v", err)
 	}
 
@@ -1521,8 +1560,8 @@ func TestEnvoyPublishStatusIsVersionAware(t *testing.T) {
 	if err := store.EndSession(sessionID, started.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Title", "Summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Title", Summary: "Summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 
 	updated, err := store.UpdateEnvoyPublishStatusAtVersion(sessionID, 2, EnvoyPublishPublished)
@@ -1541,7 +1580,11 @@ func TestEnvoyPublishStatusIsVersionAware(t *testing.T) {
 	}
 }
 
-func TestStartSummaryResetsEnvoyPublishStatus(t *testing.T) {
+// TestAStartLeavesEnvoyStateAndANewSummaryQueuesIt fails if a summary's
+// start moves Envoy's delivery state (the start cannot know whether its run
+// will store a summary), or if the summary the run then stores is not
+// queued for Envoy again.
+func TestAStartLeavesEnvoyStateAndANewSummaryQueuesIt(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "envoy-reset-1"
@@ -1553,23 +1596,33 @@ func TestStartSummaryResetsEnvoyPublishStatus(t *testing.T) {
 	if err := store.EndSession(sessionID, started.Add(30*time.Second), "data/audio/envoy-reset-1.mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(sessionID, "Published Title", "Published summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, sessionID, SummaryFields{Title: "Published Title", Summary: "Published summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary completed: %v", err)
 	}
 	if err := setEnvoyPublishStatus(store, sessionID, EnvoyPublishPublished); err != nil {
 		t.Fatalf("update envoy publish status: %v", err)
 	}
 
-	if _, err := store.StartSummary(sessionID); err != nil {
+	claim, err := store.StartSummary(sessionID, nil)
+	if err != nil {
 		t.Fatalf("start summary: %v", err)
 	}
-
 	sess, err := store.GetSession(sessionID)
 	if err != nil {
 		t.Fatalf("get session: %v", err)
 	}
+	if sess.EnvoyPublishStatus != EnvoyPublishPublished {
+		t.Fatalf("envoy_publish_status after the start = %q, want %q", sess.EnvoyPublishStatus, EnvoyPublishPublished)
+	}
+
+	if err := store.UpdateSummary(claim, SummaryReadAt(0), SummaryFields{Title: "Published Title", Summary: "A newer summary", Preset: "default", SpeakerNames: "{}"}); err != nil {
+		t.Fatalf("store the newer summary: %v", err)
+	}
+	if sess, err = store.GetSession(sessionID); err != nil {
+		t.Fatalf("get session: %v", err)
+	}
 	if sess.EnvoyPublishStatus != EnvoyPublishPending {
-		t.Fatalf("expected envoy_publish_status reset to %q, got %q", EnvoyPublishPending, sess.EnvoyPublishStatus)
+		t.Fatalf("envoy_publish_status after the newer summary = %q, want %q", sess.EnvoyPublishStatus, EnvoyPublishPending)
 	}
 }
 
@@ -1587,7 +1640,7 @@ func TestGetGCEligibleSessions(t *testing.T) {
 	}
 	// Summarized, then synced, as the app does it: a summary changed after
 	// the sync sends the session back to sync.
-	if err := store.UpdateSummaryAtGeneration("gc-eligible", "", "test summary", "completed", "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "gc-eligible", SummaryFields{Title: "", Summary: "test summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	syncTo(t, store, "gc-eligible", SyncStateSynced, "folder-1", 0, "")
@@ -1598,7 +1651,7 @@ func TestGetGCEligibleSessions(t *testing.T) {
 	if err := store.EndSession("gc-unsynced", old.Add(time.Minute), "data/audio/gc-unsynced.mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("gc-unsynced", "", "test summary", "completed", "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "gc-unsynced", SummaryFields{Title: "", Summary: "test summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1608,7 +1661,7 @@ func TestGetGCEligibleSessions(t *testing.T) {
 	if err := store.EndSession("gc-recent", now.Add(-30*time.Minute), "data/audio/gc-recent.mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("gc-recent", "", "test summary", "completed", "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "gc-recent", SummaryFields{Title: "", Summary: "test summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	syncTo(t, store, "gc-recent", SyncStateSynced, "folder-2", 0, "")
@@ -1634,8 +1687,8 @@ func summarizedSession(t *testing.T, store *SQLiteStore, id string, startedAt ti
 	if err := store.EndSession(id, startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession %s: %v", id, err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "", "A summary.", SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration %s: %v", id, err)
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: "", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary of %s: %v", id, err)
 	}
 	syncTo(t, store, id, SyncStateSynced, "folder", 0, "")
 }
@@ -2077,7 +2130,7 @@ func TestCanonicalize_FromRefinedTranscript(t *testing.T) {
 	if err := store.CreateSession(sessionID, started); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "", ""); err != nil {
+	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "/audio/"+sessionID+".mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
 
@@ -2089,7 +2142,7 @@ func TestCanonicalize_FromRefinedTranscript(t *testing.T) {
 	}
 
 	// Set refined transcript.
-	if err := store.UpdateRefinementAtGeneration(sessionID, "refined hello world. how are you doing?", "completed", "", 0); err != nil {
+	if _, _, err := store.PublishRefinement(claimedRefinementForTest(t, store, sessionID), "refined hello world. how are you doing?", "", nil, nil); err != nil {
 		t.Fatalf("update refinement: %v", err)
 	}
 
@@ -2168,7 +2221,7 @@ func TestCanonicalize_RefinementFailed_FallsBackToStreaming(t *testing.T) {
 	if err := store.CreateSession(sessionID, started); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "", ""); err != nil {
+	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "/audio/"+sessionID+".mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
 
@@ -2177,7 +2230,7 @@ func TestCanonicalize_RefinementFailed_FallsBackToStreaming(t *testing.T) {
 	}
 
 	// Mark refinement as failed.
-	if err := store.UpdateRefinementAtGeneration(sessionID, "", "failed", "", 0); err != nil {
+	if _, _, err := store.FailRefinement(claimedRefinementForTest(t, store, sessionID), "the transcription failed"); err != nil {
 		t.Fatalf("update refinement: %v", err)
 	}
 
@@ -2203,7 +2256,7 @@ func TestCanonicalize_RecanonicalizeAfterLateRefinement(t *testing.T) {
 	if err := store.CreateSession(sessionID, started); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "", ""); err != nil {
+	if err := store.EndSession(sessionID, started.Add(5*time.Minute), "/audio/"+sessionID+".mp3", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
 
@@ -2221,7 +2274,7 @@ func TestCanonicalize_RecanonicalizeAfterLateRefinement(t *testing.T) {
 	}
 
 	// Late refinement completes.
-	if err := store.UpdateRefinementAtGeneration(sessionID, "late refined transcript", "completed", "", 0); err != nil {
+	if _, _, err := store.PublishRefinement(claimedRefinementForTest(t, store, sessionID), "late refined transcript", "", nil, nil); err != nil {
 		t.Fatalf("update refinement: %v", err)
 	}
 
@@ -2278,7 +2331,7 @@ func TestFTS5SearchReturnsRankedHighlightedResults(t *testing.T) {
 	if err := store.CreateSession("fts-1", started); err != nil {
 		t.Fatalf("create session fts-1: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("fts-1", "Alpha planning", "Discussed alpha rollout", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "fts-1", SummaryFields{Title: "Alpha planning", Summary: "Discussed alpha rollout", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary fts-1: %v", err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = ?`, "alpha appears once in transcript", "fts-1"); err != nil {
@@ -2288,7 +2341,7 @@ func TestFTS5SearchReturnsRankedHighlightedResults(t *testing.T) {
 	if err := store.CreateSession("fts-2", started.Add(time.Minute)); err != nil {
 		t.Fatalf("create session fts-2: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("fts-2", "Alpha alpha alpha", "Alpha mentioned repeatedly", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "fts-2", SummaryFields{Title: "Alpha alpha alpha", Summary: "Alpha mentioned repeatedly", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary fts-2: %v", err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = ?`, "alpha alpha alpha and alpha again", "fts-2"); err != nil {
@@ -2326,7 +2379,7 @@ func TestFTS5TriggersStayInSyncOnUpdateAndDelete(t *testing.T) {
 	if err := store.EndSession("fts-sync", started.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("fts-sync", "Initial title", "Initial summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "fts-sync", SummaryFields{Title: "Initial title", Summary: "Initial summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary initial: %v", err)
 	}
 
@@ -2338,7 +2391,7 @@ func TestFTS5TriggersStayInSyncOnUpdateAndDelete(t *testing.T) {
 		t.Fatalf("expected no matches before update, got %d", len(results))
 	}
 
-	if err := store.UpdateSummaryAtGeneration("fts-sync", "Delta title", "Summary with delta keyword", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "fts-sync", SummaryFields{Title: "Delta title", Summary: "Summary with delta keyword", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary delta: %v", err)
 	}
 
@@ -2384,7 +2437,7 @@ func TestFTS5SearchEscapesSpecialCharacters(t *testing.T) {
 	if err := store.CreateSession("fts-escape", started); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("fts-escape", "Alpha Operators", "Contains alpha keyword", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "fts-escape", SummaryFields{Title: "Alpha Operators", Summary: "Contains alpha keyword", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("update summary: %v", err)
 	}
 
@@ -2411,7 +2464,7 @@ func TestSearchWithDateFromFilter(t *testing.T) {
 		if err := store.CreateSession(id, date); err != nil {
 			t.Fatalf("create session: %v", err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "Test", "test content", SummaryCompleted, "default", "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, id, SummaryFields{Title: "Test", Summary: "test content", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("update summary: %v", err)
 		}
 	}
@@ -2442,7 +2495,7 @@ func TestSearchWithDateToFilter(t *testing.T) {
 		if err := store.CreateSession(id, date); err != nil {
 			t.Fatalf("create session: %v", err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "Test", "test content", SummaryCompleted, "default", "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, id, SummaryFields{Title: "Test", Summary: "test content", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("update summary: %v", err)
 		}
 	}
@@ -2471,7 +2524,7 @@ func TestSearchWithPresetFilter(t *testing.T) {
 		if err := store.CreateSession(id, date); err != nil {
 			t.Fatalf("create session: %v", err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "Test", "test content", SummaryCompleted, preset, "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, id, SummaryFields{Title: "Test", Summary: "test content", Preset: preset, SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("update summary: %v", err)
 		}
 	}
@@ -2506,7 +2559,7 @@ func TestSearchWithMultipleFilters(t *testing.T) {
 		if err := store.CreateSession(id, date); err != nil {
 			t.Fatalf("create session: %v", err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "Test", "test content", SummaryCompleted, preset, "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, id, SummaryFields{Title: "Test", Summary: "test content", Preset: preset, SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("update summary: %v", err)
 		}
 	}
@@ -2620,7 +2673,7 @@ func TestAggregateSessions(t *testing.T) {
 		if err := store.EndSession(s.id, s.date.Add(30*time.Minute), "", ""); err != nil {
 			t.Fatalf("end session %s: %v", s.id, err)
 		}
-		if err := store.UpdateSummaryAtGeneration(s.id, "Title "+s.id, "Summary", SummaryCompleted, s.preset, "{}", "", 0); err != nil {
+		if err := storeSummaryForTest(store, s.id, SummaryFields{Title: "Title " + s.id, Summary: "Summary", Preset: s.preset, SpeakerNames: "{}", Model: ""}); err != nil {
 			t.Fatalf("update summary %s: %v", s.id, err)
 		}
 	}
@@ -3006,14 +3059,14 @@ func TestProviderModelsPersistWithSummaryAndRefinement(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "provider-models"
-	if err := store.CreateSession(id, time.Now().UTC()); err != nil {
-		t.Fatalf("CreateSession: %v", err)
+	endedWith(t, store, id, "/audio/"+id+".mp3", RefinementPending)
+	// The refinement's commit starts the summary of the refined text.
+	_, summary, err := store.PublishRefinement(claimedRefinementForTest(t, store, id), "Refined transcript", "provider-refinement-model", nil, nil)
+	if err != nil {
+		t.Fatalf("PublishRefinement: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Model report", "Summary", SummaryCompleted, "default", "{}", "provider-summary-model", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
-	}
-	if err := store.UpdateRefinementAtGeneration(id, "Refined transcript", RefinementCompleted, "provider-refinement-model", 0); err != nil {
-		t.Fatalf("UpdateRefinementAtGeneration: %v", err)
+	if err := store.UpdateSummary(summary, SummaryReadAt(0), SummaryFields{Title: "Model report", Summary: "Summary", Preset: "default", SpeakerNames: "{}", Model: "provider-summary-model"}); err != nil {
+		t.Fatalf("UpdateSummary: %v", err)
 	}
 	sess, err := store.GetSession(id)
 	if err != nil {

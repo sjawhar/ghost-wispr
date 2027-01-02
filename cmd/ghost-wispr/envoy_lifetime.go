@@ -19,13 +19,22 @@ type envoyLifetime struct {
 	deliver func(context.Context, *envoy.Message) error
 	// opener opens the session; its zero value opens it on Envoy.
 	opener envoyOpener
+	// openedHooks run each time the unit's Envoy session opens, once the
+	// session can be reached (current). No hook may block. Every hook is
+	// added before the lifetime first follows voice.enabled
+	// (startJoinedAgents, then followVoiceEnabled in main), so the runs only
+	// read the list.
+	openedHooks []func()
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
 	stateMu sync.Mutex
 
-	mu       sync.Mutex
-	run      *envoyRun
+	mu  sync.Mutex
+	run *envoyRun
+	// id is the unit's own Envoy session id as the last run loaded it,
+	// before that run opened the session (sessionID).
+	id       string
 	enabled  bool
 	closed   bool
 	stopping sync.WaitGroup
@@ -35,6 +44,30 @@ type envoyRun struct {
 	cancel  context.CancelFunc
 	ready   chan func(context.Context)
 	session envoySession // guarded by envoyLifetime.mu
+}
+
+// whenOpened adds a hook that the open of each later run runs. It is called
+// before the lifetime first follows voice.enabled.
+func (l *envoyLifetime) whenOpened(hook func()) {
+	l.openedHooks = append(l.openedHooks, hook)
+}
+
+// runHooks runs the open hooks.
+func (l *envoyLifetime) runHooks() {
+	for _, hook := range l.openedHooks {
+		hook()
+	}
+}
+
+// sessionID is the unit's own Envoy session id (envoy.SessionConfig's
+// SessionID), "" until a run has loaded it. A run loads it before it opens
+// the session, so a message that session delivers always finds it set. The
+// id is kept in the unit's state across runs and restarts
+// (envoy.LoadSessionID), so the one a run left stays the unit's own.
+func (l *envoyLifetime) sessionID() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.id
 }
 
 type lifetimeState struct {
@@ -150,6 +183,9 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 		}
 		wait = nextEnvoyRetry(wait)
 	}
+	l.mu.Lock()
+	l.id = state.SessionID
+	l.mu.Unlock()
 	stop, err := startEnvoySession(ctx, l.url, state, l.logger, l.opener, l.deliver, func(session envoySession) {
 		l.mu.Lock()
 		if l.run != run || !l.enabled || l.closed {
@@ -158,6 +194,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 		}
 		run.session = session
 		l.mu.Unlock()
+		l.runHooks()
 	})
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)

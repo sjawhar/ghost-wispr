@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -113,12 +115,13 @@ func publishRefinedSegmentsWithModel(t *testing.T, store *storage.SQLiteStore, s
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(sessionID)
+	revision, summary, err := storagetest.PublishRefinement(store, sessionID, storage.RefinedTranscript(words), model, words, refined)
 	if err != nil {
 		t.Fatal(err)
 	}
-	revision, err := store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(words), model, words, refined, generation)
-	if err != nil {
+	// The publish started the summary of the refined text; a test that
+	// wants one makes it, so the summary is put back to pending.
+	if _, err := store.ReleaseSummary(summary); err != nil {
 		t.Fatal(err)
 	}
 	segments, err := store.GetSegments(sessionID)
@@ -246,8 +249,8 @@ func TestRefinementRefusesARecordingChangedSinceATextDeletion(t *testing.T) {
 	transcriber := &recordingTranscriber{results: map[string]transcribe.BatchResult{recording: deletedTextWords()}}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
-	if err := manager.RefineSession(context.Background(), "20261112110000", recording, started); err != nil {
-		t.Fatalf("RefineSession: %v", err)
+	if err := manager.RefineSession(context.Background(), "20261112110000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the refusal it recorded", err)
 	}
 	sess, err := store.GetSession("20261112110000")
 	if err != nil {
@@ -276,8 +279,8 @@ func TestRefinementWithoutWordTimesFailsAfterATextDeletion(t *testing.T) {
 	store, recording, started := deletedTextSession(t, "20261112120000", "audio")
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(wordlessTranscriber{transcript: "So we met. Orange tractor ninety. And then left."})
-	if err := manager.RefineSession(context.Background(), "20261112120000", recording, started); err != nil {
-		t.Fatalf("RefineSession: %v", err)
+	if err := manager.RefineSession(context.Background(), "20261112120000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the failure it recorded", err)
 	}
 	sess, err := store.GetSession("20261112120000")
 	if err != nil {

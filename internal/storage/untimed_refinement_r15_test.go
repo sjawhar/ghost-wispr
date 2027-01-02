@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -32,9 +33,9 @@ func TestUntimedDeleteDoesNotLeaveFencedRefinementRunning(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	generation, claimed, err := store.ClaimRefinement("merged", "/audio/b.mp3")
-	if err != nil || !claimed {
-		t.Fatalf("claim refinement = claimed:%t err:%v", claimed, err)
+	claim, err := startAndClaimRefinementForTest(store, "merged")
+	if err != nil {
+		t.Fatalf("claim refinement: %v", err)
 	}
 	segments, err := store.GetSegments("merged")
 	if err != nil {
@@ -47,8 +48,8 @@ func TestUntimedDeleteDoesNotLeaveFencedRefinementRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/audio/b.mp3", RecordingSHA256: "b", Ordinal: 0, Text: "batch words", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), generation); err == nil {
-		t.Fatal("fenced refinement published after untimed deletion")
+	if _, _, err := store.PublishRefinement(claim, RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("fenced refinement published after untimed deletion: %v, want ErrSuperseded", err)
 	}
 	session, err := store.GetSession("merged")
 	if err != nil {

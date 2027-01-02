@@ -136,8 +136,9 @@ func TestRefinementUsesEachRecordingsDeletionModel(t *testing.T) {
 }
 
 // TestRefinementWarnsWhenTheDeletionModelFails fails if a refinement whose
-// deletion model Deepgram no longer serves fails without a status warning
-// naming the session and the model.
+// deletion model Deepgram no longer serves fails without recording on the
+// session's row (refinement_error, which the page's warning reads) the model
+// and Deepgram's answer.
 func TestRefinementWarnsWhenTheDeletionModelFails(t *testing.T) {
 	store, recording, started := deletedTextSessionWithModel(t, "20261112100000", "audio", "nova-2")
 	transcriber := &recordingModelTranscriber{model: "nova-3", mu: &sync.Mutex{}, asked: &[]string{}, results: map[string]map[string]transcribe.BatchResult{
@@ -145,11 +146,9 @@ func TestRefinementWarnsWhenTheDeletionModelFails(t *testing.T) {
 	}}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
-	var warnings []string
-	manager.SetRefinementWarningHook(func(sessionID, warning string) {
-		warnings = append(warnings, sessionID+": "+warning)
-	})
-	_ = manager.RefineSession(context.Background(), "20261112100000", recording, started)
+	if err := manager.RefineSession(context.Background(), "20261112100000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v, want ErrRefinementFailed", err)
+	}
 	sess, err := store.GetSession("20261112100000")
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +156,7 @@ func TestRefinementWarnsWhenTheDeletionModelFails(t *testing.T) {
 	if sess.RefinementStatus == storage.RefinementCompleted || strings.Contains(sess.RefinedTranscript, "tractor") {
 		t.Fatalf("refinement = %q %q, want refused, publishing nothing", sess.RefinementStatus, sess.RefinedTranscript)
 	}
-	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "20261112100000: ") || !strings.Contains(warnings[0], "nova-2") || !strings.Contains(warnings[0], "400") {
-		t.Fatalf("refusal warnings = %q, want one naming the session, the model and Deepgram's answer", warnings)
+	if !strings.HasPrefix(sess.RefinementError, "refinement refused") || !strings.Contains(sess.RefinementError, "nova-2") || !strings.Contains(sess.RefinementError, "400") {
+		t.Fatalf("the refusal's recorded reason = %q, want one naming the model and Deepgram's answer", sess.RefinementError)
 	}
 }

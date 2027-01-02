@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -50,7 +51,7 @@ func summarizedSession(t *testing.T, store *storage.SQLiteStore, audioDir, id st
 	if _, _, err := store.Canonicalize(id); err != nil {
 		t.Fatalf("canonicalize: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", summary, storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Standup", Summary: summary, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 }
@@ -59,12 +60,7 @@ func summarizedSession(t *testing.T, store *storage.SQLiteStore, audioDir, id st
 // is running, the last one kept, then the new one is stored.
 func resummarize(t *testing.T, store *storage.SQLiteStore, id, summary string) {
 	t.Helper()
-	if _, err := store.StartSummary(id); err != nil {
-		t.Fatalf("start summary: %v", err)
-	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", summary, storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("store summary: %v", err)
-	}
+	storagetest.Summarize(t, store, id, storage.SummaryFields{Title: "Standup", Summary: summary, Preset: "default", SpeakerNames: "{}", Model: ""})
 }
 
 // sweep syncs what the app's sync sweep syncs (sweepDriveSync in
@@ -158,9 +154,7 @@ func TestAChangeAfterASyncReachesDrive(t *testing.T) {
 		{
 			name: "refinement retried",
 			change: func(t *testing.T, store *storage.SQLiteStore, id string) {
-				if err := store.UpdateRefinementAtGeneration(id, "The refined transcript.", storage.RefinementCompleted, "", 0); err != nil {
-					t.Fatalf("refine: %v", err)
-				}
+				storagetest.Refine(t, store, id, "The refined transcript.", "", nil, nil)
 				if _, _, err := store.Canonicalize(id); err != nil {
 					t.Fatalf("canonicalize: %v", err)
 				}

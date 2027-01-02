@@ -194,7 +194,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	}))
 	warnings := newWarningsRegistry()
 	refused := newRefusedCuts(store)
-	deletion, err := newAppDeleteRunner(store, cfgStore, manager, manager.RefineSession, manager.SummarizeSession, refused, warnings, discardLogger)
+	deletion, err := newAppDeleteRunner(store, cfgStore, manager, refused, warnings, discardLogger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,14 +212,13 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	hooks.GeneratePreset = func(context.Context, string) (config.Preset, error) { return config.Preset{}, nil }
 	hooks.RefinePreset = func(context.Context, config.Preset, string) (config.Preset, error) { return config.Preset{}, nil }
 	wireStoreWork(hooks, &storeWork{
-		manager:                       manager,
-		store:                         store,
-		drive:                         drive,
-		deletion:                      deletion,
-		summarizer:                    fixedSummarizerOf(held),
-		hub:                           &recordingBroadcaster{},
-		publishSummaryReady:           func(string) {},
-		recordMergedRefinementFailure: newMergedRefinementFailureRecorder(store),
+		manager:             manager,
+		store:               store,
+		drive:               drive,
+		deletion:            deletion,
+		summarizer:          fixedSummarizerOf(held),
+		hub:                 &recordingBroadcaster{},
+		publishSummaryReady: func(string) {},
 		restoreFromDrive: func(ctx context.Context) (*gdrive.RestoreResult, error) {
 			return nil, held.hold(ctx, "restore")
 		},

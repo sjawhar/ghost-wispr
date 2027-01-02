@@ -21,7 +21,7 @@ func testSessionPair(t *testing.T, store *SQLiteStore) (ordinary, test string) {
 	t.Helper()
 	ordinary, test = "20261204100000", "20261204100100"
 	started := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
-	for id, create := range map[string]func(string, time.Time) error{ordinary: store.CreateSession, test: store.CreateTestSession} {
+	for id, create := range map[string]func(string, time.Time, ...CreateOption) error{ordinary: store.CreateSession, test: store.CreateTestSession} {
 		if err := create(id, started); err != nil {
 			t.Fatalf("create session %s: %v", id, err)
 		}
@@ -112,12 +112,14 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 		t.Errorf("CanonicalizeForSummaryAt of the ordinary session = %q, %v; want its words", labeled, err)
 	}
 
-	// A refinement's claim, which every refinement makes before it sends the
-	// recording to the batch transcriber.
-	if _, claimed, err := store.ClaimRefinement(test, "/audio/"+test+".mp3"); err != nil || claimed {
-		t.Errorf("ClaimRefinement of the test session = %t, %v; want refused", claimed, err)
+	// A refinement's start, which every refinement attempt makes before its
+	// claim and before it sends the recording to the batch transcriber.
+	if _, err := store.StartRefinement(test, OwesRefinement); !errors.Is(err, ErrRefinementNotOwed) {
+		t.Errorf("StartRefinement of the test session = %v, want ErrRefinementNotOwed", err)
 	}
-	if _, claimed, err := store.ClaimRefinement(ordinary, "/audio/"+ordinary+".mp3"); err != nil || !claimed {
+	if attempt, err := store.StartRefinement(ordinary, OwesRefinement); err != nil {
+		t.Errorf("StartRefinement of the ordinary session = %v, want started", err)
+	} else if _, claimed, err := store.ClaimRefinement(attempt, "/audio/"+ordinary+".mp3"); err != nil || !claimed {
 		t.Errorf("ClaimRefinement of the ordinary session = %t, %v; want claimed", claimed, err)
 	}
 

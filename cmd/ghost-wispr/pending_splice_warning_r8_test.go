@@ -3,13 +3,14 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 func TestR8RecoveryResultsClearPendingWarningThroughStatus(t *testing.T) {
@@ -39,49 +40,51 @@ func TestR8RecoveryResultsClearPendingWarningThroughStatus(t *testing.T) {
 	}
 }
 
-func TestR8RefinementFailureUsesItsOwnStatusWarning(t *testing.T) {
+// TestR8RefinementFailureAfterADeletionWarnsFromItsRow fails if a
+// refinement after a segment deletion that failed has no warning of its own
+// on GET /api/status, if that warning says the audio needs recovery, or if
+// it stays after a Retry refines the session. The start's recovery of the
+// deletion runs its refinement as an attempt (refineUnfinishedDeletion),
+// whose failure the attempt's commit writes on the session's row, where the
+// status reads it (refinementWarnings); the audio recovery succeeded, so
+// the registry holds no warning of it. The row forms of
+// TestR8RefinementFailureUsesItsOwnStatusWarning and
+// TestR8SuccessfulRefinementRetryClearsItsStatusWarning, whose registry key
+// is deleted.
+func TestR8RefinementFailureAfterADeletionWarnsFromItsRow(t *testing.T) {
 	runParallel(t)
 	store, recording, _ := r4PendingStore(t)
-	registry := newWarningsRegistry()
-	refinementErr := fmt.Errorf("refine recording 123: %w", errors.New("batch transcription not configured"))
+	audioDir := filepath.Dir(recording)
+	var down atomic.Bool
+	down.Store(true)
+	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	manager.SetBatchTranscriber(batchFunc(func(ctx context.Context, path string) (transcribe.BatchResult, error) {
+		if down.Load() {
+			return transcribe.BatchResult{}, errors.New("the transcription service is down")
+		}
+		return oneLineTranscriber("refined words").Transcribe(ctx, path)
+	}))
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	runner := recoveryRunner(store, audioDir, fakeSplice, manager.RefineSession)
+	runner.background = manager
 
-	outcomes, err := recoveryRunner(store, filepath.Dir(recording), fakeSplice, func(context.Context, string, string, time.Time) error {
-		return refinementErr
-	}).recoverPendingSplices(context.Background(), nil)
-
+	outcomes, err := runner.recoverPendingSplices(context.Background(), nil)
 	if err != nil || len(outcomes) != 1 || !outcomes[0].Recovered || outcomes[0].Err == nil {
 		t.Fatalf("refinement failure = outcomes:%v err:%v, want one recovered, failed span", outcomes, err)
 	}
-	applyPendingSpliceRecoveryWarnings(registry, outcomes)
-	warnings := statusWarnings(t, registry)
-	if len(warnings) != 1 || strings.Contains(warnings[0], "needs audio recovery") || strings.Contains(warnings[0], "refine recording 123") || !strings.Contains(warnings[0], "Refinement after segment deletion failed for session session") || !strings.Contains(warnings[0], "batch transcription not configured") {
-		t.Fatalf("status warnings after refinement failure = %q, want a short refinement warning without an audio-recovery claim", warnings)
-	}
-}
-
-func TestR8SuccessfulRefinementRetryClearsItsStatusWarning(t *testing.T) {
-	runParallel(t)
 	registry := newWarningsRegistry()
-	span := storage.DeletedSpan{SessionID: "session", AudioPath: "/recordings/session.mp3"}
-	applyPendingSpliceRecoveryWarnings(registry, []pendingSpliceOutcome{{
-		Span:      span,
-		Recovered: true,
-		Err: refinementAfterSegmentDeletionError{
-			sessionID: span.SessionID,
-			err:       errors.New("batch transcription not configured"),
-		},
-	}})
-	if warnings := statusWarnings(t, registry); len(warnings) != 1 {
-		t.Fatalf("status warnings before refinement retry = %q, want one", warnings)
+	applyPendingSpliceRecoveryWarnings(registry, outcomes)
+	status := apiStatusWarnings(registry, newRefusedCuts(store), func() string { return audioDir })
+	warnings := status()
+	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "Session session is not refined: ") || !strings.Contains(warnings[0], "the transcription service is down") || !strings.HasSuffix(warnings[0], ". Press Retry refinement.") || strings.Contains(warnings[0], "needs audio recovery") {
+		t.Fatalf("status warnings after the deletion's refinement failed = %q, want the row's one warning of the failed refinement, with no audio-recovery claim", warnings)
 	}
 
-	store, _, _ := r4PendingStore(t)
-	if err := retryRefinementWithWarningClear(context.Background(), registry, store, "session", func(context.Context, string, string, time.Time) error {
-		return setRefinementStatusForWarningTest(store, storage.RefinementCompleted)
-	}); err != nil {
-		t.Fatal(err)
+	down.Store(false)
+	if err := retryRunner(store, func() string { return audioDir }, nil, manager.RefineSession, registry).retryRefinement(context.Background(), "session"); err != nil {
+		t.Fatalf("Retry refinement: %v", err)
 	}
-	if warnings := statusWarnings(t, registry); len(warnings) != 0 {
-		t.Fatalf("status warnings after successful refinement retry = %q, want none", warnings)
+	if warnings := status(); len(warnings) != 0 {
+		t.Fatalf("status warnings after a Retry refined the session = %q, want none", warnings)
 	}
 }

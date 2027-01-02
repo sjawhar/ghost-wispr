@@ -1096,6 +1096,7 @@ What the voice hears, and where the room's words go:
 | `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
 | `voice.dispatch_token_env` | `GHOST_WISPR_DISPATCH_TOKEN` | The variable that holds the Dispatch token, and so whom the voice acts as |
 | `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
+| `voice.join_pointer_interval` (`GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL`) | `60s` | The interval that limits each joined agent's pointer rounds for new lines: an agent gets at most one such round in each interval. Events start the rounds, and no timer runs them at intervals. A stored line starts a round; a line stored inside the interval waits until it ends, and one round then names all such lines. While no line arrives, the unit sends no pointer for new lines. At a minute an agent spends at most 60 turns in each hour that people talk. The unit reads it once, at start; a change takes effect at the next start. A span that is not positive, or a value that is no duration, warns at start and uses `60s`; any positive span is taken as written |
 
 ### Agents that speak up
 

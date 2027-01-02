@@ -109,6 +109,11 @@ func (s *apiStoreStub) GetSession(id string) (storage.Session, error) {
 	return storage.Session{}, os.ErrNotExist
 }
 
+// RefinementMarks: the stub's sessions carry no refinement mark.
+func (s *apiStoreStub) RefinementMarks(ids []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (s *apiStoreStub) GetSegments(sessionID string) ([]transcribe.Segment, error) {
 	return s.segments[sessionID], nil
 }
@@ -234,7 +239,7 @@ func (s *apiStoreStub) ClearDeletedSessionAudio(id string) error {
 	return nil
 }
 
-func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time) error {
+func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time, opts ...storage.EndOption) error {
 	endedAtPtr := &endedAt
 	s.sessions[newID] = storage.Session{
 		ID:            newID,
@@ -2032,9 +2037,9 @@ func TestResummarize(t *testing.T) {
 
 	called := make(chan resummarizeCall, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- resummarizeCall{sessionID: sessionID, preset: preset}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2094,8 +2099,8 @@ func TestResummarizeInvalidSessionID(t *testing.T) {
 	}
 
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
-			return nil
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2121,9 +2126,9 @@ func TestAPI_Resummarize_InvalidJSONReturns400(t *testing.T) {
 
 	called := make(chan struct{}, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- struct{}{}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -2155,9 +2160,9 @@ func TestAPI_Resummarize_ValidRequestStill202(t *testing.T) {
 
 	called := make(chan struct{}, 1)
 	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		Resummarize: func(ctx context.Context, sessionID, preset string) error {
+		Resummarize: func(ctx context.Context, sessionID, preset string) (func(context.Context), error) {
 			called <- struct{}{}
-			return nil
+			return func(context.Context) {}, nil
 		},
 	}, "", nil)
 	if err != nil {
@@ -4951,10 +4956,10 @@ func TestRetryRefinementWithoutLocalAudioStartsRestore(t *testing.T) {
 	}
 	started := make(chan string, 1)
 	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
-		RetryRefinement: func(_ context.Context, sessionID string) error {
+		StartRetryRefinement: retryHook(func(_ context.Context, sessionID string) error {
 			started <- sessionID
 			return nil
-		},
+		}),
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)
