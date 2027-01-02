@@ -72,6 +72,8 @@ type heldCall struct {
 }
 
 func (*heldCall) Functions() []tools.Function { return nil }
+
+//nolint:gocritic // voice.Tools takes the call by value.
 func (h *heldCall) Run(ctx context.Context, call tools.Call) tools.Result {
 	h.ran <- call
 	select {

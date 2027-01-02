@@ -59,14 +59,12 @@ var _ session.LiveStream = steadyStream{}
 type factsHeard struct {
 	closingsHeard
 	mu    sync.Mutex
-	got   []voice.Transcript
 	facts []any
 }
 
 func (h *factsHeard) Heard(t *voice.Transcript) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.got = append(h.got, *t)
 	h.facts = append(h.facts, t)
 }
 
@@ -91,13 +89,6 @@ func (h *factsHeard) applied() []any {
 		}
 	}
 	return facts
-}
-
-// heard is every result heard so far.
-func (h *factsHeard) heard() []voice.Transcript {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]voice.Transcript(nil), h.got...)
 }
 
 // TestALostWordIsTimedOnTheCaptureClock fails if a store's loss of a

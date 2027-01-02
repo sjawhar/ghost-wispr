@@ -28,7 +28,7 @@ type rawVoice struct {
 }
 
 func (m rawVoice) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
-	if t := heardTranscript(mr, meeting.Placement{}, carry); t != nil {
+	if t := heardTranscript(mr, &meeting.Placement{}, carry); t != nil {
 		m.voice.Heard(t)
 	}
 	return m.Manager.MessageKeptOn(stream, mr, carry)

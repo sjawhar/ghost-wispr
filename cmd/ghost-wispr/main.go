@@ -517,7 +517,7 @@ func deliverMeetingFact(link *voiceLink) func(session.Fact) {
 		switch f := f.(type) {
 		case *session.ResultFact:
 			kept, placement, carry, _ := f.Result()
-			if t := heardTranscript(kept, placement, carry); t != nil {
+			if t := heardTranscript(kept, &placement, carry); t != nil {
 				link.Heard(t)
 			}
 		case session.LostFact:
@@ -534,14 +534,14 @@ func deliverMeetingFact(link *voiceLink) func(session.Fact) {
 // as the voice reads it (voiceTranscript), with the stamp and timing its
 // carry holds; nil when the carry is not the voice's or the result holds no
 // text.
-func heardTranscript(kept *api.MessageResponse, placement meeting.Placement, carry any) *voice.Transcript {
+func heardTranscript(kept *api.MessageResponse, placement *meeting.Placement, carry any) *voice.Transcript {
 	vc, ok := carry.(*voiceCarry)
 	if !ok {
 		return nil
 	}
 	t := voiceTranscript(kept, vc.entered, func() (int, bool) { return vc.closings, vc.gateOpen }, vc.heardAt)
 	if t != nil {
-		t.Placement = placement
+		t.Placement = *placement
 	}
 	return t
 }

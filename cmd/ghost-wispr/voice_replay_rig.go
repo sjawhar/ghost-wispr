@@ -505,7 +505,7 @@ func (s *replaySessions) heard(mr *api.MessageResponse, carry any, keep func(id 
 		return
 	}
 	owner := meeting.Owner{Kind: meeting.Decided, Session: id}
-	if t := heardTranscript(mr, meeting.Placement{Meeting: owner, Before: owner, After: owner}, carry); t != nil {
+	if t := heardTranscript(mr, &meeting.Placement{Meeting: owner, Before: owner, After: owner}, carry); t != nil {
 		loop.Heard(t)
 	}
 }
