@@ -2402,10 +2402,12 @@ func registerRestoreRoutes(mux routeMux, controls *ControlHooks) {
 	})
 }
 
-// maxTestCallDelay bounds a test span's call delay (test_call_delay): long
-// enough for an answer to come after the longest exchange a voice that works
-// keeps open, a minute after its last speech and its 10 s, and short enough
-// that a step's forgotten span holds no call for long.
+// maxTestCallDelay bounds a test span's call delay (test_call_delay). While a
+// call waits, the voice's exchange stays open a minute after the voice's last
+// speech, so an answer comes after the exchange ended only where the delay
+// outlasts that minute and what the voice said before it; the bound is long
+// enough for that, and short enough that a step's forgotten span holds no call
+// for long.
 const maxTestCallDelay = 600 * time.Second
 
 // testSessionAsked reports whether POST /api/resume asks for a test span
@@ -2428,8 +2430,10 @@ func testSessionAsked(r *http.Request) (bool, time.Duration, error) {
 	case !delayNamed:
 		return true, 0, nil
 	}
-	seconds, err := strconv.Atoi(delays[len(delays)-1])
-	if len(delays) != 1 || err != nil || seconds < 1 || time.Duration(seconds)*time.Second > maxTestCallDelay {
+	// ParseUint takes digits alone, no sign, and refuses a number past 32 bits,
+	// so the bound is checked on the number as sent, before any multiplication.
+	seconds, err := strconv.ParseUint(delays[len(delays)-1], 10, 32)
+	if len(delays) != 1 || err != nil || seconds < 1 || seconds > uint64(maxTestCallDelay/time.Second) {
 		return false, 0, fmt.Errorf("test_call_delay takes one whole number of seconds, from 1 to %d", int(maxTestCallDelay/time.Second))
 	}
 	return true, time.Duration(seconds) * time.Second, nil

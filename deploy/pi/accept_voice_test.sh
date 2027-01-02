@@ -1400,7 +1400,9 @@ def react(kind, start, end):
 # person's own session while the step runs. The call delay's: -delay-ignored lists test_call_delay
 # and holds no call (the knob broken), so the voice answers inside the exchange; -no-call makes no
 # call and answers inside it too; -filler-pending leaves the word said inside the held exchange
-# undecided; and -late-said puts the held answer under said.
+# undecided; -filler-late writes that word's row only after the call's result, as the unit writes
+# an owed row again, with the time it began inside the exchange; and -late-said puts the held answer
+# under said.
 WAKE_TEXT_STATES = ("nothing-held", "held", "cut")
 
 
@@ -1453,16 +1455,20 @@ def wake_text_react(kind, start, end):
         # The held and cut questions: the voice calls the transcript function and says a word while
         # the call waits, inside the exchange, where the room hears it (voice_spoken); its row is
         # written once the exchange ended, after the step's first read of the record then. The test
-        # span's call delay (span-delay) holds the call's result until 3 s after the exchange ended,
-        # so the answer to it is held: decided held in the held state, and still undecided in the
-        # cut state, where the page shows it under uncertain and pending. With no delay (a plain
-        # test span, or wake-text-delay-ignored: a unit that lists test_call_delay and holds
-        # nothing) the result comes at once, and the voice answers inside the exchange, aloud.
+        # span's call delay (span-delay, S seconds) holds the call's result S s after the call, in
+        # the fake 25 ms for each second (120 s, the step's default, comes 1.1 s after the exchange
+        # ended, 30 s inside it), so that a delay long enough holds it past the exchange and the
+        # answer to it is held: decided held in the held state, and still undecided in the cut state,
+        # where the page shows it under uncertain and pending. With no delay (a plain test span, or
+        # wake-text-delay-ignored: a unit that lists test_call_delay and holds nothing) the result
+        # comes at once; with no delay past the exchange the voice answers inside it, aloud.
         finish = end + 2000
         emit(kind="timing", due=finish, event="exchange_end", session_id=session)
-        delayed = (int(read("span-delay", "0").strip() or 0) > 0
-                   and "wake-text-delay-ignored" not in SCENARIO and "wake-text-no-call" not in SCENARIO)
-        result = finish + 3000 if delayed else end + 200
+        delay = int(read("span-delay", "0").strip() or 0)
+        if "wake-text-delay-ignored" in SCENARIO or "wake-text-no-call" in SCENARIO:
+            delay = 0
+        result = end + 100 + 25 * delay if delay else end + 200
+        delayed = result > finish
         if "wake-text-no-call" not in SCENARIO:
             emit(kind="voice-row", due=end + 100, session=session, exchange=1, category="calls", answered=result,
                  row={"id": 80 + n, "at": iso(end + 100), "name": "transcript", "status": "running"})
@@ -1474,6 +1480,9 @@ def wake_text_react(kind, start, end):
             # The word said inside the exchange still undecided while the call waits.
             emit(kind="voice-row", due=finish + 300, session=session, exchange=1, category="uncertain",
                  row=dict(filler, pending=True))
+        elif delayed and "wake-text-filler-late" in SCENARIO:
+            # The word said inside the exchange written after the call's result, with its own time.
+            emit(kind="voice-row", due=result + 100, session=session, exchange=1, category="said", row=filler)
         else:
             emit(kind="voice-row", due=finish + 300, session=session, exchange=1, category="said", row=filler)
         if not delayed:
@@ -1764,7 +1773,8 @@ def stop_speech(stop_at, reason, cause):
 
 # The spoken clips the driver plays where none is named (deploy/pi/clips), which hold no "gwfk"
 # chunk: the words each stands for, by its name in that directory.
-DRIVER_CLIPS = {"wake-text-question.wav": ["question"], "go-ahead.wav": ["go-ahead"]}
+DRIVER_CLIPS = {"wake-text-held-question.wav": ["question"], "wake-text-question.wav": ["question"],
+                "go-ahead.wav": ["go-ahead"]}
 
 
 def clip(path):
@@ -2890,28 +2900,31 @@ def curl(args):
     if method == "POST" and path.split("?", 1)[0] == "/api/resume":
         # test_session=true, the only value the unit takes, makes the capture a test span, and any
         # other resume ends one (span); test_call_delay=S with it, 1 to 600, holds each call's
-        # result of the span's sessions S seconds (span-delay, which the wake-text voice reads). Every
-        # resume is logged, test, test with its call delay, or plain, in resumes.log. A build without
-        # test sessions (no-test-sessions) takes the query as a plain resume, and one without the
-        # call delay (no-call-delay) takes test_call_delay as no delay, as a build before it does.
+        # result of the span's sessions S seconds (span-delay, which the wake-text voice reads). The
+        # query is read as the unit reads it (testSessionAsked): a parameter it does not know is left
+        # alone, test_call_delay without test_session is refused, and so is any other value of
+        # either. Every resume is logged, test, test with its call delay, or plain, in resumes.log.
+        # A build without test sessions (no-test-sessions) takes the query as a plain resume, and one
+        # without the call delay (no-call-delay) leaves test_call_delay alone, as a build before it does.
         query = path.split("?", 1)[1] if "?" in path else ""
         fields = [part.partition("=")[::2] for part in query.split("&")] if query else []
-        names = [name for name, _ in fields]
-        values = dict(fields)
+        if "no-test-sessions" in SCENARIO:
+            fields = []
+        elif "no-call-delay" in SCENARIO:
+            fields = [(name, value) for name, value in fields if name != "test_call_delay"]
+        asked = [value for name, value in fields if name == "test_session"]
+        delays = [value for name, value in fields if name == "test_call_delay"]
         delay = 0
-        if "no-test-sessions" not in SCENARIO and fields:
-            if names.count("test_session") != 1 or values["test_session"] != "true":
-                return answer(400, {"error": "test_session takes one value, true"})
-            if "no-call-delay" in SCENARIO:
-                names = [name for name in names if name != "test_call_delay"]
-            elif "test_call_delay" in names:
-                raw = values["test_call_delay"]
-                if names.count("test_call_delay") != 1 or not raw.isdigit() or not 1 <= int(raw) <= 600:
-                    return answer(400, {"error": "test_call_delay takes one whole number of seconds, from 1 to 600"})
-                delay = int(raw)
-            if set(names) - {"test_session", "test_call_delay"}:
-                return answer(400, {"error": "unknown query parameter"})
-        test = bool(fields) and "no-test-sessions" not in SCENARIO
+        if delays and not asked:
+            return answer(400, {"error": "test_call_delay is taken only with test_session=true"})
+        if asked and asked != ["true"]:
+            return answer(400, {"error": "test_session takes one value, true"})
+        if delays:
+            raw = delays[-1]
+            if len(delays) != 1 or not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= 600:
+                return answer(400, {"error": "test_call_delay takes one whole number of seconds, from 1 to 600"})
+            delay = int(raw)
+        test = bool(asked)
         if test and "write-foreign-before-resume" in SCENARIO:
             seeded()
             set_level("recording")
@@ -5417,23 +5430,27 @@ readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held fi
   dgagent twice other-session dropped decided cut-decided-first second-held cut-nothing late-wake
   two-wakes two-speeches two-rows held-0 no-answer first-words same-session no-exchange
   person-session cut-part-decided cut-part-later decided-after-wake delay-ignored no-call
-  filler-pending late-said)
+  filler-pending filler-late late-said)
 run_wake_text_cases() {
 local scenario
-launch wake-text-pass wake-text '' -- --step wake-text \
+launch wake-text-pass wake-text '' -- --step wake-text --held-question @question.wav \
   --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 # The run line with no clips: the step plays its own, deploy/pi/clips, and asks its default delay.
 launch wake-text-own-clips wake-text '' -- --step wake-text --event-timeout 10 --answer-timeout 20
 for scenario in "${wake_text_scenarios[@]}"; do
-  launch "wake-text-$scenario" "wake-text,wake-text-$scenario" '' -- --step wake-text \
+  launch "wake-text-$scenario" "wake-text,wake-text-$scenario" '' -- --step wake-text --held-question @question.wav \
     --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 done
 # The journal holds no timing line, the unit offers no test sessions, or test sessions that hold no
 # call's result: the fake's own tokens.
 for scenario in no-timing no-test-sessions no-call-delay; do
-  launch "wake-text-$scenario" "wake-text,$scenario" '' -- --step wake-text \
+  launch "wake-text-$scenario" "wake-text,$scenario" '' -- --step wake-text --held-question @question.wav \
     --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 done
+# A call delay too short to hold the result past the exchange (30 s, in the fake 750 ms after the
+# call, inside the exchange): the voice answers inside it, and the step must not pass.
+launch wake-text-short-delay wake-text '' -- --step wake-text --held-question @question.wav \
+  --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20 --call-delay 30
 # The call delay's control on the driver's side: the driver as main had it, whose resumes ask for no
 # call delay, beside the files it reads from its directory. The fake unit then answers inside the
 # exchange, as the real one did, and the step must not pass.
@@ -5448,7 +5465,7 @@ if text.count(line) != 1:
 open(sys.argv[2], "w").write(text.replace(line, "  resume_path='/api/resume?test_session=true'\n"))
 PY
 case_driver[wake-text-no-delay]=$root/no-delay/accept-voice.sh
-launch wake-text-no-delay wake-text '' -- --step wake-text \
+launch wake-text-no-delay wake-text '' -- --step wake-text --held-question @question.wav \
   --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
 }
 
@@ -5569,7 +5586,7 @@ expect_rc wake-text-first-no-count 1
 expect_line wake-text-first-no-count "FAIL: wake-text nothing-held: the wake's line gives no count of held results"
 # 21. The held question gets no answer: the step set no state up, UNKNOWN.
 expect_rc wake-text-no-answer 2
-expect_line wake-text-no-answer "UNKNOWN: wake-text held: no late answer in the state's own form in the record within 20 s"
+expect_line wake-text-no-answer "UNKNOWN: wake-text held: no late answer in the state's own form in the record within 20 s of the call's result (call delay 120 s)"
 # 22. The cut answer is decided at the first read that holds it: no wake can be shown to cut it.
 expect_rc wake-text-cut-decided-first 2
 expect_line wake-text-cut-decided-first 'UNKNOWN: wake-text cut: the first read that held the late answer had its delivery decided in 1 of its 1 rows of words'
@@ -5591,26 +5608,39 @@ expect_rc wake-text-no-delay 2
 expect_line wake-text-no-delay "UNKNOWN: wake-text held: the voice's call had its result by the first read after the exchange ended"
 [[ $(sort -u "$root/wake-text-no-delay/state/resumes.log" 2>/dev/null) == test ]] \
   || check_failed "wake-text-no-delay: the control's resumes asked a call delay: $(paste -sd ' ' "$root/wake-text-no-delay/state/resumes.log" 2>/dev/null)"
+#     A call delay too short to outlast the exchange: the same, naming the delay.
+expect_rc wake-text-short-delay 2
+expect_line wake-text-short-delay "UNKNOWN: wake-text held: the voice's call had its result by the first read after the exchange ended, so the call delay of 30 s did not hold it past the exchange"
+[[ $(sort -u "$root/wake-text-short-delay/state/resumes.log" 2>/dev/null) == 'test call-delay=30' ]] \
+  || check_failed "wake-text-short-delay: the step's resumes did not ask the delay its run line named: $(paste -sd ' ' "$root/wake-text-short-delay/state/resumes.log" 2>/dev/null)"
 #     The voice calls no function: no delay held its answer.
 expect_rc wake-text-no-call 2
 expect_line wake-text-no-call 'UNKNOWN: wake-text held: the voice called no function for the question'
 #     A word said inside the exchange still undecided, or the late answer under said.
 expect_rc wake-text-filler-pending 2
-expect_line wake-text-filler-pending "UNKNOWN: wake-text held: while the voice's call waited, 1 of its rows of words inside the exchange stood under held or uncertain, not said"
+expect_line wake-text-filler-pending "UNKNOWN: wake-text held: the voice's rows of words inside the exchange hold 1 under held or uncertain, not said"
 expect_rc wake-text-late-said 2
-expect_line wake-text-late-said "UNKNOWN: wake-text held: 1 rows of words that came after the call's result stand under said"
+expect_line wake-text-late-said "UNKNOWN: wake-text held: the rows of words that came after the call's result hold 1 under said"
+#     The word said inside the exchange written only after the call's result: its time places it
+#     inside the exchange, and the step passes.
+expect_rc wake-text-filler-late 0
+expect_exact_line wake-text-filler-late 'PASS: wake-text held: the wake told gptlive held with the count 1, the one late answer the step set up'
+expect_exact_line wake-text-filler-late 'PASS: wake-text cut: the wake told gptlive held with the count 1, the one late answer the step set up'
 #     A unit whose test sessions hold no call's result: refused before any change.
 expect_rc wake-text-no-call-delay 1
 expect_line wake-text-no-call-delay "REFUSED: this unit's build holds no test session's call results (GET /api/openapi.json lists no test_call_delay on POST /api/resume)"
 expect_untouched wake-text-no-call-delay
 [[ ! -e $root/wake-text-no-call-delay/state/resumes.log ]] \
   || check_failed 'wake-text-no-call-delay: the driver resumed capture before it read call-delay support'
-#     The run line with no clips plays the step's own, and passes.
+#     The run line with no clips plays the step's own, and passes: the held question in
+#     nothing-held and held, the cut question in cut, and the go-ahead in held and cut.
 expect_rc wake-text-own-clips 0
 expect_exact_line wake-text-own-clips 'PASS: wake-text cut: the wake told gptlive held with the count 1, the one late answer the step set up'
-count=$(grep -c "$repo_root/deploy/pi/clips/wake-text-question.wav" "$root/wake-text-own-clips/state/aplay.log" 2>/dev/null)
-[[ $count == 3 ]] || check_failed "wake-text-own-clips: the step played its own question ${count:-no} times, want 3"
-count=$(grep -c "$repo_root/deploy/pi/clips/go-ahead.wav" "$root/wake-text-own-clips/state/aplay.log" 2>/dev/null)
+count=$(grep -cF "$repo_root/deploy/pi/clips/wake-text-held-question.wav" "$root/wake-text-own-clips/state/aplay.log" 2>/dev/null)
+[[ $count == 2 ]] || check_failed "wake-text-own-clips: the step played its own held question ${count:-no} times, want 2"
+count=$(grep -cF "$repo_root/deploy/pi/clips/wake-text-question.wav" "$root/wake-text-own-clips/state/aplay.log" 2>/dev/null)
+[[ $count == 1 ]] || check_failed "wake-text-own-clips: the step played its own cut question ${count:-no} times, want 1"
+count=$(grep -cF "$repo_root/deploy/pi/clips/go-ahead.wav" "$root/wake-text-own-clips/state/aplay.log" 2>/dev/null)
 [[ $count == 2 ]] || check_failed "wake-text-own-clips: the step played its own go-ahead ${count:-no} times, want 2"
 # 24. Words of the voice in the new session, whose wake must find none.
 expect_rc wake-text-first-words 2
@@ -5631,7 +5661,7 @@ expect_exact_line wake-text-no-exchange 'PASS: wake-text: cleanup: deleted test 
 # 28. A person's own session started while the step ran: the step passes, names it, and leaves it.
 expect_rc wake-text-person-session 0
 expect_line wake-text-person-session 'NOTE: wake-text: cleanup: left session person-1 on the unit: it is no test session'
-for name in wake-text-pass wake-text-own-clips wake-text-no-delay "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
+for name in wake-text-pass wake-text-own-clips wake-text-no-delay wake-text-short-delay "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
   expect_restored "$name"
   # The step prints no word of the room, of a clip or of an answer, in a verdict or in an error.
   expect_no_line "$name" 'The weather is fine'

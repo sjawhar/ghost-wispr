@@ -128,7 +128,8 @@ func TestATestSpanRefusalsSayWhy(t *testing.T) {
 // every other value, or the delay on a resume that is no test span, is
 // refused 400 with no resume at all: no resume a person makes may hold the
 // voice's calls. It breaks if the route drops the delay, reads it in another
-// unit, or takes it on a plain resume.
+// unit, takes it on a plain resume, or checks its bound after a conversion
+// that wraps a huge number into the range.
 func TestATestSpansCallDelayIsTakenOnlyWithATestSpan(t *testing.T) {
 	for _, c := range []struct {
 		target string
@@ -155,6 +156,10 @@ func TestATestSpansCallDelayIsTakenOnlyWithATestSpan(t *testing.T) {
 		"/api/resume?test_session=true&test_call_delay=1.5",
 		"/api/resume?test_session=true&test_call_delay=2m",
 		"/api/resume?test_session=true&test_call_delay=",
+		"/api/resume?test_session=true&test_call_delay=%2B120",
+		"/api/resume?test_session=true&test_call_delay=36028797018964088",
+		"/api/resume?test_session=true&test_call_delay=36028797018963968",
+		"/api/resume?test_session=true&test_call_delay=18446744073709551736",
 		"/api/resume?test_session=true&test_call_delay=30&test_call_delay=30",
 		"/api/resume?test_session=false&test_call_delay=30",
 	} {

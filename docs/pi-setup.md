@@ -2371,17 +2371,23 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    writes for every wake it told (README, "wake_told"). It runs one recording session for each of
    the three states, on GPT-Live: a new session, whose wake finds nothing held; a question whose
    late answer it waits for until the record holds it under `held` and decided, and then the
-   go-ahead; and the same question again, with the go-ahead as soon as the record holds the answer
-   under `uncertain` and pending, which cuts it. It plays its own clips, `clips/wake-text-question.wav`
-   and `clips/go-ahead.wav` beside the driver, spoken by a speech model; `--question` and
-   `--go-ahead` play others. The question asks the voice to read the session's transcript with its
-   `transcript` function, to say nothing until it has, and then to read it back and count to forty.
-   No voice answers late on its own in time: it talks while its backend works, and the backend
-   answers within the minute the exchange stays open. So each resume asks for a test span whose
-   function calls get their results `--call-delay` seconds late (120 by default; the
-   `test_call_delay` of `POST /api/resume`, README), after the exchange ended. The step takes the
-   words of the voice that the record holds while the call still waits as what it said inside the
-   exchange, each of which must stand under `said`, and counts only the rows that came after them.
+   go-ahead; and a question whose long late answer gets the go-ahead as soon as the record holds it
+   under `uncertain` and pending, which cuts it. It plays its own clips, beside the driver in
+   `clips/`, spoken by a speech model: `wake-text-held-question.wav` in the first two states,
+   `wake-text-question.wav` in the cut state, and `go-ahead.wav`; `--held-question`, `--question`
+   and `--go-ahead` play others. Both questions ask the voice to read the session's transcript with
+   its `transcript` function and to say nothing until it has. The held question then asks for its
+   first three words: a short answer, which comes as one speech, where a long one can pause 2 s
+   and split into two held results. The cut question asks for the transcript read back and a count
+   to forty, long enough that the go-ahead comes while it still arrives. No voice answers late on
+   its own in time: it talks while its backend works, and the backend answers within the minute
+   the exchange stays open. So each resume asks for a test span whose function calls get their
+   results `--call-delay` seconds late (120 by default; the `test_call_delay` of
+   `POST /api/resume`, README), after the exchange ended. The step takes the words of the voice that
+   the record holds while the call still waits, and any that began before its last such read, as
+   what the voice said inside the exchange, each of which must stand under `said`, and counts only
+   the rows that came after them. It waits up to `--call-delay` plus `--answer-timeout` for the
+   call's result, and `--answer-timeout` from the result for the late answer.
    In each state it reads the lines of that state's session from the start of the clip that woke the
    voice: `voice_wake` is stamped as the unit broadcasts it and the line as the telling ends, so
    neither is reliably the older. The line must name `gptlive` and the text the state calls for

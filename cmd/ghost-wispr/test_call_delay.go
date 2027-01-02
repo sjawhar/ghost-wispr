@@ -34,6 +34,8 @@ type delayedTools struct {
 // holds its result that long, or until ctx ends: the loop cancels a call's
 // context when its conversation closes, as a pause closes it, and then takes
 // no result of it.
+//
+//nolint:gocritic // voice.Tools takes the call by value.
 func (t delayedTools) Run(ctx context.Context, call tools.Call) tools.Result {
 	d := t.delay(call.SessionID)
 	result := t.Tools.Run(ctx, call)
