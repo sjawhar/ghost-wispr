@@ -1,7 +1,9 @@
 // Command inbox-voice is Ghost Wispr's voice on a phone, for one person's
 // agents (INFRA-10431): a page served behind tailscale serve, a voice
 // (Deepgram's Voice Agent or GPT-Live), the function set's Dispatch reads
-// and the functions of internal/voice/phone, which act as that person.
+// and the functions of internal/voice/phone, which act as that person. The
+// page admits one Tailscale login: that person's, the person Dispatch says
+// the voice's token acts for (voiceLogin).
 //
 // What the voice is told and can do, its engine and its models are the voice
 // section of its configuration (GHOST_WISPR_CONFIG, such as
@@ -15,9 +17,10 @@
 //	GITHUB_TOKEN          one token for every account (else `gh auth token`; none: no GitHub functions)
 //	GITHUB_OWNERS         comma-separated owners GitHub reads may name (none: any)
 //	GITHUB_API_URL        GitHub's API (default https://api.github.com)
-//	ALLOWED_LOGINS        comma-separated logins tailscale serve may pass in
+//	ALLOWED_LOGINS        admits no one: the page admits the Dispatch token's person alone; a start where this names anyone else is refused
 //	VOICE_PATH_TOKEN      the secret first path segment
-//	PORT                  the port on 127.0.0.1 (default 8787)
+//	VOICE_SOCKET          the Unix socket tailscale serve proxies to. Defaults to $XDG_RUNTIME_DIR/inbox-voice.sock
+//	                      and is required when XDG_RUNTIME_DIR is unset. Only UID 0 (tailscaled) may connect.
 //	STATE_DIR             where the audit log goes (default: the working directory)
 package main
 
@@ -38,7 +41,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -59,7 +61,10 @@ import (
 var revision = "dev"
 
 func main() {
-	if err := run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err := run(ctx, tailscaledUID)
+	stop()
+	if err != nil {
 		log.Printf("inbox-voice: %v", err)
 		os.Exit(1)
 	}
@@ -73,6 +78,28 @@ func list(name string) []string {
 		}
 	}
 	return out
+}
+
+// voiceLogin is the one Tailscale login the voice admits: the person its
+// Dispatch token acts for, asked of Dispatch once, at start, so that a short
+// outage of Dispatch later ends no call. The voice acts as that person, so
+// no other login may use it. allowed is ALLOWED_LOGINS, the hand-set list
+// this replaced: it decides nothing, and a start where it still names anyone
+// else is refused, so that whoever set it learns it no longer lets anyone in.
+func voiceLogin(ctx context.Context, me func(context.Context) (string, error), allowed []string, logf func(string, ...any)) (string, error) {
+	person, err := me(ctx)
+	if err != nil {
+		return "", fmt.Errorf("asking Dispatch whose token the voice holds: %w", err)
+	}
+	if len(allowed) > 0 {
+		if slices.ContainsFunc(allowed, func(login string) bool { return login != person }) {
+			return "", fmt.Errorf("ALLOWED_LOGINS names a login other than %s, the person of the voice's Dispatch token: "+
+				"check that the token is the voice owner's, then unset ALLOWED_LOGINS", person)
+		}
+		logf("inbox-voice: ALLOWED_LOGINS names only %s, the person of the Dispatch token, and admits no one now: unset it", person)
+	}
+	logf("inbox-voice: the page admits %s alone, the person of the Dispatch token", person)
+	return person, nil
 }
 
 // loadSetUp is the configuration at path, with its local settings. One that
@@ -133,7 +160,9 @@ func loadSetUp(path string) (*config.Config, error) {
 	return &cfg, nil
 }
 
-func run() error {
+// run starts the voice and serves it until ctx ends. peer is the one user
+// whose connections the socket admits: tailscaledUID, or a test's own user.
+func run(ctx context.Context, peer uint32) error {
 	logf := log.Printf
 	path := config.PathFromEnvironment()
 	cfg, err := loadSetUp(path)
@@ -143,6 +172,16 @@ func run() error {
 	dispatchURL, token := cfg.Voice.DispatchURL, cfg.DispatchToken
 	d := phone.NewDispatch(dispatchURL, token, nil)
 	d.Assignee = cmp.Or(strings.TrimSpace(os.Getenv("INBOX_ASSIGNEE")), "me")
+	meCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	login, err := voiceLogin(meCtx, d.Me, list("ALLOWED_LOGINS"), logf)
+	cancel()
+	if err != nil {
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			logf("inbox-voice: stopped before Dispatch answered whose token the voice holds")
+			return nil
+		}
+		return err
+	}
 	records, err := dispatch.NewClient(dispatchURL, token, nil)
 	if err != nil {
 		return err
@@ -182,6 +221,7 @@ func run() error {
 			keys, _ := projectKeys.Load().([]string)
 			return keys
 		}})
+	defer functions.Close()
 
 	missing := functions.Only(cfg.Voice.Tools)
 	if gh == nil {
@@ -196,11 +236,9 @@ func run() error {
 	}
 	engine := cfg.Voice.Engine
 
-	var mu sync.Mutex
-	var current *phone.Call
 	server, err := phone.NewServer(phone.ServerConfig{
 		PathToken: os.Getenv("VOICE_PATH_TOKEN"),
-		Logins:    list("ALLOWED_LOGINS"),
+		Login:     login,
 		Engine:    engine,
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
@@ -208,6 +246,9 @@ func run() error {
 			names := functions.Names(nctx)
 			keys, err := records.Projects(nctx)
 			cancel()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if err == nil {
 				projectKeys.Store(keys)
 			} else {
@@ -217,46 +258,62 @@ func run() error {
 			if err != nil {
 				return nil, err
 			}
-			c, err := phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
+			return phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
 				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405.000000Z"), Logf: logf})
-			if err == nil {
-				mu.Lock()
-				current = c
-				mu.Unlock()
-			}
-			return c, err
 		},
 	})
 	if err != nil {
 		return err
 	}
 
-	addr := net.JoinHostPort("127.0.0.1", cmp.Or(os.Getenv("PORT"), "8787"))
-	srv := &http.Server{Addr: addr, Handler: server, ReadHeaderTimeout: 10 * time.Second}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	logf("inbox-voice: revision %s listening on %s with %s", revision, addr, engine)
-	select {
-	case err := <-errc:
+	socket, err := voiceSocket(logf)
+	if err != nil {
 		return err
+	}
+	ln, err := listenSocket(socket, peer, logf)
+	if err != nil {
+		return err
+	}
+	// Serve closes ln too, but only once its goroutine runs: a stop that
+	// comes first must not leave the socket behind.
+	defer func() {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logf("inbox-voice: closing unix:%s: %v", socket, err)
+		}
+	}()
+	serveCtx, stopServing := context.WithCancel(ctx)
+	srv := &http.Server{
+		Handler:           server,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return serveCtx },
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	logf("inbox-voice: revision %s listening on unix:%s with %s", revision, socket, engine)
+	var serveErr error
+	select {
+	case serveErr = <-errc:
 	case <-ctx.Done():
 	}
+	stopServing()
 	logf("inbox-voice: stopping: the writes being made finish")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdown)
-	// The call ends first, so that it starts no more function calls; then
-	// Close waits for the ones running.
-	mu.Lock()
-	c := current
-	mu.Unlock()
-	if c != nil {
-		c.Close()
+	shutdownErr := srv.Shutdown(shutdown)
+	if shutdownErr != nil {
+		_ = srv.Close()
+		shutdownErr = fmt.Errorf("shutting down the voice HTTP server: %w", shutdownErr)
 	}
-	functions.Close()
-	return nil
+	// HTTP shutdown does not wait for hijacked WebSockets. Close the call
+	// before the deferred cleanup waits for its writes and closes the audit.
+	server.Close()
+	if serveErr == nil {
+		serveErr = <-errc
+	}
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	return errors.Join(serveErr, shutdownErr)
 }
 
 // githubToken is what gives the GitHub token for an account, nil with none.

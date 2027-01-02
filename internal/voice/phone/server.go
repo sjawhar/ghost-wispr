@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +39,9 @@ const readIdle = 60 * time.Second
 type ServerConfig struct {
 	// PathToken is the secret first path segment every request must carry.
 	PathToken string
-	// Logins are the logins (LoginHeader) allowed in.
-	Logins []string
+	// Login is the one login (LoginHeader) allowed in: the person the voice
+	// acts for, whose Dispatch token it holds (Dispatch.Me).
+	Login string
 	// NewCall starts a call that sends to the page with send, from seed.
 	NewCall func(ctx context.Context, send func(text bool, data []byte) error, seed voice.Seed) (*Call, error)
 	// Engine names the voice, for /status.
@@ -53,12 +53,13 @@ type ServerConfig struct {
 type Server struct {
 	cfg    ServerConfig
 	prefix string
-	logins []string
 	up     websocket.Upgrader
 
 	// start is held by a socket from ending the call before it until its
-	// own call is published: two sockets never both start one.
+	// own call is published: two sockets never both start one. It also
+	// protects stopping, so Close sees any call already being opened.
 	start     sync.Mutex
+	stopping  bool
 	mu        sync.Mutex
 	call      *Call
 	conn      *websocket.Conn
@@ -74,14 +75,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if len(token) < 16 || strings.ContainsAny(token, "/?#%") {
 		return nil, errors.New("phone: the path token must be at least 16 characters, with no / ? # or %")
 	}
-	var logins []string
-	for _, l := range cfg.Logins {
-		if l = strings.ToLower(strings.TrimSpace(l)); l != "" {
-			logins = append(logins, l)
-		}
-	}
-	if len(logins) == 0 {
-		return nil, errors.New("phone: no login is allowed in")
+	if login := cfg.Login; login == "" || strings.TrimSpace(login) != login {
+		return nil, errors.New("phone: the allowed login is empty or has surrounding space")
 	}
 	if cfg.NewCall == nil {
 		return nil, errors.New("phone: no call to start")
@@ -89,9 +84,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = logf
 	}
-	s := &Server{cfg: cfg, prefix: "/" + token + "/", logins: logins}
+	s := &Server{cfg: cfg, prefix: "/" + token + "/"}
 	s.up = websocket.Upgrader{ReadBufferSize: 8192, WriteBufferSize: 16384, CheckOrigin: sameOrigin}
 	return s, nil
+}
+
+// publicHost uses the original host Tailscale Serve records when its Unix
+// proxy rewrites Host to localhost. Like LoginHeader, this header is trusted
+// because the command only accepts connections from tailscaled's UID.
+func publicHost(r *http.Request) string {
+	if host := r.Header.Get("X-Forwarded-Host"); host != "" {
+		return host
+	}
+	return r.Host
 }
 
 // sameOrigin holds when the page that opens the socket came from the host
@@ -104,7 +109,7 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	u, err := url.Parse(origin)
-	if err != nil || !strings.EqualFold(u.Host, r.Host) {
+	if err != nil || !strings.EqualFold(u.Host, publicHost(r)) {
 		return false
 	}
 	switch u.Scheme {
@@ -117,10 +122,13 @@ func sameOrigin(r *http.Request) bool {
 	return false
 }
 
-// allowed says whether r carries an allowed login. tailscale serve sets the
-// header and strips any the client sent.
+// allowed says whether r carries the allowed login, byte for byte: a login
+// in another case or spelling is another login. tailscale serve sets the
+// header and strips any the client sent, and only tailscale serve reaches
+// the server (cmd/inbox-voice listens on a Unix socket that admits its
+// connections alone).
 func (s *Server) allowed(r *http.Request) bool {
-	return slices.Contains(s.logins, strings.ToLower(strings.TrimSpace(r.Header.Get(LoginHeader))))
+	return r.Header.Get(LoginHeader) == s.cfg.Login
 }
 
 func (s *Server) headers(w http.ResponseWriter, r *http.Request) {
@@ -130,12 +138,12 @@ func (s *Server) headers(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	// Safari matches a wss URL to 'self' only in recent versions: name it.
-	host := r.Host
+	host := publicHost(r)
 	h.Set("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss://"+host+" ws://"+host+"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 }
 
 // ServeHTTP serves the page, its scripts, its socket and its status, under
-// the path token, to an allowed login. Anything else is a bare 404, so the
+// the path token, to the allowed login. Anything else is a bare 404, so the
 // server says nothing of itself to a caller without the token.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, s.prefix) || !s.allowed(r) {
@@ -201,6 +209,21 @@ type outbound struct {
 	data []byte
 }
 
+// Close prevents new calls and waits for the current call to end. Call it
+// after cancelling the HTTP server's context, which also stops an opening call.
+func (s *Server) Close() {
+	s.start.Lock()
+	s.stopping = true
+	s.mu.Lock()
+	call, conn := s.call, s.conn
+	s.mu.Unlock()
+	s.start.Unlock()
+	if call != nil {
+		_ = conn.Close()
+		call.Close()
+	}
+}
+
 // socket runs one call over one WebSocket. A new socket ends the call before
 // it: the page was reloaded or opened again.
 func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
@@ -209,7 +232,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(1 << 20)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	// However the socket's work ends (the writer fails, the call ends, the
 	// page goes), the connection closes, and the read below returns.
@@ -251,6 +274,10 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.start.Lock()
+	if s.stopping || ctx.Err() != nil {
+		s.start.Unlock()
+		return
+	}
 	s.mu.Lock()
 	old, oldConn := s.call, s.conn
 	s.mu.Unlock()
@@ -269,6 +296,9 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	call, err := s.cfg.NewCall(ctx, send, seed)
 	if err != nil {
 		s.start.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
 		s.cfg.Logf("phone: start a call: %v", err)
 		msg, _ := json.Marshal(pageMessage{Type: "error", Text: "The voice did not start: " + err.Error()})
 		_ = send(true, msg)
