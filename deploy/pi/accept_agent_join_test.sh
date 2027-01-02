@@ -1,0 +1,905 @@
+#!/usr/bin/env bash
+# Runs deploy/pi/accept-agent-join.sh, the driver of the check c-agent-joins, against fakes, and
+# checks what it judges:
+#
+#   - it names both revisions: the driver's commit and the commit the unit runs (/api/version);
+#   - before it asks any agent anything, it reads four preconditions and refuses to go on when one
+#     fails: each agent session prints the unit's address in GHOST_WISPR_HOST; the catalog pins the
+#     skill at the agents file's commit, each agent session started after that pin moved, and each
+#     lists the ghost-wispr skill in `omp skill list`; the unit runs a commit that holds the driver's;
+#     and the unit records a meeting that is not a test session, whose list of joined agents answers;
+#   - its control in both directions: its own test Envoy session (ghost-wispr agent-probe on the unit)
+#     sends JOIN and reads one range, and the list and the log must show it, or the check stops; then
+#     the agent session without the skill gets the join request, and neither the list nor the log
+#     may show it, while a read of the driver's own marker shows the log read saw that time;
+#   - each run sends each of the nine agent sessions the join request through Dispatch; each must be
+#     in the list of agents that still listen, and the log must hold a segments read of the meeting
+#     with its session id as the reader; then each gets the leave request, and the list of agents
+#     that still listen must drop it (the page keeps the rows of agents that left);
+#   - the tell_agent mode waits for a person to ask the voice, and then for that agent in the list.
+#
+# The fakes: tailscale runs the Pi's command here, on the socket and login the driver must name;
+# the Pi's curl, sudo, journalctl and systemctl answer from one state file, as does ghost-wispr
+# agent-probe, which the driver must run with the environment of the unit's main process (a process
+# of this test that holds a database open); dispatch, gh and each agent session's command answer
+# from the same state. A fake agent session with the skill joins, reads and leaves as its
+# scenario says. So a pass shows what the driver reads and how it judges it, not that the real
+# agents, Dispatch or the Pi behave as the fakes do.
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+readonly source_script="$script_dir/accept-agent-join.sh"
+work=$(mktemp -d)
+readonly work
+helper_pid=
+cleanup() {
+  if [[ -n $helper_pid ]]; then
+    kill "$helper_pid" 2>/dev/null || true
+    wait "$helper_pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+name=setup
+fail() {
+  printf 'accept agent join test FAILED: %s: %s\n' "$name" "$*" >&2
+  if [[ -s $work/out ]]; then
+    printf -- '--- driver output (%s) ---\n' "$name" >&2
+    tail -n 40 "$work/out" >&2
+  fi
+  exit 1
+}
+
+[[ -f $source_script ]] || fail "no driver at $source_script"
+for command in git jq python3 base64; do
+  command -v "$command" >/dev/null || fail "missing required command: $command"
+done
+
+readonly bin=$work/bin pibin=$work/pibin deploy=$work/deploy repo=$work/repo
+mkdir -p -- "$bin" "$pibin" "$deploy" "$repo/deploy/pi"
+export TEST_STATE=$work/state.json TEST_LOG=$work/log TEST_SOCKET=$work/tailscaled.sock
+export TEST_PI=ghost-wispr@ghost-wispr.example-tailnet.ts.net
+export TEST_PIBIN=$pibin TEST_DEPLOY=$deploy FAKE=$work/fake.py
+mkdir -p -- "$TEST_LOG"
+
+# The driver checkout: a repository whose HEAD, the driver revision, holds the driver as this test
+# reads it and the neutral deployment settings; then a later commit, the release the fake unit runs,
+# and a commit on no line from the driver's, an older release.
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+cp -- "$source_script" "$repo/deploy/pi/accept-agent-join.sh"
+cp -- "$script_dir/test-pi.env" "$repo/deploy/pi/test-pi.env"
+git -C "$repo" init -q
+git -C "$repo" add -A
+git -C "$repo" commit -q -m driver
+driver_rev=$(git -C "$repo" rev-parse HEAD)
+other_rev=$(git -C "$repo" commit-tree "$(git -C "$repo" mktree </dev/null)" -m older </dev/null)
+git -C "$repo" update-ref refs/heads/older "$other_rev"
+git -C "$repo" commit -q --allow-empty -m release
+release_rev=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" reset -q --soft "$driver_rev"
+readonly driver_rev other_rev release_rev
+export TEST_RELEASE_REV=$release_rev TEST_OTHER_REV=$other_rev
+git -C "$repo" update-ref refs/heads/release "$release_rev"
+
+# The fake of every service the driver reads, with its state in TEST_STATE.
+cat >"$FAKE" <<'PY'
+import base64
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+
+STATE = os.environ["TEST_STATE"]
+JOIN = "Join Ghost Wispr, we're doing stuff"
+LEAVE = "Leave Ghost Wispr"
+PIN = "a" * 40
+OLD_PIN = "b" * 40
+HOST = "https://ghost-wispr.example-tailnet.ts.net"
+CATALOG = {"repo": "example-org/example-catalog", "path": ".claude-plugin/marketplace.json", "plugin": "ghost-wispr"}
+
+
+@contextlib.contextmanager
+def state():
+    with open(STATE + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(STATE) as f:
+            s = json.load(f)
+        yield s
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(s, f)
+        os.replace(STATE + ".tmp", STATE)
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def has(s, flag):
+    return flag in s["scenario"]
+
+
+def uuid7(ms):
+    h = "%012x" % ms
+    r = uuid.uuid4().hex
+    return "%s-%s-7%s-8%s-%s" % (h[:8], h[8:12], r[:3], r[3:6], r[6:18])
+
+
+def log_read(s, reader, session, since, until, at):
+    line = {"timestamp": iso(at), "level": "INFO", "message": "segments read", "reader": reader,
+            "session_id": session, "since": since, "until": until}
+    s["journal"].append({"t": at, "line": json.dumps(line)})
+
+
+def add_join(s, agent, title, at):
+    s["joins"].append({"session": s["meeting"], "agent": agent, "title": title, "joined_at": at, "left_at": None})
+
+
+def leave(s, agent, at):
+    for j in s["joins"]:
+        if j["agent"] == agent and j["left_at"] is None:
+            j["left_at"] = at
+
+
+def setup(flags):
+    now = time.time()
+    pin_at = now - 3600
+    agents = {}
+    nine = []
+    for i, group in enumerate(["launched"] * 3 + ["tmux"] * 3 + ["project"] * 3):
+        started = pin_at - 3600 if ("agent-before-pin" in flags and i == 4) else now - 600 + i
+        sid = uuid7(int(started * 1000))
+        nine.append({"session": sid, "group": group, "exec": [os.environ["TEST_BIN"] + "/agentexec", sid]})
+        agents[sid] = {"title": "test agent %d" % i, "state": "live", "capabilities": ["aside", "btw", "steer"],
+                       "roles": [], "host": HOST, "skills": True, "behaviour": {}}
+    control = uuid7(int((now - 300) * 1000))
+    agents[control] = {"title": "agent without the skill", "state": "live", "capabilities": ["aside", "steer"],
+                       "roles": [], "host": HOST, "skills": False, "behaviour": {"joins": False, "reads": False}}
+    ids = [a["session"] for a in nine]
+    if "agent-never-joins" in flags:
+        agents[ids[1]]["behaviour"]["joins"] = False
+    if "agent-joins-no-read" in flags:
+        agents[ids[2]]["behaviour"]["reads"] = False
+    if "agent-reads-as-other" in flags:
+        agents[ids[3]]["behaviour"]["reader"] = ids[4]
+        agents[ids[4]]["behaviour"]["reads"] = False
+    if "agent-reads-other-meeting" in flags:
+        agents[ids[5]]["behaviour"]["read_session"] = "20270101090000"
+    if "agent-never-leaves" in flags:
+        agents[ids[6]]["behaviour"]["leaves"] = False
+    if "agent-joins-late" in flags:
+        agents[ids[7]]["behaviour"]["delay"] = 1.5
+    if "control-joins" in flags:
+        agents[control]["behaviour"] = {"joins": True, "reads": False}
+    if "control-reads" in flags:
+        agents[control]["behaviour"] = {"joins": False, "reads": True}
+    if "control-has-skill" in flags:
+        agents[control]["skills"] = True
+    if "agent-no-host" in flags:
+        agents[ids[0]]["host"] = None
+    if "agent-other-host" in flags:
+        agents[ids[8]]["host"] = "https://other.example-tailnet.ts.net"
+    if "agent-no-skill" in flags:
+        agents[ids[5]]["skills"] = False
+    if "reviewer" in flags:
+        agents[ids[6]]["title"] = "reviewer of a change"
+    if "not-live" in flags:
+        agents[ids[7]]["state"] = "unresponsive"
+    if "no-delivery" in flags:
+        agents[ids[2]]["capabilities"] = ["btw"]
+    if "aside-only" in flags:
+        agents[ids[2]]["capabilities"] = ["aside", "btw"]
+    joins = []
+    if "stale-left-row" in flags:
+        agents[ids[1]]["behaviour"]["joins"] = False
+        joins.append({"session": "20270102100000", "agent": ids[1], "title": "test agent 1",
+                      "joined_at": now - 900, "left_at": now - 800})
+    if "already-joined" in flags:
+        joins.append({"session": "20270102100000", "agent": ids[0], "title": "test agent 0",
+                      "joined_at": now - 900, "left_at": None})
+    if "tell-joins" in flags:
+        # The voice's join for the agent: it shows from the second read of the list, the first the
+        # driver makes after the person spoke.
+        joins.append({"session": "20270102100000", "agent": ids[0], "title": "test agent 0",
+                      "joined_at": now, "left_at": None, "from_read": 2})
+    commits = [{"sha": "c" * 40, "date": iso(pin_at)[:19] + "Z", "pin": OLD_PIN if "pin-not-moved" in flags else PIN},
+               {"sha": "d" * 40, "date": iso(pin_at - 86400)[:19] + "Z", "pin": OLD_PIN}]
+    if "unit-older" in flags:
+        commit = os.environ["TEST_OTHER_REV"]
+    elif "unit-unknown" in flags:
+        commit = "e" * 40
+    else:
+        commit = os.environ["TEST_RELEASE_REV"]
+    s = {"scenario": flags, "unit_commit": commit, "meeting": "20270102100000", "voice": str(uuid.uuid4()),
+         "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
+         "requests": []}
+    with open(STATE, "w") as f:
+        json.dump(s, f)
+    catalog = dict(CATALOG, pin=PIN)
+    agents_file = {"catalog": catalog, "agents": nine,
+                   "control": {"session": control, "exec": [os.environ["TEST_BIN"] + "/agentexec", control]}}
+    if "eight-agents" in flags:
+        agents_file["agents"] = nine[:8]
+    if "two-groups" in flags:
+        for a in agents_file["agents"][6:]:
+            a["group"] = "tmux"
+    if "repeated-agent" in flags:
+        agents_file["agents"][8] = dict(agents_file["agents"][8], session=ids[0])
+    with open(os.environ["TEST_AGENTS"], "w") as f:
+        json.dump(agents_file, f)
+    with open(os.environ["TEST_IDS"], "w") as f:
+        f.write("\n".join(ids + [control]) + "\n")
+
+
+def http(url):
+    u = urllib.parse.urlsplit(url)
+    q = dict(urllib.parse.parse_qsl(u.query))
+    now = time.time()
+    with state() as s:
+        s["requests"].append(u.path + ("?" + u.query if u.query else ""))
+        if "meeting-changes" in s["scenario"] and s.get("change_due") and now >= s["change_due"]:
+            s["meeting"] = "20270102110000"
+        if u.path == "/api/version":
+            return 200, {"version": "dev", "commit": s["unit_commit"]}
+        if u.path == "/api/status":
+            active = "" if has(s, "no-recording") else s["meeting"]
+            return 200, {"active_session_id": active, "paused": active == "",
+                         "capture_state": "capturing" if active else "paused"}
+        m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)(/[a-z-]+)?", u.path)
+        if m:
+            sid, rest = m.group(1), m.group(2) or ""
+            if rest == "":
+                return 200, {"id": sid, "test_session": has(s, "test-session")}
+            if rest == "/joined-agents":
+                if has(s, "no-route"):
+                    return 404, {"error": "not found"}
+                rows = []
+                s["list_reads"] = s.get("list_reads", 0) + 1
+                for j in s["joins"]:
+                    if j["session"] != sid or j["joined_at"] > now or j.get("from_read", 0) > s["list_reads"]:
+                        continue
+                    left = j["left_at"] is not None and j["left_at"] <= now
+                    rows.append({"agent": j["agent"], "title": j["title"], "joined_at": iso(j["joined_at"]),
+                                 "left_at": iso(j["left_at"]) if left else None,
+                                 "leave_reason": "left" if left else ""})
+                return 200, rows
+            if rest == "/segments":
+                if not has(s, "no-log"):
+                    log_read(s, q.get("reader", ""), sid, int(q.get("since", "0")), int(q.get("until", "0")), now)
+                return 200, [{"id": 1, "session_id": sid, "text": "meetingword-xyzzy", "start_ms": 0}]
+        return 404, {"error": "not found"}
+
+
+def journal(since):
+    now = time.time()
+    with state() as s:
+        if has(s, "journal-fails"):
+            sys.stderr.write("Failed to open journal: permission denied\n")
+            return 1
+        lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now]
+    for i in range(3):
+        print('{"timestamp":"%s","level":"INFO","message":"pointer round","agents":%d}' % (iso(now), i))
+    for line in lines:
+        print(line)
+    return 0
+
+
+def dispatch(args):
+    if args == ["api", "--path", "/api/v1/agents"]:
+        with state() as s:
+            if has(s, "dispatch-list-fails"):
+                sys.stderr.write("dispatch: DATABASE_BUSY\n")
+                return 1
+            out = [{"session_id": k, "title": v["title"], "state": v["state"], "capabilities": v["capabilities"],
+                    "roles": v["roles"], "host": "host", "machine_id": "m", "dir": "/", "open_asks": 0,
+                    "last_seen": "", "last_activity": ""} for k, v in s["agents"].items()]
+        print(json.dumps(out, indent=2))
+        return 0
+    if args and args[0] == "send-to-agent":
+        opts = {}
+        rest = args[1:]
+        while rest:
+            if len(rest) < 2 or rest[0] not in ("--session", "--body", "--delivery"):
+                sys.stderr.write("fake dispatch: bad send-to-agent arguments %r\n" % (args,))
+                return 2
+            opts[rest[0][2:]] = rest[1]
+            rest = rest[2:]
+        now = time.time()
+        with state() as s:
+            s["sends"].append(dict(opts, at=now))
+            if has(s, "dispatch-refuses"):
+                sys.stderr.write("dispatch: the credential lacks the person scope\n")
+                return 1
+            a = s["agents"].get(opts.get("session"))
+            if a is None:
+                sys.stderr.write("dispatch: AGENT_NOT_FOUND\n")
+                return 1
+            if opts.get("delivery") not in a["capabilities"]:
+                sys.stderr.write("dispatch: the session does not advertise %s\n" % opts.get("delivery"))
+                return 1
+            b = a["behaviour"]
+            at = now + b.get("delay", 0)
+            if opts["body"] == JOIN:
+                if b.get("joins", True):
+                    add_join(s, opts["session"], a["title"], at)
+                if b.get("reads", True):
+                    log_read(s, b.get("reader") or opts["session"], b.get("read_session") or s["meeting"], 0,
+                             int(at * 1000), at)
+                if has(s, "meeting-changes") and a["skills"] and not s.get("change_due"):
+                    s["change_due"] = now + 0.5
+            elif opts["body"] == LEAVE:
+                if b.get("leaves", True):
+                    leave(s, opts["session"], at)
+        print(json.dumps({"id": "msg-" + uuid.uuid4().hex[:8]}))
+        return 0
+    sys.stderr.write("fake dispatch: unexpected command %r\n" % (args,))
+    return 2
+
+
+def gh(args):
+    if not args or args[0] != "api" or len(args) < 2:
+        sys.stderr.write("fake gh: unexpected command %r\n" % (args,))
+        return 2
+    path, rest = args[1], args[2:]
+    jq_filter = None
+    if rest[:1] == ["--jq"]:
+        jq_filter = rest[1]
+    elif rest:
+        sys.stderr.write("fake gh: unexpected flags %r\n" % (rest,))
+        return 2
+    with state() as s:
+        cat = s["catalog"]
+        if has(s, "gh-fails"):
+            sys.stderr.write("gh: HTTP 401: Bad credentials\n")
+            return 1
+    u = urllib.parse.urlsplit(path)
+    q = dict(urllib.parse.parse_qsl(u.query))
+    if u.path == "repos/%s/commits" % cat["repo"] and q.get("path") == cat["path"]:
+        out = [{"sha": c["sha"], "commit": {"committer": {"date": c["date"]}}} for c in cat["commits"]]
+    elif u.path == "repos/%s/contents/%s" % (cat["repo"], cat["path"]):
+        c = next((c for c in cat["commits"] if c["sha"] == q.get("ref")), None)
+        if c is None:
+            sys.stderr.write("gh: Not Found (HTTP 404)\n")
+            return 1
+        body = {"name": "example", "plugins": [
+            {"name": "other", "source": {"source": "git-subdir", "url": "https://example.com/o.git", "sha": "f" * 40}},
+            {"name": cat["plugin"], "source": {"source": "git-subdir", "url": "https://example.com/g.git",
+                                               "path": ".opencode", "sha": c["pin"]}}]}
+        out = {"content": base64.encodebytes(json.dumps(body, indent=2).encode()).decode()}
+    else:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        return 1
+    text = json.dumps(out)
+    if jq_filter is None:
+        print(text)
+        return 0
+    return subprocess.run(["jq", "-r", jq_filter], input=text.encode()).returncode
+
+
+def agent_exec(args):
+    if len(args) != 2:
+        sys.stderr.write("fake agent exec: want SESSION COMMAND, got %r\n" % (args,))
+        return 2
+    session, command = args
+    with state() as s:
+        a = s["agents"][session]
+    if command == "printenv GHOST_WISPR_HOST":
+        if a["host"] is None:
+            return 1
+        print(a["host"])
+        return 0
+    if command == "omp skill list":
+        print("afg\tAutonomous mode for a repository.")
+        if a["skills"]:
+            print("ghost-wispr\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.")
+        print("ghost-wispr-notes\tA skill whose name only starts with the skill's.")
+        return 0
+    sys.stderr.write("fake agent exec: unexpected command %r\n" % command)
+    return 2
+
+
+def probe(args):
+    if os.environ.get("GHOST_WISPR_UNIT_MARK") != "unit":
+        sys.stderr.write("ghost-wispr: run without the unit's environment\n")
+        return 1
+    if not args or args[0] != "agent-probe":
+        sys.stderr.write("fake ghost-wispr: unexpected command %r\n" % (args,))
+        return 2
+    rest, listen, tell_to, wait = args[1:], False, None, None
+    while rest:
+        if rest[0] == "--listen":
+            listen, rest = True, rest[1:]
+        elif rest[0] == "--print":
+            rest = rest[1:]
+        elif rest[0] in ("--tell-to", "--wait") and len(rest) > 1:
+            if rest[0] == "--tell-to":
+                tell_to = rest[1]
+            else:
+                wait = rest[1]
+            rest = rest[2:]
+        else:
+            sys.stderr.write("agent-probe: usage\n")
+            return 2
+    if not listen or not tell_to or not wait:
+        sys.stderr.write("agent-probe: usage\n")
+        return 2
+    session = str(uuid.uuid4())
+
+    def emit(step, **fields):
+        print(json.dumps(dict({"step": step, "at": iso(time.time())}, **fields)), flush=True)
+
+    emit("registered", session=session)
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        with state() as s:
+            if tell_to == s["voice"]:
+                if text == "JOIN" and not has(s, "probe-join-ignored"):
+                    add_join(s, session, "Ghost Wispr test agent", time.time())
+                elif text == "LEAVE" and not has(s, "probe-leave-ignored"):
+                    leave(s, session, time.time())
+        emit("told", to=tell_to)
+    return 0
+
+
+def curl(args):
+    """The Pi's curl: -sS, --max-time N, -o FILE and -w FORMAT (\n and %{http_code}) on one URL."""
+    out, fmt, url = None, "", None
+    while args:
+        if args[0] in ("-sS", "-s", "-S", "-f"):
+            args = args[1:]
+        elif args[0] in ("--max-time", "-o", "-w") and len(args) > 1:
+            if args[0] == "-o":
+                out = args[1]
+            elif args[0] == "-w":
+                fmt = args[1]
+            args = args[2:]
+        elif args[0].startswith("-"):
+            sys.stderr.write("fake curl: unexpected flag %s\n" % args[0])
+            return 2
+        else:
+            url, args = args[0], args[1:]
+    prefix = "http://127.0.0.1:8080"
+    if not url or not url.startswith(prefix + "/"):
+        sys.stderr.write("fake curl: not the unit's API: %s\n" % url)
+        return 7
+    code, body = http(url[len(prefix):])
+    text = json.dumps(body)
+    if out:
+        with open(out, "w") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+    sys.stdout.write(fmt.replace("\\n", "\n").replace("%{http_code}", str(code)))
+    return 0
+
+
+def journalctl(args):
+    """The unit's journal, printed as -o cat prints it, since --since @SECONDS."""
+    since, unit, cat = None, False, False
+    while args:
+        if args[0] == "_SYSTEMD_USER_UNIT=ghost-wispr.service":
+            unit, args = True, args[1:]
+        elif args[0] == "-o" and len(args) > 1:
+            cat, args = args[1] == "cat", args[2:]
+        elif args[0] == "--since" and len(args) > 1:
+            since, args = args[1], args[2:]
+        elif args[0] in ("--no-pager", "-q"):
+            args = args[1:]
+        else:
+            sys.stderr.write("fake journalctl: unexpected argument %s\n" % args[0])
+            return 1
+    if not (unit and cat and since and re.fullmatch(r"@[0-9]+", since)):
+        sys.stderr.write("fake journalctl: want the unit's lines, -o cat, --since @SECONDS\n")
+        return 1
+    return journal(float(since[1:]))
+
+
+def systemctl(args):
+    if args != ["--user", "show", "--property=MainPID", "--value", "ghost-wispr.service"]:
+        sys.stderr.write("fake systemctl: unexpected %r\n" % (args,))
+        return 1
+    with open(os.path.join(os.environ["TEST_DEPLOY"], "mainpid")) as f:
+        sys.stdout.write(f.read())
+    return 0
+
+
+def main():
+    command, args = sys.argv[1], sys.argv[2:]
+    if command == "setup":
+        setup(args)
+        return 0
+    if command == "curl":
+        return curl(args)
+    if command == "journalctl":
+        return journalctl(args)
+    if command == "systemctl":
+        return systemctl(args)
+    if command == "dispatch":
+        return dispatch(args)
+    if command == "gh":
+        return gh(args)
+    if command == "exec":
+        return agent_exec(args)
+    if command == "probe":
+        return probe(args)
+    if command == "read":
+        with state() as s:
+            print(json.dumps(s))
+        return 0
+    sys.stderr.write("fake: unknown command %s\n" % command)
+    return 2
+
+
+sys.exit(main())
+PY
+export TEST_BIN=$bin TEST_AGENTS=$work/agents.json TEST_IDS=$work/ids
+
+# tailscale: only `tailscale --socket=<the test's socket> ssh ghost-wispr@<the Pi> COMMAND`, which
+# runs COMMAND here as the Pi's shell would, with the Pi's fakes first on PATH and the standard input
+# passed on.
+cat >"$bin/tailscale" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TEST_LOG/tailscale"
+[[ ${1:-} == "--socket=$TEST_SOCKET" ]] || { echo "fake tailscale: not the operator's socket: ${1:-}" >&2; exit 1; }
+[[ ${2:-} == ssh ]] || { echo "fake tailscale: not ssh: ${2:-}" >&2; exit 1; }
+[[ ${3:-} == "$TEST_PI" ]] || { echo "fake tailscale: unexpected login ${3:-}" >&2; exit 255; }
+shift 3
+# $TEST_LOG/clock-fails: the Pi's clock cannot be read, as a connection that drops would fail it.
+if [[ $* == 'date +%s' && -e $TEST_LOG/clock-fails ]]; then
+  echo 'fake tailscale: the connection dropped' >&2
+  exit 255
+fi
+PATH="$TEST_PIBIN:$PATH" GHOST_WISPR_DEPLOY_DIR="$TEST_DEPLOY" exec bash -c "$*"
+EOF
+
+# Each other fake is fake.py under its own name: stub PATH COMMAND writes the program PATH, which
+# runs fake.py's COMMAND with its arguments in one process.
+stub() {
+  printf '#!/usr/bin/env python3\nimport os, sys\nsys.argv = [os.environ["FAKE"], "%s"] + sys.argv[1:]\nexec(compile(open(os.environ["FAKE"]).read(), os.environ["FAKE"], "exec"))\n' "$2" >"$1"
+}
+stub "$pibin/curl" curl
+stub "$pibin/journalctl" journalctl
+stub "$pibin/systemctl" systemctl
+stub "$bin/dispatch" dispatch
+stub "$bin/gh" gh
+stub "$bin/agentexec" exec
+# The unit's binary, of which the driver runs agent-probe.
+stub "$deploy/ghost-wispr" probe
+cat >"$pibin/sudo" <<'EOF'
+#!/usr/bin/env bash
+[[ ${1:-} == -n ]] || { echo "fake sudo: want -n" >&2; exit 1; }
+shift
+exec "$@"
+EOF
+chmod +x "$bin"/* "$pibin"/* "$deploy/ghost-wispr"
+
+# The unit's main process: a process that holds the unit's database open, with an environment the
+# driver's own does not have (GHOST_WISPR_UNIT_MARK), which the fake agent-probe requires.
+python3 - "$deploy/ghost-wispr.db" <<'PY'
+import sqlite3
+import sys
+
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT)")
+c.commit()
+PY
+env -i PATH="$PATH" TEST_STATE="$TEST_STATE" FAKE="$FAKE" GHOST_WISPR_UNIT_MARK=unit \
+  python3 -c 'import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute("SELECT 1"); time.sleep(36000)' \
+  "$deploy/ghost-wispr.db" &
+helper_pid=$!
+printf '%s\n' "$helper_pid" >"$deploy/mainpid"
+for _ in $(seq 50); do
+  [[ -n $(find "/proc/$helper_pid/fd" -lname '*ghost-wispr.db' 2>/dev/null) ]] && break
+  sleep 0.1
+done
+[[ -n $(find "/proc/$helper_pid/fd" -lname '*ghost-wispr.db' 2>/dev/null) ]] || fail "the unit's stand-in holds no database open"
+
+# setup SCENARIO...: a fresh state and agents file; the voice's Envoy session in the database.
+setup() {
+  name=$*
+  [[ -n $name ]] || name=pass
+  python3 "$FAKE" setup "$@"
+  mapfile -t ids <"$TEST_IDS"
+  control=${ids[9]}
+  voice=$(python3 "$FAKE" read | jq -r .voice)
+  python3 - "$deploy/ghost-wispr.db" "$voice" <<'PY'
+import sqlite3
+import sys
+
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO app_state(key, value) VALUES('voice_envoy_session_id', ?) "
+          "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sys.argv[2],))
+c.commit()
+PY
+  : >"$work/out"
+}
+
+# run_driver ARGS...: the driver in the driver checkout, with the fakes; its output in $work/out and
+# its exit status in rc.
+run_driver() {
+  rc=0
+  PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+    GHOST_WISPR_JOIN_AGENTS="$TEST_AGENTS" GHOST_WISPR_JOIN_POLL_S=0.1 \
+    timeout 2400 bash "$repo/deploy/pi/accept-agent-join.sh" "$@" >"$work/out" 2>&1 </dev/null || rc=$?
+}
+
+want_rc() { [[ $rc == "$1" ]] || fail "exit status $rc, want $1"; }
+want_line() { grep -Eq -- "$1" "$work/out" || fail "no line matches: $1"; }
+no_line() { ! grep -Eq -- "$1" "$work/out" || fail "a line matches: $1: $(grep -E -- "$1" "$work/out" | head -n 1)"; }
+# sends BODY: how many times Dispatch was asked to send BODY.
+sends() { python3 "$FAKE" read | jq --arg b "$1" '[.sends[] | select(.body == $b)] | length'; }
+sends_to() { python3 "$FAKE" read | jq --arg b "$1" --arg s "$2" '[.sends[] | select(.body == $b and .session == $s)] | length'; }
+readonly join_text="Join Ghost Wispr, we're doing stuff" leave_text='Leave Ghost Wispr'
+
+# ---- usage ----
+
+setup
+run_driver
+want_rc 1
+want_line 'usage'
+[[ $(sends "$join_text") == 0 ]] || fail 'it sent a join request with no --runs'
+name='--runs 0'
+run_driver --runs 0
+want_rc 1
+want_line 'usage'
+name='--runs and --tell-agent'
+run_driver --runs 1 --tell-agent "${ids[0]}"
+want_rc 1
+want_line 'usage'
+name='no socket'
+rc=0
+PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_JOIN_AGENTS="$TEST_AGENTS" \
+  bash "$repo/deploy/pi/accept-agent-join.sh" --runs 1 >"$work/out" 2>&1 </dev/null || rc=$?
+want_rc 1
+want_line 'socket'
+[[ ! -s $TEST_LOG/tailscale ]] || fail 'it reached the Pi with no socket'
+
+# A read of the Pi's clock that fails stops the driver as UNKNOWN before its control starts. Break it
+# catches: a driver that reads the clock in a command substitution, where the UNKNOWN ends only the
+# subshell and its line becomes the time the driver goes on with.
+setup clock-fails
+touch "$TEST_LOG/clock-fails"
+run_driver --runs 1 --window 2
+rm -f -- "$TEST_LOG/clock-fails"
+want_rc 2
+want_line "^UNKNOWN: cannot read the Pi's clock over Tailscale SSH as $TEST_PI: fake tailscale: the connection dropped\$"
+no_line '^PASS: control: '
+[[ $(sends "$join_text") == 0 ]] || fail 'it sent a join request with no time to read the journal from'
+
+for scenario in eight-agents two-groups repeated-agent; do
+  setup "$scenario"
+  run_driver --runs 1 --window 2
+  want_rc 1
+  want_line '^REFUSED: .*agents file'
+  [[ $(sends "$join_text") == 0 ]] || fail 'it sent a join request'
+done
+
+# ---- a whole check that passes ----
+
+setup pass
+run_driver --runs 2 --window 10
+want_rc 0
+want_line "^REVISIONS: driver $driver_rev unit $release_rev\$"
+for id in "${ids[@]:0:9}"; do
+  want_line "^PASS: precondition: $id prints GHOST_WISPR_HOST https://ghost-wispr\\.example-tailnet\\.ts\\.net\$"
+  want_line "^PASS: precondition: $id lists the ghost-wispr skill in omp skill list\$"
+  want_line "^PASS: precondition: $id started .* after the catalog pin moved"
+  for run in 1 2; do
+    want_line "^PASS: run $run: $id is in the list of agents that listen to 20270102100000, [0-9]+ s after the join request\$"
+    want_line "^PASS: run $run: $id read a range of 20270102100000 as the reader, [0-9]+ s after the join request\$"
+    want_line "^PASS: run $run: $id left the list of agents that listen, [0-9]+ s after the leave request\$"
+  done
+  [[ $(sends_to "$join_text" "$id") == 2 && $(sends_to "$leave_text" "$id") == 2 ]] \
+    || fail "$id got $(sends_to "$join_text" "$id") join and $(sends_to "$leave_text" "$id") leave requests, want 2 of each"
+done
+want_line '^PASS: precondition: the catalog example-org/example-catalog pins ghost-wispr at a{40}, since '
+want_line "^PASS: precondition: the unit runs $release_rev, which holds the driver revision $driver_rev\$"
+want_line '^PASS: precondition: the unit records 20270102100000, which is not a test session, and its list of joined agents answers'
+want_line '^PASS: control: the test Envoy session [0-9a-f-]{36} is in the list of agents that listen to 20270102100000'
+want_line '^PASS: control: the log shows the test Envoy session [0-9a-f-]{36} read a range of 20270102100000 as the reader'
+want_line '^PASS: control: the test Envoy session [0-9a-f-]{36} left the list'
+want_line "^PASS: negative control: $control, which lacks the skill, is not in the list of agents that listen to 20270102100000"
+want_line "^PASS: negative control: the log holds no read by $control, and it shows the driver's marker read"
+want_line '^RESULT: PASS'
+[[ $(sends_to "$join_text" "$control") == 1 ]] || fail 'the agent without the skill did not get one join request'
+python3 "$FAKE" read | jq -e '[.sends[] | select(.delivery != "steer")] | length == 0' >/dev/null \
+  || fail 'a request went out in a delivery other than steer, which each agent advertises'
+# The control's JOIN went to the voice's own Envoy session, from the unit's binary.
+python3 "$FAKE" read | jq -e '[.joins[] | select(.title == "Ghost Wispr test agent")] | length == 1' >/dev/null \
+  || fail 'the test Envoy session did not join once'
+# No word of the meeting: the driver read each range to a discard.
+no_line 'xyzzy'
+
+# An agent session that advertises aside and not steer gets aside.
+setup aside-only
+run_driver --runs 1 --window 10
+want_rc 0
+python3 "$FAKE" read | jq -e --arg s "${ids[2]}" '[.sends[] | select(.session == $s and .delivery != "aside")] | length == 0' >/dev/null \
+  || fail 'the agent that advertises aside alone got another delivery'
+
+# An agent that joins late, within the window, passes.
+setup agent-joins-late
+run_driver --runs 1 --window 10
+want_rc 0
+want_line "^PASS: run 1: ${ids[7]} is in the list"
+
+# ---- the runs' judgements ----
+
+setup agent-never-joins
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: run 1: ${ids[1]} is not in the list of agents that listen to 20270102100000 within 3 s of the join request"
+want_line "^PASS: run 1: ${ids[0]} is in the list"
+want_line '^RESULT: FAIL'
+
+setup agent-joins-no-read
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^PASS: run 1: ${ids[2]} is in the list"
+want_line "^FAIL: run 1: ${ids[2]} read no range of 20270102100000 as the reader within 3 s of the join request"
+
+setup agent-reads-as-other
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: run 1: ${ids[4]} read no range of 20270102100000 as the reader"
+
+setup agent-reads-other-meeting
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: run 1: ${ids[5]} read no range of 20270102100000 as the reader"
+
+setup agent-never-leaves
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: run 1: ${ids[6]} is still in the list of agents that listen 3 s after the leave request"
+
+# A row of an earlier join that ended is in the list, with its leave time: it is no join now.
+setup stale-left-row
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: run 1: ${ids[1]} is not in the list of agents that listen"
+
+setup meeting-changes
+run_driver --runs 1 --window 5
+want_rc 2
+want_line '^UNKNOWN: run 1: the unit records 20270102110000 now, not 20270102100000'
+
+setup dispatch-refuses
+run_driver --runs 1 --window 3
+want_rc 2
+want_line '^UNKNOWN: .*Dispatch did not send'
+
+# ---- the controls ----
+
+for scenario in probe-join-ignored no-log probe-leave-ignored; do
+  setup "$scenario"
+  run_driver --runs 1 --window 2
+  want_rc 1
+  want_line '^FAIL: control: .*the check stops'
+  [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request after the control failed'
+done
+
+for scenario in control-joins control-reads; do
+  setup "$scenario"
+  run_driver --runs 1 --window 2
+  want_rc 1
+  want_line "^FAIL: negative control: $control"
+  [[ $(sends "$join_text") == 1 ]] || fail "the agents got join requests after the negative control failed ($(sends "$join_text") sends)"
+done
+
+setup journal-fails
+run_driver --runs 1 --window 2
+want_rc 2
+want_line "^UNKNOWN: .*journal"
+
+# ---- the preconditions ----
+
+for scenario in agent-no-host agent-other-host agent-no-skill agent-before-pin pin-not-moved unit-older no-route; do
+  setup "$scenario"
+  run_driver --runs 1 --window 2
+  want_rc 1
+  want_line '^FAIL: precondition: '
+  want_line '^REFUSED: .*precondition'
+  [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request'
+  python3 "$FAKE" read | jq -e '[.joins[] | select(.title == "Ghost Wispr test agent")] | length == 0' >/dev/null \
+    || fail 'the test Envoy session joined'
+done
+setup agent-no-host
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: ${ids[0]} prints no GHOST_WISPR_HOST"
+setup agent-other-host
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: ${ids[8]} prints GHOST_WISPR_HOST https://other\\.example-tailnet\\.ts\\.net, not https://ghost-wispr\\.example-tailnet\\.ts\\.net"
+setup agent-no-skill
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: ${ids[5]} does not list the ghost-wispr skill in omp skill list"
+setup agent-before-pin
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: ${ids[4]} started .* before the catalog pin moved"
+setup pin-not-moved
+run_driver --runs 1 --window 2
+want_line '^FAIL: precondition: the catalog example-org/example-catalog pins ghost-wispr at b{40}, not a{40}'
+setup unit-older
+run_driver --runs 1 --window 2
+want_line "^FAIL: precondition: the unit runs $other_rev, which does not hold the driver revision $driver_rev"
+setup no-route
+run_driver --runs 1 --window 2
+want_line '^FAIL: precondition: GET /api/sessions/20270102100000/joined-agents answered 404'
+
+for scenario in no-recording test-session control-has-skill reviewer not-live no-delivery already-joined; do
+  setup "$scenario"
+  run_driver --runs 1 --window 2
+  want_rc 1
+  want_line '^REFUSED: '
+  [[ $(sends "$join_text") == 0 ]] || fail 'an agent got a join request'
+done
+
+setup unit-unknown
+run_driver --runs 1 --window 2
+want_rc 2
+want_line '^UNKNOWN: .*git fetch'
+
+setup dispatch-list-fails
+run_driver --runs 1 --window 2
+want_rc 2
+want_line "^UNKNOWN: .*Dispatch's list of agent sessions"
+
+setup gh-fails
+run_driver --runs 1 --window 2
+want_rc 2
+want_line '^UNKNOWN: .*catalog'
+
+# A driver checkout with a change to the driver is not the driver revision.
+name='changed driver'
+setup
+printf '\n# a change\n' >>"$repo/deploy/pi/accept-agent-join.sh"
+run_driver --runs 1 --window 2
+git -C "$repo" checkout -q -- deploy/pi/accept-agent-join.sh
+want_rc 2
+want_line '^UNKNOWN: .*driver revision'
+
+# ---- tell_agent ----
+
+setup tell-joins
+rc=0
+printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 5 \
+  >"$work/out" 2>&1 || rc=$?
+want_rc 0
+want_line "^REVISIONS: driver $driver_rev unit $release_rev\$"
+want_line 'Wispr, ask test agent 0 to join this meeting'
+want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to 20270102100000"
+want_line "^PASS: tell_agent: ${ids[0]} left the list of agents that listen"
+[[ $(sends "$join_text") == 0 && $(sends_to "$leave_text" "${ids[0]}") == 1 ]] \
+  || fail 'tell_agent sent a join request, or not one leave request'
+
+name='tell_agent, nobody joins'
+setup
+rc=0
+printf 'done\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
+  >"$work/out" 2>&1 || rc=$?
+want_rc 1
+want_line "^FAIL: tell_agent: ${ids[0]} is not in the list of agents that listen to 20270102100000 within 2 s"
+
+name='tell_agent, no person'
+setup tell-joins
+rc=0
+printf 'no\n' | PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
+  GHOST_WISPR_JOIN_POLL_S=0.1 timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 2 \
+  >"$work/out" 2>&1 || rc=$?
+want_rc 2
+want_line '^UNKNOWN: tell_agent: no person'
+
+name='done'
+printf 'accept agent join test passed: usage, the agents file, a passing check of 2 runs, the runs'"'"' judgements, both controls, the preconditions, a changed driver and tell_agent\n'

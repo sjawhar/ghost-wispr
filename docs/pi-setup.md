@@ -3004,6 +3004,75 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     start of this section, in place of a checkout of the commit the Pi runs, and run the same
     command before and after the Pi updates.
 
+## Accept an agent's join
+
+`deploy/pi/accept-agent-join.sh` is the driver of the check `c-agent-joins`: real agent sessions,
+each asked through Dispatch, join a meeting that the unit records, read its lines from the unit's
+API, and leave. It runs on a tailnet member device, not on the Pi, from the root of a Ghost Wispr
+checkout at the commit the driver comes from, with `dispatch` signed in as a session whose
+credential may send to an agent (the person scope), `gh` signed in, and `jq`. It reaches the unit
+through Tailscale SSH as `ghost-wispr`, on the socket of the device's own `tailscaled`, and reads
+the unit's API on the Pi's loopback and the unit's journal there (`sudo -n journalctl`). It prints
+ids, counts and times, never a word of the meeting.
+
+```bash
+git fetch origin
+GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock GHOST_WISPR_JOIN_AGENTS=agents.json \
+  bash deploy/pi/accept-agent-join.sh --runs 3
+```
+
+The agents file is JSON, and stays out of the checkout: it names private sessions and commands.
+
+```json
+{"catalog": {"repo": "OWNER/REPO", "path": "PATH/marketplace.json", "plugin": "ghost-wispr", "pin": "SHA"},
+ "agents": [{"session": "ID", "group": "NAME", "exec": ["COMMAND", "ARG"]}],
+ "control": {"session": "ID", "exec": ["COMMAND", "ARG"]}}
+```
+
+- `catalog` is the plugin catalog that installs the skill: its repository, the path of its catalog
+  file, the skill's plugin there, and the commit of this repository it must pin.
+- `agents` are the nine agent sessions, three in each of three groups, one group for each place the
+  sessions run, each by its Dispatch session id. That id is its Envoy session id, which the unit
+  keeps as the joined agent and logs as the reader. Each session must have started after the
+  catalog's pin moved: the driver reads the start from the id, a version 7 UUID.
+- `control` is one agent session without the skill.
+- `exec` runs one shell command in the session's own environment: the driver adds the command as
+  one more argument, for example `["ssh", "HOST"]` or `[..., "--", "bash", "-lc"]`.
+
+The driver names both revisions (`REVISIONS: driver R unit C`), then reads four preconditions and
+stops before it asks any agent anything if one fails: each session prints `GHOST_WISPR_HOST` as
+`https://` and `PI_HOST`; the catalog pins the plugin at the `pin` commit, each session started
+after that, and each lists `ghost-wispr` in `omp skill list` (the control session must not); the
+unit runs a commit that holds the driver's commit; and the unit records a meeting that is not a test
+session, whose list of joined agents answers. So run it during a meeting that people hold, not a
+test recording.
+
+Then the control, in both directions. The driver's own test Envoy session (`ghost-wispr
+agent-probe` on the unit, as the unit runs it) sends the voice `JOIN`; the list must show it, the
+journal must show the range the driver reads as that session, and the list must drop it after its
+`LEAVE`, or the check stops. Then the control session gets the join request, and for the whole
+window neither the list nor the journal may show it, while the journal shows a read the driver
+makes as a marker reader of its own. Each run then sends each of the nine "Join Ghost Wispr, we're
+doing stuff"; each must be in the list of agents that still listen, and the journal must hold a
+segments read of the meeting with its session id as the reader. Then each gets "Leave Ghost
+Wispr", and the list of agents that still listen must drop it. The window for each wait is 600 s,
+or `--window SECONDS`.
+
+The `tell_agent` part runs once, when the Pi may make sound, with a person at the unit:
+
+```bash
+GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock \
+  bash deploy/pi/accept-agent-join.sh --tell-agent SESSION
+```
+
+It prints the words the person says ("Wispr, ask TITLE to join this meeting", with the title that
+Dispatch gives the session), waits for `done` on the terminal, and then for the session in the list;
+then it sends the session the leave request, and the list must drop it.
+
+Each run prints `PASS`, `FAIL`, `UNKNOWN`, `REFUSED` and `NOTE` lines and one `RESULT` line. Exit
+status: 0 all passed, 1 a check failed or the driver refused to start, 2 `UNKNOWN`. When the driver
+stops early, it sends each session it asked to join the leave request.
+
 ## Accept slice 1
 
 Run the acceptance driver from a tailnet member device, in a Ghost Wispr checkout, after the
