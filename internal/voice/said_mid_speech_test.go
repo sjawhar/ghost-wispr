@@ -74,7 +74,12 @@ var midSpeechEnds = []string{"pause", "stop", "end with the gate open", "crash a
 // notice and the said and reply rows of the record, as at kind text/status.
 func (m *midSpeech) end(how string) (owed, record []string) {
 	m.t.Helper()
-	m.c.barrier(m.t)
+	// A conversation that keeps no session closes once its exchange ends,
+	// and then takes no event: each send already waited until the loop
+	// handled its event.
+	if !m.c.deliver(TalkEvent{}) && !m.c.isClosed() {
+		m.t.Fatal("the loop did not read the conversation's events")
+	}
 	switch how {
 	case "pause", "crash after a pause wrote the rows":
 		m.r.closeGate()
