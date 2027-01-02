@@ -589,14 +589,16 @@ run_negative_control() {
     ((SECONDS < deadline)) || break
     sleep "$poll_s"
   done
-  [[ $marked == true ]] \
-    || unknown "negative control: the unit's journal since the join request shows no read by the driver's marker $marker, so the read of the journal saw nothing of the window"
+  # The list and a read by the control are judged first: each is a FAIL whatever the journal showed.
+  # Only the log's lack of a read needs the marker, which shows the journal's read saw the window.
   if [[ $joined == true ]]; then
     fail "negative control: $control, which lacks the skill, was in the list of agents that listen to $meeting after the join request: the list does not tell an agent with the skill from one without; the check stops"
   fi
   if [[ $read == true ]]; then
     fail "negative control: $control, which lacks the skill, read a range as the reader after the join request: the log does not tell an agent with the skill from one without; the check stops"
   fi
+  [[ $marked == true ]] \
+    || unknown "negative control: the unit's journal since the join request shows no read by the driver's marker $marker, so the read of the journal saw nothing of the window"
   pass "negative control: $control, which lacks the skill, is not in the list of agents that listen to $meeting for the $window s after the join request"
   pass "negative control: the log holds no read by $control, and it shows the driver's marker read"
   send_to "$control" "$leave_text"

@@ -294,7 +294,8 @@ def journal(since):
         if has(s, "journal-fails"):
             sys.stderr.write("Failed to open journal: permission denied\n")
             return 1
-        lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now]
+        blind = s.get("blind_from")
+        lines = [e["line"] for e in s["journal"] if since <= e["t"] <= now and not (blind and e["t"] >= blind)]
     for i in range(3):
         print('{"timestamp":"%s","level":"INFO","message":"pointer round","agents":%d}' % (iso(now), i))
     for line in lines:
@@ -460,6 +461,9 @@ def probe(args):
                     add_join(s, session, "Ghost Wispr test agent", time.time())
                 elif text == "LEAVE" and not has(s, "probe-leave-ignored"):
                     leave(s, session, time.time())
+                if text == "LEAVE" and has(s, "journal-blind"):
+                    # journal-blind: from the control's LEAVE on, the journal shows no new line.
+                    s["blind_from"] = time.time()
         emit("told", to=tell_to)
         # The listening probe prints a received line for each message its session gets, between its
         # other lines: after the JOIN, the voice points the new agent at the meeting's first line.
@@ -845,6 +849,14 @@ setup journal-fails
 run_driver --runs 1 --window 2
 want_rc 2
 want_line "^UNKNOWN: .*journal"
+
+# A control session in the list fails the negative control also when the journal's read shows
+# nothing of its window: the list needs no marker.
+setup control-joins journal-blind
+run_driver --runs 1 --window 3
+want_rc 1
+want_line "^FAIL: negative control: $control, which lacks the skill, was in the list"
+no_line '^UNKNOWN: '
 
 # ---- the preconditions ----
 
