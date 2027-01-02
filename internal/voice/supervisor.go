@@ -459,6 +459,7 @@ type loopCall struct {
 	ex        *loopExchange
 	row       *loopRow
 	cancel    context.CancelFunc
+	erased    int  // how often words of ex's meeting were deleted when the call came
 	settled   bool // delivered, withdrawn, refused or dropped: nothing more
 	queued    bool // accepted by the operation queue, still withdrawable
 	cancelled bool
@@ -810,8 +811,8 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 }
 
 // SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
-// each, and the exchanges bound to them, whose later calls are refused with
-// no row. An answer that waits for a start that is one of them goes with it,
+// each, and the exchanges bound to them, or that wait for one of them to start,
+// whose later calls are refused with no row. An answer that waits for a start that is one of them goes with it,
 // and the log of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
@@ -823,7 +824,11 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		l.saved, l.savedFor = nil, ""
 	}
 	forget := func(ex *loopExchange) {
-		if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
+		id := ex.sessionID
+		if !ex.bound {
+			id = l.sessionOfExchangeLocked(ex)
+		}
+		if id != "" && slices.Contains(sessionIDs, id) {
 			ex.deleted = true
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
@@ -3271,8 +3276,14 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		l.answerRefusedLocked(c, refusedDeleted)
 		return
 	}
+	if tk.closeAtEnd != "" && c.call.Name == "file_issue" {
+		c.settled = true
+		l.answerRefusedLocked(c, tk.closeAtEnd)
+		return
+	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
 	l.bindLocked(ex)
+	c.erased = ex.meeting.erased
 	tk.calls[c.call.ID] = c
 	switch {
 	case !ex.bound:
@@ -3321,7 +3332,7 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
-	c.call.Talk, c.call.Deleted = l.talkOf(ex.meeting), l.deletedSinceLocked(ex.meeting)
+	c.call.Talk, c.call.Deleted = l.talkOf(ex.meeting), l.deletedSince(ex.meeting, c.erased)
 	if l.cfg.Recorder != nil {
 		c.call.Record = l.recordOfCall(c, ex.sessionID)
 	}
@@ -4136,10 +4147,9 @@ func (l *Loop) talkOf(m *loopMeeting) func(int) tools.Talk {
 	}
 }
 
-// deletedSinceLocked is a call's Deleted: whether words of m were deleted after
-// now. As talkOf, it holds m alone.
-func (l *Loop) deletedSinceLocked(m *loopMeeting) func() bool {
-	before := m.erased
+// deletedSince is a call's Deleted: whether words of m were deleted after the
+// call came, when they had been before times. As talkOf, it holds m alone.
+func (l *Loop) deletedSince(m *loopMeeting, before int) func() bool {
 	return func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -4171,6 +4181,9 @@ func (l *Loop) joinMeetingLocked(ex *loopExchange, sessionID string) {
 	}
 	for _, line := range own.lines {
 		line.Exchange = ex.n
+	}
+	for _, c := range ex.waiting { // m's deletes before now are none since c came
+		c.erased += m.erased - own.erased
 	}
 	// Lines of an exchange that took the meeting before ex can have come
 	// between ex's: the meeting keeps the order they came in.

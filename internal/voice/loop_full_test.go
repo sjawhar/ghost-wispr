@@ -10,9 +10,11 @@ package voice
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,20 +166,30 @@ func (d deletesFirst) Run(ctx context.Context, call tools.Call) tools.Result {
 }
 
 // TestADeleteRightAfterTheVoicesCallFilesNothing fails if a call that the loop
-// started before a segment delete files an issue, though the set reads the
-// meeting only after the delete and the room asks for an issue again: its title
-// can hold the deleted words. The controls: it files with no delete, and so
-// does a call that the voice made after the delete.
+// took before a delete files an issue after it: its title can hold the deleted
+// words. It also fails if a conversation that the delete left open files one: it
+// still holds those words, and no model is asked about them. The controls: with
+// no delete the issue is filed, and so is one that the room asks for, with its
+// title, in the next conversation after the delete.
 func TestADeleteRightAfterTheVoicesCallFilesNothing(t *testing.T) {
 	runParallel(t)
-	const again = "Wispr, file it in garden."
+	const mark, again = "KESTREL-MARK", "Wispr, file it in garden."
 	for _, tc := range []struct {
-		name          string
-		before, after bool // the delete comes before the call, or after it
-	}{{"control: no delete", false, false}, {"control: a delete before the call", true, false}, {"a delete after the call", false, true}} {
+		name                string
+		before, next, after bool // the delete comes before the call, in its conversation or in the one before, or after the call
+		files               bool
+	}{
+		{"control: no delete", false, false, false, true},
+		{"a delete before the call", true, false, false, false},
+		{"control: a delete, and a new request in the next conversation", false, true, false, true},
+		{"a delete after the call", false, false, true, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writer := filingWriter{filed: make(chan dispatch.NewIssue, 4)}
-			namesIt := func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+			writer, marked := filingWriter{filed: make(chan dispatch.NewIssue, 4)}, atomic.Int32{}
+			namesIt := func(_ context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+				if strings.Contains(fmt.Sprint(*q), mark) {
+					marked.Add(1)
+				}
 				return tools.ProjectNamed, nil
 			}
 			r := newLoopRig(t, true, func(cfg *LoopConfig, rig *loopRig) {
@@ -193,18 +205,105 @@ func TestADeleteRightAfterTheVoicesCallFilesNothing(t *testing.T) {
 					}
 				}}
 			})
-			c := r.wake("file an issue in garden: the KESTREL-MARK gate sticks.")
-			if tc.before {
+			c, title := r.wake("file an issue in garden: the KESTREL-MARK gate sticks."), "The KESTREL-MARK gate sticks"
+			if tc.before || tc.next {
 				r.l.SegmentsDeleted("sess-1")
+			}
+			if tc.before {
 				r.hear(again, true)
 			}
-			if !c.send(fileIssueIn(r, "c1", "GARDEN", "The KESTREL-MARK gate sticks")) {
+			if tc.next {
+				r.endExchange()
+				eventually(t, "the conversation of the deleted words closes", c.isClosed)
+				c, title = r.wake("file an issue in garden: the hinge creaks."), "The hinge creaks"
+			}
+			if !c.send(fileIssueIn(r, "c1", "GARDEN", title)) {
 				t.Fatal("the loop did not take the call")
 			}
 			eventually(t, "the voice's answer", func() bool { return len(c.answersNow()) == 1 })
 			a := c.answersNow()[0].result
-			if filed := len(writer.filed) == 1; filed == tc.after || (a.Status == tools.StatusOK) == tc.after || strings.Contains(a.Output, "were deleted while the issue was checked") != tc.after {
+			if filed := len(writer.filed) == 1; filed != tc.files || (a.Status == tools.StatusOK) != tc.files ||
+				strings.Contains(a.Output, "were deleted while the issue was checked") != tc.after || strings.Contains(a.Output, refusedErased) != tc.before {
 				t.Errorf("%d issues filed, and the voice hears %+v", len(writer.filed), a)
+			}
+			if tc.before || tc.next || tc.after {
+				if marked.Load() != 0 {
+					t.Errorf("%d requests to a model hold the deleted words", marked.Load())
+				}
+				for len(writer.filed) > 0 {
+					if n := <-writer.filed; strings.Contains(n.Title+n.Body, mark) {
+						t.Errorf("the issue filed holds the deleted words: %+v", n)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestADeleteWhileACallWaitsForItsSessionFilesNothing fails if a call that came
+// before its exchange had a recorder session files an issue, or has a model read
+// the deleted words, after that session's words were deleted: also where the loop
+// hears of the session's start only after the delete. The control: with no delete
+// the issue is filed.
+func TestADeleteWhileACallWaitsForItsSessionFilesNothing(t *testing.T) {
+	runParallel(t)
+	segments := func(l *Loop) { l.SegmentsDeleted("sess-1") }
+	session := func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }
+	for _, tc := range []struct {
+		name string
+		del  func(*Loop)
+		told bool // the loop hears of the start before the delete
+	}{
+		{"control: no delete", nil, false},
+		{"its words, told of the start before", segments, true}, {"its words, told of the start after", segments, false},
+		{"the session, told of the start before", session, true}, {"the session, told of the start after", session, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer, gate, marked := filingWriter{filed: make(chan dispatch.NewIssue, 4)}, make(chan struct{}), atomic.Int32{}
+			names := func(_ context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+				select {
+				case <-gate: // asked after the delete
+					if strings.Contains(fmt.Sprint(*q), "KESTREL") {
+						marked.Add(1)
+					}
+				default:
+					<-gate
+				}
+				return tools.ProjectNamed, nil
+			}
+			r := newLoopRig(t, true, func(cfg *LoopConfig, rig *loopRig) {
+				noSession(rig)
+				cfg.Tools = tools.New(&tools.Config{Writer: writer, Store: filingStore{}, RequestStands: standsToAll, NamesProject: names,
+					ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }})
+			})
+			c := r.wake("file an issue in garden: the KESTREL gate sticks.")
+			if !c.send(fileIssueIn(r, "c1", "GARDEN", "The KESTREL gate sticks")) {
+				t.Fatal("the loop did not take the call")
+			}
+			c.barrier(t)
+			r.l.mu.Lock()
+			waits := r.l.ex != nil && len(r.l.ex.waiting) == 1
+			r.l.mu.Unlock()
+			if !waits {
+				t.Fatal("control: the call does not wait for its session")
+			}
+			startSettles(r)
+			if tc.told {
+				r.l.SessionStarted("sess-1", 1)
+			}
+			if tc.del != nil {
+				tc.del(r.l)
+			}
+			close(gate)
+			r.hear("Wispr, file it in garden.", true)
+			r.l.SessionStarted("sess-1", 1)
+			eventually(t, "the voice's answer", func() bool { return len(c.answersNow()) == 1 })
+			a := c.answersNow()[0].result
+			if filed := len(writer.filed) == 1; filed != (tc.del == nil) || (a.Status == tools.StatusOK) != filed {
+				t.Errorf("%d issues filed, and the voice hears %+v", len(writer.filed), a)
+			}
+			if tc.del != nil && marked.Load() != 0 {
+				t.Errorf("%d requests to a model hold the deleted words", marked.Load())
 			}
 		})
 	}
