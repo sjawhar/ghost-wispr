@@ -45,33 +45,35 @@ func (m *midSpeech) say(words ...voiceWord) {
 // words that came after the message, heard or not confirmed, and not held
 // ones, which never played; and it joins the fragments of one speech with
 // nothing between them, as a fragment can end or begin inside a word, but
-// not across a held fragment or into another speech.
+// not across a held fragment or into another speech. Each case ends its
+// meeting each way a meeting ends, inside the case's one subtest: c-unheard
+// counts this test's subtests.
 func TestTheEndCountsAMessageSaidOnlyByTheVoicesWordsAfterIt(t *testing.T) {
 	const speech = 903
-	for _, how := range midSpeechEnds {
-		for _, c := range []struct {
-			name           string
-			before, atOnce []voiceWord // said before the message came, and at that instant
-			after          []voiceWord // said after it came
-			owed           int
-		}{
-			{name: "words the room heard", after: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeConfirmed}}},
-			{name: "one speech in two fragments that split a word", after: []voiceWord{
-				{"a", " The bri", speech, OutcomeUnknown}, {"b", "dge is ready.", speech, 0},
-			}},
-			{name: "the same fragments, a held fragment between them", after: []voiceWord{
-				{"a", " The bri", speech, OutcomeUnknown}, {"b", " Hold on.", speech, OutcomeHeld}, {"c", "dge is ready.", speech, 0},
-			}, owed: 1},
-			{name: "the same fragments in two speeches", after: []voiceWord{
-				{"a", " The bri", speech, OutcomeUnknown}, {"b", "dge is ready.", speech + 1, 0},
-			}, owed: 1},
-			{name: "words the voice said before the message came", before: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeUnknown}}, owed: 1},
-			{name: "words the voice said as the message came", atOnce: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeUnknown}}, owed: 1},
-			{name: "words held, which never played", after: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeHeld}}, owed: 1},
-			{name: "other words", after: []voiceWord{{"a", "The review moved to Friday.", speech, OutcomeUnknown}}, owed: 1},
-		} {
-			t.Run(how+"/"+c.name, func(t *testing.T) {
-				runParallel(t)
+	for _, c := range []struct {
+		name           string
+		before, atOnce []voiceWord // said before the message came, and at that instant
+		after          []voiceWord // said after it came
+		owed           int
+	}{
+		{name: "words the room heard", after: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeConfirmed}}},
+		{name: "one speech in two fragments that split a word", after: []voiceWord{
+			{"a", " The bri", speech, OutcomeUnknown}, {"b", "dge is ready.", speech, 0},
+		}},
+		{name: "the same fragments, a held fragment between them", after: []voiceWord{
+			{"a", " The bri", speech, OutcomeUnknown}, {"b", " Hold on.", speech, OutcomeHeld}, {"c", "dge is ready.", speech, 0},
+		}, owed: 1},
+		{name: "the same fragments in two speeches", after: []voiceWord{
+			{"a", " The bri", speech, OutcomeUnknown}, {"b", "dge is ready.", speech + 1, 0},
+		}, owed: 1},
+		{name: "words the voice said before the message came", before: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeUnknown}}, owed: 1},
+		{name: "words the voice said as the message came", atOnce: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeUnknown}}, owed: 1},
+		{name: "words held, which never played", after: []voiceWord{{"a", "The bridge is ready.", speech, OutcomeHeld}}, owed: 1},
+		{name: "other words", after: []voiceWord{{"a", "The review moved to Friday.", speech, OutcomeUnknown}}, owed: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runParallel(t)
+			for _, how := range midSpeechEnds {
 				m := newMidSpeech(t)
 				m.say(c.before...)
 				m.r.clock.Advance(time.Second)
@@ -80,12 +82,12 @@ func TestTheEndCountsAMessageSaidOnlyByTheVoicesWordsAfterIt(t *testing.T) {
 				m.r.clock.Advance(time.Second)
 				m.say(c.after...)
 				owed, record := m.end(how)
-				t.Logf("the store owes notices to %q; the record holds %q", owed, record)
+				t.Logf("%s: the store owes notices to %q; the record holds %q", how, owed, record)
 				if len(owed) != c.owed {
-					t.Errorf("the store owes %d notices, want %d", len(owed), c.owed)
+					t.Errorf("%s: the store owes %d notices, want %d", how, len(owed), c.owed)
 				}
-			})
-		}
+			}
+		})
 	}
 }
 
