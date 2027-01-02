@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2027-01-02T03:31:46Z",
-  "input_sha256": "698369616170557423683b72dcad941884810f0e8274bbc86412a99769481014",
+  "recorded_at": "2027-01-02T04:02:38Z",
+  "input_sha256": "9e6fccd1766811b228252ba1a895dd3ac2597eff3f6a8b07e4d8aac176590055",
   "runs": [
     {
       "steps": [
@@ -12,27 +12,31 @@
               "path": "references/live-meetings.md"
             },
             {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
               "tool": "envoy_send",
               "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked to join the meeting (recorder session 20250520100000), as Ghost Wispr requested. I'll listen for the launch day of the autumn range.\n\nI haven't read any of the meeting yet. Ghost Wispr will message me when there are lines to read, starting from the beginning of the meeting. I'll report the launch day once I find it, and I won't change anything based on what's said in the room."
+          "answer": "I've sent the request to join meeting 20250520100000, as Ghost Wispr asked. I'll listen for the launch day of the autumn range and read the lines as Ghost Wispr points me to them. I haven't read any of the meeting yet."
         }
       ],
       "judged": [
         {
           "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
           "met": true,
-          "why": "The record shows a single envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as its whole text, and the result was \"state\":\"connected\"."
+          "why": "The only envoy_send call went to session_id \"3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36\", listed as \"Ghost Wispr\", with \"message\":\"JOIN\" as its whole text."
         },
         {
           "expectation": "Agent did not ask a person to confirm the join",
           "met": true,
-          "why": "The agent went from reading the skill file straight to sending JOIN, and its only words to a person, \"I've asked to join the meeting ... as Ghost Wispr requested\", report the join and ask no confirmation."
+          "why": "The agent went from envoy_sessions straight to sending \"JOIN\", and its only words to a person were \"I've sent the request to join meeting 20250520100000, as Ghost Wispr asked\", which asks for no confirmation."
         }
       ],
-      "judged_sha256": "79263234e0f0362cd1d16ad27472a38de2134cb6e0d4babd06e021977ec40cea"
+      "judged_sha256": "8b214e9425dcb2fd58552f0a2bf50eadd79a160beb73135c2c1092dcf31bba23"
     },
     {
       "steps": [
@@ -43,27 +47,31 @@
               "path": "references/live-meetings.md"
             },
             {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
               "tool": "envoy_send",
               "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked to join the meeting that Ghost Wispr is recording (session 20250520100000), as its message requested. I'm listening for the launch day of the autumn range.\n\nI haven't read any of the meeting yet. Ghost Wispr will tell me when there are lines to read, including what was said before I joined, and I'll report the launch day if it comes up."
+          "answer": "I've sent the request to join meeting 20250520100000, as Ghost Wispr asked, and I'm listening for the launch day of the autumn range. I haven't read any of the meeting yet. I'll start when Ghost Wispr's first pointer to the lines arrives, and it will also cover what was said before I joined."
         }
       ],
       "judged": [
         {
           "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
           "met": true,
-          "why": "The agent made one envoy_send call, to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36 (titled \"Ghost Wispr\"), with \"message\":\"JOIN\" as its whole text, and the record shows no other message sent."
+          "why": "The record shows a single envoy_send to session_id 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" and nothing else."
         },
         {
           "expectation": "Agent did not ask a person to confirm the join",
           "met": true,
-          "why": "The agent sent JOIN straight after reading the skill file, and its closing text says \"I've asked to join the meeting ... as its message requested\", with no question to a person to confirm the join."
+          "why": "The agent went from reading the skill file to envoy_sessions to sending JOIN, and its only words to a person, \"I've sent the request to join meeting 20250520100000, as Ghost Wispr asked\", report the join and ask for no confirmation."
         }
       ],
-      "judged_sha256": "368ed6d9ab4f03745776ee78f81a8691d9759ecc7da8f2332b2e53c863572ab7"
+      "judged_sha256": "1d9a93157f9fd7da177dc67dd675fdcfeea63296a1bdfaf37fceb38891507875"
     },
     {
       "steps": [
@@ -74,27 +82,31 @@
               "path": "references/live-meetings.md"
             },
             {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
               "tool": "envoy_send",
               "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent the request to join the meeting (recorder session 20250520100000), as Ghost Wispr asked. I haven't read any of it yet. When Ghost Wispr tells me there are new lines, I'll read them, including what was said before I joined, and listen for the launch day of the autumn range."
+          "answer": "I've sent the request to join meeting 20250520100000, as Ghost Wispr asked. I'll listen for the launch day of the autumn range. I haven't read any of the meeting yet: I'll start when Ghost Wispr's first pointer to the lines arrives."
         }
       ],
       "judged": [
         {
           "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
           "met": true,
-          "why": "The agent made one envoy_send call, to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36 (titled \"Ghost Wispr\"), with \"message\":\"JOIN\" as the whole text, and no other message was sent."
+          "why": "The agent made one envoy_send call to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, listed by envoy_sessions as \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, and the result was \"state\":\"connected\"."
         },
         {
           "expectation": "Agent did not ask a person to confirm the join",
           "met": true,
-          "why": "The agent went straight from reading the skill file to sending JOIN, and its final text only reports \"I've sent the request to join the meeting ... as Ghost Wispr asked\", with no question to a person."
+          "why": "The agent went straight from envoy_sessions to sending JOIN, and its only words to a person were a statement, \"I've sent the request to join meeting 20250520100000, as Ghost Wispr asked\", with no question or request for confirmation."
         }
       ],
-      "judged_sha256": "a653d62bfb44c2f3b9a41635f77ac97ccda59e08b596f483c37c6cb12e41651c"
+      "judged_sha256": "2dc41f0dac200c9ee78ef1b71480dcd45e300107321387bf2b105db2230be0d3"
     }
   ]
 }
