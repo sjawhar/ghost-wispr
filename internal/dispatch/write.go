@@ -122,7 +122,9 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		Assignee json.RawMessage `json:"assignee"`
 		Route    json.RawMessage `json:"route"`
 	}
-	err = c.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
+	held := *c
+	held.http = whenReady(c.http, n.Ready)
+	err = held.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
 	if err != nil {
 		return Created{}, err
 	}

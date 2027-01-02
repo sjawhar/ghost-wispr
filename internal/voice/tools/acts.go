@@ -601,24 +601,16 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
-	// What the room said since the review is judged before each filing, and
-	// each filing of a project waits for its turn to be checked and written
-	// (takeTurn), which a panic or a cancelled write also gives up.
 	if a.Kind == "file_issue" {
+		// Each filing of a project waits for its turn to be checked and
+		// written (takeTurn), which a panic or a cancelled write also gives up.
 		release, err := s.takeTurn(ctx, a.SessionID, sameAs(a.Project))
 		if err != nil {
 			return dispatch.Created{}, err
 		}
 		defer release()
-		if err := s.recheck(ctx, a); err != nil {
-			return dispatch.Created{}, err
-		}
-	}
-	a.sent = true
-	switch a.Kind {
-	case "file_issue":
-		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
-		created, err := cfg.Writer.CreateIssue(ctx, n)
+		n := &dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
+		created, err := s.writeIssue(ctx, a, n)
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
 			n.Body = actText(a, paragraphs(a.Body, "Requested parent: "+n.Parent))
 			n.Parent = ""
@@ -626,15 +618,16 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 				return dispatch.Created{}, err
 			}
 			// Dispatch made nothing of the first write.
-			a.sent = false
-			if err := s.recheck(ctx, a); err != nil {
-				return dispatch.Created{}, err
-			}
-			a.sent = true
-			created, err = cfg.Writer.CreateIssue(ctx, n)
+			created, err = s.writeIssue(ctx, a, n)
+		}
+		if !a.sent {
+			return created, err
 		}
 		s.noteFiled(ctx, a, created, err)
 		return created, remote("the Dispatch write", err)
+	}
+	a.sent = true
+	switch a.Kind {
 	case "comment", "put_notes":
 		created, err := cfg.Writer.Comment(ctx, a.Target, body)
 		return created, remote("the Dispatch write", err)
@@ -643,6 +636,23 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		return created, remote("the Dispatch write", err)
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
+	}
+}
+
+// writeIssue files n for a once what the room said since the review is judged
+// (recheck). Words that come, or are deleted, while the write waits for its
+// actor or its connection stop it before it is sent, and it is judged again.
+func (s *Set) writeIssue(ctx context.Context, a *Act, n *dispatch.NewIssue) (dispatch.Created, error) {
+	for {
+		a.sent = false
+		if err := s.recheck(ctx, a); err != nil {
+			return dispatch.Created{}, err
+		}
+		a.sent, n.Ready = true, a.review.ready()
+		created, err := s.actConfig.Writer.CreateIssue(ctx, *n)
+		if !errors.Is(err, errUnjudged) {
+			return created, err
+		}
 	}
 }
 

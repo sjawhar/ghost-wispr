@@ -223,7 +223,11 @@ func TestADeleteDuringTheLastReviewFilesNothing(t *testing.T) {
 			}
 			close(answer)
 			r := <-done
-			if filed := len(writer.issues) == 1; filed == deleted || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted || byKeyAlone(r.Output, "GARDEN") != deleted {
+			want := 1
+			if deleted {
+				want = 0
+			}
+			if len(writer.issues) != want || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted || byKeyAlone(r.Output, "GARDEN") != deleted {
 				t.Errorf("deleted %v: %+v, writes %+v", deleted, r, writer.issues)
 			}
 			if reviews.Load() != reviewed || checks.Load() != checked {

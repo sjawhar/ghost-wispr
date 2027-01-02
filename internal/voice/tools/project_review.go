@@ -1424,11 +1424,10 @@ func (s *Set) saidTalk(r *review, t Talk) Talk {
 	return r.talk(from)
 }
 
-// recheck judges a's filing once more right before its write, when the room's
-// words are not those that were judged, or the issues filed from them are not
-// those the request check was told of; nil lets it write. It stops a write
-// whose project the room has since to name by its key. Last of all, as the
-// write starts, it stops one whose words were deleted since its call was made.
+// recheck judges a's filing once more before its write, when the meeting is not
+// as it was judged (judgedAs), or the issues filed from it are not those the
+// request check was told of; nil lets it write. It stops a write whose project
+// the room has since to name by its key.
 func (s *Set) recheck(ctx context.Context, a *Act) error {
 	r := a.review
 	if r == nil {
@@ -1443,22 +1442,37 @@ func (s *Set) recheck(ctx context.Context, a *Act) error {
 		r.held = "key needed"
 		return &writeStopped{refusal}
 	}
-	// The same words from the room, unless a line it said is now more than
-	// one (the recorder can end an interim as two lines), and the same issues
-	// filed in the project.
-	if !sameWords(now, r.judged) || roomLines(now) > 1 && roomLines(r.judged) <= 1 || !slices.Equal(filed, r.filed) {
+	if !judgedAs(now, r.judged) || !slices.Equal(filed, r.filed) {
 		told, yes := s.judge(ctx, r, now, true)
 		if !yes {
 			return &writeStopped{told}
 		}
 		r.judged = r.yesOn
 	}
-	if r.stale() {
-		r.held = "words deleted"
-		return &writeStopped{erasedResult(r.key)}
-	}
 	return nil
 }
+
+// judgedAs reports whether a judgment of judged holds for now: none of its
+// words were deleted since, and the room's are the same, unless a line it said
+// is now more than one (the recorder can end an interim as two lines).
+func judgedAs(now, judged Talk) bool {
+	return now.Erased == judged.Erased && sameWords(now, judged) && (roomLines(now) <= 1 || roomLines(judged) > 1)
+}
+
+// ready is a write's last look at the meeting (dispatch.NewIssue.Ready): one
+// read, under the loop's lock, of the words and of how often any were deleted.
+// It gives errUnjudged where they are not those that recheck let through.
+func (r *review) ready() func() error {
+	judged := r.judged
+	return func() error {
+		if now, _ := r.read(); !judgedAs(now, judged) {
+			return errUnjudged
+		}
+		return nil
+	}
+}
+
+var errUnjudged = errors.New("the meeting changed after the last check of its words")
 
 // writeStopped is a write that recheck stopped before it was sent, with what the
 // voice is told.

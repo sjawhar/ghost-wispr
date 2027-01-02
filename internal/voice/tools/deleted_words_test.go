@@ -256,9 +256,9 @@ func TestNeitherRequestGoesOutAfterADelete(t *testing.T) {
 }
 
 // A call that waits for another call for its issue while words are deleted
-// files nothing, though the room asks for an issue after that: its title can
-// hold the deleted words. The control: with no delete it files, once the other
-// call was refused.
+// files nothing, though the room asks for an issue after that, and no model is
+// asked about it any more: its title can hold the deleted words. The control:
+// with no delete it files, once the other call was refused.
 func TestACallThatWaitsWhileWordsAreDeletedFilesNothing(t *testing.T) {
 	for _, deleted := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -278,10 +278,15 @@ func TestACallThatWaitsWhileWordsAreDeletedFilesNothing(t *testing.T) {
 			synctest.Wait() // the first write is at Dispatch
 			go func() { second <- g.set.Run(context.Background(), g.m.call("call-2", "GARDEN", title)) }()
 			synctest.Wait() // the second call waits for the first
+			asked := func() int {
+				reviews, checks := g.asked(title)
+				return len(reviews) + len(checks)
+			}
 			if deleted {
 				g.m.erase()
 				g.m.room("Wispr, file it in garden.")
 			}
+			before := asked()
 			close(refuse)
 			if r := <-first; r.Status == StatusOK {
 				t.Fatalf("control: the first call: %+v; want it refused", r)
@@ -290,14 +295,18 @@ func TestACallThatWaitsWhileWordsAreDeletedFilesNothing(t *testing.T) {
 			if filed := writes == 2; filed == deleted || (r.Status == StatusOK) == deleted || strings.Contains(r.Output, "were deleted while the issue was checked") != deleted {
 				t.Errorf("deleted %v: %+v after %d writes", deleted, r, writes)
 			}
+			if after := asked() - before; deleted && after != 0 {
+				t.Errorf("%d requests to a model hold the title after the delete", after)
+			}
 		})
 	}
 }
 
 // A call that the voice made before a delete files nothing, also when the set
-// first reads the meeting after it and the room asks for an issue again: its
-// title and text can hold the deleted words. The controls: with no delete it
-// files, and so does a call made after the delete.
+// first reads the meeting after it and the room asks for an issue again, and no
+// model is asked about it: its title and text can hold the deleted words. The
+// controls: with no delete it files, and so does a call made after the delete for
+// an issue that the room asked for since.
 func TestACallMadeBeforeADeleteFilesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -305,15 +314,17 @@ func TestACallMadeBeforeADeleteFilesNothing(t *testing.T) {
 	}{{"no delete", false, false}, {"a delete before the call", true, false}, {"a delete after the call", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newFiledRig(yesToAll, standsToAll)
+			title := "The KESTREL gate"
 			erase := func() {
 				g.m.erase()
-				g.m.room("Wispr, file it in garden.")
+				g.m.room("Wispr, file it in garden: the hinge.")
 			}
 			g.m.room("Wispr, file an issue in garden: the KESTREL gate.")
 			if tc.before {
 				erase()
+				title = "The hinge"
 			}
-			c := g.m.call("call-1", "GARDEN", "The KESTREL gate")
+			c := g.m.call("call-1", "GARDEN", title)
 			if tc.after {
 				erase()
 			}
@@ -321,43 +332,10 @@ func TestACallMadeBeforeADeleteFilesNothing(t *testing.T) {
 			if filed := len(g.writer.titles()) == 1; filed == tc.after || (r.Status == StatusOK) == tc.after || strings.Contains(r.Output, "were deleted while the issue was checked") != tc.after {
 				t.Errorf("%+v, filed %q", r, g.writer.titles())
 			}
-		})
-	}
-}
-
-// A delete after any of a call's reads of the meeting, the last one before the
-// write among them, files nothing, though the room asks for an issue again. The
-// control: with no delete it files, and counts the reads before the write.
-func TestADeleteBeforeTheWriteStartsFilesNothing(t *testing.T) {
-	const title = "The KESTREL gate"
-	play := func(after int) (r Result, filed, reads int) {
-		g := newFiledRig(yesToAll, standsToAll)
-		g.m.room("Wispr, file an issue in garden: the KESTREL gate.")
-		c := g.m.call("call-1", "GARDEN", title)
-		talk, n := c.Talk, atomic.Int32{} // a call's readings are made side by side
-		c.Talk = func(from int) Talk {
-			said := talk(from)
-			if int(n.Add(1)) == after {
-				g.m.erase()
-				g.m.room("Wispr, file it in garden.")
+			if reviews, checks := g.asked(title); (len(reviews)+len(checks) == 0) != tc.after {
+				t.Errorf("%d reviews and %d request checks hold the title", len(reviews), len(checks))
 			}
-			return said
-		}
-		g.writer.hooks[title] = func(context.Context) error {
-			reads = int(n.Load())
-			return nil
-		}
-		r = g.set.Run(context.Background(), c)
-		return r, len(g.writer.titles()), reads
-	}
-	r, filed, reads := play(0)
-	if r.Status != StatusOK || filed != 1 || reads == 0 {
-		t.Fatalf("control: %+v, %d filed after %d reads; want one", r, filed, reads)
-	}
-	for after := 1; after <= reads; after++ {
-		if r, filed, _ := play(after); r.Status == StatusOK || filed != 0 || !strings.Contains(r.Output, "words of this meeting were deleted") {
-			t.Errorf("deleted after read %d of %d: %+v, %d filed", after, reads, r, filed)
-		}
+		})
 	}
 }
 
