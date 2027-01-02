@@ -1929,6 +1929,13 @@ def unheard_send(data):
         write("unheard-held.json", json.dumps({"session": active, "event": event, "at": t, "text": data["message"]}))
     if "unheard-wake" in SCENARIO:
         emit(kind="ws", due=t + 200, event={"type": "voice_wake", "session_id": active})
+    if "unheard-term" in SCENARIO:
+        # unheard-term: the driver is stopped with SIGTERM while its meeting records, as a terminal
+        # closing or a kill does: the driver and its subshells, whose command lines name this case's
+        # speech. (SIGINT cannot reach a driver this test starts in the background.)
+        import subprocess
+        speech = os.path.join(os.path.dirname(os.path.normpath(STATE)), "speech.wav")
+        subprocess.run(["pkill", "-TERM", "-f", "--", "--speech " + speech])
     sent = {"state": "connected", "recipient_state": "live"}
     if "unheard-no-event-id" not in SCENARIO:
         sent["event_id"] = event
@@ -8320,7 +8327,7 @@ readonly unheard_args='--step unheard-notice --speech @speech.wav --event-timeou
 readonly unheard_scenarios=(silent old answer two wrong-text early late slow long other stranger no-key not-held
   wake probe-dies no-event-id test-session short no-sync timeout edge edge-other after resumed creds-unreadable
   delete-refused env-blocked person person-live token-refused token-expired folder-gone folder-late folder-never
-  session-unreadable summary-failed summary-syncing duplicate)
+  session-unreadable summary-failed summary-syncing duplicate term)
 
 run_unheard_notice_cases() {
   local scenario
@@ -8683,6 +8690,13 @@ PY
   expect_rc unheard-summary-syncing 0
   expect_unheard_deleted unheard-summary-syncing echo-1 folder-echo-1
   expect_no_line unheard-summary-syncing 'names no Drive folder:'
+  # The driver is stopped with SIGTERM while its meeting records: the exit pauses the meeting,
+  # deletes it and its Drive folder, and restores the unit.
+  expect_rc unheard-term 143
+  expect_line unheard-term 'NOTE: interrupted by TERM'
+  expect_line unheard-term "PASS: unheard-notice: cleanup: capture paused (POST /api/pause), which ends the step's meeting"
+  expect_unheard_deleted unheard-term echo-1 folder-echo-1
+  expect_no_line unheard-term 'PASS: unheard-notice: the test Envoy session got exactly one reply'
   # The hub delivers the notice twice (a lost acknowledgement): one message, which passes.
   expect_rc unheard-duplicate 0
   expect_line unheard-duplicate 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
