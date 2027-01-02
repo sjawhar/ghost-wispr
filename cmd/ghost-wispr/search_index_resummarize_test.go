@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -126,5 +129,133 @@ func TestAResummarizeOfUnchangedTextLetsTheRunningIndexFinish(t *testing.T) {
 	}
 	if len(embeddings) != len(want) || !maps.Equal(got, want) {
 		t.Fatalf("the session has %d chunks %v; want each chunk of its text, %v", len(embeddings), got, want)
+	}
+}
+
+// firstReadHeldStore is the store of an index that
+// TestAResummarizeThatRewritesTheTextUnderAnIndexLeavesTheTextIndexed runs.
+// Once armed, it holds the next read of a session's stored chunks
+// (GetEmbeddings), the first read of an index run, until release closes:
+// that run has read its text and written nothing yet.
+type firstReadHeldStore struct {
+	*storage.SQLiteStore
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *firstReadHeldStore) GetEmbeddings(sessionID string) ([]storage.StoredEmbedding, error) {
+	if s.armed.CompareAndSwap(true, false) {
+		close(s.entered)
+		<-s.release
+	}
+	return s.SQLiteStore.GetEmbeddings(sessionID)
+}
+
+// TestAResummarizeThatRewritesTheTextUnderAnIndexLeavesTheTextIndexed fails
+// if a session ends with no chunks of its text as it now is after a
+// Resummarize rewrote the text while an index of it ran. A Resummarize reads
+// the text again (storage's CanonicalizeForSummaryAt), which can write it at
+// the same transcript generation, and it indexes nothing. The session is
+// refined, as a refinement's commit refines it (RefineSession): the
+// publication, then the summary the publication started, whose index of the
+// refined text waits before its first read of the stored chunks. A person's
+// Retry then claims the refinement (storagetest.ClaimRefinement), so the
+// refinement runs, and the session's text is the refined segments' again,
+// one line each, once a summary reads it. A Resummarize reads it so. Then
+// the index goes on.
+func TestAResummarizeThatRewritesTheTextUnderAnIndexLeavesTheTextIndexed(t *testing.T) {
+	runParallel(t)
+	const (
+		id         = "session"
+		chunkWords = 4
+		live       = "alpha bravo charlie delta echo foxtrot golf hotel"
+		wait       = 30 * time.Second
+	)
+	refined := strings.Fields("india juliet kilo. lima mike november.")
+	dir := t.TempDir()
+	store, err := storage.NewSQLiteStore(filepath.Join(dir, "rewrite-index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	recording := filepath.Join(dir, "recording.mp3")
+	if err := os.WriteFile(recording, []byte("the recording"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := store.CreateSession(id, started); err != nil {
+		t.Fatal(err)
+	}
+	words := strings.Fields(live)
+	for i, word := range words {
+		at := started.Add(time.Duration(i) * time.Second)
+		if err := store.AppendSegment(id, transcribe.Segment{Text: word, StartTime: float64(i), EndTime: float64(i + 1), Timestamp: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EndSession(id, started.Add(time.Duration(len(words))*time.Second), recording, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	held := &firstReadHeldStore{SQLiteStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+	manager := session.NewManager(store, nil, &racingSummarizer{}, nil, session.NewDetector(time.Hour), 0)
+	manager.SetIndexer(embedding.NewIndexer(&countedEmbeddings{}, held, chunkWords))
+	manager.SetBatchTranscriber(batchFunc(func(context.Context, string) (transcribe.BatchResult, error) {
+		result := transcribe.BatchResult{Transcript: strings.Join(refined, " "), Model: "nova-3"}
+		for i, word := range refined {
+			result.Words = append(result.Words, transcribe.TimestampedWord{Text: word, Start: float64(i), End: float64(i) + 0.5})
+		}
+		return result, nil
+	}))
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+
+	held.armed.Store(true)
+	if err := manager.RefineSession(context.Background(), id, recording, started); err != nil {
+		t.Fatalf("refine the session: %v", err)
+	}
+	select {
+	case <-held.entered:
+	case <-time.After(wait):
+		t.Fatalf("waited %s for the index of the refined text to read the stored chunks", wait)
+	}
+	indexed, _, generation, err := store.GetCanonicalTranscriptWithGeneration(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	storagetest.ClaimRefinement(t, store, id)
+	if err := resummarize(context.Background(), store, &racingSummarizer{}, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil {
+		t.Fatalf("resummarize: %v", err)
+	}
+	now, _, nowGeneration, err := store.GetCanonicalTranscriptWithGeneration(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now == indexed || nowGeneration != generation {
+		t.Fatalf("UNKNOWN: after the Resummarize the session has text %q at transcript generation %d, and had %q at %d; the test needs the text rewritten at the same generation", now, nowGeneration, indexed, generation)
+	}
+
+	close(held.release)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if err := manager.StopBackground(ctx); err != nil {
+		t.Fatalf("stop the manager's background work, the index among it: %v", err)
+	}
+	want := map[int]string{}
+	for i, chunk := range embedding.SplitIntoChunks(now, chunkWords) {
+		sum := sha256.Sum256([]byte(chunk))
+		want[i] = hex.EncodeToString(sum[:])
+	}
+	embeddings, err := store.GetEmbeddings(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]string{}
+	for _, e := range embeddings {
+		got[e.ChunkIndex] = e.TextHash
+	}
+	if len(embeddings) != len(want) || !maps.Equal(got, want) {
+		t.Fatalf("after the index ended, the session has %d chunks %v; want the chunks of its text as it now is, %q: %v", len(embeddings), got, now, want)
 	}
 }
