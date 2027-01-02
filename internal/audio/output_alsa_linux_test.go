@@ -248,7 +248,7 @@ func (c underrunCause) mixers() bool {
 // so the waits of every thread in end count, one begun since in full: the
 // mixer runs, and so did each thread it waited on. A thread begun after the
 // first read and gone before the end read is in neither, and its waits are
-// lost (Sol's review of #282, round 3), as is a delay that is no wait for a
+// lost (the review of #282, round 3), as is a delay that is no wait for a
 // processor, such as a hypervisor's steal. The caller holds mu.
 func (p *fakePCM) attribute(dry time.Duration, end threadWaits) {
 	cause := underrunCause{dry: dry, err: errors.Join(p.lastFull.err, end.err)}
@@ -497,7 +497,7 @@ func streamOn(pcm *fakePCM) *alsaStream {
 // The voice is positive and the chime negative, so that each sample tells
 // which plays in it, the voice ducked under the chime included. The chime is
 // a constant, so this counts its frames, under the voice's duck: it cannot
-// tell a frame played twice from another lost, nor their order (Sol's review
+// tell a frame played twice from another lost, nor their order (the review
 // of #148 at fd1d2b6). TestACancelLosesNoneOfAnotherInputsAudio plays a ramp,
 // and checks each frame once, in order, in the same cases.
 //
@@ -788,7 +788,7 @@ func TestALSAStreamLogsTheWayEachCancelTookBack(t *testing.T) {
 // (/proc/self/task/*/schedstat). Since then the mixer has been late by the
 // buffer's slack and by the time the device ran dry; when the threads waited
 // at least that long, the host can have made the underrun, which is UNKNOWN.
-// The mixer thread's own waits are not enough: on two processors shared with
+// The mixer thread's own waits are not enough: on a host held to few processors and shared with
 // ten busy loops, 11 of 104 underruns came with it waiting less than a period
 // and the other threads far longer than the device ran dry (INFRA-1027).
 //
@@ -915,7 +915,7 @@ func playKeepingUp(t *testing.T, n int) keepUpRun {
 // is weighed against stop at a read taken before the clock that times how
 // long the device ran dry. A mixer thread preempted between that read and the
 // clock waits for a processor all the while the device runs dry: the host
-// made the underrun, which must not read as the mixer's (Sol's review of
+// made the underrun, which must not read as the mixer's (the review of
 // #282, round 2, measured 1.19 s of such a wait left out of a 1.14 s dry
 // spell). The thread's waits come from scriptedWaits, as a schedstat that
 // counts the wait once the thread runs again. The control puts the same delay
@@ -1283,18 +1283,18 @@ func (p *twistPCM) avail() int {
 // Cancel of the chime alone must not touch the voice. With 30 ms in flight to
 // the speaker, or a PCM that cannot rewind, the stream drops the PCM, which
 // also cuts what is in flight: that plays again, from the drop's own count of
-// what it cut, less what the device played before the drop (Sol's reviews of
+// what it cut, less what the device played before the drop (the reviews of
 // #133 at 4b7f919, all 960 frames of the voice lost, and of #148 at c96723a:
 // a delay read before the device played 96 more frames repeated them). Before
 // the PCM starts its status reports no delay, so the drop counts what its
-// buffer holds (Sol's review of #148 at fd1d2b6: 480 frames lost). When the
+// buffer holds (the review of #148 at fd1d2b6: 480 frames lost). When the
 // stream cannot read the delay or the status to count a drop by, it drops
 // nothing, and what it could not take back plays out, also when the stream
-// would close the moment it is quiet (Sol's review of #148 at fd1d2b6: the
+// would close the moment it is quiet (the review of #148 at fd1d2b6: the
 // idle close cut 960 frames). A system suspend after the delay was read and
 // before the drop's status cancelled what was in flight, which the drop and
 // its prepare hide from the next write's recovery, so the drop counts it too
-// (Sol's review of #148 at 9b80022: 1,440 frames lost); when that count is
+// (the review of #148 at 9b80022: 1,440 frames lost); when that count is
 // unknown the stream fails, so the Drain reports an error, rather than play
 // on with audio gone. The 3 ms case rewinds.
 func TestACancelLosesNoneOfAnotherInputsAudio(t *testing.T) {
@@ -1375,22 +1375,22 @@ func TestACancelLosesNoneOfAnotherInputsAudio(t *testing.T) {
 // TestASuspendTheSpeakerCannotResumeFromLosesNoAudio fails if a suspend of
 // the PCM, as of the system, loses, repeats or reorders audio: a PCM that
 // cannot resume is prepared, which discards what it holds, and the stream
-// went on as after a lossless recovery (Sol's review of #133 at 4b7f919: the
+// went on as after a lossless recovery (the review of #133 at 4b7f919: the
 // room heard 1,440 of a speech's 4,800 frames). What it held, and what was
 // in flight to a USB speaker, which the suspend cancels and the status no
-// longer counts (Sol's review of #148 at c96723a: 144 frames lost), plays
+// longer counts (the review of #148 at c96723a: 144 frames lost), plays
 // again from the Output's history, also through writes the PCM takes in part
 // and a second suspend while it replays. What is in flight comes from one
 // status snapshot: a pause between a delay query and an avail query must not
-// count heard audio as in flight (Sol's review of #148 at fd1d2b6: 960 frames
+// count heard audio as in flight (the review of #148 at fd1d2b6: 960 frames
 // repeated). An input begun during the suspend, which played nothing yet,
-// must not stop it (Sol's review of #148 at c96723a: a division by zero).
+// must not stop it (the review of #148 at c96723a: a division by zero).
 // When the status, or the last in-flight count, could not be read, the loss
 // is unknown, and the stream fails, so the speech's Drain reports an error,
-// rather than play on with audio gone (Sol's review of #148 at fd1d2b6: 144
+// rather than play on with audio gone (the review of #148 at fd1d2b6: 144
 // frames lost). A suspend after a write the PCM took whole, before the
 // stream reads what is in flight, leaves the last count, which the suspended
-// status no longer gives (Sol's review of #148 at 9b80022: 1,440 frames
+// status no longer gives (the review of #148 at 9b80022: 1,440 frames
 // lost). The controls resume, and lose nothing.
 func TestASuspendTheSpeakerCannotResumeFromLosesNoAudio(t *testing.T) {
 	for _, tc := range []struct {
@@ -1415,7 +1415,7 @@ func TestASuspendTheSpeakerCannotResumeFromLosesNoAudio(t *testing.T) {
 		{name: "it cannot resume, writes of 137 frames", partial: 137},
 		// Suspended at the replay's second write, so part of the replay is
 		// left to write again: suspended on the device's clock, it came only
-		// once the replay had returned (Sol's review of #148 at 9b80022).
+		// once the replay had returned (the review of #148 at 9b80022).
 		{name: "it cannot resume, and is suspended again while the Output replays", resuspend: true},
 		// A 200 ms speech, the most the input queues: the mixer has taken
 		// 5280 of its frames at the suspend, so the speech still plays.
@@ -1511,7 +1511,7 @@ func (p *secondCancelPCM) dropAfterStatus() (pcmStatus, time.Duration, int) {
 // frames the stream counts as taken by the device since its last prepare
 // keep a rewind's frames: a Cancel's drop that finds the PCM suspended while
 // its queue still fills counts all of them as lost, and the replay then
-// repeats speech the room heard before the earlier prepare (Sol's review of
+// repeats speech the room heard before the earlier prepare (the review of
 // #148 at 2e03d9d: 60 ms of the ramp heard twice). Two silent inputs are
 // cancelled in turn; the first Cancel's drop prepares the PCM, and the
 // second's, during that replay and after its rewind, finds the PCM
@@ -1597,7 +1597,7 @@ func (s *replaySpy) Drop() (int, error) {
 // as an ALSA buffer granted longer than speechEndHold does: a Cancel of the
 // chime then gave that audio back and the mixer played it again after the
 // speech's end, and a Cancel of the voice, no longer speaking, left it in
-// (Sol's review of #133 at f398ca8 found 960 samples of a cancelled voice
+// (the review of #133 at f398ca8 found 960 samples of a cancelled voice
 // replayed with a 150 ms buffer). The 80 ms buffer is the control: it holds
 // no voice when its speech ends, before or after this fix.
 func TestASpeechEndsOnlyOnceTheDeviceCannotGiveItBack(t *testing.T) {

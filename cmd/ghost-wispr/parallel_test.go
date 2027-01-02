@@ -10,14 +10,13 @@ import (
 )
 
 // parallelSlots bounds how many tests run beside each other (runParallel).
-// The tests that call it mostly wait, on timers and fakes: the package used
-// 29% of one CPU over its 533 s at main 3420ffa (4 CPUs, under load). On 4
-// CPUs of a busy machine (taskset, 2026-12-22), the package took 243 s with
-// 4 slots, 212 s with 6, and 224 s with 8, its CPUs full. TestMain raises go
-// test's -parallel, which is GOMAXPROCS by default (4 on a CI runner), to
-// this bound. The bound holds whatever -parallel is: on a machine with 288
-// CPUs, Go's default would start them all at once, and each would wait on the
-// others' CPU work.
+// The tests that call it mostly wait, on timers and fakes, and use little
+// CPU time. On a busy machine held to as many CPUs as a CI runner has
+// (taskset, 2026-12-22), the package took 243 s with 4 slots, 212 s with 6,
+// and 224 s with 8, its CPUs full. TestMain raises go test's -parallel, which
+// is GOMAXPROCS by default (4 on a CI runner), to this bound. The bound holds
+// whatever -parallel is: on a machine with many CPUs, Go's default would
+// start them all at once, and each would wait on the others' CPU work.
 var parallelSlots = make(chan struct{}, 6)
 
 // runParallel runs t beside the other tests that call it, at most

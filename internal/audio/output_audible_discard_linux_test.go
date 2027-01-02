@@ -68,10 +68,10 @@ func (*discardingStream) Close() error       { return nil }
 // TestAnAudibleTimeIsGivenOnlyWithNoDisruptionAtItsFirstWrite fails if a
 // speech whose first write the device discarded, in part or in whole, is
 // timed at all. With half the frame played before the discard, the replay's
-// account puts the first sample a second late here (Sol's review of #154 at
+// account puts the first sample a second late here (the review of #154 at
 // 7d27574a): a late chime shortens the time from the chime to the answer and
 // can hide a leak. A replay is a disruption, so no speech it came to is timed,
-// even one whose first sample it wrote again (Sol at 7bf1ae31: whether that
+// even one whose first sample it wrote again (the review at 7bf1ae31: whether that
 // sample was unplayed is an estimate). The control, with no discard, is timed
 // at its write.
 func TestAnAudibleTimeIsGivenOnlyWithNoDisruptionAtItsFirstWrite(t *testing.T) {
@@ -114,7 +114,7 @@ func TestAnAudibleTimeIsGivenOnlyWithNoDisruptionAtItsFirstWrite(t *testing.T) {
 
 // suspendingPCM is a fakePCM that, at the first write carrying the chime,
 // takes 240 samples of it, lets the device take 120 of those, and suspends
-// with the other 120 still queued, for 150 ms (GPT-6.1 Sol's probes of #154):
+// with the other 120 still queued, for 150 ms (a reviewer's probes of #154):
 // the room has heard what the device took less what is in flight. With
 // inflightThen set, what is in flight shrinks to it before the suspend, so
 // the stream's last count, from the snapshot before, says more was in flight
@@ -172,7 +172,7 @@ func (p *suspendingPCM) writei(samples []int16, frames int) int {
 // TestAnAudibleTimeIsNotGivenAcrossASuspend fails if, through the ALSA
 // stream, a chime whose first samples the PCM played before it suspended is
 // timed at all. Each account after the suspend puts its first sample after
-// the suspend, though the room heard it before (Sol's probes of #154):
+// the suspend, though the room heard it before (a reviewer's probes of #154):
 //   - the resume fails, and the replay carries only the rest: 144 to 156 ms
 //     late at 7d27574a;
 //   - the resume succeeds: the queue keeps its samples but not their timing,
@@ -250,7 +250,7 @@ func TestAnAudibleTimeIsNotGivenAcrossASuspend(t *testing.T) {
 
 // betweenWritesPCM is a fakePCM that suspends right after it took a whole
 // write: the chime's second, so that its first sample is still queued and no
-// write has yet found the suspend (Sol's probe of #154 at ce454880). The next
+// write has yet found the suspend (a reviewer's probe of #154 at ce454880). The next
 // write waits for release, so no recovery hides the state.
 type betweenWritesPCM struct {
 	*fakePCM
@@ -296,7 +296,7 @@ func (p *betweenWritesPCM) writei(samples []int16, frames int) int {
 // TestAnAudibleTimeIsNotGivenAcrossASuspendBetweenWrites fails if a chime
 // whose first sample was still queued when the PCM suspended, after a write
 // it took whole, is timed: no write found the suspend, and the event, held
-// for its time, was reported 63 to 73 ms after the suspend (Sol's review of
+// for its time, was reported 63 to 73 ms after the suspend (the review of
 // #154 at ce454880). The control, with no suspend, is timed.
 func TestAnAudibleTimeIsNotGivenAcrossASuspendBetweenWrites(t *testing.T) {
 	for _, suspend := range []bool{false, true} {
@@ -408,7 +408,7 @@ func TestAnAudibleTimeIsNotGivenAcrossARestartOfTheStream(t *testing.T) {
 // with nothing disrupting it is not timed, every time, with no disruption, or
 // if its time's two clocks do not agree with the clocks read as it comes: the
 // rule that drops a time across any disruption must not drop the ordinary
-// start (Sol's census of #154 at 7bf1ae31: 20 of 20 timed).
+// start (a reviewer's census of #154 at 7bf1ae31: 20 of 20 timed).
 func TestOrdinaryStartsAreTimed(t *testing.T) {
 	const trials = 20
 	for i := range trials {
@@ -453,7 +453,7 @@ func TestOrdinaryStartsAreTimed(t *testing.T) {
 // copies the state and trigger first, then updates the hardware pointer,
 // which finds the XRUN and stops the PCM. That status shows RUNNING, with the
 // old trigger and a delay of 0, for a PCM it has just stopped; with fixed
-// set, it shows the stop, as a kernel with that commit does (Sol's review of
+// set, it shows the stop, as a kernel with that commit does (the review of
 // #154 at 7444ec94). Each call after it finds the PCM stopped.
 type staleStatusPCM struct {
 	*fakePCM
@@ -485,7 +485,7 @@ func (p *staleStatusPCM) status() pcmStatus {
 // TestAnAudibleTimeIsNotReleasedByAStaleRunningStatus fails if a held chime
 // is reported when a status read at its release shows RUNNING, with the old
 // trigger, for a PCM that status just stopped on an XRUN: the chime never
-// played (Sol's review of #154 at 7444ec94: 3 of 3 released). The account
+// played (the review of #154 at 7444ec94: 3 of 3 released). The account
 // reads two snapshots; the XRUN is found by the first, whose stale RUNNING the
 // second shows stopped, or by the second, whose stale delay of 0 must not
 // stand for the pointer: the first's delay, read while the stream ran, does.
@@ -556,7 +556,7 @@ func TestAnAudibleTimeIsNotReleasedByAStaleRunningStatus(t *testing.T) {
 // reported when the first status read at its release shows the pointer at the
 // chime's first sample, and the second read finds an XRUN and stops the PCM
 // there: no chime sample played, since a pointer equal to a sample's
-// zero-based position means it is the next to play (Sol's review of #154 at
+// zero-based position means it is the next to play (the review of #154 at
 // 1f0c891a, whose probe this is). The controls: one sample before the
 // boundary holds the chime, and one past it, a played sample, reports it.
 func TestAnAudibleTimeIsNotReleasedAtTheSampleBoundary(t *testing.T) {
@@ -664,7 +664,7 @@ func (p *failingStatusPCM) status() pcmStatus {
 
 // TestAFailedAccountTimesNothing fails if a status snapshot that fails times
 // the speech that waits, or lets it stop waiting, or if the next snapshot,
-// which succeeds, does not time it (Sol's probe of #154 at 7d27574a).
+// which succeeds, does not time it (a reviewer's probe of #154 at 7d27574a).
 func TestAFailedAccountTimesNothing(t *testing.T) {
 	pcm := &failingStatusPCM{sinkPCM: &sinkPCM{buffer: 3840}, fail: true}
 	stream := newALSAStream(pcm, "failing", alsaParams{rate: 48000, channels: 1, period: 480, buffer: 3840})

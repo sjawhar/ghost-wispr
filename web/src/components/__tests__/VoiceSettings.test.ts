@@ -561,7 +561,7 @@ describe('SettingsPage', () => {
     return unit
   }
 
-  // Sol's case: a General save sent to run A is held; the unit restarts as
+  // A reviewer's case: a General save sent to run A is held; the unit restarts as
   // run B, and a voice save of Puck lands there; then A's answer, holding
   // voice Kore, lands. The page reads the config again on each answer from
   // another run, and the live run B answers: the voice field keeps Puck.
@@ -637,7 +637,7 @@ describe('SettingsPage', () => {
     )
   })
 
-  // Sol's case: the page shows run A with voice Kore. The unit restarts as
+  // A reviewer's case: the page shows run A with voice Kore. The unit restarts as
   // run B, and the person saves voice Puck there; the page reads the config
   // again, and that read is held, or fails. Another tab saves voice Charon.
   // The person then changes only whether the meeting voice is on, and saves:
@@ -739,7 +739,7 @@ describe('SettingsPage', () => {
     expect(unit.bodies[1]).toEqual({ tts: { voice: 'Aoede' } })
   })
 
-  // Sol's round-7 case: voice Puck is saved, and the unit takes it at A/10,
+  // The round-7 case: voice Puck is saved, and the unit takes it at A/10,
   // but its answer is held. Another tab saves Charon at A/11. General's save
   // answers A/12, holding Charon. Then the held A/10 answer lands. The field
   // follows the config, which stays at A/12: it shows Charon, and a voice Save
@@ -781,7 +781,7 @@ describe('SettingsPage', () => {
     expect(unit.bodies).toHaveLength(2)
   })
 
-  // Sol's round-8 case: standup's description is saved as "My saved draft",
+  // The round-8 case: standup's description is saved as "My saved draft",
   // and the unit takes it at A/10, but its answer is held. Another tab sets
   // the description "Elsewhere" and the model "gateway/newer" at A/11.
   // General's save answers A/12, holding both. Then the held A/10 answer
@@ -992,7 +992,7 @@ describe('SettingsPage', () => {
     expect(await within(voiceSection).findByText('No changes to save.')).toBeTruthy()
   })
 
-  // Sol's round-10 case: standup is open at A/9 with description Original; a
+  // The round-10 case: standup is open at A/9 with description Original; a
   // voice save of Puck is held. A refinement starts from that preset. Another
   // tab sets the description Elsewhere at A/10, the voice save lands at A/11,
   // and the page shows Elsewhere while the refinement waits. The refinement

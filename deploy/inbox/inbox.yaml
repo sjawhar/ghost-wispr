@@ -1,4 +1,4 @@
-# The voice on Sami's phone, for the Dispatch Inbox: what it is told and what it can do. The program
+# The voice on the owner's phone, for the Dispatch Inbox: what it is told and what it can do. The program
 # is cmd/inbox-voice. Beside this file, inbox.local.yaml holds what one box sets of its own, such as
 # voice.dispatch_url. The meeting voice has the same voice section in ghost-wispr.yaml.
 providers:

@@ -1341,7 +1341,7 @@ func TestAnOperationKeepsTheMeetingItBeganIn(t *testing.T) {
 // TestASendsOwnLookupNamesItsTitle fails if a dry send whose recipient no
 // earlier lookup read, so that the send's own registry lookup reads it, is
 // not credited for a title target: the lookup finishes after the send's
-// beginning, and the title is the send's evidence (Sol's fourth review of
+// beginning, and the title is the send's evidence (the fourth review of
 // #224). The controls: the session target is credited, and an unrelated
 // title is not.
 func TestASendsOwnLookupNamesItsTitle(t *testing.T) {
@@ -1434,7 +1434,7 @@ func titleVerdict(log *replayLog, target corpusTarget) []bool {
 // TestATitleReadInAnEarlierMeetingNamesTheNextSend fails if a send in the
 // second of two meetings, whose recipient a lookup of the first meeting read
 // so that the send needs no lookup of its own, is not credited for its title
-// target: each send keeps the title known when it began (Sol's fifth review
+// target: each send keeps the title known when it began (the fifth review
 // of #224). The controls: the first meeting's send is credited, and an
 // unrelated title is credited in neither.
 func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
@@ -1468,7 +1468,7 @@ func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 // TestACleanedTitleNamesNothing fails if a recipient whose title a newer
 // lookup read as empty still satisfies its old title target, or if a lookup
 // that failed takes the title away: a successful empty title clears it, a
-// failure is no evidence (Sol's fifth review of #224).
+// failure is no evidence (the fifth review of #224).
 func TestACleanedTitleNamesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

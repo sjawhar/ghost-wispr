@@ -15,7 +15,7 @@ import (
 // TestCloseCutsASpeechAnotherOwnersCutLeftInTheHistory fails if the session
 // stops listing a speech while the Output can still play its audio again,
 // because another owner's cut ended the Output speech they shared: Close then
-// leaves that audio, and a take-back replays it after Close returns (Sol's
+// leaves that audio, and a take-back replays it after Close returns (the
 // review of #285, round 7: 960 samples against the 240 of the frame in
 // flight).
 //
@@ -27,7 +27,7 @@ import (
 // p: the cut drops that queued audio, so it ends the shared Output speech at
 // once (a control checks the end is delivered), as the session's own audio
 // sits in the history. The session then gets more audio, which prunes its
-// list (Sol's review of #285, round 7: a pruning by the Output speech's end
+// list (the review of #285, round 7: a pruning by the Output speech's end
 // let 1,440 of the session's samples play after Close here). Then Close;
 // then the stream goes on, holding its next write while the trigger's Cancel
 // comes, and gives back 8 frames at its Drop: the replay may hold none of the

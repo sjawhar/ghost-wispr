@@ -97,7 +97,7 @@ describe('GeneralSettings', () => {
     expect(sent(fetch).filter((r) => r.method === 'PATCH')).toEqual([])
   })
 
-  // Sol's case: 45s is typed over 30s; another tab sets 60s, then 30s again,
+  // A reviewer's case: 45s is typed over 30s; another tab sets 60s, then 30s again,
   // then 90s, which this page has not read. The unit's change ended the edit
   // for good, so a save of only the endpointing sends only the endpointing.
   it('does not revive an edit when the unit returns to the value it was made over', async () => {

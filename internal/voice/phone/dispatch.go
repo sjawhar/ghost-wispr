@@ -145,7 +145,7 @@ func WithIdempotencyKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, idempotencyKey{}, key)
 }
 
-// Dispatch is the phone voice's Dispatch client. It acts with Sami's own
+// Dispatch is the phone voice's Dispatch client. It acts with the owner's own
 // token, which holds the person and approve scopes: a person's credential
 // names no actor (routes.json: "a personal token holding the person scope -
 // is that person and names nothing").
@@ -442,7 +442,7 @@ var errNoReceipt = errors.New("the answer does not show the write made")
 // Answer answers an ask with option labels and text: a question's choice,
 // or an approval's verdict ("Approve", or "Request changes" with the reason
 // as text). expectedEditedAt is the ask's edited_at when it was read to
-// Sami: Dispatch refuses the answer at once if the ask changed since (409
+// the owner: Dispatch refuses the answer at once if the ask changed since (409
 // ASK_EDITED; a new version of any document an approval holds moves it) or
 // closed (409 ASK_CLOSED). replaces is the time of the answer this one
 // replaces, nil for the first. The answer must come back as the ask,

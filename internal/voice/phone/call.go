@@ -1,5 +1,5 @@
 // Package phone is Ghost Wispr's voice on a phone: a browser page and a
-// voice (Deepgram's Voice Agent or GPT-Live) that acts as Sami's agent in
+// voice (Deepgram's Voice Agent or GPT-Live) that acts as the owner's agent in
 // Dispatch (INFRA-10431). One call is one conversation: the page's
 // microphone is the voice's input, a Speaker is its Output's stream, and
 // each function call runs on Functions, as soon as the voice makes it.
@@ -37,7 +37,7 @@ const (
 	// quietWait is how long nobody spoke and nothing ran before the voice
 	// is given a note to say.
 	quietWait = time.Second
-	// talkWait is how long after Sami began to speak their words may come.
+	// talkWait is how long after the owner began to speak their words may come.
 	talkWait = 5 * time.Second
 	// replyWait is how long the voice may leave something unanswered before
 	// it is asked again.
@@ -79,8 +79,8 @@ type Call struct {
 
 	mu        sync.Mutex
 	pcm       []int16 // microphone samples short of a frame
-	heard     string  // Sami's last words
-	heards    int     // how often Sami was heard
+	heard     string  // the owner's last words
+	heards    int     // how often the owner was heard
 	speaking  bool
 	speech    uint64
 	newest    uint64 // the newest speech the voice has words of
@@ -90,14 +90,14 @@ type Call struct {
 	runs      map[string]*callRun
 	running   int // the runs not done
 	// busyUntil is when the call counts as quiet again (attend). due is
-	// what the voice has not answered yet, since dueAt: Sami's words, or a
+	// what the voice has not answered yet, since dueAt: the owner's words, or a
 	// note; asked says it was asked for the answer again.
 	busyUntil time.Time
 	due       string
 	dueAt     time.Time
 	asked     bool
 	notes     []*Note // what the voice is to say once it is quiet
-	telling   []*Note // the notes it was asked to say, until Sami heard of them
+	telling   []*Note // the notes it was asked to say, until the owner heard of them
 	ended     bool    // the call takes no more notes
 	saved     []voice.SeedTurn
 }
@@ -112,7 +112,7 @@ type callRun struct {
 	key       string // its function and arguments
 	writes    bool
 	cancel    context.CancelFunc
-	withdrawn bool // the voice took the call back: Sami spoke on
+	withdrawn bool // the voice took the call back: the owner spoke on
 	heards    int  // Call.heards when it did, and when that was
 	at        time.Time
 	reused    bool // a repeat of it took its result
@@ -237,7 +237,7 @@ func (c *Call) tell(text string) bool {
 	return true
 }
 
-// prompt has the voice act on text now, as on a turn of Sami's. A voice
+// prompt has the voice act on text now, as on a turn of the owner's. A voice
 // with no such message is told it (voice.Prompter).
 func (c *Call) prompt(text string) {
 	p, ok := c.conv.(voice.Prompter)
@@ -265,7 +265,7 @@ func (c *Call) dueLocked(text string) {
 	c.due, c.dueAt, c.asked = text, time.Now(), false
 }
 
-// againLocked has the notes the voice was asked to say and Sami did not
+// againLocked has the notes the voice was asked to say and the owner did not
 // hear wait for the next quiet. c.mu is held.
 func (c *Call) againLocked() {
 	again := slices.DeleteFunc(c.telling, func(n *Note) bool { return n.tries >= maxTries })
@@ -415,7 +415,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	c.busyUntil = now.Add(quietWait)
 	if !echo {
 		c.heards++
-		// A note given as Sami began to speak may go unsaid: it waits for
+		// A note given as the owner began to speak may go unsaid: it waits for
 		// the next quiet.
 		c.againLocked()
 		c.dueLocked("Sami said: " + text)
@@ -423,7 +423,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "heard", Text: text})
 	c.cfg.Audit.Write("", "heard", map[string]any{"text": text, "while_speaking": speaking, "echo_share": share})
-	// Sami talks over the voice: the engine yields by itself; what the
+	// The owner talks over the voice: the engine yields by itself; what the
 	// Output still holds of the speech is taken back at once, and the page
 	// flushes.
 	if cut {
@@ -449,7 +449,7 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech})
 }
 
-// onDelivered audits the voice's words with whether Sami heard them.
+// onDelivered audits the voice's words with whether the owner heard them.
 func (c *Call) onDelivered(e *voice.TalkEvent) {
 	outcome := "unknown"
 	switch e.Outcome {
@@ -516,7 +516,7 @@ func (c *Call) onCall(call *tools.Call) {
 			again, x.reused = x, true
 		}
 	}
-	// A write is made whole, whatever Sami says next and whenever the call
+	// A write is made whole, whatever the owner says next and whenever the call
 	// ends.
 	ctx := c.ctx
 	if r.writes {
@@ -588,7 +588,7 @@ func (c *Call) run(ctx context.Context, call *tools.Call, r, again *callRun) {
 
 // untold tells the voice how write r ended, which it took back and does not
 // know of: to the voice the call was cancelled. It is told at once, so that
-// it does not say so to Sami, and asked at the next quiet to go on.
+// it does not say so to the owner, and asked at the next quiet to go on.
 func (c *Call) untold(r *callRun) {
 	text := r.key + " finished with: " + cut(r.result.Output, 1000)
 	if r.result.Status == tools.StatusOK {
@@ -602,7 +602,7 @@ func (c *Call) untold(r *callRun) {
 }
 
 // withdraw takes the voice's word that it took call id back, which it does
-// when Sami speaks on. A read stops. A write goes on, and the voice is told
+// when the owner speaks on. A read stops. A write goes on, and the voice is told
 // how it ended: also when it was answered as the voice took the call back,
 // as the voice then never read the answer.
 func (c *Call) withdraw(id string) {
@@ -623,7 +623,7 @@ func (c *Call) withdraw(id string) {
 	}
 }
 
-// onNote shows the page a note, and has the voice say one that Sami is to
+// onNote shows the page a note, and has the voice say one that the owner is to
 // hear. It reports whether the call took it: an ended one does not.
 func (c *Call) onNote(n *Note) bool {
 	if n.Kind == "agent_reply" {

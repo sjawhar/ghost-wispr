@@ -48,7 +48,7 @@ func (panickingSummarizer) SummarizeReported(context.Context, string, string) (s
 // worker (the backlog's, a requested one, a merged session's) that stored
 // neither its summary nor its failure (the store refused both writes, or the
 // worker panicked) leaves the session's summary running with no worker on
-// it. A backlog of this run then finds nothing (GPT-6.1 Sol's probe at
+// it. A backlog of this run then finds nothing (a reviewer's probe at
 // f3e2642: POST /api/sessions/backfill answered {"found":0,"queued":0}) until
 // a restart recovers it. The summary must go back to pending, and the next
 // backlog, wired as main wires it, make it.

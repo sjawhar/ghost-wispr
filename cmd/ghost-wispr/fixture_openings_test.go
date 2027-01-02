@@ -10,7 +10,7 @@ import (
 // TestTheLightFixturesWaitForTheirGateOpenings fails if a light fixture's
 // cleanup returns while a gate opening the test started is still under way.
 // An opening's light check (hardwareControl.CheckLight) uses the fixture's
-// light, which the cleanup stops: Sol's review of #205 found startLightRig,
+// light, which the cleanup stops: the review of #205 found startLightRig,
 // startTestLight and startMicStatesRig returning while an opening that
 // ReleaseLightHold started still ran its check, which then read a hook the
 // cleanup had restored, a data race. Here the opening's light check takes

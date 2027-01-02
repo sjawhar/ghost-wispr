@@ -664,7 +664,7 @@ func TestTheLinkDialsAtOnceThenEvery1sWhileDown(t *testing.T) {
 // a time, not a span from a reading of the clock: with a clock that moves
 // 250 ms right after each reading (steppingClock), as a loaded machine can
 // between the reading and the wait, the next dial still waits until +1 s,
-// not +1.25 s (GPT-6.1 Sol's reading of #229 at d287614f). Control: the
+// not +1.25 s (a reviewer's reading of #229 at d287614f). Control: the
 // retry made as a span from the reading again fails it.
 func TestTheLinkRetryHoldsItsTimeWhenTheClockMoves(t *testing.T) {
 	ca := newLinkCA(t)

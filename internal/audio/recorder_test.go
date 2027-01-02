@@ -314,7 +314,7 @@ func TestRecorderZeroesTheRawRecordingItSaved(t *testing.T) {
 
 // TestRecorderZeroesAPartialEncoderOutput fails if the partial recording that
 // failed encoders left is removed without its bytes overwritten. Removing a
-// whole audio file zeroes it (Sami, 2026-11-12, option "Zero every audio
+// whole audio file zeroes it (the owner, 2026-11-12, option "Zero every audio
 // removal", dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
 func TestRecorderZeroesAPartialEncoderOutput(t *testing.T) {
 	const partial = "partial audio"

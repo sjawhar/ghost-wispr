@@ -257,7 +257,7 @@ func runLockOrder(t *testing.T, seed uint64, reads, loops int, open func(sysfsRo
 // light-state every commandPoll, after a gap of exchangeGap. Run on the real
 // clock, that order was only as good as the machine's timers: under load a
 // sleep of 1 ms ended after 5 ms, and the test failed with the order intact
-// (1 of 50 runs at load 680 to 2,240 on sami-devbox). So the handles run on a
+// (1 of 50 runs on a heavily loaded machine). So the handles run on a
 // lock simulation (lockSim), whose sleeps end up to 1 ms late as an idle
 // machine's do, and which wakes light-state first when two wake at the same
 // instant. Control: with light-state handles that wait and poll as the

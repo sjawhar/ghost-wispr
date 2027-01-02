@@ -34,7 +34,7 @@ func (*heldUnderrunStream) Close() error       { return nil }
 // the stream took a speech's first frame, replaces the time of a first
 // Cancel that came while that write was held: the speech then reports a
 // start and an end, though the first Cancel cut it before the stream took
-// its audio (Sol's review of #133 at 51143e4: every other test passed with
+// its audio (the review of #133 at 51143e4: every other test passed with
 // cancelAt set on every Cancel). Controls: one Cancel while the write is
 // held reports nothing; one after the write returned reports a start and a
 // cancelled end.

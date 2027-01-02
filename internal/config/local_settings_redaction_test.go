@@ -26,7 +26,7 @@ func holdsCanary(text string) bool {
 // line. GET /api/config serves the report to any client that reaches the
 // recorder, /api/status serves the warning, and a refused save returns the
 // refusal, while a YAML error quotes the value or key it failed on, a
-// provider's auth included (GPT-6.1 Sol's review of PR #201, round 2).
+// provider's auth included (the review of PR #201, round 2).
 func TestALocalSettingsErrorNamesNoValueOrKeyOfTheFile(t *testing.T) {
 	for _, tc := range []struct {
 		name, local, want string

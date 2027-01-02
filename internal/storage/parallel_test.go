@@ -4,7 +4,7 @@ import "testing"
 
 // parallelSlots bounds how many tests run beside each other (runParallel).
 // The tests use the processor more than they wait: one after another they
-// took 245 s at main f37cf8c0 (4 CPUs, temporary directories on disk). The
+// took 245 s at main f37cf8c0 (temporary directories on disk). The
 // bound holds whatever -parallel is, so a machine with many CPUs does not
 // start them all at once, each then waiting on the others' work.
 var parallelSlots = make(chan struct{}, 4)

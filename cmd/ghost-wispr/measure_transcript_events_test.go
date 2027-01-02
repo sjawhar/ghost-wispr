@@ -193,7 +193,7 @@ func saveThenReplay(t *testing.T, statusURL string, stream transcriptStreamFunc)
 
 // TestMeasureTranscriptReplaysAStreamError fails if -saved scores a run whose first stream failed as
 // though it had not: the saving run ended UNKNOWN with that stream's partial counts, and so must its
-// replay, though the second stream never ran (Sol's review of #251 at ee3ed281).
+// replay, though the second stream never ran (the review of #251 at ee3ed281).
 func TestMeasureTranscriptReplaysAStreamError(t *testing.T) {
 	out := saveThenReplay(t, safeMeasureStatus(t),
 		func(context.Context, []string, []string, *measurementStatus) (transcriptRun, error) {
@@ -206,7 +206,7 @@ func TestMeasureTranscriptReplaysAStreamError(t *testing.T) {
 
 // TestMeasureTranscriptReplaysAStatusFailureDuringTheVerdictStream fails if -saved gives a verdict
 // for a run whose status read failed while its keyterms-on stream ran, though the stream reported
-// success: the saving run ended UNKNOWN on it, and so must its replay, which reads no status (Sol's
+// success: the saving run ended UNKNOWN on it, and so must its replay, which reads no status (the
 // reviews of #251 at ee3ed281 and #261 at 64c6fc33). A status failure read after the last stream
 // is TestALateStatusFailureIsPrintedAndChangesNoVerdict's.
 func TestMeasureTranscriptReplaysAStatusFailureDuringTheVerdictStream(t *testing.T) {

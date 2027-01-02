@@ -17,7 +17,7 @@ import (
 // writeWait bounds one write, its second try included.
 const writeWait = 30 * time.Second
 
-// signature ends each text written for Sami: the reader knows the words
+// signature ends each text written for the owner: the reader knows the words
 // were heard, and that one can be misheard.
 const signature = "(Sami, by voice)"
 
@@ -81,8 +81,8 @@ func gone(err error) bool {
 }
 
 // write makes a write with send and gives the voice its result: what
-// Dispatch did, or why it did nothing. The write is Sami's from the moment
-// they ask for it, so neither the engine's withdrawal of the call (Sami
+// Dispatch did, or why it did nothing. The write is the owner's from the moment
+// they ask for it, so neither the engine's withdrawal of the call (the owner
 // speaks on) nor the end of the phone call stops it: send's context is its
 // own. A write with no clear answer is sent once more under the same
 // Idempotency-Key, which Dispatch makes once. out holds what the voice

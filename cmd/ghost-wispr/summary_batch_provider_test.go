@@ -43,7 +43,7 @@ func geminiBatches(t *testing.T) (url string, gets *atomic.Int32) {
 
 // TestABatchJobIsPolledWithTheProviderThatTookIt fails if a summary batch
 // job is polled with the provider of the summarization.model saved last
-// rather than the one that took it, as GPT-6.1 Sol's review of 4e85fcf
+// rather than the one that took it, as the review of 4e85fcf
 // found: after summaries moved from the Gemini API to another provider, the
 // poll was refused (summary batch jobs run on the Gemini API only) and the
 // sessions the job claimed stayed running, which no backlog takes. A job

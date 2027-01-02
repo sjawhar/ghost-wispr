@@ -12,10 +12,10 @@ import (
 // TestTheVoiceTranscriptCarriesTheResultsStart: the result's own start
 // (Deepgram's start), timed by capture, reaches the voice as Transcript.From,
 // apart from its first word's, which can move between an interim and its
-// final while the result's start does not (Sol's twenty-eighth review of #191,
+// final while the result's start does not (the twenty-eighth review of #191,
 // after https://developers.deepgram.com/docs/interim-results); and FromExact
 // says whether the capture clock timed it exactly, not clamped to the oldest
-// audio it holds (Sol's twenty-ninth review).
+// audio it holds (the twenty-ninth review).
 func TestTheVoiceTranscriptCarriesTheResultsStart(t *testing.T) {
 	t.Parallel()
 	base := time.Now().Add(-time.Minute)

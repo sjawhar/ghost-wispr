@@ -102,15 +102,15 @@ func passIt(mu *sync.Mutex) {
 // trace counts as running, on a machine with no load added.
 //
 // The goroutines start here, before the trace, and wait for the stall:
-// started inside it, they were the mixer computing, 4,608 of them on a
-// machine with 288 processors, and at a load of 400 a turn that failed spent
+// started inside it, they were the mixer computing, thousands of them on a
+// machine with many processors, and under a heavy load a turn that failed spent
 // 94 of its 188 ms running. t's cleanup lets them go, if the stall never ran,
 // and waits for them to leave, so none is left behind. internal/audio's
 // speaker trace control crowds its mixer the same way.
 //
 // Go has at most crowdProcs processors where a crowd runs: the subtest that
-// uses it runs in a process of its own (inProcs). With all 288 of a
-// machine's, the crowd was 288 threads computing at once, and with a CPU hog
+// uses it runs in a process of its own (inProcs). With all of a large
+// machine's, the crowd was a thread a processor computing at once, and with a CPU hog
 // on every core most of internal/audio's test process's threads slept in the
 // kernel for up to 0.8 s at a time, waiting on the lock that guards the
 // process's memory map, its mixer's thread among them while the trace counted

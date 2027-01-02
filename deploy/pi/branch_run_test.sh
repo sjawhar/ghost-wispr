@@ -762,7 +762,7 @@ grep -Fq "branch-run: the build's own settings (--env), over the release's .env:
   || fail "the output does not name the build's own settings: $(<"$work/out")"
 
 start_case 'a key with a letter outside ASCII is refused in any locale'
-# A key with a letter outside ASCII, under a locale whose [A-Za-z] takes it in (Sol's review of #245 at
+# A key with a letter outside ASCII, under a locale whose [A-Za-z] takes it in (the review of #245 at
 # 5acc6625): systemd drops such an assignment, logging it whole. The locale's control: under it, the
 # pattern the key is checked with takes the letter in, so the case can fail.
 key_locale=''
@@ -796,7 +796,7 @@ grep -Fqx -- "--property=EnvironmentFile=$settings_file" "$TEST_UNITS/ghost-wisp
   || fail "the unit does not read $settings_file: $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.options")"
 ! grep -Fq 'own settings' "$work/out" || fail "the output names settings the run was not given: $(<"$work/out")"
 
-# A setting given without --env, as a second argument (Sol's review of #245 at 05ea9cb3): refused, and
+# A setting given without --env, as a second argument (the review of #245 at 05ea9cb3): refused, and
 # its value, which may be a secret, never printed.
 start_case 'a setting given without --env is refused, and its value not printed'
 rc=0
@@ -822,7 +822,7 @@ for setting in NOEQUALS '=value' '1KEY=value' 'BAD-KEY=value' 'A B=value' 'KEY.X
 done
 ! grep -Fq 'sentinel-7q' "$work/out" || fail "the refusal of a value with a line break printed the value: $(<"$work/out")"
 grep -Fq 'its value holds a line break' "$work/out" || fail "the refusal does not say the value holds a line break: $(<"$work/out")"
-# A carriage return is a line break too (Sol's review of #245 at cc5b4777: it reached gh).
+# A carriage return is a line break too (the review of #245 at cc5b4777: it reached gh).
 rc=0
 run_script "$run_id" --env $'GHOST_WISPR_NOTE=first part sentinel-8r\rsecond part' || rc=$?
 ((rc == 2)) || fail "[a value with a carriage return]: exit $rc, want 2: $(<"$work/out")"
@@ -830,14 +830,14 @@ run_script "$run_id" --env $'GHOST_WISPR_NOTE=first part sentinel-8r\rsecond par
 ! grep -Fq 'sentinel-8r' "$work/out" || fail "the refusal of a value with a carriage return printed the value: $(<"$work/out")"
 grep -Fq 'its value holds a line break' "$work/out" || fail "the refusal of a carriage return does not say the value holds a line break: $(<"$work/out")"
 # A value that is not UTF-8 text, which systemd's environment file refuses after the release stopped
-# (Sol's review of #245 at 071a736e).
+# (the review of #245 at 071a736e).
 rc=0
 run_script "$run_id" --env $'GHOST_WISPR_NOTE=caf\xe9 sentinel-u8' || rc=$?
 ((rc == 2)) || fail "[a value that is not UTF-8]: exit $rc, want 2: $(<"$work/out")"
 [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
 ! grep -Fq 'sentinel-u8' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
 grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal does not say the value is not UTF-8 text: $(<"$work/out")"
-# Unicode noncharacters, which systemd's UTF-8 check refuses too (Sol's review of #245 at a24165a3):
+# Unicode noncharacters, which systemd's UTF-8 check refuses too (the review of #245 at a24165a3):
 # U+FDD0, U+FFFF and U+10FFFF, as UTF-8.
 for noncharacter in $'\xef\xb7\x90' $'\xef\xbf\xbf' $'\xf4\x8f\xbf\xbf'; do
   rc=0
@@ -848,7 +848,7 @@ for noncharacter in $'\xef\xb7\x90' $'\xef\xbf\xbf' $'\xf4\x8f\xbf\xbf'; do
   grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a noncharacter does not say why: $(<"$work/out")"
 done
 
-# Byte sequences that are not UTF-8 though glibc's iconv passes some of them (Sol's review of #245 at
+# Byte sequences that are not UTF-8 though glibc's iconv passes some of them (the review of #245 at
 # f1d11177): U+110000 (F4 90 80 80), five- and six-byte forms, a UTF-16 surrogate (U+D800, ED A0 80),
 # and an overlong form of / (C0 AF).
 for invalid in $'\xf4\x90\x80\x80' $'\xf8\x88\x80\x80\x80' $'\xfc\x84\x80\x80\x80\x80' $'\xed\xa0\x80' $'\xc0\xaf'; do

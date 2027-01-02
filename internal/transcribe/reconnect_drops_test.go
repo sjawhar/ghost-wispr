@@ -11,7 +11,7 @@ import (
 // forgets the send queue's drops before the new socket's first byte
 // (keepDropsAfterLocked) makes the new socket's points count a drop twice,
 // or not at all: no other test reaches the running drop sums less dropsBase
-// across a reconnect (Sol's review of #133 at 51143e4, which found each of
+// across a reconnect (the review of #133 at 51143e4, which found each of
 // three faults passing every other test: the dropsBase subtraction left out,
 // the forgottenDrops increment left out, the dropsBase update left out).
 //

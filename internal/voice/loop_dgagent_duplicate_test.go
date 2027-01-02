@@ -13,7 +13,7 @@ import (
 // repeating the ID of a call still running, gets anything but the original's
 // result for that ID: a refusal of the duplicate under the same ID takes the
 // one response Deepgram keeps for it, and the original's real result, a
-// write's link among them, is then refused as already answered (Sol's fix
+// write's link among them, is then refused as already answered (a reviewer's fix
 // check of #316, finding 3).
 func TestADuplicateCallLeavesTheOriginalsResultOnTheWire(t *testing.T) {
 	voice.RunParallel(t)

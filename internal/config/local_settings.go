@@ -69,7 +69,7 @@ func applyLocalSettings(localPath string, baseData, releaseData []byte) (data, f
 // line, never a value or a key of the file. GET /api/config serves it to any
 // client that reaches the recorder, /api/status serves the warning that holds
 // it, and a refused save returns it, while a YAML error quotes the value, key
-// or anchor it failed on, a provider's auth included (GPT-6.1 Sol's review of
+// or anchor it failed on, a provider's auth included (the review of
 // PR #201, round 2).
 type localSettingsError struct{ description string }
 

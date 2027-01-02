@@ -668,9 +668,9 @@ def capture_state(root, pid):
     root, as RUNNING, and its trigger_time, which the kernel sets at every start, stop (an
     overrun's included), pause, suspend and resume, as exact (seconds, nanoseconds): the kernel
     prints it "%lld.%09lld" (sound/core/pcm.c, snd_pcm_substream_proc_status_read), and a float
-    would hold two triggers 1 ns apart as one (Sol's review of #149 at 44738566). Only that form
+    would hold two triggers 1 ns apart as one (the review of #149 at 44738566). Only that form
     counts: seconds as "%lld" prints a time, with no redundant leading zero and within signed 64
-    bits, then nine digits (Sol's review of #159 at 75a99ec1). None for a trigger_time missing or in
+    bits, then nine digits (the review of #159 at 75a99ec1). None for a trigger_time missing or in
     any other form, inf and nan among them; (None, None) when no substream names it. The kernel
     pads the keys ("owner_pid   :")."""
     for status in glob.glob(os.path.join(root, "card*", "pcm*c", "sub*", "status")):
@@ -711,7 +711,7 @@ def record(path, anchors, pidfile, root):
     (XRUN), a suspend or a restart (another trigger) prints
     "discontinuous US STATE" once: arecord may not live to report it. A substream gone is arecord
     closing its capture, as it does as it ends, and breaks nothing unless samples land after it: a
-    write arecord held across an overrun and finished as it closed (Sol's review of #149 at
+    write arecord held across an overrun and finished as it closed (the review of #149 at
     b7edd969). So on finding it gone the size is read again at once, and that read or any later one
     that finds the file longer than at the close prints "discontinuous US CLOSED". A state read
     after the size can be later than it, never earlier."""
@@ -726,7 +726,7 @@ def record(path, anchors, pidfile, root):
     # Before the first samples, every state read (once the pid is known) is kept: the run the first
     # samples come from must be the one the first anchor's state shows. An XRUN seen while the file
     # held only its header, then a prepare and a start before the next read, left no trace in the
-    # first anchor's own reads (Sol's review of #162 at 15c3a91f). early_trigger is the trigger of
+    # first anchor's own reads (the review of #162 at 15c3a91f). early_trigger is the trigger of
     # the RUNNING reads before the first samples, early_broken the first sign of a run that stopped
     # or restarted there.
     early_trigger, early_broken = None, None
@@ -766,7 +766,7 @@ def record(path, anchors, pidfile, root):
             elif early_trigger is not None and now_trigger != early_trigger:
                 broken = "discontinuous %d RESTARTED" % seen
         if state == "RUNNING" and now_trigger is None:
-            # RUNNING with no trigger_time in the kernel's form shows nothing about a restart (Sol's
+            # RUNNING with no trigger_time in the kernel's form shows nothing about a restart (the
             # reviews of #149 at 9b3d27cb and 44738566): no floor, now or after.
             out.write("%d %d\n" % (seen, size))
             if broken is None:
@@ -1527,7 +1527,7 @@ journal_records() {
 # timing_lines: journal_lines for a check that reads the voice's timing lines ("voice timing"):
 # every such check reads through it. The voice's journal (internal/voice, journal.go) drops a line
 # when it holds 1,024 unwritten, and its worker then logs "voice: journal dropped N lines" before
-# its next write. A check on the lines that remain can pass on a partial set (Sol's rebase check of
+# its next write. A check on the lines that remain can pass on a partial set (the rebase check of
 # #274): with a line dropped, the first line of its kind after a time is a later one, and a line
 # a check needs absent is absent. So with a drop notice in the run's window the read fails, and
 # journal_error names the count: each caller reports UNKNOWN. With no notice no line was dropped.
@@ -1580,7 +1580,7 @@ timing_events() {
 # EXCHANGE, and whether every delivery write of that conversation was stored. The line covers the
 # conversation's said and heard rows and their delivery decisions, not its tool rows, call statuses
 # or agent replies. Another conversation's line, of an earlier exchange whose reader ended late,
-# covers none of this exchange's rows (Sol's sixth review of #274).
+# covers none of this exchange's rows (the sixth review of #274).
 delivery_settled_of() {
   timing_events | jq -r -n --arg s "$1" --arg n "$2" --argjson from "$3" \
     '[inputs | select(.event == "delivery_settled" and .session_id == $s and .at >= $from
@@ -2256,7 +2256,7 @@ readonly never_ms=9999999999999
 # not live to report, as when it is stopped in a stalled write); either way the early bounds come
 # from the start alone (analyse_recording). arecord runs with LC_ALL=C, so that it prints those in
 # the English analyse_recording reads whatever the caller's locale: gettext translates them
-# ("Überlauf" in German), and with the C locale it ignores LANGUAGE too (Sol's review of #162 at
+# ("Überlauf" in German), and with the C locale it ignores LANGUAGE too (the review of #162 at
 # 15c3a91f).
 recording=
 anchors_file=
@@ -3006,7 +3006,7 @@ exchange_record() {
 # has written and decided every said and heard row of the conversation the pause closed: its own
 # line, naming this session and this exchange (delivery_settled_of), not an earlier conversation's.
 # A read with no pending row is no such barrier: a later run of the cut answer can still be on its
-# way (Sol's fifth review of #274). The check reads only said rows (the record's said, uncertain and
+# way (the fifth review of #274). The check reads only said rows (the record's said, uncertain and
 # held lists), which the line covers. A line that says a delivery write was lost leaves the record
 # incomplete: UNKNOWN.
 check_exchange_record() {
@@ -3182,7 +3182,7 @@ step_exchange() {
 # question begins. Its voice_answer_ready names only that session. Each ready announces a held row
 # or an agent's reply, which the record lists, stored before its ready is sent: when the session's
 # record holds no reply and no held row of another exchange, every ready of the session is the
-# answer's. No ready is matched to a row by when it came or when the record was read (Sol's third
+# answer's. No ready is matched to a row by when it came or when the record was read (the third
 # review of #274). One question per run: a second question in the same session could meet the
 # first one's answer, still to come after its deadline.
 step_late_answer() {
@@ -3200,7 +3200,7 @@ step_late_answer() {
   # An acknowledgement inside the exchange is not the answer, which can still come late and be held.
   # Once the held row is there, its ready has event_timeout to follow. The step decides only on reads
   # begun at or after the time it waits until: a record response begun before it, which can take
-  # seconds, may come back empty after the answer was stored and announced (Sol's fourth review of
+  # seconds, may come back empty after the answer was stored and announced (the fourth review of
   # #274).
   row= ready= by=$deadline
   while :; do
@@ -5149,7 +5149,7 @@ readonly chime_attack_us=6000 audible_error_us=1000
 # sound before its first sample lands) and its error, the chime's plus its error, each less
 # audible_error_us for the device's account, and rounded down a sample, so answer_from is never late.
 # The time between the two counts in samples of the file only while the capture lost none between
-# them: samples a capture overrun drops move every later sound earlier in the file (Sol's review of
+# them: samples a capture overrun drops move every later sound earlier in the file (the review of
 # #156 at 053df77c), so the comparison needs the recording shown continuous.
 answer_from=
 answer_why=
@@ -5195,7 +5195,7 @@ answer_earliest() {
 # its answer's first_audio, so one of two such sounds is audio of the cancelled answer,
 # whichever is the chime. That holds where the recording's times cannot tell which sound is the
 # chime: after an overrun its early bounds come from its start alone, early by the audio the overrun
-# dropped, and a word just before the chime may then start where the chime belongs (Sol's run of #149
+# dropped, and a word just before the chime may then start where the chime belongs (a reviewer's run of #149
 # at 44738566 read UNKNOWN so). cancel_fail_proven reports it as a FAIL after any FAIL of how long a
 # stop's speech was heard, which measures the tail, and before any UNKNOWN of the step.
 leak_beside_chime() {
@@ -5436,7 +5436,7 @@ step_playback_cancel() {
       elif answer_earliest "${question_wakes[q]}" "${question_firsts[q]}" "$chime"; then
         # The answer is heard at the rig no earlier than sample answer_from: a sound after the chime
         # that starts before it is audio of the cancelled answer. The NOTE, before any verdict on
-        # this stop, shows that the chime timed it (Sol's review of #156 at 21b41d02).
+        # this stop, shows that the chime timed it (the review of #156 at 21b41d02).
         note "playback-cancel stop $((i + 1)): the next answer is timed against its chime in the same recording"
         if ((chime + 1 < ${#sound_on[@]} && sound_at[chime + 1] < answer_from)); then
           fail "playback-cancel stop $((i + 1)): a sound at the rig microphone starts $(((answer_from - sound_at[chime + 1]) * 1000 / sample_rate)) ms or more before the next question's answer can be heard there (timed against its chime in the same recording): audio of the cancelled answer"

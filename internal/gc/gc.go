@@ -654,7 +654,7 @@ func (c *Collector) recordEraseDirectories(paths []string) error {
 
 // removeErasing removes the audio file at path, overwriting its bytes with
 // zeros before the file system frees them (erase.Remove): a whole-file audio
-// removal zeroes (Sami, 2026-11-12, "Zero every audio removal",
+// removal zeroes (the owner, 2026-11-12, "Zero every audio removal",
 // dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81). Its caller
 // has recorded path's directory (recordEraseDirectories). It reports an error
 // only if path still names the file. A file gone from path whose bytes could

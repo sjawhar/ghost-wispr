@@ -247,7 +247,7 @@ func patchConfig(t *testing.T, h http.Handler, body string) {
 // saved on the settings page after a save of summarization.model (a second
 // model on the same provider, which builds a new providers.Set), leaves the
 // search indexer and semantic search, built at start, on the old key, as
-// GPT-6.1 Sol's review of e9c6fb8 found: the providers check would read the
+// the review of e9c6fb8 found: the providers check would read the
 // new key while every index and question was refused until a restart. Both
 // saves go through PATCH /api/config, with main's config-change callbacks.
 func TestARoleSaveThenAKeySaveReachesTheSearchClients(t *testing.T) {

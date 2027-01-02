@@ -174,7 +174,7 @@ func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 // TestAWriteDeadlineIsNoLostConnection fails if a write that ended at the
 // socket's deadline is reported as a lost connection (ErrDisconnected). The
 // socket's deadline and the write context's timer fall due together, and the
-// socket can report first, its context not yet ended: Sol's review of #295
+// socket can report first, its context not yet ended: the review of #295
 // saw "gptlive: Live connection ended: write tcp: i/o timeout" so. Here the
 // write's context has the deadline the socket is given, and its timer never
 // runs (heldTimerContext); the socket waits until that deadline has passed,
@@ -350,7 +350,7 @@ func TestCallerCancellationInterruptsSocketWrite(t *testing.T) {
 // or past it, or if past it the conversation does not retire with an audio
 // error. It tells a blocked reader from a slow one by progress: the reader is
 // blocked once it has handed in no delta for readerStall. The test used to
-// give all the deltas one second, and on a loaded two-CPU host under the race
+// give all the deltas one second, and on a loaded host under the race
 // detector 119 deltas took 1.42 s, though none of them waited. The control
 // holds the session's lock, which outputAudio takes, and must be found
 // blocked.

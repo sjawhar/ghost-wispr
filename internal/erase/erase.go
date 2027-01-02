@@ -5,7 +5,7 @@
 // audio or words still in them, where a later look at the device can read
 // them.
 //
-// Which removals zero follows Sami's answer of 2026-11-12
+// Which removals zero follows the owner's answer of 2026-11-12
 // (dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81), option
 // "Zero every audio removal", with: "This is really not very important. Do
 // NOT zero entire files if people just want to delete certain segments." So the

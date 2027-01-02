@@ -483,7 +483,7 @@ func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
 // exchange, while the reply the room heard is recorded heard. A first reply
 // that stops with no AgentAudioDone never confirms (decision 8), and the
 // late words, which may be its own late words, stay undecided until the
-// session's close: they are then unknown, never heard (Sol's re-review at
+// session's close: they are then unknown, never heard (the re-review at
 // 48bd222a: the late words joined that sentence's row, recorded heard), and wait
 // as a held result, as whatever a close leaves undecided does.
 func TestUnheardAnswerWordsAreHeld(t *testing.T) {
@@ -636,7 +636,7 @@ func (*integrationWriter) CloseIssue(context.Context, string, string) error { re
 // malformed JSON and empty arguments, as GPT-Live's do
 // (internal/voice/record_arguments_gptlive_test.go). The JSON object that
 // lacks the comment's body is the control: its refusal reached the record at
-// 2dc8d02b, so the check reads refused writes at all (Sol's review of PR
+// 2dc8d02b, so the check reads refused writes at all (the review of PR
 // #270, finding 5).
 func TestRefusedWriteArgumentsReachTheRecordAsSent(t *testing.T) {
 	for _, tc := range []struct{ name, arguments string }{

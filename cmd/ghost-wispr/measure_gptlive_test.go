@@ -536,7 +536,7 @@ func (b *synthRun) transcriptStep(t *testing.T, id int) int {
 
 // TestAWordSplitAcrossDeltasIsMeasuredWhole fails if a word whose transcript
 // comes in two deltas, as GPT-Live sends " raind" then "rops," (wire-run2
-// lines 37 and 40), is not matched as one word. Sol's reproduction on PR
+// lines 37 and 40), is not matched as one word. A reviewer's reproduction on PR
 // #272: w57, split into " w" and "57", was dropped.
 func TestAWordSplitAcrossDeltasIsMeasuredWhole(t *testing.T) {
 	b := synthAnswers()
@@ -579,7 +579,7 @@ func lateWordRun() *synthRun {
 // TestALateWordIsMatchedByItsTextNotItsTime fails if a word whose audio comes
 // 1,800 ms after both its text and its timeline slot is left out of the
 // measurement, or does not FAIL the run: the instrument exists to find such
-// words. Sol's reproduction on PR #272, round 1: words whose times lay far
+// words. A reviewer's reproduction on PR #272, round 1: words whose times lay far
 // from their audio were not matched, and the run passed.
 func TestALateWordIsMatchedByItsTextNotItsTime(t *testing.T) {
 	b := lateWordRun()
@@ -609,7 +609,7 @@ func TestAQuestionPlayedTwiceIsNamed(t *testing.T) {
 
 // TestARepeatedWordIsNotMeasured fails if a word whose text occurs more than
 // once in the transcript or in Deepgram's words is measured, or if a word that
-// occurs once in each is not. Sol's reproductions on PR #272, rounds 2 and 3:
+// occurs once in each is not. A reviewer's reproductions on PR #272, rounds 2 and 3:
 // words 54 to 57 have their audio 1,800 ms late after their text and slot,
 // word 54 is "the", and in the repeat cases word 57 is "the" too; Deepgram
 // drops 55 to 57 in the drop cases. Matched by place, the kept "the" could be
@@ -668,7 +668,7 @@ func TestARepeatedWordIsNotMeasured(t *testing.T) {
 
 // TestOnlyWordsOnceInEachMeetTheMinimum fails if a word that occurs once in
 // the transcript and twice in Deepgram's words counts toward the 100 words a
-// kind needs. Sol's reproduction on PR #272, round 3: with exactly the
+// kind needs. A reviewer's reproduction on PR #272, round 3: with exactly the
 // minimum measurable, naming Deepgram's words 54 and 55 "the" with one
 // transcript "the" passed at the minimum though at most one "the" can be its
 // match.
@@ -718,7 +718,7 @@ func TestOnlyWordsOnceInEachMeetTheMinimum(t *testing.T) {
 }
 
 // TestTheInsertControlComparesOnlyWordsOnceInEach fails if control (b)
-// compares a word that occurs twice in its second transcription. Sol's
+// compares a word that occurs twice in its second transcription. A reviewer's
 // reproduction on PR #272, round 3: an extra "the" 500 ms after the real one
 // made the control fail though every word it can match moved as the audio did.
 func TestTheInsertControlComparesOnlyWordsOnceInEach(t *testing.T) {
@@ -834,7 +834,7 @@ func TestATraceThatSkipsUnsubmittedDeltasFails(t *testing.T) {
 // TestScoringKeepsTheAdaptersClockFault fails if a kept run whose live run found the adapter's
 // count off the instrument's does not FAIL again under -score, or if a kept run with no record of
 // that check (adapter-clock.json) can PASS: the windows rest on the adapter's counts, and the kept
-// files alone cannot show the adapter counted every delta. Sol's reproduction on PR #275, round 1:
+// files alone cannot show the adapter counted every delta. A reviewer's reproduction on PR #275, round 1:
 // an adapter that left the first silent 100 ms out of its count FAILed live and passed -score.
 func TestScoringKeepsTheAdaptersClockFault(t *testing.T) {
 	runParallel(t)
@@ -874,7 +874,7 @@ func TestScoringKeepsTheAdaptersClockFault(t *testing.T) {
 
 // TestATimelineResetMakesEveryLaterWordUnknown fails if, once GPT-Live's transcript timeline
 // resets (a start_ms below the one before it), the words from the reset on are not unknown for
-// it (D15), though a fresh anchor places their windows, or if the run can then pass. Sol's
+// it (D15), though a fresh anchor places their windows, or if the run can then pass. A reviewer's
 // reproduction on PR #275, round 1: answer 5's timeline restarted at 0, and all 231 measured
 // words were confirmed.
 func TestATimelineResetMakesEveryLaterWordUnknown(t *testing.T) {
@@ -908,7 +908,7 @@ func TestATimelineResetMakesEveryLaterWordUnknown(t *testing.T) {
 }
 
 // TestAWordWithAFragmentMissingItsEventIDIsUnknown fails if a measured word whose fragment has no
-// event_id is confirmed (D19), or if a word whose fragments all have one is made unknown. Sol's
+// event_id is confirmed (D19), or if a word whose fragments all have one is made unknown. A reviewer's
 // reproduction on PR #275, round 1: with every event_id removed, all 231 measured words were
 // confirmed and the run passed.
 func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
@@ -950,7 +950,7 @@ func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
 // answer in a session that answered none, ends without the short run's reason, which makes the run
 // UNKNOWN, live and under -score of its kept directory, or goes on in a new session; if two
 // unanswered at the end, which the instrument allows, give one; or if a kept directory with no
-// run-end.json can PASS. Sol's reproductions on PR #275: round 1, a run whose earlier answers met
+// run-end.json can PASS. A reviewer's reproductions on PR #275: round 1, a run whose earlier answers met
 // the minimum passed; round 2, the live run read UNKNOWN and -score of the same directory passed.
 func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 	runParallel(t)
@@ -1798,7 +1798,7 @@ func streamLive(t *testing.T, conn *gptlivetest.Conn, speed int) {
 // the server heard. It serves each session the run opens, a new one after a short end included:
 // answerFor numbers the questions across them, from 1. After a session closes it waits, within
 // the run's 90 s, for the next session or the run's end, its analysis included, however long
-// that takes (Sol's review of PR #277, round 2). Call it in a testing/synctest bubble, which o
+// that takes (the review of PR #277, round 2). Call it in a testing/synctest bubble, which o
 // and deepgram were made in: the clock is the bubble's, so nothing but the run decides when a
 // part of it acts.
 func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor func(int) *liveAnswer) (code int, report string, heard int) {
@@ -2082,7 +2082,7 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 
 // TestABackQuestionWhosePredecessorResumesAfterItIsBarge fails if a back question whose
 // predecessor's answer goes on after the back question's clip has ended, in the same run of
-// transcript (D18: a run is one answer), is not recorded as barge (D23). Sol's reproduction on PR
+// transcript (D18: a run is one answer), is not recorded as barge (D23). A reviewer's reproduction on PR
 // #275, round 1: the answer paused 3.5 s, the back clip played 2 s into the pause and ended
 // before the answer went on, and the question stayed back.
 func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
@@ -2117,7 +2117,7 @@ func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
 // TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge fails if audio after a back clip
 // counts as its predecessor going on when the text it follows has no times: D18's runs keep such
 // a fragment in the run before it, so its run shows nothing of whose answer it is, and the
-// question must stay back, whose unknown words are bounded. Sol's reproduction on PR #275, round
+// question must stay back, whose unknown words are bounded. A reviewer's reproduction on PR #275, round
 // 2: an untimed first fragment of a new answer made the back question barge. The controls: the
 // same fragment timed as a new answer stays back; timed as the predecessor's next slot it is
 // barge.
@@ -2152,7 +2152,7 @@ func TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge(t *testing.T) {
 
 // TestAnUntimedNewAnswerKeepsItsBackQuestionsBound fails if back answers whose first fragments
 // have no times are made barge, which takes their unknown words out of the 2% bound and turns the
-// run's UNKNOWN into a PASS. Sol's reproduction on PR #275, round 2: questions 2, 4, 6 and 8 back,
+// run's UNKNOWN into a PASS. A reviewer's reproduction on PR #275, round 2: questions 2, 4, 6 and 8 back,
 // words 30, 90, 150 and 210 with no times; four promotions, and the 116 unknown words passed as
 // barge. The control: with every time kept, no question is promoted and the run passes.
 func TestAnUntimedNewAnswerKeepsItsBackQuestionsBound(t *testing.T) {
@@ -2241,7 +2241,7 @@ func TestScoringKeepsTheLiveRunsRefusal(t *testing.T) {
 // TestALateRefusalOrInterruptIsKeptWithTheRun fails if a refusal of the recorder's status, or an
 // interrupt, that comes while the analysis asks Deepgram, after the recorder closed, makes the
 // live run UNKNOWN but leaves run-end.json saying the run ended normally, so that -score of the
-// kept run passes. Sol's reproduction on PR #275, round 3 (TestReviewR3LateStopPersists): the
+// kept run passes. A reviewer's reproduction on PR #275, round 3 (TestReviewR3LateStopPersists): the
 // recorder takes synthAnswers' trace, and at the analysis's first request to Deepgram the status
 // reads a meeting, or the run is interrupted. The controls: a normal end passes live and under
 // -score; a refusal before the analysis is UNKNOWN in both.
@@ -2357,7 +2357,7 @@ func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
 // TestARunEndNotMarkedFinalIsUnknown fails if -score gives any verdict but UNKNOWN for a kept run
 // whose run-end.json is not marked final: the live run wrote it when its recorder closed and
 // stopped before its last status read could rewrite it, so the run says nothing about its clock
-// or its windows. Sol's reproduction on PR #275, round 4 (TestReviewR4StandaloneAndUnfinished):
+// or its windows. A reviewer's reproduction on PR #275, round 4 (TestReviewR4StandaloneAndUnfinished):
 // a run whose adapter left the first 100 ms out of its count FAILed on its clock with the record
 // provisional. The controls: each record marked final keeps its verdict, PASS, the clock's FAIL,
 // and the FAIL of a word outside its window (lateWordRun).
@@ -2554,7 +2554,7 @@ func TestTheTimelineRefusesWhileASessionIsActive(t *testing.T) {
 
 // TestAMeetingFoundAsTheRunEndsStopsIt fails if a status read in flight when
 // the session ends normally, which then reads a session active, does not stop
-// the run UNKNOWN before Deepgram is asked anything. Sol's reproduction on PR
+// the run UNKNOWN before Deepgram is asked anything. A reviewer's reproduction on PR
 // #272: the normal end took the stop first, the read's refusal was dropped,
 // and the run uploaded a speech.
 func TestAMeetingFoundAsTheRunEndsStopsIt(t *testing.T) {
@@ -2610,7 +2610,7 @@ func TestAMeetingFoundAsTheRunEndsStopsIt(t *testing.T) {
 // TestTheStatusIsReadWhileGPTLiveOpens fails if the run does not read the
 // status every statusEvery while GPT-Live has not yet started the session,
 // or if a meeting found then does not stop the open UNKNOWN, with no unmute
-// and no question sent. Sol's reproduction on PR #272: no read in five
+// and no question sent. A reviewer's reproduction on PR #272: no read in five
 // intervals of a held start.
 func TestTheStatusIsReadWhileGPTLiveOpens(t *testing.T) {
 	runParallel(t)

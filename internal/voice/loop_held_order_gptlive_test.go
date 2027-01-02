@@ -13,7 +13,7 @@ import (
 // TestANewSessionHearsTheRoomOnlyOnceToldItsHeldResults fails if a GPT-Live
 // session opened by a wake gets the room's audio before it is told its held
 // results: it can then answer "Wispr, go ahead" before it knows what the room
-// has not heard (Sol's review of #316, finding 6). The open waits at the
+// has not heard (the review of #316, finding 6). The open waits at the
 // loop's installation, where the session already reads its audio.
 func TestANewSessionHearsTheRoomOnlyOnceToldItsHeldResults(t *testing.T) {
 	voice.RunParallel(t)

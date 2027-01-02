@@ -11,7 +11,7 @@ import (
 // TestDownloadRecordingWritesTheDriveFileAtomically fails if a download does
 // not put Drive's recording at the destination by a rename, or rewrites the
 // local recording it replaces first. A download serves a segment deletion's
-// splice, and a segment deletion zeroes no whole audio file (Sami, 2026-11-12:
+// splice, and a segment deletion zeroes no whole audio file (the owner, 2026-11-12:
 // "Do NOT zero entire files if people just want to delete certain segments",
 // dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
 func TestDownloadRecordingWritesTheDriveFileAtomically(t *testing.T) {

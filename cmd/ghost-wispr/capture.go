@@ -947,7 +947,7 @@ func (g *captureGate) confirmMicOpen() error {
 // check and the new mark are one step under the gate's lock, so a pause and a
 // resume that both come before it, as while the reconnect stores its status,
 // leave the open to the loop top, under that resume's own red confirmation,
-// which ends its resuming state (Sol's review of #136 at 56e1543).
+// which ends its resuming state (the review of #136 at 56e1543).
 func (g *captureGate) confirmMicReopen() error {
 	g.mu.Lock()
 	if g.closed || (g.openMarked && g.closings != g.openMark) {

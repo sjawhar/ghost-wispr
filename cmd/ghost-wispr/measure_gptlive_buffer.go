@@ -95,7 +95,7 @@ func timelineExchanges(sessions []*timelineSessionResult) map[int]timelineExchan
 // stays in the exchange of the question before it, unless it is its session's first, as each
 // session's open begins an exchange; and each question's way is its exchange's
 // (timelineBufferWay). A back question moved to another exchange would count its answer after a
-// way it did not follow (Sol's review of PR #301, round 1).
+// way it did not follow (the review of PR #301, round 1).
 func checkBufferWays(trs []*timelineTrace) error {
 	last := -1
 	for k, tr := range trs {

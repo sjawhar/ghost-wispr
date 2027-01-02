@@ -16,7 +16,7 @@ import (
 // TestAnAccountReadProvesTheSignInNotTheModel fails if a provider whose check
 // reads only its account (Deepgram's projects, the ElevenLabs user, Cloud
 // Text-to-Speech's voices) reads Works when a role calls a model on it, as
-// GPT-6.1 Sol's review of 743fe02 found: the read proves the credential and
+// the review of 743fe02 found: the read proves the credential and
 // no model, so the provider is only Signed in, naming the model no call
 // proves. It also fails if such a provider that no role calls does not read
 // Works once the read accepts the credential (there is no model to prove), or

@@ -141,7 +141,7 @@ func samplesOf(p []byte) []int16 {
 // writes, while the tap holds part of a frame from before it, does not go one
 // frame each 20 ms from the write, the part first with the write's start: no
 // frame at the write, then frames exactly 20 ms apart, all of them in order.
-// The control is a gap with no part of a frame held. Sol's review of PR #303,
+// The control is a gap with no part of a frame held. The review of PR #303,
 // round 1: a write of 4,000 samples, two seconds, then another 4,000 went as
 // 13 frames at once, the held part keeping its old, long past, schedule.
 func TestTapPacesAWriteAfterAGap(t *testing.T) {
@@ -311,9 +311,9 @@ func TestTapResetEmptiesTheRing(t *testing.T) {
 	}
 }
 
-// TestSolTapCloseOutConcurrentReader exercises the real CloseOut against a
+// TestReviewTapCloseOutConcurrentReader exercises the real CloseOut against a
 // simultaneous vendor receive of its last queued frame.
-func TestSolTapCloseOutConcurrentReader(t *testing.T) {
+func TestReviewTapCloseOutConcurrentReader(t *testing.T) {
 	was := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(was) })
 	done := make(chan struct{})

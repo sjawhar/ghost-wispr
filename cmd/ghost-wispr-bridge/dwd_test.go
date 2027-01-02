@@ -252,7 +252,7 @@ func TestGoogleSDKLoggingChild(t *testing.T) {
 // mode reads its settings, and so before any Google client. Each case is a
 // process of its own, as the SDK reads the variable when a client is built.
 // The controls: with no mode's start, the SDK at debug writes both words;
-// with its logging off, neither. (Sol's second review of #202 at 2e217ba6,
+// with its logging off, neither. (the second review of #202 at 2e217ba6,
 // TestReviewCalendarDebugLogsNeverExposeMeetingWords.)
 func TestGoogleSDKLoggingIsWithheldAtEachModesStart(t *testing.T) {
 	for _, tc := range []struct {

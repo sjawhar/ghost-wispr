@@ -398,7 +398,7 @@ func (r *Recorder) save(sessionID, rawPath string, sampleRate int, test bool) (s
 	}
 
 	// Removing a whole audio file overwrites its bytes before the file system
-	// frees them (Sami, 2026-11-12, "Zero every audio removal",
+	// frees them (the owner, 2026-11-12, "Zero every audio removal",
 	// dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
 	_ = erase.Remove(rawPath)
 	return audioPath, nil

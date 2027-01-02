@@ -290,21 +290,21 @@ func TestVoiceTapDropsAWriteThatPassedTheGateBeforeAPause(t *testing.T) {
 	}
 }
 
-type solBlockedWriter struct {
+type reviewBlockedWriter struct {
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (w solBlockedWriter) Write(p []byte) (int, error) {
+func (w reviewBlockedWriter) Write(p []byte) (int, error) {
 	close(w.entered)
 	<-w.release
 	return len(p), nil
 }
 
-// TestSolInflightTapCannotReplayBeforePause keeps the real capture gate,
+// TestReviewInflightTapCannotReplayBeforePause keeps the real capture gate,
 // wiring, exchange loop and Tap: a destination write held across a pause
 // cannot repopulate the reset tap before the next exchange opens it.
-func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
+func TestReviewInflightTapCannotReplayBeforePause(t *testing.T) {
 	for _, inflight := range []bool{false, true} {
 		name := "control: write completed before pause"
 		if inflight {
@@ -325,7 +325,7 @@ func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
 			link := &voiceLink{}
 			link.set(loop)
 			wireVoiceToCapture(capture, link)
-			blocked := solBlockedWriter{make(chan struct{}), make(chan struct{})}
+			blocked := reviewBlockedWriter{make(chan struct{}), make(chan struct{})}
 			writer := capture.Writer(tappedWriter{dst: blocked, tap: tap})
 			data := make([]byte, 8000)
 			for i := range len(data) / 2 {

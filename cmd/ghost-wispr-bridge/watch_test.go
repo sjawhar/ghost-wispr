@@ -454,7 +454,7 @@ func TestThePassesKeepTo30sWhenAPassTakes20s(t *testing.T) {
 // the clock: with a clock that moves 1 s right after each reading
 // (steppingClock), as a loaded machine can between the reading and the
 // wait, the pass after the first one still waits until +30 s, not +31 s
-// (GPT-6.1 Sol's reading of #229 at d287614f). Control: the wait made as a
+// (a reviewer's reading of #229 at d287614f). Control: the wait made as a
 // span from the reading again fails it.
 func TestTheWatchersMarksHoldWhenTheClockMoves(t *testing.T) {
 	clk := newFakeClock(watchStart)

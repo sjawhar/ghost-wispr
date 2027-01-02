@@ -56,7 +56,7 @@ func (s *lockAfterSoundStream) Close() error     { s.held.Wait(); return nil }
 // frame the device discarded, and the mixer wrote again, starts and ends when
 // the replay's caller took the Output's lock, not when the replay's write
 // returned: another goroutine held the lock for 150 ms, and the speech's
-// times came 150 ms late, where main's are those of the write (Sol's review
+// times came 150 ms late, where main's are those of the write (the review
 // of #148 at 6ec0b3c). It fails too if an event's AtMono is not
 // CLOCK_MONOTONIC read with its At, as when the mixer keeps its reading from
 // before the replay. The control's device discards nothing.

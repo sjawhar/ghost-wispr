@@ -754,7 +754,7 @@ func TestASpeechStartsWhenTheStreamTakesItsFirstAudio(t *testing.T) {
 // TestASpeechCutWhileItsFirstWriteIsHeldNeverStarts fails if a speech that
 // Cancel cut while the device held its first write reports a start and an
 // end once the write returns: they came after whatever took the speaker over
-// and were taken for its speech (Sol's review of #133 at 55bdf53). The
+// and were taken for its speech (the review of #133 at 55bdf53). The
 // control, the same speech with no cut, starts.
 func TestASpeechCutWhileItsFirstWriteIsHeldNeverStarts(t *testing.T) {
 	for _, cut := range []bool{true, false} {
@@ -820,7 +820,7 @@ func (s *lockedAfterWriteStream) Write(frame []int16) error {
 // speech's start is stamped when the mixer took the Output's lock after the
 // stream accepted its first audio, not when the write returned: a wait for
 // the lock moved the start later, and words said over the voice in that time
-// fell outside its speech (Sol's review of #133 at b41b12b found 150 ms). The
+// fell outside its speech (the review of #133 at b41b12b found 150 ms). The
 // control has no wait for the lock.
 func TestASpeechStartsWhenTheWriteReturnsNotWhenTheLockComes(t *testing.T) {
 	for _, hold := range []time.Duration{0, 150 * time.Millisecond} {
@@ -887,7 +887,7 @@ func (*ordinaryEndStream) Close() error       { return nil }
 // stream took its last audio: the device held the silent write after it, so
 // the end was found late, and silence the room heard fell inside the speech.
 // TestASpeechEndsWhenTheStreamTakesItsLastAudio bounds the end from below
-// only (Sol's review of #133 at ab139c8).
+// only (the review of #133 at ab139c8).
 func TestASpeechEndsNoLaterThanTheStreamTookItsLastAudio(t *testing.T) {
 	s := &ordinaryEndStream{held: make(chan struct{}), release: make(chan struct{})}
 	gate := make(chan struct{})
@@ -938,7 +938,7 @@ func TestASpeechEndsNoLaterThanTheStreamTookItsLastAudio(t *testing.T) {
 
 // TestAShortSpeechEndsNoEarlierThanItStarts fails if a speech whose first
 // write the device held reports an end before its start: its last audio was
-// mixed before the write returned (Sol's review of #133 at 55bdf53).
+// mixed before the write returned (the review of #133 at 55bdf53).
 func TestAShortSpeechEndsNoEarlierThanItStarts(t *testing.T) {
 	stream := &heldAudioStream{fakeStream: newFakeStream(48000), hold: 300 * time.Millisecond}
 	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }})
@@ -994,7 +994,7 @@ func (s *lastWriteStream) Write(frame []int16) error {
 // TestASpeechEndsWhenTheStreamTakesItsLastAudio fails if a speech's end is
 // stamped before the stream took its last audio, as when the device holds
 // that write back: words said over the voice while it played that audio fell
-// outside the speech (Sol's review of #133 at 795ad04).
+// outside the speech (the review of #133 at 795ad04).
 func TestASpeechEndsWhenTheStreamTakesItsLastAudio(t *testing.T) {
 	stream := &lastWriteStream{fakeStream: newFakeStream(48000), nth: 3, release: make(chan struct{})}
 	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }})
@@ -1073,7 +1073,7 @@ func (s *replayStream) Write(frame []int16) error {
 // TestASpeechWhoseLastAudioIsReplayedEndsAfterTheReplay fails if a speech
 // whose last audio a Cancel of another input took back from the device, and
 // the stream then took again, is stamped as ending before that replay's
-// write returned (Sol's review of #133 at b6eef5c), or if its end's AtMono is
+// write returned (the review of #133 at b6eef5c), or if its end's AtMono is
 // not CLOCK_MONOTONIC read with that end's At: the replay stamps both.
 func TestASpeechWhoseLastAudioIsReplayedEndsAfterTheReplay(t *testing.T) {
 	const rate = 48000
@@ -1200,7 +1200,7 @@ func (*boundaryStream) Close() error { return nil }
 // TestAReplayEndsAtTheVoicesLastReplayedAudio fails if a speech whose last
 // audio is replayed, followed in the replay by silence, is stamped as ending
 // after that silence was taken: silence counted as the voice playing, and
-// words said then could count as talk-over (Sol's review of #133 at
+// words said then could count as talk-over (the review of #133 at
 // 99f652f). The control holds the replay's last write with voice: the end
 // cannot come before it.
 func TestAReplayEndsAtTheVoicesLastReplayedAudio(t *testing.T) {

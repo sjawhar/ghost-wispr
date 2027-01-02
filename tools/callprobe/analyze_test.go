@@ -314,7 +314,7 @@ func TestFindsASecondCopyAtMinus46AndMinus52dBBelowTheDirectCopy(t *testing.T) {
 	}
 }
 
-// c-once, from Sol's review of PR 202 (TestReviewSecondCopyNearReferenceTail):
+// c-once, from the review of PR 202 (TestReviewSecondCopyNearReferenceTail):
 // the office microphone's copy of a sound at the reference's end comes after
 // the reference's end. A reference of 1 s whose sound is from 900 to 980 ms,
 // a direct copy 100 ms later at gain 0.5, and a second 300 ms later at gain
@@ -350,7 +350,7 @@ func TestFindsASecondCopyThatComesAfterTheReferencesEnd(t *testing.T) {
 	}
 }
 
-// From Sol's review of PR 202 (TestReviewSingularReferenceDoesNotInventSecondCopy):
+// From the review of PR 202 (TestReviewSingularReferenceDoesNotInventSecondCopy):
 // a constant delayed is the same constant, so a constant reference's direct
 // path reproduces any second copy of it, and a recording of the direct copy
 // alone read a second copy at 0 dB. No level is printed for a second copy
@@ -419,7 +419,7 @@ func TestASecondCopyTheFitCannotTellReadsUnknown(t *testing.T) {
 	}
 }
 
-// c-once, from Sol's review of PR 202
+// c-once, from the review of PR 202
 // (TestReviewPartiallyCollinearFitDoesNotInventSecondCopy, and its control
 // TestReviewNonperiodicFitSeparatesSecondCopy): a reference that repeats
 // itself holds the same copy at lags a period apart, so the direct copy's
@@ -603,7 +603,7 @@ func readsAtLeast(t *testing.T, out, level, floor string, least float64) {
 	}
 }
 
-// c-once, from Sol's review of PR 202
+// c-once, from the review of PR 202
 // (TestReviewPlainEchoCountsLateDistributedPath, and its control
 // TestReviewPlainEchoControlHoldsDistributedPath): each copy at the lags held
 // that the fitted path does not explain is in the noise floor, wherever in

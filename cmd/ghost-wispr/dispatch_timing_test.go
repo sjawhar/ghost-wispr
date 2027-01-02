@@ -99,7 +99,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 			return context.WithTimeout(context.Background(), 100*time.Millisecond)
 		}},
 		// Cancelled before its deadline, and called after it passed: the
-		// cancel is why (Sol's third review of #216).
+		// cancel is why (the third review of #216).
 		{"the caller cancelled it before its bound", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 			cancel()
@@ -144,7 +144,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 // TestAClientTimeoutIsLoggedAsItsBound fails if a call that the Dispatch
 // client's own Timeout ends is logged as anything but why=bound: Go's client
 // also ends such a call through Request.Cancel, which can return before the
-// request's context reports its deadline. Sol's review of #216 saw 17 of 400
+// request's context reports its deadline. The review of #216 saw 17 of 400
 // such calls logged why=error. It makes 300 calls with a 4 ms Timeout.
 func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 	runParallel(t)

@@ -161,7 +161,7 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 }
 
 // TestAnInterruptDropsAWriteThatWouldWaitAndCountsIt fails if, after
-// Interrupt, a Write on a page that paused for Sami still waits, sends its
+// Interrupt, a Write on a page that paused for the owner still waits, sends its
 // frame past the hold, or is not counted unplayed: by Delay until the Drop,
 // and by the Drop. The controls: before it the Write waits, and after the
 // Drop a Write past the hold waits again.
@@ -235,7 +235,7 @@ func (u uninterruptible) BufferFrames() int             { return u.s.BufferFrame
 
 // TestTheOutputsInterruptFreesAWriteHeldByAPausedPage fails if, through
 // the Output's own mixer, a barge-in (Output.Cancel alone) does not flush
-// within 500 ms a page that paused for Sami while the mixer's Write waits
+// within 500 ms a page that paused for the owner while the mixer's Write waits
 // on it: the cut would reach the page only when it resumed (the finding on
 // dabfbb7). The control: the same Speaker behind a stream without
 // Interrupt leaves the flush held, so the test sees the hold, until the

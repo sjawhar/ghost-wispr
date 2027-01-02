@@ -63,7 +63,7 @@ func madeIn(t *testing.T, root string) []string {
 // own on it with both TMPDIR and GOTMPDIR set to it, or if what chooseTempDir
 // returns does not remove it. GOTMPDIR, which t.TempDir reads first, names a
 // disk directory: set to the disk, it kept t.TempDir there while TMPDIR went
-// to memory (Sol's review of #278 at bfcceebf). In the second case TMPDIR is
+// to memory (the review of #278 at bfcceebf). In the second case TMPDIR is
 // already in memory, and GOTMPDIR still on disk.
 func TestTheTestsTempDirsGoToAUsableMemoryFS(t *testing.T) {
 	t.Parallel()
@@ -96,7 +96,7 @@ func TestTheTestsTempDirsGoToAUsableMemoryFS(t *testing.T) {
 // parent's or a machine with a memory-backed /tmp has its own, is moved, the
 // environment changed, or a directory made, whatever that file system's
 // other properties: it is the machine's choice. One on another tmpfs than
-// the memory root, small and noexec, is Sol's case in the review of #278 at
+// the memory root, small and noexec, is a case in the review of #278 at
 // 3449d7ef, where the removed namespace test assumed such a base was disk.
 // GHOST_WISPR_TEST_TMP_ON_DISK=1 keeps it too, where it is: that setting
 // keeps the directory t.TempDir already uses.
@@ -148,7 +148,7 @@ func TestATempDirAlreadyInMemoryIsKept(t *testing.T) {
 // the environment changes, or the choice does not say why. The read-only
 // case is a memory file system whose properties pass but in which no
 // directory can be made: the guard then failed the package although the
-// fallback was right (Sol's review of #278 at bfcceebf).
+// fallback was right (the review of #278 at bfcceebf).
 func TestAnUnusableMemoryFSKeepsTheDisk(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
@@ -301,7 +301,7 @@ func TestTheDiskAskedForLeavesTheMemoryRootAlone(t *testing.T) {
 // a directory a test binary did not make; or if it keeps a stale one of this
 // user's. It judged a binary ended when its process id did not answer, and
 // removed the directory of a running binary in another process-id namespace
-// sharing the memory file system (Sol's review of #278 at bfcceebf).
+// sharing the memory file system (the review of #278 at bfcceebf).
 func TestStaleTempDirsAreRemovedByAgeAndOwnerOnly(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -335,7 +335,7 @@ func TestStaleTempDirsAreRemovedByAgeAndOwnerOnly(t *testing.T) {
 // TestTheGuardChecksTheChoice fails if checkTempDir, the guard's check,
 // accepts a temporary directory outside the one chosen, or off a memory file
 // system chosen, or refuses one in a disk directory kept on purpose, or one
-// in a directory the environment named with a separator at its end (Sol's
+// in a directory the environment named with a separator at its end (the
 // review of #278 at e17e20d6: the guard refused /dev/shm/inherited/Test…/001
 // as not in /dev/shm/inherited/).
 func TestTheGuardChecksTheChoice(t *testing.T) {
@@ -368,7 +368,7 @@ func TestTheGuardChecksTheChoice(t *testing.T) {
 // the guard refuses the directory os.MkdirTemp, which t.TempDir calls, makes
 // in a base the environment names with a separator at its end, whether the
 // base is already in memory (kept as it is) or chosen against a disk one:
-// Sol's reproduction of #278 at e17e20d6, with the real os.MkdirTemp.
+// A reviewer's reproduction of #278 at e17e20d6, with the real os.MkdirTemp.
 func TestTheGuardTakesWhatMkdirTempMakesUnderABaseEndingInASeparator(t *testing.T) {
 	t.Parallel()
 	for name, memory := range map[string]bool{"a base in memory, kept": true, "a disk base, kept as the fallback": false} {
@@ -403,7 +403,7 @@ func TestTheGuardTakesWhatMkdirTempMakesUnderABaseEndingInASeparator(t *testing.
 // it a usable one, or makes it anywhere but where the tests had their
 // directories when it is not usable, saying why. A read-only tmpfs passes
 // the probe but takes no directory: this test wanted memory there although
-// keeping the disk was right (Sol's review of #278 at e17e20d6). It logs
+// keeping the disk was right (the review of #278 at e17e20d6). It logs
 // which case the machine is. With GHOST_WISPR_TEST_TMP_ON_DISK=1 in the
 // environment it is skipped: it writes in the memory file system, which that
 // setting asks the tests to leave alone.

@@ -134,7 +134,7 @@ func (t *Tap) Write(p []byte) (int, error) {
 // which held queued samples before it: from now, if nothing was waiting, or
 // if only part of a frame was and its time has passed (a gap between writes:
 // that part goes first, with the start of this write, and this write's frames
-// one each 20 ms from now, as Sol's review of PR #303 asked: kept on the old
+// one each 20 ms from now, as the review of PR #303 asked: kept on the old
 // schedule, all of them were overdue and went at once); else after what was,
 // but never so far behind that the buffer's last frame goes more than a frame
 // after the buffer's own length from now (a backlog: a microphone clock a

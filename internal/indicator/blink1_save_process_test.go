@@ -127,7 +127,7 @@ func patternCheckProcess() int {
 // save; a recorder that fails restarts every 10 s. The record of a save,
 // written after the save, did not bound that: a record that could not be
 // written, or a process that ended between the save and its record, let every
-// start write the flash again (review of #100 on sami-devbox: 6 writes in 6
+// start write the flash again (review of #100 on a dev machine: 6 writes in 6
 // starts). So a save's attempt is recorded before the save, and spares the
 // flash for saveRecordFresh whatever became of it; only the record of a save
 // confirmed to reach the unit makes a later start know it. Control: with a

@@ -459,8 +459,8 @@ run_control_tests() {
     || fail "self-test expected cleanup to resume a stopped process after an SSH failure"
   printf 'self-test: cleanup attempted kill -CONT after a stubbed SSH failure\n'
 
-  tailscale_fixture=$'100.100.134.41\nfd7a:115c:a1e0::836:862b'
-  listener_fixture=$'LISTEN 0 4096 100.100.134.41%tailscale0:40271 0.0.0.0:*\nLISTEN 0 4096 [fd7a:115c:a1e0::836:862b]%tailscale0:34493 [::]:*\nLISTEN 0 128 127.0.0.1:22 0.0.0.0:*'
+  tailscale_fixture=$'100.64.0.2\nfd7a:115c:a1e0::2'
+  listener_fixture=$'LISTEN 0 4096 100.64.0.2%tailscale0:40271 0.0.0.0:*\nLISTEN 0 4096 [fd7a:115c:a1e0::2]%tailscale0:34493 [::]:*\nLISTEN 0 128 127.0.0.1:22 0.0.0.0:*'
   assert_listener_boundary_from "$tailscale_fixture" "$listener_fixture"
   if (assert_listener_boundary_from "$tailscale_fixture" "$listener_fixture"$'\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*'); then
     fail "self-test expected a public TCP listener to be rejected"

@@ -110,7 +110,7 @@ type envoySend struct {
 	// own lookup read it; TitleRead says a lookup answered at all. A
 	// successful lookup with no title clears an older title; a failed one is
 	// no evidence. A title target is judged on these alone, so a lookup after
-	// the send never changes its score (Sol's fourth and fifth reviews of
+	// the send never changes its score (the fourth and fifth reviews of
 	// #224).
 	Title     string
 	TitleRead bool

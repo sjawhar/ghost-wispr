@@ -228,7 +228,7 @@ func poissonUpper95(k int) float64 {
 // TestPoissonUpper95 fails if the bound is not the known one, 3.00 for no
 // events and 4.74 for one, or is no number, or is not the bound at larger
 // counts: for 200 events it returned 220, the end of its first search range,
-// where the chance of 200 or fewer events is 0.093, not 0.05 (Sol's review of
+// where the chance of 200 or fewer events is 0.093, not 0.05 (the review of
 // #135 at 21bbef7), and a NaN passed the old check.
 func TestPoissonUpper95(t *testing.T) {
 	for k, want := range map[int]float64{0: 2.9957, 1: 4.7439, 5: 10.5130} {

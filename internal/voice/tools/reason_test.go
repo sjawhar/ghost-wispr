@@ -63,7 +63,7 @@ func TestARejectedAskKeepsNoBackendTextInItsReason(t *testing.T) {
 			client := echoingDispatch(t, http.StatusBadRequest, tc.code)
 			store := &actStore{}
 			set := New(&Config{Records: client, Writer: client, Store: store})
-			got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Sami","question":"Is it ready?"}`), SessionID: "meeting-1", Exchange: 1})
+			got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Samantha","question":"Is it ready?"}`), SessionID: "meeting-1", Exchange: 1})
 			if got.Status != StatusError || len(store.rows) != 1 || store.rows[0].Status != string(StatusError) {
 				t.Fatalf("result %+v, rows %+v", got, store.rows)
 			}
@@ -119,7 +119,7 @@ func redirectingEnvoy(t *testing.T, location string) *envoy.Session {
 	return &envoy.Session{Listener: listener}
 }
 
-// TestAFailedWithdrawalKeepsNoTransportTextInItsReason is Sol's second-round
+// TestAFailedWithdrawalKeepsNoTransportTextInItsReason is the second-round
 // probe on an undo's path: undo a2 of message a1 sends its withdrawal, and
 // Envoy answers a redirect whose Location header does not parse, so the HTTP
 // client's error quotes that header. The row keeps only that the Envoy send

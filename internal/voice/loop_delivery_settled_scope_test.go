@@ -69,7 +69,7 @@ func (s *toolRowFailingStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate)
 }
 
 // TestDeliverySettledDoesNotCoverToolRows checks delivery_settled's contract
-// against the three tool-row histories of Sol's eighth review of #274, with
+// against the three tool-row histories of the eighth review of #274, with
 // the real function set and SQLite: a refused message whose refusal status is
 // not stored, a refused write whose row is not stored, and a failed act whose
 // final status is not stored. Each conversation also says a confirmed answer.
@@ -189,7 +189,7 @@ func TestDeliverySettledDoesNotCoverToolRows(t *testing.T) {
 }
 
 // TestDeliverySettledDoesNotWaitForALateCallStatus checks delivery_settled's
-// contract against Sol's late call-status history (his eighth review of #274):
+// contract against the late call-status history of the eighth review of #274:
 // a call answered ok, a stop after the reader ended but before the record
 // queue reached the line, which queues the call's refused status behind it.
 // The line comes once the conversation's delivery rows (its heard row here)

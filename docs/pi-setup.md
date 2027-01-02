@@ -738,7 +738,7 @@ field). Each request has one principal, the first of these that applies:
    to another principal. With no `public_url`, every token is `invalid`.
 3. **A member**: a request from a tailnet address that Serve passed with `Tailscale-User-Login`,
    which Serve sets only for a person's own device, whose part after the last `@` equals one of
-   `member_domains` exactly (`theorem.dev`).
+   `member_domains` exactly (the company's own domain, set in `deploy/pi/files/ghost-wispr.yaml`).
 4. **Nobody**: anything else, such as a tagged device or a pod that sends no token. A request whose
    `X-Forwarded-For` holds more than one address, or one that is not an address, is nobody's.
 
@@ -3180,7 +3180,7 @@ The live driver reports `RAN`, `FAILED`, or `NEEDS-PERSON` for each slice 2 row.
   provider/model. A provider that does not report its model produces `not reported by provider`.
   The spec asks that the unit run the plan's models, so A8 passes that role on the model the
   running process reports for it.
-- A10 checks the member list: the only organizers are the service account and Sami, and the
+- A10 checks the member list: the only organizers are the service account and the owner, and the
   approved readers group is the only reader.
 
 Record the Drive, search, Envoy, model-call, read-only-member, and (without `--cert-test`)

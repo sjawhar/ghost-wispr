@@ -637,7 +637,7 @@ func TestALateConnectedNeverHidesACurrentOutage(t *testing.T) {
 	// The hub has caught up once it holds the client's state now, the
 	// outage's, by its number; a fixed wait ended before a callback that
 	// waited for a CPU had run, and passed a callback that announces the
-	// stale change (Sol's review of #222). Ten seconds is a hang guard: the
+	// stale change (the review of #222). Ten seconds is a hang guard: the
 	// hub catches up in milliseconds.
 	outage := rc.CurrentState().Seq
 	for caughtUp := time.After(10 * time.Second); hubDeepgramSeq(hub) < outage; {

@@ -220,7 +220,7 @@ func TestAudibleEventsTimeEachSpeechsFirstSampleByTheStreamsAccount(t *testing.T
 // audible event do not carry the same number, or if two speeches, on the
 // chime and then the voice, share one: the acceptance driver times an answer
 // by its own speech's audible line, which it ties to the answer's
-// first_audio by that number (Sol's review of #156 at 053df77c: the earliest
+// first_audio by that number (the review of #156 at 053df77c: the earliest
 // voice line near first_audio could be a cancelled word's).
 func TestASpeechsEventsShareItsNumber(t *testing.T) {
 	r := newAudibleRig(t, true)
@@ -381,7 +381,7 @@ func (s *endingStream) Close() error {
 
 // TestHeldAudibleEventsGoWithTheStream fails if an audible event still held
 // for its time outlives its stream, closed by a failure, a teardown, Close or
-// being idle (Sol's review of #154 at ce454880): no account of a closed
+// being idle (the review of #154 at ce454880): no account of a closed
 // stream says when it plays. Nothing held may be reported after either.
 func TestHeldAudibleEventsGoWithTheStream(t *testing.T) {
 	for _, how := range []string{"idle", "failure", "teardown", "close"} {
@@ -450,7 +450,7 @@ func TestHeldAudibleEventsGoWithTheStream(t *testing.T) {
 // TestAudibleEventWaitsForItsTimeToPassUndisrupted fails if a speech's
 // audible event is reported before its first sample's time has passed, or at
 // all when an underrun came after the event was timed and before that time:
-// a sample still queued then may play later than the account said (Sol's
+// a sample still queued then may play later than the account said (the
 // review of #154 at 7bf1ae31: nothing may disrupt the stream between the
 // write that carries the sample and its time). The control, with no
 // underrun, is reported once its time has passed, and its wall time goes

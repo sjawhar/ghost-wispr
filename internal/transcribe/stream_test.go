@@ -222,7 +222,7 @@ func TestADropBeforeAWordDoesNotCountForIt(t *testing.T) {
 // TestManyDropsKeepEachPointsCount fails if, past many drops of the send
 // queue, a point of the stream between two of them stops counting the drop
 // before it: the oldest two used to merge at the later place, so a word
-// between them was timed by audio captured earlier than its own (Sol's
+// between them was timed by audio captured earlier than its own (the
 // review of #133 at d125fc1).
 func TestManyDropsKeepEachPointsCount(t *testing.T) {
 	rc := NewResilientClient(t.Context(), nil, ResilientConfig{SampleRate: 16000}, nil, nil)
@@ -303,7 +303,7 @@ func TestCapturedAtTimesAPointByWhenItsAudioWasCaptured(t *testing.T) {
 	t.Run("a word after the send queue dropped audio", func(t *testing.T) {
 		// The queue's drops are in the count of audio captured but not in
 		// the socket's stream: a word after them is in a later buffer than
-		// its place in the stream reads (Sol's review of #133 at 0dfeaad
+		// its place in the stream reads (the review of #133 at 0dfeaad
 		// found the earlier cases blind to the drops, being before them).
 		socket := &heldSocket{entered: make(chan struct{}, 8), release: make(chan struct{})}
 		released := false
@@ -428,7 +428,7 @@ func TestCapturedAtTimesAPointByWhenItsAudioWasCaptured(t *testing.T) {
 // TestAChunkLargerThanTheBufferIsAHoleToo fails if, while a socket drains, a
 // microphone chunk larger than the whole buffer loses its own first bytes to
 // the buffer with no hole recorded: the next socket byte was then timed by
-// audio captured 122 ms earlier than its own (Sol's review of #133 at
+// audio captured 122 ms earlier than its own (the review of #133 at
 // 55bdf53).
 func TestAChunkLargerThanTheBufferIsAHoleToo(t *testing.T) {
 	socket := &mockWriter{}
@@ -447,7 +447,7 @@ func TestAChunkLargerThanTheBufferIsAHoleToo(t *testing.T) {
 // TestAnOldPointKeepsItsTime fails if a point of the stream that the clock
 // still times moves when later drops come: compacting old drop records into
 // the counts every point shares moved CapturedAt(500ms) by the dropped
-// second, though its stamp was still kept (Sol's review of #133 at 55bdf53).
+// second, though its stamp was still kept (the review of #133 at 55bdf53).
 func TestAnOldPointKeepsItsTime(t *testing.T) {
 	socket := &mockWriter{}
 	rc := NewResilientClient(t.Context(), func(context.Context) (io.WriteCloser, error) { return socket, nil }, ResilientConfig{SampleRate: 16000}, nil, nil)
@@ -471,10 +471,10 @@ func TestAnOldPointKeepsItsTime(t *testing.T) {
 // of the stream older than every buffer the clock still times is untimed:
 // the voice then takes its word as said when its result arrived, so a
 // question whose result comes more than captureStamps buffers late stops
-// its own answer (Sol's review of #133 at e6484db). It was captured before
+// its own answer (the review of #133 at e6484db). It was captured before
 // the oldest audio kept, so it is timed by that audio, the latest it can
 // have been, and that time is not exact: every point that old has it, so it
-// names none of them (Sol's twenty-ninth review of #191). The control: a
+// names none of them (the twenty-ninth review of #191). The control: a
 // point inside the oldest buffer kept is timed exactly, by its place in that
 // buffer.
 func TestAWordOlderThanTheClocksHistoryIsTimedByItsOldestAudio(t *testing.T) {
@@ -525,7 +525,7 @@ func (o *stampOrder) captured(time.Time, int64) {
 // captured: a result for the chunk's words could then be timed from the
 // stamp before it, which a capture pause can place long before. It reads
 // the queue from inside the stamp, with no client goroutine, so it fails
-// whenever the hand-off comes first, however a machine schedules it (Sol's
+// whenever the hand-off comes first, however a machine schedules it (the
 // review of #133 at aaa8e0f found the earlier check, a 50 ms stamp, passing
 // when the client was run later still).
 func TestTheSendQueueStampsAChunkBeforeItHandsItOn(t *testing.T) {

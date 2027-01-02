@@ -178,7 +178,7 @@ func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
 }
 
 // TestAKeptRelistenIsOnlyForItsOwnAudio fails if a re-listen deepgram-relisten.json keeps is used
-// for other audio at the same bounds, or not used again for the same audio. Sol's probe on PR
+// for other audio at the same bounds, or not used again for the same audio. A reviewer's probe on PR
 // #294, round 1: with one sample of the clip changed and its bounds the same, the kept answer was
 // used, and Deepgram not asked again.
 func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {

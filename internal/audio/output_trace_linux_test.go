@@ -74,15 +74,15 @@ func spin(d time.Duration) {
 // to 8 ms with it.
 //
 // The goroutines start here, before the trace, and wait for the fault:
-// started inside it, they were the mixer computing, 4,608 of them on a
-// machine with 288 processors, and at a load of 350 a fault's turn that
+// started inside it, they were the mixer computing, thousands of them on a
+// machine with many processors, and under a heavy load a fault's turn that
 // failed was named running. t's cleanup lets them go, if the fault never ran,
 // and waits for them to leave, so none is left behind. internal/speakertrace's
 // control crowds its mixer the same way.
 //
 // Go has at most crowdProcs processors where a crowd runs: the subtest that
-// uses it runs in a process of its own (inProcs). With all 288 of a
-// machine's, the crowd was 288 threads computing at once, and with a CPU hog
+// uses it runs in a process of its own (inProcs). With all of a large
+// machine's, the crowd was a thread a processor computing at once, and with a CPU hog
 // on every core most of the test process's threads slept in the kernel for up
 // to 0.8 s at a time, waiting on the lock that guards the process's memory
 // map to map memory or to take a page fault, many of them until the crowd
@@ -264,7 +264,7 @@ func TestTheMixersRegionsAllocateNothing(t *testing.T) {
 // that Close has not given its stream up (Output.gone), which it makes before
 // every write, waits for the Output's lock outside regionLock: a trace then
 // reads a writer that held the lock between two writes as "a lock outside the
-// speaker's regions", not as the Output's lock and who held it (Sol's review
+// speaker's regions", not as the Output's lock and who held it (the review
 // of #285, round 11). Between two writes another goroutine holds the lock for
 // 150 ms. The control is the mixer's other take of the lock (lockForMix).
 func TestTheMixersStreamCheckWaitsInsideTheLockRegion(t *testing.T) {

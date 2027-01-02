@@ -279,7 +279,7 @@ func saidTexts(rows []storage.VoiceItem) []string {
 // TestDeliverySettledMeansEveryDeliveryRowIsStored fails unless
 // delivery_settled, which says a closed conversation's delivery rows are
 // decided and stored, comes only once they are, and says when one could not
-// be (Sol's sixth review of #274): an insert that fails once is tried again
+// be (the sixth review of #274): an insert that fails once is tried again
 // at once, one that fails twice is tried again before the line, and the line
 // says complete with both runs stored; one that fails then too is not stored,
 // and the line says incomplete. Control: with no failure the line says complete
@@ -347,7 +347,7 @@ func TestDeliverySettledWaitsForTheLastInsert(t *testing.T) {
 // TestDeliverySettledNamesTheExchangesItCovers fails unless each
 // conversation's delivery_settled names the exchanges whose rows it covers, so that a reader
 // waiting for exchange 2's record cannot take an earlier conversation's line
-// for it (Sol's sixth review of #274). The first conversation, closed by its
+// for it (the sixth review of #274). The first conversation, closed by its
 // voice, ends its reader only after the second conversation's stop: its line
 // comes after that stop in the same recording session, and names exchange 1;
 // the second's names exchange 2.
@@ -391,7 +391,7 @@ func TestDeliverySettledNamesTheExchangesItCovers(t *testing.T) {
 
 // TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete fails
 // unless the write that decides an abandoned pending row unknown counts
-// toward delivery_settled's complete (Sol's seventh review of #274). A segment
+// toward delivery_settled's complete (the seventh review of #274). A segment
 // deletion in its recording session abandons the pending answer. One failed
 // write is tried again and the row is unknown, the record complete; two leave
 // it pending, and the record incomplete. Control: with no failure the row is

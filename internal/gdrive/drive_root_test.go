@@ -40,7 +40,7 @@ var wireRoots = []struct {
 //     drive, 404 "Shared drive not found" for the made-up id.
 //
 // A drive the app is no longer a member of answers as the made-up id; that
-// was not measured (only Sami can remove the app from the drive).
+// was not measured (only the owner can remove the app from the drive).
 func TestTheWireDriveAnswersASharedDriveRootAsDriveFileDoes(t *testing.T) {
 	wire, syncer := newSharedDriveWire(t)
 	ctx := context.Background()

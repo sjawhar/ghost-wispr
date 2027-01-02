@@ -104,7 +104,7 @@ mkdir -p -- "$bin" "$join" "$first_join" "$TEST_RELEASES" "$system_units"
 # unit_pids SID... prints the PID of each process of the sessions SID... that is this test's, whose
 # environment holds this test's TEST_LOG, compared as text: a session ID that the system has since
 # given to another session is not this test's, and none of its processes is printed. As a pattern,
-# the "." of a temporary path would match any character (GPT-6.1 Sol's review of #208, round 3).
+# the "." of a temporary path would match any character (the review of #208, round 3).
 unit_pids() {
   local pid sid
   while read -r pid sid; do
@@ -218,7 +218,7 @@ EOF
 # The log is for the calls of provision.sh and the update it starts: each fake below renames and
 # removes its own files with /bin/mv and /bin/rm, never through these. A fake's line could otherwise
 # fall between a rename and its directory's sync, as system-unit's removal of its main-PID file, made
-# while the unit's run goes on, did (GPT-6.1 Sol's review of #212, round 4; the key case checks it).
+# while the unit's run goes on, did (the review of #212, round 4; the key case checks it).
 cat >"$bin/sync" <<'EOF'
 #!/usr/bin/env bash
 [[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
@@ -809,8 +809,8 @@ EOF
 #   `serve --https=PORT --set-path=MOUNT off` removes that mount, and the port with its last one;
 #   `serve reset` clears the whole setting, every name's entries, a TCP forward and Funnel too
 #   (tailscale's `serve reset`, an empty ipn.ServeConfig), and with TEST_KILL_AFTER_RESET it then
-#   kills the run, the main process of its unit ghost-wispr-provision, by its exact PID, as GPT-6.1
-#   Sol's review of #203 did; `serve status --json` prints the setting, or fails with
+#   kills the run, the main process of its unit ghost-wispr-provision, by its exact PID, as
+#   the review of #203 did; `serve status --json` prints the setting, or fails with
 #   TEST_SERVE_STATUS_EXIT;
 # - `debug prefs` prints RouteAll.
 # With TEST_TAILSCALE_STDERR set, each call first prints that text on stderr. With
@@ -1251,7 +1251,7 @@ expect_refused() {
 
 # read_no_journal WHAT fails when the run read the journal of a unit, the Serve apply's, the nightly
 # update's or a run's, or printed a line of the Serve unit: a unit's lines can hold a login URL of
-# tailscale (GPT-6.1 Sol's review of #208, rounds 1 and 2), so a run names the command that reads
+# tailscale (the review of #208, rounds 1 and 2), so a run names the command that reads
 # them and never copies them into its own output.
 read_no_journal() {
   ! grep -Eq '^sudo journalctl .*(-u ghost-wispr-|_SYSTEMD_USER_UNIT=)' "$TEST_LOG" \
@@ -1384,7 +1384,7 @@ sleep 0.5
 [[ -z $(left_by "$work_dir/kept") ]] || fail "control: processes of the planted run are left after their stop: $(left_by "$work_dir/kept")"
 planted_run "$work_dir/stopped"
 [[ -z $left ]] || fail "a case that failed midway left processes of the test 3 s after its exit: $(ps -o pid=,args= -p "$(paste -sd, <<<"$left")")"
-# A session ID that the system gave to another session (GPT-6.1 Sol's review of #208, round 3): a
+# A session ID that the system gave to another session (the review of #208, round 3): a
 # process in a noted session whose TEST_LOG differs from this test's only where a "." is, as a
 # pattern would match it, is not this test's, and stop_fake_units leaves it. The control: a process
 # of this test in a noted session stops. Break it catches: a TEST_LOG compared as a pattern.
@@ -1541,7 +1541,7 @@ want_start=$(
 
 begin first-run
 expect_ran 'the first run'
-# The update's lines stay in its journal (GPT-6.1 Sol's review of #208, round 2): the run says how
+# The update's lines stay in its journal (the review of #208, round 2): the run says how
 # the update ended and names the command that reads this run's lines, and prints none of them.
 ! said "ghost-wispr update: installed commit" || fail "provision.sh printed the update's lines from its journal: $(<"$work_dir/out")"
 grep -Eq "^ghost-wispr provision: ghost-wispr-update\.service, the nightly update, succeeded \(exit 0\); read this run's lines with: sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr-update\.service --since=@[0-9]+$" \
@@ -1638,7 +1638,7 @@ stop_post=$(sed -n 's/^--property=ExecStopPost=//p' "$first_join/systemd-run-arg
 [[ $join_command != *flock* && $join_command != *'9>'* ]] || fail "the join takes a lock of its own: $join_command"
 [[ $(<"$first_join/systemd-run") == *"--unit=ghost-wispr-provision-join --collect --property=RuntimeMaxSec=900 "* ]] \
   || fail "the join's unit is not ghost-wispr-provision-join, collected, with a RuntimeMaxSec of 900 s: $(<"$first_join/systemd-run")"
-# The join's token is on a tmpfs, so a reboot clears a token whose unit could not (Sol's review of
+# The join's token is on a tmpfs, so a reboot clears a token whose unit could not (the review of
 # #203, round 3): the join directory, unless a test names another, is under /run.
 default_join_dir=$(env -u GHOST_WISPR_JOIN_DIR bash -c 'source "$1" && printf "%s" "$JOIN_DIR"' sh "$stage/provision.sh")
 [[ $default_join_dir == /run/* ]] || fail "the join directory is not on /run, a tmpfs: $default_join_dir"
@@ -1953,7 +1953,7 @@ serve_journaled 'ghost-wispr serve: resetting Serve (tailscale serve reset) and 
 grep -Eq "^ghost-wispr provision: ghost-wispr-serve-$uuid_re\.service, the Serve apply, succeeded \(exit 0\); read its lines, which can hold a tailscale login URL, with: sudo journalctl -u ghost-wispr-serve-$uuid_re\.service$" \
   "$work_dir/out" || fail "provision.sh did not say how its Serve unit ended and name its journal: $(<"$work_dir/out")"
 # The run's apply has a unit and a serve-apply of its own, both named by the run's id, never by the
-# time (GPT-6.1 Sol's review of #203, round 2: two runs in one second shared a unit name), and a
+# time (the review of #203, round 2: two runs in one second shared a unit name), and a
 # RuntimeMaxSec: the status read (20 s), the reset and 4 tries of serve.conf's one line, each call
 # bounded to 5 s and 5 s more to kill it, 3 pauses of 2 s and 30 s to spare, 106 s. serve-apply
 # removes itself and its run's directory when it ends.
@@ -1964,7 +1964,7 @@ serve_unit=$(grep -m1 '^sudo systemd-run --wait ' "$TEST_LOG")
 first_run_id=${BASH_REMATCH[1]}
 [[ ! -e $TEST_LOG.serve-apply-left ]] || fail "serve-apply left itself or its run's directory when its unit ended: $(<"$TEST_LOG.serve-apply-left")"
 # Another run's serve-apply, which a join still to come needs, stays: a run removes only its own
-# (Sol's reproduction: a second run removed the shared serve-apply, and the first run's join, once
+# (a reviewer's reproduction: a second run removed the shared serve-apply, and the first run's join, once
 # its re-authentication ended, exited 2 with Serve {}). Break it catches: one serve-apply for every
 # run, at one path.
 readonly other_run=$join/00000000-0000-4000-8000-000000000000
@@ -1985,7 +1985,7 @@ serve_unit=$(grep -m1 '^sudo systemd-run --wait ' "$TEST_LOG")
 [[ $serve_unit =~ --unit=ghost-wispr-serve-($uuid_re) && ${BASH_REMATCH[1]} != "$first_run_id" ]] \
   || fail "two runs share the run id $first_run_id: $serve_unit"
 rm -rf -- "$other_run"
-# The second read of the device's tailnet status, just before the join, never ends (Sol's review of
+# The second read of the device's tailnet status, just before the join, never ends (the review of
 # #203, round 3): it ends after its bound, the run fails and names the read, and starts no join.
 # Break it catches: a read with no bound, where the run waits for good.
 new_pi
@@ -1999,7 +1999,7 @@ expect_refused 'a second read of the tailnet status that never ends' \
 # once at a time, and its join the unit ghost-wispr-provision-join. While either is active, a second
 # run fails at once, names the unit, when it became active and its main PID, and the command that
 # ends a run, says that an SSH session that ends does not, and changes nothing. A stopped run ends
-# every command of it, whichever it waits in, and never as a success: GPT-6.1 Sol's review of #203,
+# every command of it, whichever it waits in, and never as a success: the review of #203,
 # round 5, found each command of this table keeping the run's lock, a descriptor it inherited, after
 # the run died. The fake units here end their sessions as KillMode=control-group ends a control
 # group; deploy/pi/provision_unit_test.sh checks that systemd does.
@@ -2080,7 +2080,7 @@ expect_run_ended() {
   said 'nothing was changed. A new key needs a new certificate request' \
     || fail "control: $1: the run after it did not reach provision.sh --key's own check: $(<"$work_dir/out")"
 }
-# Sol's table, row by row: a run that hangs in each command, stopped by the command the runbook
+# A reviewer's table, row by row: a run that hangs in each command, stopped by the command the runbook
 # gives. Each run ends 143, which no clean SIGTERM end gives. Breaks they catch: a run outside a
 # unit, which no second run sees and whose children outlive its stop; and one with no SIGTERM trap,
 # whose stop reads as a success.
@@ -2129,7 +2129,7 @@ kill "$join_main"
 wait "$join_main" 2>/dev/null || true
 rm -f -- "$system_units/ghost-wispr-provision-join.service"
 
-# The handoff (GPT-6.1 Sol's review of #203, round 6): a run reads both units as inactive, then
+# The handoff (the review of #203, round 6): a run reads both units as inactive, then
 # another run takes the run's name, starts its join and ends, and the first run's unit starts while
 # that join is active. The run checks the join again in its own unit, before any mode changes a
 # file, and refuses with the whole message; here its --key would create a key. Break it catches: a
@@ -2168,7 +2168,7 @@ grep -Fq 'sudo systemctl stop ghost-wispr-provision ghost-wispr-provision-join' 
 kill "$join_main"
 wait "$join_main" 2>/dev/null || true
 rm -f -- "$system_units/ghost-wispr-provision-join.service"
-# The loser of two starts at once (Sol's round 6): a run that passed its checks finds the run's name
+# The loser of two starts at once (review round 6): a run that passed its checks finds the run's name
 # taken when its unit starts. It refuses with the whole message, not systemd's bare line. Break it
 # catches: a run that gives the person systemd-run's own error.
 new_pi
@@ -2185,9 +2185,9 @@ grep -Fq "another provisioning run is going on: ghost-wispr-provision.service is
 kill "$other_main"
 wait "$other_main" 2>/dev/null || true
 rm -f -- "$system_units/ghost-wispr-provision.service"
-# A failed unit that systemd keeps takes its name (Sol's round 6): the run prints why it failed,
+# A failed unit that systemd keeps takes its name (review round 6): the run prints why it failed,
 # its ActiveState, Result and ExecMainStatus, and the command that shows its journal, but never the
-# journal's lines (Sol's review of #208): a join's journal holds tailscale up's lines, its login URL
+# journal's lines (the review of #208): a join's journal holds tailscale up's lines, its login URL
 # among them, and a run's output can be captured or shared. Then it resets the unit, says so, and
 # goes on. Breaks they catch: a run that leaves a kept failed unit, whose start then fails; one that
 # resets it with no word of why it failed; and one that prints the journal's lines.
@@ -2226,7 +2226,7 @@ done
 said 'nothing was changed. A new key needs a new certificate request' \
   || fail "a run after a kept failed unit did not reach provision.sh --key's own check: $(<"$work_dir/out")"
 rm -f -- "$TEST_LOG".unit-journal-*
-# The caller killed by its exact PID while its run's unit runs (Sol's review of #203, round 7): it
+# The caller killed by its exact PID while its run's unit runs (the review of #203, round 7): it
 # removes its start marker, and ends 143. The run's unit runs on, as a lost SSH session leaves it.
 # Break it catches: a caller with no trap, whose marker stays in its TMPDIR.
 new_pi
@@ -2257,7 +2257,7 @@ wait "$caller_job" || true
 # marker in place of the one the caller removed.
 "$bin/systemctl" stop ghost-wispr-provision ghost-wispr-provision-join
 [[ ! -e $marker ]] || fail "the killed caller left its start marker, or its stopped run made it again: $marker"
-# The caller killed before its unit enters provision.sh (GPT-6.1 Sol's review of #208): the unit
+# The caller killed before its unit enters provision.sh (the review of #208): the unit
 # reaches its own work and makes no file in place of the empty marker the caller removed. Break it
 # catches: a marker write that creates the file, which the killed-after-start case above cannot see.
 new_pi
@@ -2296,7 +2296,7 @@ recreated=false
 [[ -n $main_pid ]] || fail "control: the orphaned unit has no main process while its manager read hangs"
 [[ $recreated == false && ! -e $marker ]] || fail "the unit recreated the marker removed before its start: $marker"
 # Credentials in the caller's environment stay out of the unit's settings, which any local user can
-# read (systemctl show -p Environment; Sol's round 6): only PATH and the provisioning settings go.
+# read (systemctl show -p Environment; review round 6): only PATH and the provisioning settings go.
 # Break it catches: a run that forwards every GHOST_WISPR_ variable.
 new_pi
 # The two credential names the recorder's deployment exports, each given a dummy value.
@@ -2344,11 +2344,11 @@ expect_refused "an unreadable tailnet name" 'tailscale status --self --json'
 [[ ! -e $TEST_LOG.join ]] || fail "provision.sh started the join although it could not read the device's name"
 no_serve_change 'an unreadable tailnet name'
 
-# A busy recorder (GPT-6.1 Sol's review of #203 at 79181fbd, P1): a reset of Serve during a meeting
+# A busy recorder (the review of #203 at 79181fbd, P1): a reset of Serve during a meeting
 # cuts the page and /call, and an update that finds the recorder busy exits 0. So the Serve apply
 # reads the recorder's status immediately before its reset, and refuses with exit 75, changing
 # nothing in Serve, while the recorder records a session or holds a call whose state is not none.
-# Sol's two cases, with the real launcher and update.sh: the update leaves the release in place and
+# A reviewer's two cases, with the real launcher and update.sh: the update leaves the release in place and
 # exits 0. Break it catches: a provision.sh that resets Serve on the update's exit 0.
 for busy in 'active session|{"active_session_id":"meeting-123","paused":false,"capture_state":"recording"}' \
   'call live|{"active_session_id":"","paused":false,"capture_state":"idle","call":{"state":"live"}}'; do
@@ -2379,10 +2379,10 @@ update_journaled "ghost-wispr update: already current at commit $commit_a" \
   || fail "control: the update did not find the recorder free: $(<"$work_dir/journal")"
 cmp -s -- "$renamed" "$TEST_SERVE_STATE" || fail "provision.sh changed Serve while the recorder became busy: $(<"$TEST_SERVE_STATE")"
 no_serve_change 'a recorder that became busy after the update'
-# A Serve whose handlers hold text someone set (GPT-6.1 Sol's review of #208, round 3): a Text
+# A Serve whose handlers hold text someone set (the review of #208, round 3): a Text
 # body, a redirect and a proxy target, each with a canary. The run names each port, path and kind
 # of handler and the command that shows the whole setting, and prints none of the three, on the
-# busy recorder's refusal (exit 75, Sol's reproduction) as on the reset and apply. The control:
+# busy recorder's refusal (exit 75, a reviewer's reproduction) as on the reset and apply. The control:
 # Tailscale's answer, which the run reads, holds them. Break it catches: a run that prints Serve's
 # lines as serve_lines_from_status reads them, values and all.
 text_serve='{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"ghost-wispr.example-tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9/dummy-serve-proxy-canary"},"/note":{"Text":"dummy-serve-text-canary"}}},"ghost-wispr.example-tailnet.ts.net:8443":{"Handlers":{"/":{"Redirect":"https://example.test/dummy-serve-redirect-canary"}}}}}'
@@ -2427,10 +2427,10 @@ for unreadable in 'an answer that is not a status' 'a read that does not end in 
   no_serve_change "a running recorder with $unreadable"
   [[ ! -e $TEST_LOG.join ]] || fail "provision.sh started the join with $unreadable"
 done
-# No status, and no confirmed stopped recorder (Sol's review of #203, round 3): the recorder gives
+# No status, and no confirmed stopped recorder (the review of #203, round 3): the recorder gives
 # no status, and its manager does not answer within the call bound, answers nothing, or answers a
 # state other than inactive. Only "inactive" lets the reset go on, as in the rename case above; any
-# other answer refuses with exit 75, names the reason, and changes nothing. Sol's reproduction is
+# other answer refuses with exit 75, names the reason, and changes nothing. A reviewer's reproduction is
 # the manager that hangs: the reset went on after 10 s, like the inactive control. Breaks they catch:
 # an apply that takes a timed-out, failed or other answer for a stopped recorder.
 for manager in 'a manager that does not answer|TEST_SERVICE_STATE_HANG=1|the state of ghost-wispr.service did not come within 5 s' \
@@ -2453,7 +2453,7 @@ for manager in 'a manager that does not answer|TEST_SERVICE_STATE_HANG=1|the sta
   no_serve_change "$what"
 done
 
-# An apply cut short (Sol's review of #203, "Reset scope and interrupted-run recovery"). Sol's case:
+# An apply cut short (the review of #203, "Reset scope and interrupted-run recovery"). A reviewer's case:
 # provision.sh is killed, by its exact PID, right after the reset. The reset and the apply run in a
 # unit of their own, which the kill does not stop, so Serve is serve.conf's again with no person.
 # Break it catches: a provision.sh that resets and applies Serve itself, where the kill leaves {}.
@@ -2475,7 +2475,7 @@ expect_ran 'a Serve call that fails once after the reset'
 serve_is 'a Serve call that fails once after the reset' "$want_serve"
 serve_journaled 'ghost-wispr serve: a tailscale serve call failed or did not end within 5 s after the reset; applying serve.conf again (try 2 of 4)' \
   || fail "the apply did not say it applied serve.conf again: $(cat -- "$TEST_LOG.serve-journal" 2>/dev/null)"
-# A tailscale serve call that never ends after a reset that did (Sol's review of #203, round 2: the
+# A tailscale serve call that never ends after a reset that did (the review of #203, round 2: the
 # first apply hung, the try did not end, and provision.sh waited for good): each call ends after
 # 5 s, here, and its failure takes a try. Break it catches: a call with no bound, which the unit's
 # RuntimeMaxSec then ends after 106 s, with Serve {}.
@@ -2486,11 +2486,11 @@ expect_ran 'a Serve call that never ends after the reset'
 serve_is 'a Serve call that never ends after the reset' "$want_serve"
 serve_journaled 'did not end within 5 s after the reset; applying serve.conf again (try 2 of 4)' \
   || fail "the apply did not say a call did not end and that it applied serve.conf again: $(cat -- "$TEST_LOG.serve-journal" 2>/dev/null)"
-# A node that Tailscale logs out during the apply (GPT-6.1 Sol's review of #208, round 2, with
+# A node that Tailscale logs out during the apply (the review of #208, round 2, with
 # Tailscale 1.104.4): each tailscale serve --bg after the reset prints "Logged out." and the login
 # URL, and fails. The run says that the apply failed, its exit and the command that reads its
 # journal, and prints no line of that journal. Break it catches: a run that copies its Serve unit's
-# lines into its own output, as the run did four times with the URL in Sol's reproduction.
+# lines into its own output, as the run did four times with the URL in a reviewer's reproduction.
 new_pi
 login_url=https://login.tailscale.com/a/dummy-serve-login-canary
 TEST_SERVE_NEEDS_LOGIN=1 TEST_SERVE_LOGIN_URL=$login_url run_provision "$stage"
@@ -2510,7 +2510,7 @@ expect_refused 'a Serve line that tailscale refuses on every try' "Serve is now 
 [[ $(grep -c '^tailscale serve --bg --https 443 ' "$TEST_LOG") == 4 ]] \
   || fail "the apply tried serve.conf's line $(grep -c '^tailscale serve --bg --https 443 ' "$TEST_LOG") times, want 4"
 [[ ! -e $TEST_LOG.join ]] || fail "provision.sh started the join although Serve is not serve.conf's"
-# No tailscale call's output reaches a run's output (Sol's review of #208, round 2): each call prints
+# No tailscale call's output reaches a run's output (the review of #208, round 2): each call prints
 # a canary on stderr, the run's own reads of the node's status and of Serve, and its Serve unit's
 # reset and apply. Break it catches: a run that passes a tailscale call's stderr through.
 new_pi
@@ -2912,7 +2912,7 @@ TEST_SET_EXIT=1 run_join false "$fixtures/F-status-router"
 [[ $join_exit != 0 ]] || fail "the join reported success although tailscale set failed"
 
 # J9: the join's Serve apply reads the recorder's status immediately before its reset, as
-# provision.sh's does (Sol's review of #203, P1): while the recorder records a session, it resets
+# provision.sh's does (the review of #203, P1): while the recorder records a session, it resets
 # and sets nothing in Serve. The route check still runs, as it does not depend on Serve, and the
 # join ends failed with the apply's exit 75. Break it catches: a join that resets Serve after its
 # re-authentication with no status read.
@@ -2923,7 +2923,7 @@ j9="the join's Serve apply did not refuse a recorder that records a session: exi
 grep -Fxq 'tailscale set --accept-routes' "$TEST_LOG" || fail "the join's busy Serve apply stopped the route check: $(<"$TEST_LOG")"
 grep -Fq 'ghost-wispr serve: active session; Serve was not reset' "$work_dir/join.out" || fail "$j9"
 
-# J10: GPT-6.1 Sol's reproduction (review of #203, round 2, P2): a join waits in its
+# J10: a reviewer's reproduction (review of #203, round 2, P2): a join waits in its
 # re-authentication while another provisioning run starts. The join's unit is active, so the second
 # run fails, names the join's unit, and changes nothing. The join then runs its own run's
 # serve-apply: it ends 0, and Serve, which the re-authentication left empty, is serve.conf's. Break
@@ -2954,7 +2954,7 @@ expect_refused 'a run while a join waits in its re-authentication' \
 serve_is 'the join that waited in its re-authentication' "$want_serve"
 [[ ! -e $join_run_dir ]] || fail "the join that waited left its run's directory: $(ls -la "$join_run_dir")"
 
-# J11 and J12, Sol's cases (review of #203, round 3): a join that stops before its own cleanup
+# J11 and J12, a reviewer's cases (review of #203, round 3): a join that stops before its own cleanup
 # leaves no token. The unit's ExecStopPost removes the run's directory, the token's, whatever stopped
 # it; J1 and J5 are the normal end and a returned failure. Breaks they catch: a join unit with no
 # ExecStopPost, whose token stays on disk.
@@ -3123,7 +3123,7 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # never leaves the Pi. The key goes in place durably: openssl writes it under a temporary name
 # beside it, which pi-lib.sh's durable_rename syncs, renames over key.pem and then syncs the
 # directory, after the directory it made is synced into its parent; so a power cut leaves no key.pem
-# or the whole key, never an empty key.pem (GPT-6.1 Sol's review of #212, round 2). A rename that
+# or the whole key, never an empty key.pem (the review of #212, round 2). A rename that
 # fails leaves no key and prints no request. A temporary an earlier run cut short left, empty or part
 # written, never stops the next --key, and goes: it may hold a key that no certificate was asked for.
 # A directory sync that fails after the rename leaves the whole key in place; the run fails and says
@@ -3152,7 +3152,7 @@ expect_ran 'provision.sh --key'
 # file that holds the unit's main PID through the logging rm while the run went on: in 22 of 36 runs
 # of this case on a loaded dev box the line fell among the run's own, and in 2, between the temporary
 # key's sync and its rename, failing the order check below with no fault in provision.sh; one run
-# before had it between the rename and the directory's sync (GPT-6.1 Sol's review of #212, round 4).
+# before had it between the rename and the directory's sync (the review of #212, round 4).
 # Each line names a path in the Pi's tree, but one: the caller's removal of its unit's start marker.
 outside=$(awk -v pi="$pi" '$NF != pi && index($NF, pi "/") != 1' "$TEST_LOG.fs")
 [[ $(grep -c . <<<"$outside") == 1 && $outside =~ ^rm\ -f\ --\ /.*/tmp\.[A-Za-z0-9]+$ ]] \
@@ -3284,7 +3284,7 @@ verify_failure=1 reuse_refused 'a key whose request check prints a failure and e
 reuse_refused 'a key of mode 644' "$keys/valid.pem" 644 700 'mode 644'
 reuse_refused 'a key in a directory of mode 755' "$keys/valid.pem" 600 755 'mode 755'
 # Round 5: keys that openssl reads and signs with but that the Pi cannot use, as its reader does not
-# read them (GPT-6.1 Sol's review of #212: secp256k1, brainpoolP256r1, Ed448), and an RSA key under
+# read them (the review of #212: secp256k1, brainpoolP256r1, Ed448), and an RSA key under
 # 2048 bits, which Go signs with from 1024 but check-key refuses on purpose. Round 6: keys the Pi
 # reads but cannot sign in with at Google's token service under TLS 1.3, each refused with its
 # reason: P-224, for which TLS 1.3 has no signature scheme, and P-521 and Ed25519, whose schemes the
@@ -3308,7 +3308,7 @@ done
 [[ -z $reuse_broken ]] || fail "--key kept a key.pem that ghost-wispr cannot use, or that is not private:
 $reuse_broken"
 # The control, and round 5's layouts: the same valid key, as openssl writes it and in each layout
-# that Go's PEM reader, and so the Pi, reads (GPT-6.1 Sol's review of #212, round 5), mode 600 in
+# that Go's PEM reader, and so the Pi, reads (the review of #212, round 5), mode 600 in
 # 700, is kept byte for byte, and the request printed verifies and is for that key.
 kept_broken=''
 # reuse_kept WHAT FILE: on a Pi with no certificate whose key.pem is FILE, mode 600 in 700, --key

@@ -280,7 +280,7 @@ func TestALoopsCloseKeepsItsBoundUnderAStalledJournal(t *testing.T) {
 // TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
 // closed while the journal's write hangs leave goroutines behind. A journal
 // worker of each loop's own stayed blocked on the write for good after its
-// Close (Sol's review of #290), one more for every loop made. It has no limit
+// Close (the review of #290), one more for every loop made. It has no limit
 // on how long the closes take: a busy machine once held right ones up for 30 s.
 // The test above has each Close's bound, and fails for closes that take turns.
 func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
@@ -298,7 +298,7 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	// Close returns once each goroutine of its loop has counted itself out
 	// (loopGoroutines.exit), and wg.Wait once each of wg's has called Done, a
 	// few instructions before it returns. A busy machine can stop it there: 6 ms
-	// was the longest stay in 1600 runs, 8 at a time on one CPU. So one still
+	// was the longest stay in 1600 runs, 8 at a time on a busy machine. So one still
 	// there after wayOut was left too; one that computes and returns in that
 	// time passes. The test looks once more after it, since a stop of the whole
 	// process can use it up before the goroutine runs. One that the held write
@@ -472,7 +472,7 @@ func (p *processLog) written() []string {
 // accepted are not made in order, or the process's logger does not say,
 // before the next of them, "voice: journal dropped N lines", N being the
 // writes it refused. Queued without a bound, the writes behind a stalled
-// journal grew from 10,000 to 100,000 in Sol's probe of #290.
+// journal grew from 10,000 to 100,000 in a reviewer's probe of #290.
 func TestAStalledJournalHoldsAtMostItsBoundAndSaysWhatItDropped(t *testing.T) {
 	// Not runParallel: it holds the process's journal worker, counts what
 	// the process's journal holds, and captures the process's logger.
@@ -531,7 +531,7 @@ func closedRefusedOwner() weak.Pointer[[64]byte] {
 // are kept by the journal: in what it queued, or by their logs, which keep
 // what they capture alive. One list kept every such owner and its log until
 // its notice was written, without a bound: 10,000 owners stayed retained
-// (Sol's third review of #290).
+// (the third review of #290).
 func TestClosedOwnersUnderAStalledJournalLeaveNothingRetained(t *testing.T) {
 	// Not runParallel: it holds the process's journal worker.
 	a, letGo := stallFull(t)
@@ -576,7 +576,7 @@ func TestClosedOwnersUnderAStalledJournalLeaveNothingRetained(t *testing.T) {
 // Close whose goroutine does not return, while the process's logger is held,
 // waits past its limit, or never gets its note of that goroutine to the log.
 // Close wrote the note itself, on its caller, after the limit: with the log
-// held, Loop.Close was still blocked after 2.153 s (Sol's third review of
+// held, Loop.Close was still blocked after 2.153 s (the third review of
 // #290).
 func TestCloseWithAHeldLogAndAStuckGoroutineReturnsWithinItsLimit(t *testing.T) {
 	// Not runParallel: it holds the process's logger, and, through it, the

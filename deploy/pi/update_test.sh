@@ -20,7 +20,7 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of the
 # reviews of #212, durable-writes, power-cut and half-replaced-updater, envoy-broker, the .env
 # line that names the secrets broker (dispatch://INFRA-7414), and update-once, one release read a
 # night (dispatch://INFRA-3663), each of which begin names.
@@ -2130,7 +2130,7 @@ begin journald-activation
 # that journald's current PID logged (MESSAGE_ID ec387f577b844b8fa948f33cad9a75e6) must show the
 # journal on the card and the SystemMaxUse and SystemKeepFree of the setting installed now; else it
 # restarts journald and flushes the journal, which makes the new journald log one, and reads it
-# again. A run that reads no record of its own makes no stale state possible (GPT-6.1 Sol's review
+# again. A run that reads no record of its own makes no stale state possible (the review
 # of #209, round 2). Releases ja and jc carry the same journald setting, SystemMaxUse=256M; jb's is
 # 1G. Breaks they catch: a run that trusts a record it wrote, or that skips the check on the
 # current release; one that takes any usage line of the PID for a match; one that reads no usage
@@ -2168,7 +2168,7 @@ rotated_journald() {
   fi
 }
 
-# Sol's first sequence: ja runs; jb's journald restart succeeds and its flush fails, then the
+# The first sequence: ja runs; jb's journald restart succeeds and its flush fails, then the
 # rollback's restarts fail, so the rollback leaves ja's setting installed while journald runs jb's
 # 1G and has logged no usage line. jc, which carries ja's setting byte for byte, then installs; its
 # setting is installed already, and journald must restart on it all the same.
@@ -2196,7 +2196,7 @@ expect_run 'journald-activation (a run after it)' 0 "ghost-wispr update: already
 grep -Fqx "timeout=30s journalctl -b -q -o json -n 1 _PID=$(<"$state/journald/pid") _TRANSPORT=driver MESSAGE_ID=ec387f577b844b8fa948f33cad9a75e6" "$state/sudo.log" \
   || fail "journald-activation: did not read the usage line of journald's PID, under its 30 s bound: $(<"$state/sudo.log")"
 
-# Sol's second sequence: jb installs and journald runs it; the recorder then does not answer, and
+# The second sequence: jb installs and journald runs it; the recorder then does not answer, and
 # the rollback restores ja's setting, but each journald restart fails. The current release ja then
 # finds journald on jb's 1G, with a usage line that shows it, and restarts it.
 new_pi
@@ -2217,7 +2217,7 @@ restarted_journald "$what"
 journald_runs "$what"
 
 # The current release, and a journal that no longer holds journald's usage line, as when journald
-# deleted its oldest files under its cap (GPT-6.1 Sol's review of #209, round 3): a flush asks
+# deleted its oldest files under its cap (the review of #209, round 3): a flush asks
 # journald for nothing once the journal is flushed, so the run asks for a rotation, after which
 # journald logs the line; the line matches, and journald is not restarted, which could come during a
 # recording. Break it catches: a run that restarts journald for a line that is missing only.
@@ -2246,7 +2246,7 @@ awk '/journalctl --rotate/ { o = NR } /restart systemd-journald/ { r = NR } END 
   || fail "$what: did not rotate before the restart: $(<"$state/sudo.log")"
 journald_runs "$what"
 
-# Sol's fourth sequence, by hand: jb's setting installed and journald restarted on it, then ja's
+# The fourth sequence, by hand: jb's setting installed and journald restarted on it, then ja's
 # put back with no restart. The current release ja finds journald on 1G, and restarts it.
 new_pi
 install_set ja
@@ -3602,7 +3602,7 @@ serve_with() {
 printf '443 http://127.0.0.1:9999\n' >"$work_dir/other-serve.conf"
 # serve_drift WHAT SERVE HAVE [NAME]: with SERVE as the Serve status, and NAME (the fake Pi's own
 # name by default) as the device's tailnet name, the run prints Serve's drift line, HAVE as its have:
-# each handler's port, path and kind, with no value, which the journal never holds (GPT-6.1 Sol's
+# each handler's port, path and kind, with no value, which the journal never holds (the
 # review of #208, round 3), and the command that shows the whole setting.
 serve_drift() {
   new_pi
@@ -4306,13 +4306,14 @@ run_launcher
 # with pi-lib.sh.prev, main's whole pair, at once, and that pair installs this branch's whole set.
 # Break it catches: an update.sh that runs on with a library that lacks what it calls, so its
 # install and its rollback each fail with exit 10, which the launcher counts as an ordinary failure:
-# the Pi keeps the half-replaced pair until the 11th failed run (GPT-6.1 Sol's review of #212, round 2).
+# the Pi keeps the half-replaced pair until the 11th failed run (the review of #212, round 2).
 begin half-replaced-updater
 readonly base_pair=$script_dir/testdata/update-533c7247
-# The fixture is main's update.sh and pi-lib.sh at 533c7247, byte for byte (git show
-# 533c7247:deploy/pi/update.sh), so the case runs the pair a Pi ran before this branch.
-[[ $(sha "$base_pair/update.sh") == f12e81ef75cd4ccaf7ea86eb13acd1e974858b0c2218e963866033922c233e25 \
-  && $(sha "$base_pair/pi-lib.sh") == 07c441ab417e8f11376c2613ec5427042a7b315934b8ca1e778bc5bcf9e575a1 ]] \
+# The fixture is main's update.sh and pi-lib.sh at 533c7247 (git show 533c7247:deploy/pi/update.sh),
+# byte for byte but for comment lines that name no one now, so the case runs the pair a Pi ran
+# before this branch: the shell runs the same commands.
+[[ $(sha "$base_pair/update.sh") == ad3fec4509bd53bab7daca6d859949e0fa4c1a7eaf7640fc6c9f3746fc78290c \
+  && $(sha "$base_pair/pi-lib.sh") == cfec4ed33a5e5775a48d8ef0d107e2c952f8697daaa0381c9b3154ce85027cbf ]] \
   || fail "$base_pair is not main's update.sh and pi-lib.sh at 533c7247"
 commit_base=$(printf '1%.0s' {1..40})
 commit_target=$(printf '2%.0s' {1..40})

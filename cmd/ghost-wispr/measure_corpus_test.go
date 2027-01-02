@@ -394,7 +394,7 @@ func TestCorpusRefusesAnInputChangedAfterItsCheck(t *testing.T) {
 }
 
 // TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck fails if a build writes a
-// transcript corpus after a sentences file changed between the build's check and its write (Sol's
+// transcript corpus after a sentences file changed between the build's check and its write (the
 // review of #257 at b9e27e8a): a file of no sentences becomes one whose sentence holds call 0's
 // point, which the build placed by the file it checked, so call 0 would go inside it.
 func TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck(t *testing.T) {
@@ -423,7 +423,7 @@ func TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck(t *testing.T)
 }
 
 // TestCorpusTranscriptKeepsCallsWhoseEvenPointsCoincide fails if a background with no sentences
-// that main's builder builds is refused (Sol's review of #257 at b9e27e8a): in a one-sample
+// that main's builder builds is refused (the review of #257 at b9e27e8a): in a one-sample
 // background every call's even point is sample 0, and main puts them all there. Only calls that a
 // sentence brings to one sample are refused.
 func TestCorpusTranscriptKeepsCallsWhoseEvenPointsCoincide(t *testing.T) {
@@ -751,7 +751,7 @@ func TestCorpusTranscriptPutsNoCallInsideASentence(t *testing.T) {
 // TestCorpusTranscriptRefusesWhatHidesTheSentences fails if a transcript corpus is built when the
 // builder cannot tell where the background's sentences are, or when two calls would go at one
 // point: a background WAV with no sentences file, a sentences file that is no list of spans
-// (three numbers, a top-level null, a null time: Sol's review of #257 at 7b2b27a5), a sentence
+// (three numbers, a top-level null, a null time: the review of #257 at 7b2b27a5), a sentence
 // that ends before it starts, starts before its file or reaches past its end, by seconds as
 // written and not as rounded to samples, and one sentence long enough to hold the points of two
 // calls. Each is refused before anything is written.
@@ -805,7 +805,7 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 			return []string{"-background", bg, "-clips", clips}, "past its end"
 		}},
 		{"a sentence that ends past its file by less than a float64 holds", func(t *testing.T, in string) ([]string, string) {
-			// 1.25625000000000001 s decodes to the float64 of 1.25625 s, the file's end (Sol's
+			// 1.25625000000000001 s decodes to the float64 of 1.25625 s, the file's end (the
 			// review of #257 at a7c765bf); as written it is past it.
 			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
 			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[1.25, 1.25625000000000001]]`), 0o600); err != nil {
@@ -865,7 +865,7 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 }
 
 // TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples fails if a call goes
-// strictly inside a sentence whose times fall between two samples (Sol's reviews of #257 at
+// strictly inside a sentence whose times fall between two samples (the reviews of #257 at
 // 7b2b27a5 and a7c765bf): the background is 201 shares of 100 samples, and call 0's point, sample
 // 100 (6.25 ms), lies inside 6.225 ms to 9.375 ms, inside 3.125 ms to 6.275 ms, and inside 3.125
 // ms to 6.2500000000000001 ms, which decodes to the float64 of 6.25 ms. Rounding the sentence's
@@ -887,7 +887,7 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 		{"an end between samples, in two overlapping sentences", `[[0.004, 0.006275], [0.003125, 0.005]]`, 101},
 		{"an end past a sample by less than a float64 holds", `[[0.003125, 0.0062500000000000001]]`, 101},
 		{"an end on the sample, the control", `[[0.003125, 0.00625]]`, 100},
-		// Sol's review of #257 at b9e27e8a: exponents no big.Rat takes are valid JSON numbers.
+		// The review of #257 at b9e27e8a: exponents no big.Rat takes are valid JSON numbers.
 		{"a start with an exponent past a million", `[[1e-1000001, 0.0062500000000000001]]`, 101},
 		{"a start with an exponent of a thousand, the control", `[[1e-1000, 0.0062500000000000001]]`, 101},
 		{"times in exponent form", `[[3.125E-3, 6.275e-3]]`, 101},
@@ -910,7 +910,7 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 }
 
 // TestCorpusTranscriptTakesASentenceOfNoLength fails if a sentence whose start and end are the
-// same time is refused, or moves a call (Sol's review of #257 at 7ae74c43): it holds no point
+// same time is refused, or moves a call (the review of #257 at 7ae74c43): it holds no point
 // strictly inside it, so the corpus is the one a file of no sentences gives. The sentences lie on
 // call 0's point (6.25 ms, sample 100), and between two samples (3.1251 ms).
 func TestCorpusTranscriptTakesASentenceOfNoLength(t *testing.T) {
@@ -935,7 +935,7 @@ func TestCorpusTranscriptTakesASentenceOfNoLength(t *testing.T) {
 
 // TestCorpusTranscriptManifestStartsEachBackgroundFileAtItsFirstSample fails if manifest.json
 // places a background file where a call and its silences go, not where the file's first sample is
-// (Sol's review of #257 at 7b2b27a5): a sentence that starts at a file's start moves a call there,
+// (the review of #257 at 7b2b27a5): a sentence that starts at a file's start moves a call there,
 // so the call and its silences come before the file's first sample. At the corpus's start, the
 // file's first sample comes after call 0, a 1-sample clip, and its silences, at corpus sample
 // 32,001. At a later file's start, the second of two 10,050-sample files, after the 100 calls

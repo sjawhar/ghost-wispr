@@ -583,8 +583,8 @@ reload_system() {
   done
 }
 
-# journald_runs_setting: the running journald runs its setting, as journald itself reports it (GPT-6.1
-# Sol's review of #209, round 2). The newest usage line of this boot from journald's MainPID
+# journald_runs_setting: the running journald runs its setting, as journald itself reports it (the
+# review of #209, round 2). The newest usage line of this boot from journald's MainPID
 # (pi-lib.sh's PI_LIB_JOURNALD_USAGE_ID) must hold each field that journald_expected reads from its
 # setting, `systemd-analyze cat-config systemd/journald.conf` under SYSTEM_ROOT: the journal it
 # writes, and its SystemMaxUse and SystemKeepFree. journald logs the line at its start and at each
@@ -633,7 +633,7 @@ journald_runs_setting() {
 }
 
 # activate_journald makes the running journald run its setting, and restarts it only when it does
-# not (GPT-6.1 Sol's review of #209, round 3): a restart can come during a recording. When the
+# not (the review of #209, round 3): a restart can come during a recording. When the
 # journal holds no usage line of journald's, it asks journald for a rotation, which logs one, and
 # asks again; journalctl --flush cannot, as it asks journald for nothing once the journal is
 # flushed. When journald still reports no line, or reports a setting other than its files give, it
@@ -895,7 +895,7 @@ join_lines() {
 # setting that is not the release's serve.conf for the device's tailnet name (D4, R16). Of the
 # Pi's Serve it prints each handler's port, path and kind, never its value (serve_lines_from_status's
 # shape): a Text body, a redirect or a proxy target is what someone set in Serve, and the journal
-# keeps what it is given (GPT-6.1 Sol's review of #208, round 3). It changes nothing, and no exit
+# keeps what it is given (the review of #208, round 3). It changes nothing, and no exit
 # code.
 report_drift() {
   local names name want have shape serve self device

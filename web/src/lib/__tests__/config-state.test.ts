@@ -81,7 +81,7 @@ describe('setConfig', () => {
     expect(configState.config?.silence_timeout).toBe('50s')
   })
 
-  // Sol's case: A -> B -> a late answer from A. B answers the read.
+  // A reviewer's case: A -> B -> a late answer from A. B answers the read.
   it('keeps the live run when a late answer from an earlier run lands', async () => {
     const reads = fakeReads()
     setConfig(at('run-A', 9))

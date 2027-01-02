@@ -11,7 +11,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The rows of Sol's reviews of #316 that run on the loop and its fakes.
+// The rows of the reviews of #316 that run on the loop and its fakes.
 
 // TestADuplicateCallIDLeavesTheFirstCancellable fails if a second call with
 // the ID of one still running takes its place in the loop: a pause then

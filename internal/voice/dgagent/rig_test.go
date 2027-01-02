@@ -23,7 +23,7 @@ import (
 // testWait bounds a wait for something a test is owed: an event, a frame, a
 // connection. Each such wait returns the moment the thing comes; the bound
 // only says when to give up and fail, so it is long: a race build on two
-// loaded CPUs runs many times slower than a plain one (Sol's rebase review of
+// loaded CPUs runs many times slower than a plain one (the rebase review of
 // PR #270 saw 3 s waits time out there). A check that something does not
 // happen names its own, short, duration.
 const testWait = 60 * time.Second

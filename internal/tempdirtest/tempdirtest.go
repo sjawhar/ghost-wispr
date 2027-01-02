@@ -113,8 +113,8 @@ func testTempBase(getenv func(string) string) string {
 // chooseTempDir puts the tests' temporary directories on a memory file system:
 // the tests keep nothing, and on a busy disk their writes made a package pass
 // go test's 10 minutes (cmd/ghost-wispr took 190 s with its temporary
-// directories on tmpfs against over 600 s on the disk, on 4 CPUs beside a 2
-// GB write after another, 2026-12-15). When the directory t.TempDir uses
+// directories on tmpfs against over 600 s on the disk, beside a 2 GB write
+// after another, 2026-12-15). When the directory t.TempDir uses
 // (testTempBase) is on one already, as in a test's child process
 // (cmd/ghost-wispr's runInOwnProcess), it keeps it. Else, when root is usable
 // (a memory file system on which a program may run, with memoryTempFree
@@ -211,7 +211,7 @@ func checkTempDir(choice tempDirChoice, dir string, probe func(string) (memoryFS
 // withinDir reports whether path is inside dir, below it and not dir itself,
 // comparing the paths cleaned: an environment variable may name dir with a
 // separator at its end, which os.MkdirTemp, and so t.TempDir, does not
-// double (Sol's review of #278 at e17e20d6).
+// double (the review of #278 at e17e20d6).
 func withinDir(dir, path string) bool {
 	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))

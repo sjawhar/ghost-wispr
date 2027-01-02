@@ -43,7 +43,7 @@ func (d *reviewStoppedDevice) Write(frame []int16) error {
 func (*reviewStoppedDevice) Drop() (int, error) { return 0, nil }
 func (*reviewStoppedDevice) Close() error       { return nil }
 
-// TestReviewStartedOutputAlwaysEnds is Sol's round-6 probe of #143: a speech
+// TestReviewStartedOutputAlwaysEnds is the round-6 probe of #143: a speech
 // the real Output started must report its end, whether the Output closes
 // while a later device write is blocked, or that write reports the device
 // lost. Adapted to #133, which reports a start only once the stream has

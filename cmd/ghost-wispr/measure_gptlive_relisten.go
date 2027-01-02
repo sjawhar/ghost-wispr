@@ -192,7 +192,7 @@ func (rl *timelineRelisten) heard(target string) int {
 
 // relistenEdge is how near, in samples, a re-timed word may come to its clip's start or end (one
 // 20 ms frame) and still be judged: nearer, the clip cannot show whether the word's audio goes on
-// past its edge, as a word cut by the clip's start reads as starting there (Sol's probe on PR
+// past its edge, as a word cut by the clip's start reads as starting there (a reviewer's probe on PR
 // #294, round 4: a clip that started 5 ms into a frame), so the word stays outside.
 const relistenEdge = timelineFrame
 
@@ -204,7 +204,7 @@ func (rl *timelineRelisten) nearEdge(span [2]int64) bool {
 
 // relistenSample is Deepgram's time t, in s from the clip's start, as a whole sample from it,
 // rounded toward the clip's edge: down for a word's start, up for its end, so a word lands no
-// farther from the edge than Deepgram put it, on the FAIL side. Sol's probe on PR #294, round 5:
+// farther from the edge than Deepgram put it, on the FAIL side. A reviewer's probe on PR #294, round 5:
 // re-timed through ms, 0.02 s from a clip's start came to 480.00000000000011 samples, past the
 // inclusive one-frame guard, and the word read as re-heard inside its window.
 func relistenSample(t float64, up bool) int64 {
@@ -248,7 +248,7 @@ func (rl *timelineRelisten) retimed(target string, sound []timelineSpan, audio [
 // clip when that part holds a sample that is not zero (audio, the clip's PCM16 LE), and is left
 // out when it holds none. A clip can start or end partway into a frame, as a retained match's edge
 // need not fall on one; dropping such a frame whole would move the word's edge into the clip
-// (Sol's probe on PR #294, round 4).
+// (a reviewer's probe on PR #294, round 4).
 func clipSound(sound []timelineSpan, clip [2]int64, audio []byte) []timelineSpan {
 	var out []timelineSpan
 	for i := sort.Search(len(sound), func(i int) bool { return sound[i].end > clip[0] }); i < len(sound) && sound[i].start < clip[1]; i++ {

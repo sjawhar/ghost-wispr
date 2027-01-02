@@ -362,7 +362,7 @@ func TestAnInterruptedReplyWithNoTextIsNotPlayedLater(t *testing.T) {
 
 // TestTheRoomsCutOutlastsAnAnswer fails if a reply the room spoke over plays
 // its audio still in flight because a call's answer went to Deepgram while
-// the reply played (Sol's re-review at 48bd222a): the answer begins the next
+// the reply played (the re-review at 48bd222a): the answer begins the next
 // reply, it does not end the one the room then cut. It also fails if the
 // reply after the room's turn does not play whole. Its control sends the
 // same audio after an answer with no cut: it must play, so the check sees
@@ -434,7 +434,7 @@ func TestTheRoomsCutOutlastsAnAnswer(t *testing.T) {
 // call, in any order of its words, audio and AgentAudioDone, after a reply
 // that ended with or without its AgentAudioDone, held or not, is not a
 // speech of its own that its words name: held, it must not play; else it
-// must play whole and start and end as that speech. These are Sol's
+// must play whole and start and end as that speech. These are the
 // re-review cases at 48bd222a, kept here: they pass at that head, and catch
 // an answer that does not begin a reply for audio or for words.
 func TestAnAnswerBeginsItsReplyInEveryOrder(t *testing.T) {
@@ -578,7 +578,7 @@ func TestAHeldReplyStaysDroppedAfterTheHold(t *testing.T) {
 // two messages so that the second begins a reply of its own, reaches the
 // device other than sample for sample: the second reply's samples shifted by
 // a byte are noise, whose values can even fall among an earlier reply's
-// (Sol's rebase review of PR #270 at a8433a44 counted 721 of a reply's 720
+// (the rebase review of PR #270 at a8433a44 counted 721 of a reply's 720
 // samples at the device). The control has no answer between the messages.
 func TestAReplyBeginningInsideASampleKeepsItsSamplesWhole(t *testing.T) {
 	for _, answered := range []bool{false, true} {

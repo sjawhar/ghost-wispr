@@ -51,7 +51,7 @@ func TestMicCloseEndsAStreamThatBeganWhileCloseWaited(t *testing.T) {
 				// registered, already stopped by it and returned. The
 				// condition is checked before each wait, so neither state
 				// is missed; a wait on the registration alone timed out when
-				// Stream had already ended (Sol's review of #198, round 2,
+				// Stream had already ended (the review of #198, round 2,
 				// R1). Either way Stream must end with errMicClosed and call
 				// no closed stream, which the checks below and the cleanup
 				// read.

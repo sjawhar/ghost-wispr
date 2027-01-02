@@ -64,9 +64,9 @@ func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 // now: "cancelled" when its caller cancelled it (the voice's call was
 // withdrawn, or its exchange ended); "bound" when its deadline passed, its
 // caller's or the client's timeout, whose own cancel can end the call before
-// the context reports its deadline (Sol's review of #216); else "error"
+// the context reports its deadline (the review of #216); else "error"
 // (Dispatch or Envoy refused the connection, or it broke). A cancel the
-// context already holds wins over a deadline that passed after it (Sol's
+// context already holds wins over a deadline that passed after it (the
 // third review). It never holds the error's text, which names the URL, and
 // so a search's words.
 func callEnd(ctx context.Context, now time.Time) string {

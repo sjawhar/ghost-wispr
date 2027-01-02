@@ -161,7 +161,7 @@ func (w *sentWriter) Comment(ctx context.Context, _, _ string) (dispatch.Created
 // whose request already went to Dispatch, before Dispatch answered. The
 // comment may be written, so its row reads unknown, not cancelled, and undo
 // says it cannot tell and names the issue, rather than that nothing was
-// written (Sol's review of #316, finding 2).
+// written (the review of #316, finding 2).
 func TestAWriteCancelledAfterItIsSentReadsUnknown(t *testing.T) {
 	store, writer := &runnerStore{}, &sentWriter{sent: make(chan struct{}, 1)}
 	set := New(&Config{Writer: writer, Store: store})

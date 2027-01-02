@@ -23,7 +23,7 @@
 - internal/summary/summarizer.go — structuredSchema() for LLM JSON extraction
 
 ## 2026-03-25 — Ghost Wispr REST skill authoring notes
-- Skill style in `~/.config/opencode/skills/sjawhar/*/SKILL.md` is concise frontmatter + markdown headings + quick-start-first examples.
+- Skill style in the owner's opencode skills (`~/.config/opencode/skills/*/*/SKILL.md`) is concise frontmatter + markdown headings + quick-start-first examples.
 - Endpoint inventory should come from `internal/server/api.go` plus delegated route helpers (`registerLogRoutes` -> `/api/logs`).
 - Auth source of truth in `internal/server/auth.go`: Basic auth expects `ghost-wispr:<token>` (token from `GHOST_WISPR_AUTH_TOKEN`).
 - Data model fields for skill docs should mirror `storage.Session`, `storage.SearchResult`, `segments` schema, and `config.Preset`.

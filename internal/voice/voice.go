@@ -55,12 +55,12 @@ type Transcript struct {
 	Mono         int64     // CLOCK_MONOTONIC read with At (monoclock), for the timing log
 	// From is when the result's audio began, by capture: Deepgram's start of
 	// the result, which an interim and the final that replaces it share
-	// while their first words can move (Sol's twenty-eighth review of #191);
+	// while their first words can move (the twenty-eighth review of #191);
 	// zero when the stream gave no capture time.
 	From time.Time
 	// FromExact: the capture clock timed From exactly. A start older than
 	// the clock's history is timed by the oldest audio it holds, the latest
-	// it can be, and is not exact (Sol's twenty-ninth review of #191).
+	// it can be, and is not exact (the twenty-ninth review of #191).
 	FromExact bool
 }
 

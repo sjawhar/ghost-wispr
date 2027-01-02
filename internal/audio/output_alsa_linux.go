@@ -140,7 +140,7 @@ func (s *alsaStream) queuedFrames() int {
 // state and a new trigger timestamp (pcm_native.c lines 1519–1525). The
 // delay is taken after the update, and is 0 once stopped (lines 1074–1075).
 // So a snapshot whose update finds the XRUN shows RUNNING, with the old
-// trigger and a delay of 0, for a PCM it has just stopped (Sol's review of
+// trigger and a delay of 0, for a PCM it has just stopped (the review of
 // #154 at 7444ec94). Each call takes the stream lock (line 1014), so the
 // second snapshot copies the state after the first's update: when the first
 // found the XRUN, the second shows the stop. When only the second finds one,
@@ -262,7 +262,7 @@ func (s *alsaStream) Write(frame []int16) error {
 		// Suspended after the write: the suspend cancelled what was in
 		// flight, which a suspended status no longer counts. The next
 		// write's recovery counts it lost (inflightAtSuspend). The suspend is
-		// a break now, though the write succeeded (Sol's review of #154 at
+		// a break now, though the write succeeded (the review of #154 at
 		// ce454880).
 		s.broke++
 	default:

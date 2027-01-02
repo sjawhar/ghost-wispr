@@ -324,7 +324,7 @@ func (h *stampsHeard) OnUtteranceEnd(_ int, _ bool, lastWordEnd time.Time, at mo
 // have ended (last_word_end, on the clock the words of a result are timed
 // by), or with a time where that cannot be timed: the voice ends only a turn
 // no word of which began after it, so a late UtteranceEnd cannot cut the next
-// utterance (Sol's fourth review of #191).
+// utterance (the fourth review of #191).
 func TestTheVoicesUtteranceEndCarriesItsLastWordsEnd(t *testing.T) {
 	base := time.Date(2026, 11, 25, 7, 0, 0, 0, time.UTC)
 	timed := func(at time.Duration) (time.Time, bool, bool) { return base.Add(at), true, at < time.Minute }

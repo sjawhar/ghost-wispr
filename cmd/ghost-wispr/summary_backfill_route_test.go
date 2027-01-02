@@ -66,7 +66,7 @@ func (h *heldModel) count(word string) int {
 // TestTheOnlineBackfillRouteSummarizesAClaimedSessionOnce fails if POST
 // /api/sessions/backfill, with the start's online backlog running beside
 // it, summarizes a session the backlog claimed after the route listed it,
-// as GPT-6.1 Sol's review of e9c6fb8 found: the route queued every session
+// as the review of e9c6fb8 found: the route queued every session
 // and made each summary again unconditionally (Resummarize), so the sixth
 // session, which waited for one of the route's five slots while the backlog
 // claimed it, was summarized twice. The route must claim each summary as

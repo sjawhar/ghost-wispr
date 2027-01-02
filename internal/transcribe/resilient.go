@@ -816,7 +816,7 @@ func (rc *ResilientClient) capturedBeforeLocked(origin int64, holes []streamDrop
 // the oldest stamp kept (captureStamps) was captured before the oldest audio
 // the stamps hold, so it returns when that audio was captured: the latest
 // the point can have been, never the arrival of its result, and exact is
-// false, since every point that old has that same time (Sol's twenty-ninth
+// false, since every point that old has that same time (the twenty-ninth
 // review of #191). It reports ok false before any audio was stamped, for a
 // point between two stamps, and for a point after the latest. A socket's
 // results come with its own stream, whose CapturedAt times points of it

@@ -17,19 +17,19 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 		name, person, want string
 		candidates         []string
 	}{
-		{name: "unnamed person by spoken name", person: "Sami", want: "sami@example.test"},
-		{name: "exact email ignoring case", person: "SAMI@EXAMPLE.TEST", want: "sami@example.test"},
+		{name: "unnamed person by spoken name", person: "Samantha", want: "samantha@example.test"},
+		{name: "exact email ignoring case", person: "SAMANTHA@EXAMPLE.TEST", want: "samantha@example.test"},
 		{name: "unknown", person: "Zoe"},
-		{name: "ambiguous local part", person: "sam", candidates: []string{"sami@example.test", "samuel@example.test", "Sam Orbit", "orbit@example.test"}},
+		{name: "ambiguous local part", person: "sam", candidates: []string{"samantha@example.test", "samuel@example.test", "Sam Orbit", "orbit@example.test"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posted []map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/v1/people":
-					people := `[{"name":null,"email":"sami@example.test"},{"name":null,"email":"samuel@example.test"},{"name":"Sam Orbit","email":"orbit@example.test"}]`
+					people := `[{"name":null,"email":"samantha@example.test"},{"name":null,"email":"samuel@example.test"},{"name":"Sam Orbit","email":"orbit@example.test"}]`
 					if tc.name == "exact email ignoring case" {
-						people = `[{"name":null,"email":"sami@example.test"},{"name":"Other","email":"sami@example.test.invalid"}]`
+						people = `[{"name":null,"email":"samantha@example.test"},{"name":"Other","email":"samantha@example.test.invalid"}]`
 					}
 					_, _ = w.Write([]byte(people))
 				case "POST /api/v1/issues/TEST-1/asks":
@@ -41,7 +41,7 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 					}
 					posted = append(posted, body)
 					w.WriteHeader(http.StatusCreated)
-					_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"sami@example.test"}`))
+					_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"samantha@example.test"}`))
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -110,7 +110,7 @@ func TestAskPersonLookupCanBeCancelledWithoutBlockingOtherActs(t *testing.T) {
 	result := make(chan Result, 1)
 	go func() {
 		result <- set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", SessionID: "meeting-1",
-			Args: json.RawMessage(`{"issue":"TEST-1","person":"Sami","question":"Ready?"}`)})
+			Args: json.RawMessage(`{"issue":"TEST-1","person":"Samantha","question":"Ready?"}`)})
 	}()
 	select {
 	case <-entered:

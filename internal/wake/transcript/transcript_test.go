@@ -43,7 +43,7 @@ func TestWakePhrasePosition(t *testing.T) {
 		{"We asked Wispr yesterday.", false, "", ""},
 		{"The ghost whisper film was good.", false, "", ""},
 		// "Lispr" counts only before a comma or at the end: before a call
-		// word it is talk about the word (Sol's review of #135 at 21bbef7).
+		// word it is talk about the word (the review of #135 at 21bbef7).
 		{"Lispr is what the transcript printed.", false, "", ""},
 		{"Lispr what is the status?", false, "", ""},
 		// Not a name after other words, or with no mark.
@@ -52,7 +52,7 @@ func TestWakePhrasePosition(t *testing.T) {
 		{"Tell them Whisper go ahead.", false, "", ""},
 		{"We said go ahead, Wispr. Go ahead.", false, "", ""},
 		// Reported or quoted speech, with any mark, across sentences or
-		// around a name of two words (Sol's reviews of #216).
+		// around a name of two words (the reviews of #216).
 		{"We told Wispr, never mind.", false, "", ""},
 		{"Say “Wispr, stop.”", false, "", ""},
 		{"Tell Lispr, stop.", false, "", ""},
@@ -124,7 +124,7 @@ func TestKeyterms(t *testing.T) {
 
 // TestWhisperNeverDisplacesAKeyterm fails if "Whisper" takes the place of a
 // wake phrase or an issue key main sends when the list is full: with 98 keys
-// after the two wake phrases, main sends all 98 and no room is left (Sol's
+// after the two wake phrases, main sends all 98 and no room is left (the
 // review of #135 at 21bbef7: ABC-98 was dropped). With 97 keys there is
 // room, and "Whisper" goes right after "Wispr".
 func TestWhisperNeverDisplacesAKeyterm(t *testing.T) {
@@ -155,7 +155,7 @@ func TestWhisperNeverDisplacesAKeyterm(t *testing.T) {
 // TestKeytermsKeepToDeepgramsLimits fails if the keyterms pass Deepgram's
 // limits of 100 terms or 500 words, or stop short of either while terms are
 // left: TestKeyterms's keys repeat, so neither limit was reached and both
-// checks could be removed with it passing (Sol's review of #135 at 21bbef7).
+// checks could be removed with it passing (the review of #135 at 21bbef7).
 // 150 distinct keys fill the 100 terms; 90 terms of seven words fill the 500
 // words.
 func TestKeytermsKeepToDeepgramsLimits(t *testing.T) {

@@ -19,7 +19,7 @@ import (
 // bridge's hello, heard heardAfter the start, is already queued while the
 // clock is already past the deadline. Both the hello and the deadline are
 // ready when run first looks, as when the link's goroutine reached run late
-// (Sol's review of #223; dispatch://INFRA-7110). It reports why run ended:
+// (the review of #223; dispatch://INFRA-7110). It reports why run ended:
 // "silent" once the hello was taken, as the bridge has said nothing since
 // the start, and "no_hello" when the deadline won. Nothing else is ready, so
 // nothing else can end it first.
@@ -63,7 +63,7 @@ func TestABridgeHelloHeardLateIsRefused(t *testing.T) {
 // TestABridgeHelloHeardInTimeButNotYetQueuedIsTaken fails if a bridge hello
 // the reader heard before the deadline, but had not yet queued when the
 // deadline came, is refused: the reader takes the hello's arrival time, then
-// parses it, then queues it, and the deadline can come in between (Sol's
+// parses it, then queues it, and the deadline can come in between (the
 // second review of #223; dispatch://INFRA-7110). The test plays that reader:
 // it holds lc.first as the reader does from the arrival time to the queue,
 // lets the deadline pass and run reach it, then queues the hello and lets go.
@@ -120,7 +120,7 @@ func TestABridgeHelloHeardInTimeButNotYetQueuedIsTaken(t *testing.T) {
 // TestTheReaderHoldsTheFirstControlUntilItIsQueued fails if the link's
 // reader, having heard the bridge's first control, lets go of lc.first
 // before it has queued it: the hello deadline would then miss a hello heard
-// in time (Sol's second review of #223). The test gives the reader a control
+// in time (the second review of #223). The test gives the reader a control
 // queue with no room, so it waits to queue the hello it heard; lc.first must
 // be held then, and free once the hello is taken. A later control, with the
 // first queued, does not take lc.first.

@@ -181,7 +181,7 @@ func keyFixtures(t *testing.T, openssl, dir string) []keyFixture {
 	// Google's token service with TLS 1.3, which has no signature scheme for
 	// P-224, and the service offers none for P-521 or Ed25519: a Go TLS server
 	// of its own would take those two, and check-key refuses them on purpose
-	// (GPT-6.1 Sol's review of #212, round 6).
+	// (the review of #212, round 6).
 	const weakRSA = "an RSA key under 2048 bits, which check-key refuses on purpose"
 	const notOffered = "a key Go's TLS 1.3 client signs with, but for which Google's token service offers no signature scheme, which check-key refuses on purpose"
 	for _, key := range []struct {
@@ -285,7 +285,7 @@ var base64Line = regexp.MustCompile(`^[A-Za-z0-9+/=]{16,}$`)
 // as ghost-wispr pi-secrets check-key, to its verdict on every common key type
 // in each of its encodings, one P-256 and one RSA key in each PEM layout that
 // Go's reader allows or refuses, encrypted keys, keys under another encoding's
-// label, and explicit curve parameters (GPT-6.1 Sol's review of #212, round 5).
+// label, and explicit curve parameters (the review of #212, round 5).
 // A key it keeps must be one the Pi reads with ReadPublicKey and signs in with
 // to Google's token service under TLS 1.3 (round 6); one it refuses gets exit 1
 // and one line that names why, and for the key types the sign-in refuses, the

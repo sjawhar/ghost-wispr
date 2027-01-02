@@ -7,15 +7,15 @@ import (
 	"time"
 )
 
-// TestSolFollowup195CapturedBeforeRecording fails if a delete of an untimed
+// TestReviewFollowup195CapturedBeforeRecording fails if a delete of an untimed
 // segment keeps the room's words captured before its source session's
 // recording began, or lets the same heard row be written again: the
 // transcriber replays audio older than the recording after a long outage
 // (transcribe.ResilientClient.MaxBehind), and an untimed segment keeps no
 // capture time, so its erasure has no lower bound. The control's words were
-// heard after the session began. (Sol's review of #195 at 451690d6, written
+// heard after the session began. (the review of #195 at 451690d6, written
 // on the question log and ported onto the voice record's heard rows.)
-func TestSolFollowup195CapturedBeforeRecording(t *testing.T) {
+func TestReviewFollowup195CapturedBeforeRecording(t *testing.T) {
 	runParallel(t)
 	for _, before := range []bool{false, true} {
 		name := "heard within the session control"

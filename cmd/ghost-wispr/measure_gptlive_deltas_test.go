@@ -215,7 +215,7 @@ var keptSynthRecording = sync.OnceValues(func() (*keptRecording, error) {
 
 // TestAMalformedDeltasJSONIsUnknown fails if -score of a kept session whose deltas.json is not
 // one object of runs of two whole numbers above 0 reads anything but UNKNOWN naming deltas.json
-// and what is wrong in it. Sol's probe on PR #291, round 1: json.Unmarshal into [2]int64 drops a
+// and what is wrong in it. A reviewer's probe on PR #291, round 1: json.Unmarshal into [2]int64 drops a
 // third element, so {"runs":[[2400,1199,"corrupt"]]} read PASS; an unknown field was dropped too.
 // The control: the same session with its own deltas.json reads PASS.
 func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
@@ -244,7 +244,7 @@ func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
 		{"a syntax error at the end", `{"runs":[[2400,1199]]x`, bad + " is cut short or not valid JSON"},
 		{"runs not a list", `{"runs":5}`, bad + `: its "runs" is not a list`},
 		{"not an object", `[[2400,1199]]`, bad + " is not a JSON object"},
-		// Sol's probes on PR #291, round 2: encoding/json keeps the last of two keys and takes
+		// A reviewer's probes on PR #291, round 2: encoding/json keeps the last of two keys and takes
 		// any case, so each of these read PASS on 330cce2a.
 		{"a malformed list then runs again", `{"runs":[[2400,1199,"corrupt"]],"runs":[[2400,1199]]}`, bad + ` holds "runs" twice`},
 		{"a conflicting list then runs again", `{"runs":[[2400,17],[4800,1],[2400,1180]],"runs":[[2400,1199]]}`, bad + ` holds "runs" twice`},
@@ -267,7 +267,7 @@ func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
 
 // TestDeltasJSONRunsPastThePrimaryStreamAreUnknown fails if -score of a kept session whose
 // deltas.json runs past primary.pcm, in a product that overflows int64 or a count no stream
-// holds, panics, expands the runs first, or reads anything but UNKNOWN naming the run. Sol's
+// holds, panics, expands the runs first, or reads anything but UNKNOWN naming the run. A reviewer's
 // probe on PR #291, round 1: [[9223372036854775807,2],[2877602,1]] summed, wrapped, to
 // primary.pcm's 2,877,600 samples and then panicked growing a delta's buffer.
 func TestDeltasJSONRunsPastThePrimaryStreamAreUnknown(t *testing.T) {
@@ -309,7 +309,7 @@ func TestDeltasJSONRunsPastThePrimaryStreamAreUnknown(t *testing.T) {
 // TestAKeptRunWithNoDeltasJSONReadsAsOnMain fails if -score of a kept session with no deltas.json,
 // as every run kept before it, does not read as main d0598b21 read it: its stream cut into 100 ms
 // deltas, a fragment off that grid UNKNOWN even at the stream's end, and no delta named as not
-// 100 ms. Sol's probe on PR #291, round 1: an 80 ms last delta and a fragment at its end read
+// 100 ms. A reviewer's probe on PR #291, round 1: an 80 ms last delta and a fragment at its end read
 // PASS, where main read UNKNOWN. The control: with a deltas.json naming the 80 ms delta, the
 // fragment after it is where a fragment can arrive, and the session reads PASS.
 func TestAKeptRunWithNoDeltasJSONReadsAsOnMain(t *testing.T) {

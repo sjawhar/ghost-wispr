@@ -41,7 +41,7 @@ func (r *ruleRig) waitOutcome(key string, want voice.Outcome) {
 
 // TestAMidAnswerGapAfterAllTextIsReported fails unless a quiet of 2.5 s in
 // the middle of an answer, after all of its text came, is reported once as
-// a MidAnswerGap when the resumed audio has gone quiet (Sami's answer to the
+// a MidAnswerGap when the resumed audio has gone quiet (the owner's answer to the
 // D18 residuals, case 1): H2 confirms both words during the quiet, the
 // second before it plays. The event names the quiet, the answer's last text
 // fragment and the speech that resumed.
@@ -80,7 +80,7 @@ func TestAMidAnswerGapAfterAllTextIsReported(t *testing.T) {
 // measured from the later of the last loud frame and the latest text: "two"
 // arrives at 600 ms, in the silent tail of the delta whose loud frames end at
 // 540 ms, and its audio resumes at 3100 ms, 2.5 s later, with "two" confirmed
-// during the quiet (Sol's review of #274 at 998b944b). One gap of 2.5 s to
+// during the quiet (the review of #274 at 998b944b). One gap of 2.5 s to
 // 2.6 s is reported. Control: the same with all text before the loud frames,
 // TestAMidAnswerGapAfterAllTextIsReported.
 func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
@@ -110,7 +110,7 @@ func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
 
 // TestALaterAnswersTextReportsAWatchedGap fails unless a fragment that comes
 // while a gap is watched is weighed by its transcript run and that run's own
-// anchor, never by when it arrived (Sol's reviews of #274 at 998b944b and
+// anchor, never by when it arrived (the reviews of #274 at 998b944b and
 // 22aeebca). "two" is confirmed during a 2.5 s quiet and its audio resumes
 // at 3100 ms, loud to 3340 ms. A later answer's fragment in a new transcript
 // run arrives 100, 300 or 400 ms after the resumption, with loud audio in
@@ -266,7 +266,7 @@ func TestAWatchedGapIgnoresTheEarlierAnswersAnchor(t *testing.T) {
 // TestAWatchedGapPlacesANewRunByItsOwnAnchor fails unless a new run whose
 // text comes while a gap is watched is placed by its own anchor, which D18
 // decides from its own first loud frame, never by the earlier answer's
-// (Main's decision on #274 at 2215eb9b). "two" is confirmed during a 2.5 s
+// (the coordinator's decision on #274 at 2215eb9b). "two" is confirmed during a 2.5 s
 // quiet; its audio resumes at 3100 ms, loud to 3340 ms. The later answer's
 // text arrives at 3700 ms, after 360 ms of quiet, and its own audio plays
 // from 3900 ms, after the resumed audio: the gap is reported once that run's
@@ -386,7 +386,7 @@ func msPtr(ms int64) *int64 { return &ms }
 
 // TestAFragmentWithNoTimesLeavesAWatchedGapAsItIs fails unless a lettered
 // fragment with no start_ms, or with no end_ms, leaves a watched gap exactly
-// as it was (Sol's review of #274 at 45645ae6): Runs keeps such a fragment in
+// as it was (the review of #274 at 45645ae6): Runs keeps such a fragment in
 // the run before it, the gap's own, whichever answer it is of, so it cannot
 // be placed. "two" is confirmed during a 2.5 s quiet and its audio resumes at
 // 3100 ms, loud to 3340 ms. A later answer's "later" arrives at 3200 ms and
@@ -448,7 +448,7 @@ func TestAFragmentWithNoTimesLeavesAWatchedGapAsItIs(t *testing.T) {
 
 // TestAWatchedGapKeepsNoAnchorForItsRunsWords fails unless placing a watched
 // gap's new run leaves the anchors the run's words read as their own
-// decisions left them (Sol's review of #274 at 45645ae6): a word reads its
+// decisions left them (the review of #274 at 45645ae6): a word reads its
 // run's kept anchor after the loud frames it was decided from are gone, and
 // with none kept it is unknown, so a gap that kept one would change a word.
 // "two" is confirmed during a 2.5 s quiet; its audio resumes at 3100 ms, loud
@@ -565,7 +565,7 @@ const (
 // new run whose text comes during the resumed audio or after it, a new run
 // whose first fragment has no start_ms, a quiet of 2.5 s or more, or a new
 // run whose fragments have no event id or hold no word for longer than the
-// session keeps loud frames, before valid words (Sol's review of #274 at
+// session keeps loud frames, before valid words (the review of #274 at
 // 45645ae6). Between them come answers whose text precedes their audio, and
 // throughout, fragments with no start_ms, no end_ms or no event id.
 func generateGapTrace(rng *rand.Rand) *gapTrace {
@@ -714,7 +714,7 @@ type gapDecision struct {
 // holds the first fragment of each run whose anchor no word kept, whose
 // loud frames the session dropped, and that has a valid word: a run placed
 // with the count and so dropped without it is the shape in which a gap that
-// kept the anchor changed a word (Sol's review of #274 at 45645ae6).
+// kept the anchor changed a word (the review of #274 at 45645ae6).
 type gapRun struct {
 	words, fragments                     []gapDecision
 	watched, held, reported, untimedKept int
@@ -729,7 +729,7 @@ type gapRun struct {
 // than its Output plays leaves its decisions waiting on audio queued far
 // back: on a stream that plays in real time, trace 4's 40 s run left three
 // waits behind 148,800 bytes the speech had not yet given the Output, past
-// the 10 s settle allows (Sol's review of #274 at ab91167f saw that timeout
+// the 10 s settle allows (the review of #274 at ab91167f saw that timeout
 // under the race detector). After each fragment and each delta it waits
 // until no decision waits on the Output: the session then has made every
 // decision it would make with all its audio settled, at the count it would
@@ -887,7 +887,7 @@ func settleWaitsOf(s *session) string {
 }
 
 // TestTheGapCountChangesNoDeliveryDecision fails if the gap count changes
-// any word's or fragment's decision (Sami's condition on the count,
+// any word's or fragment's decision (the owner's condition on the count,
 // dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396): it drives
 // generated traces through a session with the count and through one with it
 // removed (noGapCount), and compares every word's and fragment's outcome,
@@ -897,7 +897,7 @@ func settleWaitsOf(s *session) string {
 // start_ms or end_ms; and a new run the count placed has no anchor its words
 // kept without the count, a valid word, and loud frames the session dropped:
 // the shape in which 45645ae6's gap kept the anchor and changed a word
-// (Sol's review of #274 at 45645ae6). The planted fault gap_keeps_anchor
+// (the review of #274 at 45645ae6). The planted fault gap_keeps_anchor
 // (testdata/faults/delivery_fault.go), which places the run through the
 // words' anchorLocked, fails it.
 func TestTheGapCountChangesNoDeliveryDecision(t *testing.T) {

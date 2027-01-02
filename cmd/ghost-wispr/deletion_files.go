@@ -31,7 +31,7 @@ var syncRecordingDirectory = func(recording string) error {
 }
 
 // removeFiles removes paths with a plain unlink: a segment deletion zeroes
-// no whole audio file (Sami, 2026-11-12, dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
+// no whole audio file (the owner, 2026-11-12, dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81).
 func removeFiles(paths []string) {
 	for _, path := range paths {
 		_ = os.Remove(path)

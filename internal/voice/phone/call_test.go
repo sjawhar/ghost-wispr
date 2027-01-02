@@ -84,12 +84,12 @@ func (c *fakeConv) hear(text string) {
 	c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text}
 }
 
-// speak has the voice say text from start to end, and Sami hear it.
+// speak has the voice say text from start to end, and the owner hear it.
 func (c *fakeConv) speak(speech uint64, text string) {
 	c.say(speech, text, voice.OutcomeConfirmed)
 }
 
-// say has the voice say text, with outcome whether Sami heard it.
+// say has the voice say text, with outcome whether the owner heard it.
 func (c *fakeConv) say(speech uint64, text string, outcome voice.Outcome) {
 	c.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: text, Text: text}
 	c.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
@@ -160,7 +160,7 @@ func testCallPage(t *testing.T, f *Functions, send func(text bool, data []byte) 
 const tellWatch = `{"agent":"watcher","text":"Stop the watch."}`
 
 // TestAMessageGoesOutWithNoYes fails if a message the voice sends, with no
-// word of Sami's after it and the voice saying nothing first, does not
+// word of the owner's after it and the voice saying nothing first, does not
 // reach the agent and come back to the voice as done (INFRA-10431).
 func TestAMessageGoesOutWithNoYes(t *testing.T) {
 	s := newStandIn()
@@ -177,7 +177,7 @@ func TestAMessageGoesOutWithNoYes(t *testing.T) {
 
 // TestAWriteTakenBackAsItWasAnsweredIsTold fails if the voice is not told
 // that a write was made when it took the call back just as it was answered:
-// to the voice it was cancelled, and it says so to Sami. The control: a
+// to the voice it was cancelled, and it says so to the owner. The control: a
 // write whose answer the voice kept is not told again.
 func TestAWriteTakenBackAsItWasAnsweredIsTold(t *testing.T) {
 	for _, crossed := range []bool{true, false} {
@@ -364,10 +364,10 @@ func TestUndoLeavesOutReads(t *testing.T) {
 // tellWatchAgain is tellWatch with its arguments in another order.
 const tellWatchAgain = `{"text": "Stop the watch.", "agent": "watcher"}`
 
-// TestAWriteGoesOnWhenSamiSpeaks fails if a write is lost when Sami speaks
+// TestAWriteGoesOnWhenTheOwnerSpeaks fails if a write is lost when the owner speaks
 // while it runs and the voice takes its call back, or if the voice is not
 // told that it was made, or is not asked to say so.
-func TestAWriteGoesOnWhenSamiSpeaks(t *testing.T) {
+func TestAWriteGoesOnWhenTheOwnerSpeaks(t *testing.T) {
 	s := newStandIn()
 	s.hold = make(chan struct{})
 	conv, _ := testCall(t, testFunctions(t, s))
@@ -502,8 +502,8 @@ func TestCloseWaitsForAWriteTakenLate(t *testing.T) {
 }
 
 // TestOtherWordsDoNotTellAReply fails if an agent's reply that the voice was
-// given to say is lost when Sami heard other words of the voice, and the
-// call ends. The control: one whose words Sami heard is not said again.
+// given to say is lost when the owner heard other words of the voice, and the
+// call ends. The control: one whose words the owner heard is not said again.
 func TestOtherWordsDoNotTellAReply(t *testing.T) {
 	for said, again := range map[string]bool{"Let me check.": true, "Watch says that the build is stopped.": false} {
 		f := testFunctions(t, newStandIn())
@@ -567,10 +567,10 @@ func TestEarlierWordsDoNotTellAReply(t *testing.T) {
 	}
 }
 
-// TestAReplySamiDidNotHearIsSaidAgain fails if an agent's reply is lost
-// when Sami speaks over the first of it, or when the call ends before the
-// voice says it. The control: one Sami heard is not said again.
-func TestAReplySamiDidNotHearIsSaidAgain(t *testing.T) {
+// TestAReplyTheOwnerDidNotHearIsSaidAgain fails if an agent's reply is lost
+// when the owner speaks over the first of it, or when the call ends before the
+// voice says it. The control: one the owner heard is not said again.
+func TestAReplyTheOwnerDidNotHearIsSaidAgain(t *testing.T) {
 	f := testFunctions(t, newStandIn())
 	conv, c := testCall(t, f)
 	const reply = "The watch is stopped."
@@ -620,7 +620,7 @@ func TestAReplyIsSaidOnceTheCallIsQuiet(t *testing.T) {
 }
 
 // TestASilentVoiceIsAskedAgain fails if the voice, having said nothing to
-// Sami's words, is not asked for an answer after replyWait, once. The
+// the owner's words, is not asked for an answer after replyWait, once. The
 // control: words it answered are not asked about.
 func TestASilentVoiceIsAskedAgain(t *testing.T) {
 	conv, _ := testCall(t, testFunctions(t, newStandIn()))

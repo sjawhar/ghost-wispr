@@ -34,7 +34,7 @@ func (a lifecycleSlowRead) Bot(ctx context.Context, id string) (bot, error) {
 // the time in its record, not of the moment the bridge sees it. Here the
 // ended webhook is lost, the poll sees the end up to 30 s later and its read
 // takes 8 s; the wait for the done mark gets only what is left of the 60 s,
-// and when the mark fails delete_data still comes in time. (Sol's review of
+// and when the mark fails delete_data still comes in time. (the review of
 // #202 at c8f9db27, TestReviewDeletionDeadlineIncludesPollingAndCalendarFailure.)
 func TestDeleteDataCountsItsDeadlineFromTheBotsEnd(t *testing.T) {
 	for _, failDone := range []bool{false, true} {
@@ -66,7 +66,7 @@ func TestDeleteDataCountsItsDeadlineFromTheBotsEnd(t *testing.T) {
 // restarted bridge cannot read the roster: an input it lacks stops a pass,
 // never the deadline, so the bot leaves by 40 s after its admission. A
 // restart long after the admission, whose bot's pass the calendar did not
-// record, gives its reads one call's bound before the check fails. (Sol's
+// record, gives its reads one call's bound before the check fails. (the
 // review of #202 at c8f9db27, the first two cases:
 // TestReviewRestartCannotWaitPastAnUnpassedChatCheck.)
 func TestAChatCheckFailsAtItsDeadlineWhileARestartsReadsFail(t *testing.T) {
@@ -108,7 +108,7 @@ func TestAChatCheckFailsAtItsDeadlineWhileARestartsReadsFail(t *testing.T) {
 // connects. With no texts and every roster and chat read failing, a check
 // that has not passed still fails at its deadline, so the bot leaves by 40 s
 // after its admission; the control is the Pi connecting at the restart. A
-// pass recorded for this bot still applies no deadline. (Sol's second review
+// pass recorded for this bot still applies no deadline. (the second review
 // of #202 at 2e217ba6, TestReviewFreshRestartWithoutPiTextsStillFailsUnpassedCheck.)
 func TestAChatCheckFailsAtItsDeadlineBeforeThePisTexts(t *testing.T) {
 	for _, tc := range []struct {

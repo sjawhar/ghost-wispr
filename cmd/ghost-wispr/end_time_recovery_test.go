@@ -42,7 +42,7 @@ func (s *foreverHeldAppendStore) AppendSegment(sessionID string, seg transcribe.
 // recovered at the next start with an end other than the one the end took
 // when it closed the recording. Before, the end lived only in memory, and the
 // next start, finding no raw recording, ended the session at the restart, so
-// its end stretched over the downtime (GPT-6.1 Sol's probe at 8c38d80e).
+// its end stretched over the downtime (a reviewer's probe at 8c38d80e).
 // The shutdown runs in a process of its own, which exits as the app does.
 func TestARecoveredSessionEndsWhenItsRecordingClosed(t *testing.T) {
 	runParallel(t)

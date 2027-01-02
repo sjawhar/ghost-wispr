@@ -118,7 +118,7 @@ func TestSpliceCutsTheSpan(t *testing.T) {
 
 // TestSpliceDoesNotRewriteTheFileItReplaces fails if a splice overwrites the
 // file it replaces before freeing it. A segment deletion zeroes no whole
-// audio file (Sami, 2026-11-12: "Do NOT zero entire files if people just want
+// audio file (the owner, 2026-11-12: "Do NOT zero entire files if people just want
 // to delete certain segments",
 // dispatch://INFRA-2961/ask/172349fa-0019-488c-9d3b-9d6b7af26a81). A
 // descriptor held on the file reads its inode after the splice.

@@ -386,7 +386,7 @@ func TestAuraWithoutItsKeyDoesNotDial(t *testing.T) {
 // auraEndless streams a text on a fake Deepgram whose answer to the Flush,
 // after one audio message, is send every 200 ms for ever and no Flushed:
 // it returns the Stream's error, or fails the test when the Stream still
-// runs 3 s later, as no Warning or audio may keep it waiting (Sol's tenth
+// runs 3 s later, as no Warning or audio may keep it waiting (the tenth
 // review of #361, finding 8).
 func auraEndless(t *testing.T, send func(c *speakConn) error) error {
 	t.Helper()
@@ -429,7 +429,7 @@ func auraEndless(t *testing.T, send func(c *speakConn) error) error {
 // TestAWarningDoesNotKeepAStreamWaiting fails if a Deepgram that, after the
 // first audio of a text, sends a Warning every 200 ms and never its audio's
 // end keeps the Stream waiting: a Warning must not restart the wait for
-// audio, auraStallTimeout, here 300 ms (Sol's tenth review of #361, finding
+// audio, auraStallTimeout, here 300 ms (the tenth review of #361, finding
 // 8: a Warning every 4 s kept a proposal's clip waiting for good). The
 // error must name the warning's code.
 func TestAWarningDoesNotKeepAStreamWaiting(t *testing.T) {
@@ -448,7 +448,7 @@ func TestAWarningDoesNotKeepAStreamWaiting(t *testing.T) {
 // audio every 200 ms for ever, and never its Flushed, keeps the Stream
 // waiting past its deadline (auraDeadline: 5 characters at 10 a second and
 // auraStallTimeout, here 300 ms, 0.8 s in all), which no message extends
-// (Sol's tenth review of #361, finding 8).
+// (the tenth review of #361, finding 8).
 func TestAudioWithNoEndDoesNotKeepAStreamWaiting(t *testing.T) {
 	stall := auraStallTimeout
 	auraStallTimeout = 300 * time.Millisecond

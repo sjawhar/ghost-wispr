@@ -593,7 +593,7 @@ for args in '--fault' '--bogus' 'skew_no_drift' '--fault skew_no_drift;id' '--fa
   [[ ! -s $TEST_LOG/ssh && -z $(events) ]] || fail "[$args] reached the Pi"
 done
 
-# A fault name with a letter outside ASCII, under a locale whose [a-z] takes it in (as Sol's review of
+# A fault name with a letter outside ASCII, under a locale whose [a-z] takes it in (as the review of
 # #245 at 5acc6625 found of branch-run.sh's keys): the name must not reach the Pi's shell. The
 # locale's control: under it, the class the name is checked with takes the letter in, so the case can
 # fail.

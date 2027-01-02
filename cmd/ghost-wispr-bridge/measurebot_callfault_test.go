@@ -718,7 +718,7 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 }
 
 // TestTheMeasuringBotKeepsTimeWhileEachStepBlocks holds measure_bot's timing
-// while one step of its call blocks (GPT-6.1 Sol's three readings of #229):
+// while one step of its call blocks (a reviewer's three readings of #229):
 // the join read, a bot read, a chat call, a send of its output, and a write
 // on its socket to a bot that reads nothing. Each row blocks its step from a
 // whole second of the call, across the next slots' starts, with the clock

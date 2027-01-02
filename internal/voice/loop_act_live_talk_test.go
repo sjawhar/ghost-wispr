@@ -41,7 +41,7 @@ func (w *countingWriter) count() int {
 // The first conversation, a session an exchange, owes an answer and stays
 // open past its exchange; then it hands over a comment.
 //   - a later talk closed: the room woke again and that second talk closed
-//     before the write (Sol's re-review of #308 at 6874ec3d).
+//     before the write (the re-review of #308 at 6874ec3d).
 //   - its session's work ended: the first conversation's own answer ended
 //     once the write was answered, so it went idle.
 //

@@ -141,7 +141,7 @@ func eraseHeardIn(t *testing.T, db *storage.SQLiteStore, from, to time.Time) {
 }
 
 // TestAnErasedDeliveryInsertIsNotLost fails unless a said or heard row whose
-// insert a segment erasure refuses leaves delivery_settled complete (Sol's
+// insert a segment erasure refuses leaves delivery_settled complete (the
 // ninth review of #274): the erasure removed the words on purpose, so the row
 // is gone, not lost. The insert is held while the reader ends and the line is
 // queued, the span is erased, then the insert runs. Control: with no erasure
@@ -205,7 +205,7 @@ func TestAnErasedDeliveryInsertIsNotLost(t *testing.T) {
 
 // TestAFailedTranscriptUpdateIsRetried fails unless a said row's transcript
 // update that fails is tried once more before it counts as a lost delivery
-// write (Sol's ninth review of #274): one failure is retried and the line
+// write (the ninth review of #274): one failure is retried and the line
 // says complete; two say incomplete. Control: with no failure the line says
 // complete after one update.
 func TestAFailedTranscriptUpdateIsRetried(t *testing.T) {

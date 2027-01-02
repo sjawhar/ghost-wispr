@@ -510,7 +510,7 @@ describe('PresetEditor', () => {
       .map(([, init]) => JSON.parse(String(init?.body)))
   }
 
-  // Sol's case: a refinement changes only the system prompt. A save sends
+  // A reviewer's case: a refinement changes only the system prompt. A save sends
   // only that, so it does not send the description back over a change made
   // to it in another tab.
   it('sends only the fields a refinement changed', async () => {

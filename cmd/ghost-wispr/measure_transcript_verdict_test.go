@@ -33,7 +33,7 @@ func failingAfterStatus(t *testing.T, safe int32) string {
 }
 
 // TestTheComparisonStreamNeverChangesTheVerdict fails if the keyterms-off stream, a comparison, can
-// change the verdict or the exit code (Sol's review of #261 at da9923f6): the verdict reads only the
+// change the verdict or the exit code (the review of #261 at da9923f6): the verdict reads only the
 // keyterms-on stream and its own position-off control. With the keyterms-on stream the same, the
 // keyterms-off stream completes with a position-off control that counts nothing, ends on an error,
 // ends incomplete, or meets a status failure; each time -keyterms on,off prints the same keyterms=on
@@ -135,7 +135,7 @@ func TestAStatusFailureDuringTheVerdictStreamEndsUnknown(t *testing.T) {
 }
 
 // TestAStreamErrorKeepsItsStatusFailure fails if a status failure the recorder read while a stream
-// ran is lost because the same stream also ended on its own error or incomplete (Sol's review of
+// ran is lost because the same stream also ended on its own error or incomplete (the review of
 // #261 at 64c6fc33): the stream's line names both, for the verdict's stream in both modes and for
 // the comparison stream, and the -saved replay prints the same.
 func TestAStreamErrorKeepsItsStatusFailure(t *testing.T) {
@@ -225,7 +225,7 @@ func (w *releaseOnWrite) Write(p []byte) (int, error) {
 }
 
 // TestASaveDirectoryErrorReadsNoStatus fails if a run whose save directory cannot be made starts
-// its background status polling first, and loses a failure a poll reads (Sol's review of #261 at
+// its background status polling first, and loses a failure a poll reads (the review of #261 at
 // ccf2aab5): -save names a directory under a parent that does not exist; the status answers the
 // first read safe and every later one HTTP 503, polled every nanosecond. The run must end on the
 // save error before any poll, with no stream and the status read once, in each of 20 tries.
@@ -257,7 +257,7 @@ func TestASaveDirectoryErrorReadsNoStatus(t *testing.T) {
 }
 
 // TestAPendingStatusFailureIsReportedWhenTheSaveFails fails if a status failure that a pending poll
-// delivers after a stream's save failed is kept but not printed (Sol's review of #261 at b0290046):
+// delivers after a stream's save failed is kept but not printed (the review of #261 at b0290046):
 // the failing stream arms the status server, waits until a poll is pending, and returns its own
 // error with its file's path obstructed; the poll's HTTP 503 arrives once stderr holds the save
 // error. The run prints the failure once, keeps it in outcome.json and exits 1, for the verdict's
@@ -309,7 +309,7 @@ func TestAPendingStatusFailureIsReportedWhenTheSaveFails(t *testing.T) {
 }
 
 // TestASaveErrorNeverHidesTheStreamLine fails if a save that fails stops the run from printing what
-// a stream heard or how it ended (Sol's review of #261 at b0290046): an obstructed outcome.json after
+// a stream heard or how it ended (the review of #261 at b0290046): an obstructed outcome.json after
 // the verdict stream read a status failure and ended on its own error, in both modes; and an
 // obstructed stream file for a keyterms-on stream that completed. Each run prints the stream's lines,
 // the status failure once where there is one, the save error, and exits 1.
@@ -359,7 +359,7 @@ func TestASaveErrorNeverHidesTheStreamLine(t *testing.T) {
 }
 
 // TestASaveErrorKeepsTheStatusFailure fails if a stream's status failure is lost when the stream's
-// results cannot be saved (Sol's review of #261 at 30c434ad): a directory where the stream's file is
+// results cannot be saved (the review of #261 at 30c434ad): a directory where the stream's file is
 // written makes the save fail, after the stream read a status failure and ended on its own error.
 // The run still prints the stream's line with the status failure, once, beside the save error, and
 // keeps the failure in outcome.json, for the verdict's stream in both modes and for the comparison.
@@ -419,7 +419,7 @@ func TestASaveErrorKeepsTheStatusFailure(t *testing.T) {
 }
 
 // TestALateStatusFailureIsKeptWhenTheVerdictStreamFails fails if a status failure that a background
-// poll reads after the keyterms-on stream ended on its own error is lost (Sol's review of #261 at
+// poll reads after the keyterms-on stream ended on its own error is lost (the review of #261 at
 // bc9dff34): the poll is pending as the stream returns, and its HTTP 503 arrives once the run printed
 // the stream's partial lines, after the stream's status read. The run prints it as `status after
 // the streams:` before the stream's UNKNOWN, saves it, and the -saved replay prints the same, in

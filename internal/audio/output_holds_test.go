@@ -16,12 +16,12 @@ import (
 // The tests of Playback.Holds check that it goes false once nothing of the
 // playback can play or be given back: its queued samples gone, and its
 // history no longer an open stream's. A session prunes its speeches by it,
-// so one that stays true keeps a speech listed for the session's life (Sol's
+// so one that stays true keeps a speech listed for the session's life (the
 // review of #285, round 7).
 
 // TestHoldsEndsWhenACancelOfItsInputDropsItsQueue fails if a playback whose
 // queued audio an input-wide Cancel dropped is still held once an unrelated
-// playback has moved the stream past the whole history (Sol's review: its
+// playback has moved the stream past the whole history (the review: its
 // pending count stayed at 480, and Holds true). The owner-scoped cut of the
 // same queue is the control: it takes the samples off and lets go.
 func TestHoldsEndsWhenACancelOfItsInputDropsItsQueue(t *testing.T) {
@@ -74,7 +74,7 @@ func TestHoldsEndsWhenACancelOfItsInputDropsItsQueue(t *testing.T) {
 
 // TestHoldsEndsWithTheStream fails if a playback is still held once its
 // stream has closed: when the stream's Drop fails and the device does not
-// open again, when a write fails, or when the Output closes (Sol's review:
+// open again, when a write fails, or when the Output closes (the review:
 // 240 history positions still named it). The test reads Holds once the
 // Closing hook's closeStream has returned. Each case checks, before the
 // end, that Holds sees the playback, queued or in the history. The stream
@@ -255,7 +255,7 @@ func TestHoldsWhileOnlyTheFilterHasIt(t *testing.T) {
 
 // TestHoldsUntilTheStreamsCloseDropsItsBuffer fails if a playback whose
 // audio the device still buffers is not held while its stream closes after a
-// failed write, before the close has dropped that audio (Sol's review of
+// failed write, before the close has dropped that audio (the review of
 // #285, round 8: Holds was false with 240 of its samples in the device's
 // buffer); or if it is still held once the close is done. The stream takes
 // the first 10 ms of p's 20 ms and fails the second write; its Close waits
@@ -297,7 +297,7 @@ func TestHoldsUntilTheStreamsCloseDropsItsBuffer(t *testing.T) {
 
 // TestHoldsEndsWhenCloseGivesUpAStalledStream fails if a playback whose
 // audio the device buffers is not held while its stream's Close is slow, or
-// is still held once the Output's Close has given that stream up (Sol's
+// is still held once the Output's Close has given that stream up (the
 // review of #285, round 9: a Close that never returns kept 480 history
 // positions and 240 of the last frame naming the playback, and Holds true,
 // for good). The stream takes the first 10 ms of p's 20 ms and fails the
@@ -354,7 +354,7 @@ func TestHoldsEndsWhenCloseGivesUpAStalledStream(t *testing.T) {
 // a stream after the Output's Close has given it up, once the write it was
 // stalled in returns: the stream then reports that it discarded the samples
 // it held, as an ALSA prepare after a failed suspend recovery does, which
-// asks for a replay. Sol's review of #285, round 10: with ownership already
+// asks for a replay. The review of #285, round 10: with ownership already
 // released, the mixer wrote 480 nonzero samples in two replay writes, which
 // a cut of the playback after the timeout could not silence. The stream
 // stalls in an ordinary write, or in a replay already under way; p is cut
@@ -470,7 +470,7 @@ func (*lateRecoveryStream) reach(t *testing.T, ch <-chan struct{}, what string) 
 // TestAFailedStreamLetsGoOfItsPlaybacks fails if the Output keeps a playback
 // reachable once its stream failed and closed: four playbacks of one 192 kHz
 // sample each meet in one 48 kHz position, and the stream fails its first
-// write. Sol's review of #285, round 8, found the last frame's owners kept
+// write. The review of #285, round 8, found the last frame's owners kept
 // all four (frameOwn); main kept the first and the last, through the record
 // of whose queued samples each position held (heldBy).
 func TestAFailedStreamLetsGoOfItsPlaybacks(t *testing.T) {
