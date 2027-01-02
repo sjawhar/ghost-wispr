@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +84,19 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 					c.toldAtOpen(t)
 				}
 				c.call(t, "waiting", r.clock.Now())
-				c.barrier(t)
+				// Each event of the conversation, and the open's telling,
+				// binds the exchange as the loop handles it (bindLocked); one
+				// handled after the start below settled starts the call with
+				// the words before the delete. So wait until both are handled
+				// and nothing that binds is left: barrier returns once the
+				// loop took its own event, which binds too, but the room's
+				// turn starting is taken only once the call's events were
+				// handled, and binds nothing (onTalkLocked); opsDone returns
+				// once the queue that tells has run the telling.
+				if !c.deliver(TalkEvent{Kind: UserSpeechStarted}) {
+					t.Fatal("the loop did not read the conversation's events")
+				}
+				r.opsDone(t, c)
 				r.l.mu.Lock()
 				waiting := len(r.l.ex.waiting)
 				r.l.mu.Unlock()
@@ -147,3 +160,66 @@ func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
 // waits for the waiting call to run or be refused: the loop does either at
 // the start hook, on its own goroutines, in far less.
 const callSettleWait = 5 * time.Second
+
+// TestACallThatStartedWithWordsALineDeleteThenErasedIsRefused fails if a call
+// the voice made before its meeting's start reached the loop, which the start
+// then ran with the words heard before it, gets any answer but the refusal
+// when a line delete of that meeting reaches the loop while it runs, or an
+// answer that carries those words: the function's result can hold them. It is
+// the order TestACallWaitingForItsStartGetsNoneOfTheDeletedWords does not
+// take, the start before the delete. It runs a voice with a session for each
+// exchange, whose conversation the delete closes at once; a kept one finishes
+// its exchange first (deleteTalksLocked). The control is a line delete of
+// another meeting, after which the voice gets the result with the words.
+func TestACallThatStartedWithWordsALineDeleteThenErasedIsRefused(t *testing.T) {
+	const words = "words heard before the start"
+	for _, event := range []string{"its words deleted", "control: another meeting's words deleted"} {
+		t.Run(event, func(t *testing.T) {
+			control := strings.HasPrefix(event, "control")
+			r := newLoopRig(t, false, nil)
+			r.tools.hold = true
+			r.setSession("")
+			c := r.wake(words)
+			c.call(t, "started", r.clock.Now())
+			r.startSession("sess-2")
+			run := r.tools.waitRun(t)
+			if !strings.Contains(run.Heard, words) {
+				t.Fatalf("setup: the call started with heard %q, want the words heard before the start", run.Heard)
+			}
+			deleted := "sess-2"
+			if control {
+				deleted = "sess-3"
+			}
+			r.l.SegmentsDeleted(deleted)
+			out, err := json.Marshal(map[string]string{"heard": run.Heard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.tools.release("started", tools.Result{Output: string(out), Status: tools.StatusOK})
+			asked := func() (answers []string, carried bool) {
+				for _, a := range c.answersNow() {
+					if a.callID == "started" {
+						answers = append(answers, string(a.result.Status)+" "+a.result.Output)
+						carried = carried || strings.Contains(a.result.Output, words)
+					}
+				}
+				return answers, carried
+			}
+			eventually(t, "an answer to the call", func() bool { answers, _ := asked(); return len(answers) > 0 })
+			if control {
+				if answers, carried := asked(); len(answers) != 1 || !carried {
+					t.Errorf("after another meeting's line delete the voice was asked to answer the call with %q, want its result with the words", answers)
+				}
+				return
+			}
+			if _, carried := asked(); !carried {
+				// Once the conversation closed, no answer can follow.
+				eventually(t, "the conversation of the deleted words closed", c.isClosed)
+				drainRecord(t, r)
+			}
+			if answers, carried := asked(); carried || len(answers) != 1 || answers[0] != string(tools.StatusRefused)+" "+Refusal(refusedErased).Output {
+				t.Errorf("after the line delete of the words the call started with, the voice was asked to answer it with %q; want the refusal alone, %s", answers, Refusal(refusedErased).Output)
+			}
+		})
+	}
+}
