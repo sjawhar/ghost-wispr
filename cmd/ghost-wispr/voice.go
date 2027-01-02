@@ -306,6 +306,33 @@ func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, answer voi
 	return notices
 }
 
+// voiceMessages is where the voice's messages go: the notice to an agent,
+// the answer to a message Dispatch delivered (dispatchAnswer), and the outbox
+// of the notices owed to the senders of held messages nobody heard
+// (startUnheardNotices), which sends with the same answer.
+type voiceMessages struct {
+	notice  func(context.Context, string, string, string) error
+	answer  voice.DispatchAnswer
+	notices *voice.Outbox
+}
+
+// wireVoiceMessages wires the voice's messages, as main does and the tests
+// do: to agents through agents, to Dispatch through records (nil for a unit
+// with no Dispatch client) as the unit's Envoy session, with the outbox's
+// rounds the work of work. Give them to the voice with into.
+func wireVoiceMessages(store voice.NoticeStore, agents *unitAgents, records *dispatch.Client, envoySession *envoyLifetime, work interface {
+	Go(func(context.Context))
+}, clock voice.LoopTime, logger *slog.Logger) voiceMessages {
+	answer := dispatchAnswer(records, logger)
+	return voiceMessages{notice: agents.notice, answer: answer, notices: startUnheardNotices(store, agents, answer, envoySession, work, clock)}
+}
+
+// into gives deps the voice's messages, and returns deps.
+func (m voiceMessages) into(deps *voiceDeps) *voiceDeps {
+	deps.notice, deps.answer, deps.notices = m.notice, m.answer, m.notices
+	return deps
+}
+
 // startVoice starts the exchange loop over the speaker output and the
 // recorder's sessions, and sets it on deps.link. voice.enabled and voice.engine
 // are read at each wake, so it starts whatever they say; it returns why it

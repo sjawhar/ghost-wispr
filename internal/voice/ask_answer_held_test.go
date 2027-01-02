@@ -32,7 +32,7 @@ func TestAPersonsAnswerToWisprsAskBecomesAHeldResult(t *testing.T) {
 	// at either would show.
 	const typed = "Either day works, but only after lunch: the morning is taken by the release review, " +
 		"and the second half of the week is shorter than it looks because of the holiday. " +
-		"Please book ninety minutes, not sixty, and send the agenda first — Zoë and Søren will join late."
+		"Please book ninety minutes, not sixty, and send the agenda first — the naïve estimate of the café break runs long."
 	if n := len([]rune(typed)); n <= 160 {
 		t.Fatalf("control: the typed text is %d runes, want more than 160", n)
 	}

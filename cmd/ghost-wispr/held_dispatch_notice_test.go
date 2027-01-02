@@ -138,15 +138,16 @@ func (l *syncLog) String() string {
 // unitNotices is the part of a unit that sends its notices, as main wires
 // it: the unit's Envoy session, which opens only when the test opens it; the
 // Dispatch client with the unit's token, which writes as that session
-// (voiceFunctions); the Dispatch answer; and the outbox of the notices
-// (startUnheardNotices), whose rounds are the work of the unit's session
-// manager. queue counts the outbox's reads of the notice queue.
+// (voiceFunctions); and the voice's messages (wireVoiceMessages): the
+// Dispatch answer and the outbox of the notices, whose rounds are the work of
+// the unit's session manager. queue counts the outbox's reads of the notice
+// queue.
 type unitNotices struct {
 	envoy     *adapterSession
 	lifetime  *envoyLifetime
 	agents    *unitAgents
 	functions *tools.Set
-	answer    voice.DispatchAnswer
+	messages  voiceMessages
 	queue     *readCountingQueue
 	notices   *voice.Outbox
 }
@@ -161,8 +162,8 @@ func wireUnitNotices(t *testing.T, store *storage.SQLiteStore, records *dispatch
 	// Before anything shares the client, it learns to write as the unit's
 	// Envoy session, as main does.
 	n.functions = voiceFunctions(records, store, nil, nil, n.agents)
-	n.answer = dispatchAnswer(records, logger)
-	n.notices = startUnheardNotices(n.queue, n.agents, n.answer, n.lifetime, manager, clock)
+	n.messages = wireVoiceMessages(n.queue, n.agents, records, n.lifetime, manager, clock, logger)
+	n.notices = n.messages.notices
 	return n
 }
 
@@ -211,12 +212,11 @@ func newHeldDispatchRig(t *testing.T, d *replyingDispatch, options rigOptions) *
 	r.unit = wireUnitNotices(t, r.store, r.client(t), r.logger, r.manager, r.clock)
 	output := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	t.Cleanup(func() { _ = output.Close() })
-	if err := startVoice(&voiceDeps{
+	if err := startVoice(r.unit.messages.into(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &r.link, recorder: r.store,
 		functions: r.unit.functions, enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
 		red: func() bool { return true }, notify: func(string, string) {},
-		notice: r.unit.agents.notice, answer: r.unit.answer, notices: r.unit.notices,
-	}, newMeetingNow(r.sessionNow)); err != nil {
+	}), newMeetingNow(r.sessionNow)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.link.Close)
@@ -400,7 +400,7 @@ var (
 // delivery: Dispatch's, with no sender session.
 func (h *heldDelivery) message() *envoy.Message {
 	to := h.to
-	return &envoy.Message{EventID: "5b0f3c6e-2d6a-4e0b-9d57-1f2a3b4c5d6e", Text: "The release build for the north site passed its checks.", Dispatch: &to}
+	return &envoy.Message{EventID: "5b0f3c6e-2d6a-4e0b-9d57-1f2a3b4c5d6e", Text: "The release build passed its checks.", Dispatch: &to}
 }
 
 // check fails unless reply is the one Dispatch takes for the delivery.
@@ -538,12 +538,22 @@ func TestAHeldDispatchMessageNobodyHeardIsAnsweredInDispatch(t *testing.T) {
 		meeting := r.startMeeting(t)
 		m := aDirectMessage.message()
 		r.hold(t, meeting, m)
-		said := time.Now().UTC().Add(time.Millisecond)
-		if _, inserted, err := r.store.AddVoiceItem(storage.VoiceItem{
-			SessionID: meeting, Exchange: 1, Kind: "said", At: said, HeardFrom: &said, HeardTo: &said, Text: m.Text,
-		}); err != nil || !inserted {
-			t.Fatalf("the voice's words: inserted %v, %v", inserted, err)
+		item, found, err := r.store.VoiceReplyByEvent(m.EventID)
+		if err != nil || !found {
+			t.Fatalf("the held message: found %v, %v", found, err)
 		}
+		// The rig's voice said no words, so its own write before the end
+		// (voice.Loop.BeforeSessionEnd) leaves every held message unmarked.
+		// The test sets the mark in the same hook, after the voice's write,
+		// as that write sets it when the voice's words say the message:
+		// TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice
+		// (internal/voice) covers that side with a real voice loop.
+		r.manager.SetBeforeSessionEndHook(func(sessionID string) {
+			r.link.BeforeSessionEnd(sessionID)
+			if err := r.store.SetHeldSaid(sessionID, []int64{item.ID}); err != nil {
+				t.Errorf("the said mark: %v", err)
+			}
+		})
 		r.hold(t, meeting, anAgentsMessage())
 		r.endMeeting(t)
 		// The agent's notice shows that the end's round ran.

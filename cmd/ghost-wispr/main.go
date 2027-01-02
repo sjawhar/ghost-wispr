@@ -1958,8 +1958,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
-		answer := dispatchAnswer(issues, appLogger)
-		notices := startUnheardNotices(store, agents, answer, voiceEnvoy, manager, nil)
+		messages := wireVoiceMessages(store, agents, issues, voiceEnvoy, manager, nil, appLogger)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -1980,7 +1979,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
 			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
 		}
-		if err := startVoice(&voiceDeps{
+		if err := startVoice(messages.into(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
 			link:        &voiceHooks,
@@ -1992,11 +1991,8 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			timing:      voiceTiming(appLogger),
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
-			notice:      agents.notice,
-			answer:      answer,
-			notices:     notices,
 			waiting:     waitingLED{hardware},
-		}, manager); err != nil {
+		}), manager); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}

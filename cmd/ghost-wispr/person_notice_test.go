@@ -147,14 +147,14 @@ func (r *nobodyHeardRig) start(t *testing.T, records *dispatch.Client) {
 	output := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	t.Cleanup(func() { _ = output.Close() })
 	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: r.envoy}}}
-	if err := startVoice(&voiceDeps{
+	// No outbox: these tests read the notice queue a meeting's end fills.
+	messages := voiceMessages{notice: agents.notice, answer: dispatchAnswer(records, slog.New(slog.NewTextHandler(&r.logs, nil)))}
+	if err := startVoice(messages.into(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &r.link, recorder: r.store,
 		functions: voiceFunctions(records, r.store, nil, nil, agents),
 		enabled:   func() bool { return true }, wakePhrases: []string{"Wispr"},
 		red: func() bool { return true }, notify: func(string, string) {},
-		notice: agents.notice,
-		answer: dispatchAnswer(records, slog.New(slog.NewTextHandler(&r.logs, nil))),
-	}, newMeetingNow(func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.meeting })); err != nil {
+	}), newMeetingNow(func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.meeting })); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.link.Close)
