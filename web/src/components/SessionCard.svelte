@@ -2,6 +2,7 @@
   import SummaryMarkdown from './SummaryMarkdown.svelte'
   import AudioPlayer from './AudioPlayer.svelte'
   import VoiceRecord from './VoiceRecord.svelte'
+  import JoinedAgents from './JoinedAgents.svelte'
   import {
     RefinementStatus,
     SummaryStatus,
@@ -492,6 +493,7 @@
           </div>
         {/if}
         <VoiceRecord sessionId={session.id} />
+        <JoinedAgents sessionId={session.id} />
         <div class="session-actions">
           <button type="button" class="delete-btn" onclick={handleDelete}>
             {localRemovalLabel}

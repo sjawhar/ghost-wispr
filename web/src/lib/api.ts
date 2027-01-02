@@ -1,4 +1,5 @@
 import type {
+  JoinedAgent,
   PresetMap,
   SearchResult,
   SessionDetailResponse,
@@ -62,6 +63,12 @@ export function fetchSession(id: string): Promise<SessionDetailResponse> {
 // one entry for each exchange, as they happened.
 export function fetchVoiceRecord(id: string): Promise<VoiceExchange[]> {
   return request<VoiceExchange[]>(`/api/sessions/${encodeURIComponent(id)}/voice-record`)
+}
+
+// The agents that listen, or listened, to the session and to those merged
+// into it, in the order they joined.
+export function fetchJoinedAgents(id: string): Promise<JoinedAgent[]> {
+  return request<JoinedAgent[]>(`/api/sessions/${encodeURIComponent(id)}/joined-agents`)
 }
 
 export function fetchStatus(): Promise<StatusResponse> {

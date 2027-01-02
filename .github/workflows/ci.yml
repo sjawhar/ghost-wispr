@@ -211,6 +211,11 @@ jobs:
       - name: Type check
         run: npm run check
 
+      # The release builds the page too (release.yml), and a build that only fails there fails
+      # after the change has merged.
+      - name: Build
+        run: npm run build
+
       - name: Test
         run: npm run test
 

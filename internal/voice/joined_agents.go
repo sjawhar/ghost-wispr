@@ -69,12 +69,36 @@ const joinLookupWait = 5 * time.Second
 const agentRoundWait = 30 * time.Second
 
 // registryReadWait is the most of an agent's round the registry read may
-// take, and the most a page waits for each read it makes (Listed). What it
-// leaves is what that agent's sends have: a read that answers in a second
-// leaves 29 s for them, and one that never answers leaves 15 s, which two
-// stores of 14 s do not both fit in. The pointer the deadline cuts is resent
-// under its own key by the agent's next round.
+// take, and the most a page read's registry read of an agent takes
+// (readListed). What it leaves is what that agent's sends have: a read that
+// answers in a second leaves 29 s for them, and one that never answers
+// leaves 15 s, which two stores of 14 s do not both fit in. The pointer the
+// deadline cuts is resent under its own key by the agent's next round.
 const registryReadWait = 15 * time.Second
+
+// listedReadEvery is the least time between two registry reads of one agent
+// that page reads make (Listed). A page read asks Envoy about each agent
+// whose join on that page is open or whose binding there no answer has
+// checked. One made less than this time after an earlier page read asked
+// about an agent asks nothing about it: it waits for that read's answer
+// while the read is out, and else lists what the read left. So the page
+// reads ask Envoy about one agent at most once a minute, however many
+// readers load however many pages. While Envoy answers, Envoy's part of what
+// a page shows (a title, or the end of the join of an agent Envoy reports
+// gone) comes from a read that began at most this long before the page was
+// read; a read that failed counts as a read, and the page then shows what the
+// last answer that came left. The table itself is read at each page read. A
+// round's read of an agent (readAgent) is the round's own, as R3 needs, and
+// is neither limited nor counted here.
+const listedReadEvery = time.Minute
+
+// listedRead is the page reads' registry read of one agent (listedReadsOf):
+// when it began, by the roster's clock, and done, closed once it has ended
+// and its answer, if one came, is applied.
+type listedRead struct {
+	at   time.Time
+	done chan struct{}
+}
 
 // storeRetryWait is how long after its start a check of an agent (roundOf)
 // that a failed read or write of the unit's own store cut short runs again,
@@ -406,17 +430,27 @@ type JoinedAgents struct {
 	// after a start can come sooner than one interval after the last one
 	// before it.
 	wakes map[string]*agentWake
+	// listed is, for each agent a page read asked Envoy about in the last
+	// listedReadEvery, that read (listedReadsOf). An entry goes at the first
+	// page read after that time has passed and its read has ended: after
+	// each page read the map holds no agent whose read began a minute or
+	// more before it and has ended, whatever number of agents once joined.
+	listed map[string]*listedRead
+	// listedWaiting counts the page reads that wait for a registry read of
+	// listed (waitListed). Nothing decides on it; a test reads it to know
+	// that each of its readers waits.
+	listedWaiting int
 	// sweepRetry is the one armed retry of a sweep and check whose read or
 	// write failed (retryWakeJoined).
 	sweepRetry interface{ Stop() bool }
 	// pending counts the roster's goroutines that run or are about to:
-	// rounds and the handling of new lines. closed is set when the roster
-	// shuts down, after which it starts none.
+	// rounds, the handling of new lines and the page reads' registry reads.
+	// closed is set when the roster shuts down, after which it starts none.
 	pending int
 	closed  bool
 	work    sync.WaitGroup
-	// life is the roster's own lifetime: each round runs under it, and
-	// shutdown ends it.
+	// life is the roster's own lifetime: each round and each page read's
+	// registry read runs under it, and shutdown ends it.
 	life context.Context
 	stop context.CancelFunc
 }
@@ -430,6 +464,7 @@ func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
 		leaving: map[string]storage.MessageOrder{},
 		gone:    map[string]time.Time{},
 		wakes:   map[string]*agentWake{},
+		listed:  map[string]*listedRead{},
 	}
 	roster.life, roster.stop = context.WithCancel(context.Background())
 	if roster.cfg.Logf == nil {
@@ -1188,36 +1223,54 @@ func obligationsOf(a *storage.JoinedAgent) []pointer {
 // Envoy sends no event when an agent's Envoy session ends, so the read is
 // one of the two times the roster asks Envoy whether an agent is still
 // there; the other is each round of it (roundOf). Before it reads the list it
-// ends each join whose meeting is over, reads the Envoy session of each agent
+// ends each join whose meeting is over, has the Envoy session of each agent
 // whose join on that page is still open or whose binding there no answer has
-// checked, and applies each answer: an agent Envoy reports gone leaves, at
-// its last registration plus an hour (goneAt), and a binding no answer
-// checked is checked (checkBindingsLocked), so the page lists no agent for a
-// meeting that began after it went away. An agent whose leave the store
-// does not take is marked gone (gone), so a round of it that planned before
-// this read sends it nothing. Each read waits at most
-// registryReadWait, the bound of the read in a round, all at once, so a page
-// waits for the slowest read and no longer. A read that does not answer
+// checked read (listedReadsOf), and waits for each answer to be applied: an
+// agent Envoy reports gone leaves, at its last registration plus an hour
+// (goneAt), and a binding no answer checked is checked
+// (checkBindingsLocked), so the page lists no agent for a meeting that began
+// after it went away. An agent whose leave the store does not take is marked
+// gone (gone), so a round of it that planned before this read sends it
+// nothing. The reads run at once, each for at most registryReadWait, so a
+// page waits for the slowest read and no longer. A read that does not answer
 // changes nothing, and the page lists the join as the table holds it.
+//
+// Page reads ask Envoy about one agent at most once in listedReadEvery: a
+// page read within that time after the last read of an agent waits for that
+// read while it is out, and else reads only the table. The reads are every
+// page read's, so they run under the roster's lifetime, not under ctx, and
+// a reader who leaves (ctx ends) ends only its own wait.
 //
 // It reads no join that waits for a meeting: no page lists one, and its
 // agent's first round in the next meeting reads it (planAgent).
 //
 // A list it cannot read is an error, never an empty list.
 func (r *JoinedAgents) Listed(ctx context.Context, sessionID string) ([]storage.JoinedAgent, error) {
-	answered := r.readAgents(ctx, r.listedAgents(sessionID))
-	if len(answered) > 0 {
-		r.mu.Lock()
-		for agent := range answered {
-			r.applyAnswerLocked(agent, answered)
-		}
-		r.mu.Unlock()
+	for _, done := range r.listedReadsOf(r.listedAgents(sessionID)) {
+		r.waitListed(ctx, done)
 	}
 	// A join the sweep ended is owed its last pointer, which is the end's
 	// own send: the agent's round sends it, and an agent owed nothing gets no
 	// round.
 	r.wakeJoined()
 	return r.cfg.Store.JoinedAgentsOf(sessionID)
+}
+
+// waitListed waits for done, the end of a page read's registry read, or for
+// ctx to end, and counts itself in listedWaiting while it waits.
+func (r *JoinedAgents) waitListed(ctx context.Context, done <-chan struct{}) {
+	r.wmu.Lock()
+	r.listedWaiting++
+	r.wmu.Unlock()
+	defer func() {
+		r.wmu.Lock()
+		r.listedWaiting--
+		r.wmu.Unlock()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // listedAgents ends each join whose meeting is over and is the agents a read
@@ -1246,28 +1299,64 @@ func (r *JoinedAgents) listedAgents(sessionID string) []string {
 	return agentsOf(rows)
 }
 
-// readAgents asks Envoy about each of agents at once, each read bounded by
-// registryReadWait, and is the answers that came.
-func (r *JoinedAgents) readAgents(ctx context.Context, agents []string) map[string]envoy.SessionInfo {
-	answered := map[string]envoy.SessionInfo{}
-	var mu sync.Mutex
-	var reads sync.WaitGroup
-	for _, agent := range agents {
-		reads.Go(func() {
-			read, cancel := context.WithTimeout(ctx, registryReadWait)
-			defer cancel()
-			info, err := r.cfg.Envoy.Lookup(read, agent)
-			if err != nil {
-				r.cfg.Logf("voice: read the Envoy session of the joined %s for a page: %v", agent, err)
-				return
-			}
-			mu.Lock()
-			answered[agent] = info
-			mu.Unlock()
-		})
+// listedReadsOf starts a registry read (readListed) of each of agents that
+// no page read asked Envoy about in the last listedReadEvery, and is the
+// done of the read each agent has: the one it started, or the one an earlier
+// page read started, which may still be out. It first forgets each read
+// that began listedReadEvery ago or more and has ended. Once the roster has
+// shut down it starts none, and the page lists the table as it is.
+func (r *JoinedAgents) listedReadsOf(agents []string) []<-chan struct{} {
+	now := r.cfg.Clock.Now()
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	for agent, read := range r.listed {
+		if !now.Before(read.at.Add(listedReadEvery)) && closedChan(read.done) {
+			delete(r.listed, agent)
+		}
 	}
-	reads.Wait()
-	return answered
+	dones := make([]<-chan struct{}, 0, len(agents))
+	for _, agent := range agents {
+		read, ok := r.listed[agent]
+		if !ok || !now.Before(read.at.Add(listedReadEvery)) {
+			read = &listedRead{at: now, done: make(chan struct{})}
+			if !r.spawnLocked(func() {
+				defer close(read.done)
+				r.readListed(agent)
+			}) {
+				continue
+			}
+			r.listed[agent] = read
+		}
+		dones = append(dones, read.done)
+	}
+	return dones
+}
+
+// readListed is the page reads' registry read of agent (listedReadsOf): it
+// asks Envoy for at most registryReadWait, under the roster's lifetime, and
+// applies the answer (applyAnswerLocked). A read that does not answer
+// changes nothing.
+func (r *JoinedAgents) readListed(agent string) {
+	read, cancel := context.WithTimeout(r.life, registryReadWait)
+	defer cancel()
+	info, err := r.cfg.Envoy.Lookup(read, agent)
+	if err != nil {
+		r.cfg.Logf("voice: read the Envoy session of the joined %s for a page: %v", agent, err)
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applyAnswerLocked(agent, map[string]envoy.SessionInfo{agent: info})
+}
+
+// closedChan reports whether done is closed.
+func closedChan(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // agentWake is one agent's round state (JoinedAgents.wakes).

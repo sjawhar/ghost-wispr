@@ -610,7 +610,8 @@ type joinedEnvoyLifetime interface {
 // (Serve), and a meeting's end and delete, which reach it through the
 // voice's link (voiceLink.setRoster). An agent's JOIN, the end of its LEAVE's
 // hold and the end of its interval while it is owed a pointer are events of
-// the roster's own; a page read asks Envoy about the agents it lists.
+// the roster's own; a page read asks Envoy about the agents it lists, at most
+// once a minute for each agent (voice.JoinedAgents.Listed).
 //
 // A flush stamps a line before it stores it, so the store can gain a line
 // older than one it already holds: the roster reads the manager's oldest
@@ -656,10 +657,11 @@ func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents vo
 
 // joinedAgentsOf is the meeting page's list of the agents that listen or
 // listened to it. Once the roster runs (voiceLink.setRoster), it reads the
-// list through the roster, which first asks Envoy whether each agent still
-// listening there is still there (voice.JoinedAgents.Listed); before, and
-// on a unit with no voice, it reads the table, so a past meeting's page
-// lists its agents whether or not the voice runs now.
+// list through the roster, which first has Envoy asked whether each agent
+// still listening there is still there, at most once a minute for each agent
+// (voice.JoinedAgents.Listed); before, and on a unit with no voice, it reads
+// the table, so a past meeting's page lists its agents whether or not the
+// voice runs now.
 //
 // A read it could not make is an error, never an empty list: a page that
 // shows "no agents" for a list the unit failed to read tells the reader the

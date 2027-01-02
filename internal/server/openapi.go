@@ -6,6 +6,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	gwstatus "github.com/sjawhar/ghost-wispr/internal/status"
 )
 
 // providerSchema is one model provider of GET /api/config's providers: an
@@ -258,6 +259,24 @@ var voiceExchangeSchema = map[string]any{
 			"replies":       map[string]any{"type": "array", "description": "The agents' replies to it, as they came", "items": voiceReplySchema},
 		}, "left_the_unit", "reason")},
 		"replies": map[string]any{"type": "array", "description": "Replies that came in this exchange and answer no message of the page", "items": voiceReplySchema},
+	},
+}
+
+// joinedAgentSchema is one agent of GET /api/sessions/{id}/joined-agents
+// (JoinedAgent). Every key is served, open join or not, so each is required.
+var joinedAgentSchema = map[string]any{
+	"type":     "object",
+	"required": []string{"agent", "title", "joined_at", "left_at", "leave_reason"},
+	"properties": map[string]any{
+		"agent":     map[string]any{"type": "string", "description": "The agent's Envoy session id"},
+		"title":     map[string]any{"type": "string", "description": "The title of that Envoy session; empty until a lookup reads one"},
+		"joined_at": map[string]any{"type": "string", "format": "date-time", "description": "When the agent joined"},
+		"left_at":   map[string]any{"type": []string{"string", "null"}, "format": "date-time", "description": "When the agent stopped listening; null while it still listens"},
+		"leave_reason": map[string]any{
+			"type":        "string",
+			"enum":        []string{"", gwstatus.LeaveMessage, gwstatus.LeaveMeetingEnded, gwstatus.LeaveSessionGone},
+			"description": "Why the agent stopped listening: leave message (it asked to leave), meeting ended (the recorder session it listened to ended) or session gone (its Envoy session is no longer there); empty while it still listens",
+		},
 	},
 }
 
@@ -982,6 +1001,39 @@ func OpenAPISpec() map[string]any {
 						"403": map[string]any{"description": "Invalid session id"},
 						"404": map[string]any{"description": "No such session"},
 						"500": map[string]any{"description": "The record could not be read"},
+					},
+				},
+			},
+			"/api/sessions/{id}/joined-agents": map[string]any{
+				"get": map[string]any{
+					"summary":     "List the agents that listen to a meeting",
+					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent. The unit asks Envoy about each agent still listening, or whose binding to the meeting no read has checked, at most once a minute for all readers. While Envoy answers, what it says of an agent (its title, or that it has gone) is at most a minute old; a read that failed counts toward the minute, and the list then shows the last answer that came. The joins and leaves are read at each call.",
+					"tags":        []string{"sessions"},
+					"security":    apiSecurity,
+					"parameters": []map[string]any{
+						{
+							"name":        "id",
+							"in":          "path",
+							"description": "Session ID",
+							"required":    true,
+							"schema":      map[string]any{"type": "string"},
+						},
+					},
+					"responses": map[string]any{
+						"200": map[string]any{
+							"description": "The agents of the page, as they joined; an empty list when none joined",
+							"content": map[string]any{
+								"application/json": map[string]any{
+									"schema": map[string]any{
+										"type":  "array",
+										"items": joinedAgentSchema,
+									},
+								},
+							},
+						},
+						"403": map[string]any{"description": "Invalid session id"},
+						"404": map[string]any{"description": "No such session, or a discarded one, which has no page"},
+						"500": map[string]any{"description": "The sessions of the page, or their agents, could not be read"},
 					},
 				},
 			},

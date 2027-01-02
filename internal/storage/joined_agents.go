@@ -61,6 +61,49 @@ const (
 // leaveReasons are the reasons a join ends, as a row keeps them.
 var leaveReasons = []string{LeaveMessage, LeaveMeetingEnded, LeaveSessionGone}
 
+// SetJoinedAgentsChanged installs the notification sent after a write that
+// changes what a recorder session's page lists commits: a join of a meeting
+// (AddJoinedAgent), a binding (BindJoinedAgent), a title
+// (SetJoinedAgentTitle), an end (EndJoinedAgent), an unbind
+// (UnbindJoinedAgent) and a LEAVE (LeaveJoinedAgent). It is told the id of
+// each page that lists the row: the row's recorder session and, once that
+// session was merged, the session it was merged into. A write that changes
+// no row, or a row no page lists (a waiting join, a pointer's flight, a
+// check), tells it nothing.
+func (s *SQLiteStore) SetJoinedAgentsChanged(notify func(sessionID string)) {
+	s.joinedChangedMu.Lock()
+	defer s.joinedChangedMu.Unlock()
+	s.joinedChanged = notify
+}
+
+// maxMergeHops bounds the walk from a merged session to the page it is
+// part of (notifyJoinedAgentsChanged), so no chain the table holds can hold
+// a write.
+const maxMergeHops = 8
+
+// notifyJoinedAgentsChanged tells the installed notification, if any, that
+// the agents listed on the page of sessionID changed, and on the page of
+// each session it was merged into. An empty sessionID is a waiting join,
+// which no page lists.
+func (s *SQLiteStore) notifyJoinedAgentsChanged(sessionID string) {
+	s.joinedChangedMu.RLock()
+	notify := s.joinedChanged
+	s.joinedChangedMu.RUnlock()
+	if notify == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for id := sessionID; id != "" && !seen[id] && len(seen) <= maxMergeHops; {
+		seen[id] = true
+		notify(id)
+		var into string
+		if err := s.db.QueryRow(`SELECT merged_into FROM sessions WHERE id = ? AND status = ?`, id, SessionMerged).Scan(&into); err != nil {
+			return
+		}
+		id = into
+	}
+}
+
 const joinedAgentColumns = `id, agent, title, session_id, joined_at, left_at, leave_reason, since_ms, owed, owed_since_ms, owed_to_ms, owed_lines, flight, flight_since_ms, flight_to_ms, flight_lines, flight_ended`
 
 // MessageOrder is where a JOIN or LEAVE stands in the Envoy listener's
@@ -91,6 +134,9 @@ func (s *SQLiteStore) AddJoinedAgent(agent, title, sessionID string, at time.Tim
 	})
 	if err != nil {
 		return false, fmt.Errorf("add the join of agent %s: %w", agent, err)
+	}
+	if added > 0 {
+		s.notifyJoinedAgentsChanged(sessionID)
 	}
 	return added > 0, nil
 }
@@ -228,15 +274,25 @@ func (s *SQLiteStore) BindJoinedAgent(id int64, sessionID string) (bool, error) 
 	if err != nil {
 		return false, fmt.Errorf("bind join %d to recorder session %s: %w", id, sessionID, err)
 	}
+	if bound > 0 {
+		s.notifyJoinedAgentsChanged(sessionID)
+	}
 	return bound > 0, nil
 }
 
 // SetJoinedAgentTitle writes the Envoy session title a lookup read. It writes
-// it whatever the join's state: a page lists an ended join's title too.
+// it whatever the join's state: a page lists an ended join's title too. A
+// title the join already has changes no row, so it tells no page.
 func (s *SQLiteStore) SetJoinedAgentTitle(id int64, title string) error {
-	if _, err := s.db.Exec(`UPDATE joined_agents SET title = ? WHERE id = ?`, title, id); err != nil {
+	var sessionID string
+	err := s.db.QueryRow(`UPDATE joined_agents SET title = ? WHERE id = ? AND title != ? RETURNING session_id`, title, id, title).Scan(&sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("set the title of join %d: %w", id, err)
 	}
+	s.notifyJoinedAgentsChanged(sessionID)
 	return nil
 }
 
@@ -330,10 +386,14 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 		return fmt.Errorf("end join %d: %w", id, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`UPDATE joined_agents
+	var sessionID string
+	err = tx.QueryRow(`UPDATE joined_agents
 		SET left_at = ?, leave_reason = ?, owed = ?, owed_since_ms = ?, owed_to_ms = ?, owed_lines = ?
-		WHERE id = ? AND left_at IS NULL`,
-		at.UTC().Format(time.RFC3339Nano), reason, owed != nil, sinceMs, toMs, lines, id); err != nil {
+		WHERE id = ? AND left_at IS NULL
+		RETURNING session_id`,
+		at.UTC().Format(time.RFC3339Nano), reason, owed != nil, sinceMs, toMs, lines, id).Scan(&sessionID)
+	ended := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("end join %d: %w", id, err)
 	}
 	if reason != LeaveMeetingEnded {
@@ -343,6 +403,9 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("end join %d: %w", id, err)
+	}
+	if ended {
+		s.notifyJoinedAgentsChanged(sessionID)
 	}
 	return nil
 }
@@ -379,6 +442,9 @@ func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time
 	if err != nil {
 		return false, fmt.Errorf("unbind join %d from recorder session %s: %w", id, sessionID, err)
 	}
+	if unbound > 0 {
+		s.notifyJoinedAgentsChanged(sessionID)
+	}
 	return unbound > 0, nil
 }
 
@@ -388,21 +454,32 @@ func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time
 // whose send was out reaches the agent or does not: the agent asked to
 // leave, so it needs no word of the lines it did not wait for.
 func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time, order MessageOrder) (bool, error) {
-	var ended int64
+	var ended []string
 	err := s.withJoinOrder(agent, order, func(tx *sql.Tx) error {
-		result, err := tx.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ?, `+clearedFlight+`
-			WHERE agent = ? AND left_at IS NULL`,
+		rows, err := tx.Query(`UPDATE joined_agents SET left_at = ?, leave_reason = ?, `+clearedFlight+`
+			WHERE agent = ? AND left_at IS NULL
+			RETURNING session_id`,
 			at.UTC().Format(time.RFC3339Nano), LeaveMessage, agent)
 		if err != nil {
 			return err
 		}
-		ended, err = result.RowsAffected()
-		return err
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var sessionID string
+			if err := rows.Scan(&sessionID); err != nil {
+				return err
+			}
+			ended = append(ended, sessionID)
+		}
+		return rows.Err()
 	})
 	if err != nil {
 		return false, fmt.Errorf("end the join of agent %s: %w", agent, err)
 	}
-	return ended > 0, nil
+	for _, sessionID := range ended {
+		s.notifyJoinedAgentsChanged(sessionID)
+	}
+	return len(ended) > 0, nil
 }
 
 // ForgetOwedPointer drops the owed last pointer: Envoy stored it, or the

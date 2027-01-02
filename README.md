@@ -1074,6 +1074,12 @@ What the voice hears, and where the room's words go:
   one more.
   After a segment deletion commits, `voice_record_erased` tells every open page to drop cached words,
   reject reads already in progress and refresh the affected sessions' records.
+- The `/ws` event `joined_agents_updated` carries a recorder session's id and nothing else. The
+  unit sends it after each write that changes the agents the session's page lists: a join, a
+  waiting join bound to the meeting, a title, a leave, an unbind, and the end of each open join
+  when the meeting ends. A write to a merged session's joins sends it for the session it was
+  merged into too. An open page reads its list of agents again when it comes, and reads each list
+  again after a reconnection.
 - A speech vendor's error message that quotes the text to speak is left out of the journal; the
   unit logs the vendor's status, and a note that the message was left out.
 

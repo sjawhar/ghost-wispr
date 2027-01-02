@@ -6916,14 +6916,15 @@ read_pointer() {
 # joined_list SESSION WHAT: the unit's list of the agents that listen to recorder session SESSION
 # (GET /api/sessions/SESSION/joined-agents), in joined_json. A 404 is a FAIL: the page is what R2
 # requires, and a step that read a 404 as an empty list would pass on a unit that lists nobody.
-# The message names what the step read, not why: a build with no such route and a session the unit
-# does not have both answer 404, and a reader sent after the wrong one loses the time.
+# The message names what the step read, not why: a build with no such route, a session the unit
+# does not have and a session the unit discarded all answer 404, and a reader sent after the wrong
+# one loses the time.
 joined_json=
 joined_list() {
   http_get "$api/api/sessions/$1/joined-agents"
   case $http_code in
     200) ;;
-    404) fail "$step: $2: GET /api/sessions/$1/joined-agents answered 404, so the step read no list of the agents that listen to this meeting: either this build serves no such route, or the unit does not have this recorder session" ;;
+    404) fail "$step: $2: GET /api/sessions/$1/joined-agents answered 404, so the step read no list of the agents that listen to this meeting: either this build serves no such route, or the unit does not have this recorder session or discarded it" ;;
     *) fail "$step: $2: GET /api/sessions/$1/joined-agents: $(http_says)" ;;
   esac
   joined_json=$(cat "$http_body")
