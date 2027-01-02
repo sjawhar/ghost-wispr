@@ -594,15 +594,18 @@ run_control() {
 # window neither the list nor the journal may show it, and the journal must show the driver's
 # marker read of the same window.
 run_negative_control() {
-  local since marker code joined=false read=false marked=false deadline reader session
+  local since marker code joined=false read=false marked=false deadline last=false reader session
   pi_now
   since=$pi_now_s
   send_to "$control" "$join_text"
   marker="accept-agent-join-marker-$(date +%s)-$$"
   code=$(pi_read_range "$meeting" "$marker")
   [[ $code == 200 ]] || unknown "negative control: the driver's marker read of a range of $meeting answered $code"
+  # The reads repeat until one starts after the window's end, so the last read sees the whole window
+  # however long each read takes, and there are at least two.
   deadline=$((SECONDS + window))
   while :; do
+    ((SECONDS < deadline)) || last=true
     same_meeting 'negative control'
     read_listening || unknown "negative control: $list_error"
     listening "$control" && joined=true
@@ -611,7 +614,7 @@ run_negative_control() {
       [[ $reader == "$control" ]] && read=true
       [[ $reader == "$marker" && $session == "$meeting" ]] && marked=true
     done <"$work/reads"
-    ((SECONDS < deadline)) || break
+    [[ $last == false ]] || break
     sleep "$poll_s"
   done
   # The list and a read by the control are judged first: each is a FAIL whatever the journal showed.

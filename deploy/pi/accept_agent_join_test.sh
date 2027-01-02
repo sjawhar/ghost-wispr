@@ -952,10 +952,11 @@ for probe_error in systemctl-fails no-main-process no-database no-app-state no-v
 done
 
 # The control session joins or reads from the second read of the list or the journal after its
-# request, so a driver that reads them once misses it.
+# request, so a driver that reads them once misses it, and so does one whose reads took the whole
+# window before it read again.
 for scenario in control-joins control-reads; do
   setup "$scenario"
-  run_driver --runs 1 --window 6
+  run_driver --runs 1 --window 2
   want_rc 1
   want_line "^FAIL: negative control: $control"
   [[ $(sends "$join_text") == 1 ]] || fail "the agents got join requests after the negative control failed ($(sends "$join_text") sends)"
@@ -977,7 +978,7 @@ want_line "^UNKNOWN: .*journal"
 # A control session in the list fails the negative control also when the journal's read shows
 # nothing of its window: the list needs no marker.
 setup control-joins journal-blind
-run_driver --runs 1 --window 6
+run_driver --runs 1 --window 3
 want_rc 1
 want_line "^FAIL: negative control: $control, which lacks the skill, was in the list"
 no_line '^UNKNOWN: '
