@@ -429,6 +429,87 @@ func TestAMeetingsEndLetsItsWakesVoiceStillOpeningAnswer(t *testing.T) {
 	}
 }
 
+// TestAWakesVoiceAnswersAfterItsExchangeWasCutShort fails if a conversation
+// closes before its voice could answer when its exchange was ended right
+// after the wake, by its meeting's end or by another meeting's start, with
+// its voice open or still opening: the room asked it, and its call runs in
+// the wake's meeting and is answered. Once that exchange's quiet has passed
+// with nothing pending, it closes, as it would have at the exchange's own
+// end, also when its voice never answered; a kept one whose meeting records
+// on stays, as a kept one does. The control: a conversation whose exchange
+// ended by its quiet closes at once with nothing pending.
+func TestAWakesVoiceAnswersAfterItsExchangeWasCutShort(t *testing.T) {
+	runParallel(t)
+	cuts := []struct {
+		name string
+		do   func(r *loopRig)
+		// staysKept: a kept conversation whose meeting did not end stays
+		// after the quiet, as any kept conversation does.
+		staysKept bool
+	}{
+		{"its meeting ended", func(r *loopRig) { r.ended("sess-1") }, false},
+		{"another meeting started", func(r *loopRig) { r.started("sess-2") }, true},
+	}
+	for _, lc := range lifecycles {
+		for _, cut := range cuts {
+			for _, opening := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/its voice still opening %v", lc.name, cut.name, opening), func(t *testing.T) {
+					r := newLoopRig(t, lc.keeps, nil)
+					var c *fakeTalk
+					if opening {
+						gate := make(chan struct{})
+						r.voice.openGate = gate
+						r.hear("Wispr, what is happening?", true)
+						eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
+						cut.do(r)
+						close(gate)
+						c = r.waitOpen()
+					} else {
+						c = r.wake("what is happening?")
+						cut.do(r)
+					}
+					if r.exchangeOpen() {
+						t.Fatal("control: the exchange is still open")
+					}
+					never(t, "the conversation closed before its voice could answer", 200*time.Millisecond, c.isClosed)
+					c.call(t, "c1", r.clock.Now())
+					eventually(t, "the call answered", func() bool {
+						return slices.ContainsFunc(c.deliveredAnswersNow(), func(a fakeAnswer) bool {
+							return a.callID == "c1" && a.result.Status == tools.StatusOK
+						})
+					})
+					runs := r.tools.runsNow()
+					if len(runs) != 1 || runs[0].SessionID != "sess-1" || !strings.Contains(runs[0].Heard, "what is happening") {
+						t.Errorf("the call ran as %+v; want one run in sess-1 that heard the question", runs)
+					}
+					r.quiet()
+					if lc.keeps && cut.staysKept {
+						never(t, "a kept conversation whose meeting records on closed at the quiet", 100*time.Millisecond, c.isClosed)
+						return
+					}
+					eventually(t, "the conversation closed once the quiet passed", c.isClosed)
+				})
+			}
+		}
+	}
+	for _, lc := range lifecycles {
+		t.Run(lc.name+"/its meeting ended/its voice never answers", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			c := r.wake("what is happening?")
+			r.ended("sess-1")
+			never(t, "the conversation closed before its voice could answer", 200*time.Millisecond, c.isClosed)
+			r.quiet()
+			eventually(t, "the conversation closed once the quiet passed", c.isClosed)
+		})
+	}
+	t.Run("control: its exchange ended by its quiet", func(t *testing.T) {
+		r := newLoopRig(t, false, nil)
+		c := r.wake("what is happening?")
+		r.quiet()
+		eventually(t, "the conversation closed with nothing pending", c.isClosed)
+	})
+}
+
 // TestAConsentEventWhileTheSeedWaitsOpensNoSession fails if a consent event
 // that comes while a new session waits for a closing one to save its turns
 // takes more than 500 ms, on a testing/synctest bubble's clock (bubbleRig),

@@ -286,9 +286,10 @@ func (l *Loop) Apply(f any) {
 
 // startedLocked takes a start: it decides every epoch it names, makes its
 // meeting the current one, and ends the open exchange if that is another
-// meeting's: its calls run on, are answered and told, and it
-// joins nothing more. The start decided every epoch still open, so no open
-// exchange is undecided after it.
+// meeting's: its calls run on, are answered and told, its voice has until
+// the exchange's quiet to begin to answer its wake (cutShort), and it joins
+// nothing more. The start decided every epoch still open, so no open exchange
+// is undecided after it.
 func (l *Loop) startedLocked(f *meeting.Started) {
 	for _, e := range f.Epochs {
 		l.decideLocked(e, decision{session: f.Session, started: true, settledAt: f.SettledAt})
@@ -302,6 +303,7 @@ func (l *Loop) startedLocked(f *meeting.Started) {
 	switch r.Kind {
 	case meeting.Decided:
 		if r.Session != f.Session {
+			ex.cutShort = true
 			l.endExchangeLocked(ex, "another meeting started")
 		}
 		return
@@ -320,8 +322,9 @@ func (l *Loop) startedLocked(f *meeting.Started) {
 // ends, so an answer under way reaches the room, and so does one still
 // opening for a wake of the meeting: the room asked it; any other kept one
 // closes.
-// Its exchange ends: its calls run on until they are done, and it joins
-// nothing. What is not decided yet stays: its epoch's fact decides it.
+// Its exchange ends: its calls run on until they are done, its voice has
+// until the exchange's quiet to begin to answer its wake (cutShort), and it
+// joins nothing. What is not decided yet stays: its epoch's fact decides it.
 func (l *Loop) endedLocked(sessionID string) {
 	if sessionID == l.current {
 		l.current = ""
@@ -353,6 +356,7 @@ func (l *Loop) endedLocked(sessionID string) {
 		}
 	}
 	if ex := l.ex; ex != nil && l.sameMeetingLocked(ex.meeting, meeting.Owner{Kind: meeting.Decided, Session: sessionID}) {
+		ex.cutShort = true
 		l.endExchangeLocked(ex, "its recording session ended")
 	}
 }

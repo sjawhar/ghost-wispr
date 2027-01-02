@@ -361,6 +361,13 @@ type loopExchange struct {
 	sessionID string        // its recorder session, "" until bound
 	bound     bool          // its meeting is decided and it took it: sessionID, or none
 	ended     bool
+	// cutShort says a fact ended it before its quiet did: its meeting's end,
+	// or another meeting's start. Until its voice begins to answer its wake
+	// (began) or that quiet passes, its conversation is not idle (checkTalk).
+	cutShort bool
+	// began says its voice spoke or called in it, also once it ended: it
+	// began to answer its wake.
+	began     bool
 	deleted   bool // its session was deleted
 	heardDone bool // its heard row was written, or will never be
 	noRows    bool // its conversation held deleted words when the loop let it go (letGoLocked)
@@ -1691,6 +1698,9 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.ended = last
 		}
 		delete(tk.audible, e.Speech)
+		if ex != nil {
+			ex.began = true
+		}
 		if inExchange {
 			if last.After(ex.voiceLast) {
 				ex.voiceLast = last
@@ -2889,9 +2899,13 @@ func (l *Loop) checkSoonLocked(tk *talk) {
 
 // checkTalk closes tk, out of its exchange, once its work is done: a kept
 // session muted loopIdleClose with nothing pending or playing, a session an
-// exchange with nothing pending, or at its cap whatever is. One still opening
-// is checked again as its Open returns, also once its meeting ended: the room
-// asked it, and it answers first. The loop sets its Open no time limit.
+// exchange with nothing pending, or at its cap whatever is. When a fact cut
+// its last exchange short, a session an exchange, or a kept one whose meeting
+// ended, is not idle until its voice begins to answer that exchange's wake, or
+// the exchange's quiet passes (answersCutShort): the room asked it. One still
+// opening is checked again as its Open returns, also once its meeting ended:
+// the room asked it, and it answers first. The loop sets its Open no time
+// limit.
 func (l *Loop) checkTalk(tk *talk) {
 	l.mu.Lock()
 	conv := tk.conv
@@ -2911,13 +2925,22 @@ func (l *Loop) checkTalk(tk *talk) {
 	switch {
 	case !tk.kept() && since >= loopExchangeCap:
 		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
-	case !tk.kept() && idle:
+	case !tk.kept() && idle && !tk.answersCutShort(l.now()):
 		l.closeTalkLocked(tk, closeHow{reason: "its work is done", keep: true, pending: rowDropped})
 	case tk.kept() && idle && since >= loopIdleClose:
 		l.closeTalkLocked(tk, closeHow{reason: "it was idle", keep: true, pending: rowDropped})
 	default:
 		l.armTalkLocked(tk)
 	}
+}
+
+// answersCutShort reports whether tk's voice may still begin to answer the
+// wake of its last exchange, which a fact ended before its quiet (cutShort):
+// the voice has not spoken or called in it (began), and that quiet has not
+// passed by now.
+func (tk *talk) answersCutShort(now time.Time) bool {
+	ex := tk.current()
+	return ex != nil && ex.cutShort && !ex.began && now.Before(ex.deadline())
 }
 
 // closeHow says how a conversation closes.
@@ -3301,6 +3324,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	c.ex = ex
+	ex.began = true
 	if first := tk.calls[c.call.ID]; first != nil && !first.settled {
 		l.logf("voice: dropped a call with the ID of one still running")
 		l.refusedRowLocked(tk, ex, &e.Call, refusedDuplicate)
