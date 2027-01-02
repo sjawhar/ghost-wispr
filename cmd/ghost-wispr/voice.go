@@ -16,7 +16,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -171,7 +170,8 @@ func (l *voiceLink) SessionsDeleted(sessionIDs []string) {
 	}
 }
 
-// SegmentsDeleted forgets the recent transcript after a segment delete.
+// SegmentsDeleted tells the voice that a line delete erased words of
+// sessionID's meeting.
 func (l *voiceLink) SegmentsDeleted(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SegmentsDeleted(sessionID)
@@ -509,18 +509,16 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
-	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
-		deleteSegment := *hook
-		if deleteSegment == nil {
-			continue
-		}
-		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
-			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
-			return err
-		}
-	}
+// wireVoiceRecordErased makes the store's notice that a line delete erased
+// meeting words reach the /ws clients and the voice. The store sends it after
+// the delete commits, once for each session that held the words: a merged
+// session and each source the delete scrubbed, so the voice forgets the words
+// under the session it keeps them in.
+func wireVoiceRecordErased(store interface{ SetVoiceRecordErased(func(string)) }, hub interface {
+	BroadcastVoiceEvent(kind, sessionID string)
+}, link *voiceLink) {
+	store.SetVoiceRecordErased(func(sessionID string) {
+		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
+		link.SegmentsDeleted(sessionID)
+	})
 }

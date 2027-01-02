@@ -11,7 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -31,16 +30,24 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		return err
 	}
 	l.heldMu.Lock()
+	l.mu.Lock()
+	l.heldChanged = map[string]bool{}
+	l.mu.Unlock()
+	// The map is let go while heldMu is still held, so the next delivery's
+	// map is never the one let go.
+	release := func() {
+		l.mu.Lock()
+		l.heldChanged = nil
+		l.mu.Unlock()
+		l.heldMu.Unlock()
+	}
 	locked := true
 	defer func() {
 		if locked {
-			l.heldMu.Unlock()
+			release()
 		}
 	}()
-	unlock := func() { locked = false; l.heldMu.Unlock() }
-	l.mu.Lock()
-	epoch := l.heldEpoch
-	l.mu.Unlock()
+	unlock := func() { locked = false; release() }
 
 	rec := l.cfg.Recorder
 	if rec != nil && message.EventID != "" {
@@ -52,7 +59,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			return fmt.Errorf("voice: find delivered reply: %w", err)
 		}
 		if found {
-			if err := l.announceReply(&existing, epoch); err != nil {
+			if err := l.announceReply(&existing); err != nil {
 				return err
 			}
 			unlock()
@@ -156,7 +163,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 				return errors.New("voice: stored reply disappeared")
 			}
 			item = persisted
-			if err := l.announceReply(&item, epoch); err != nil {
+			if err := l.announceReply(&item); err != nil {
 				return err
 			}
 		}
@@ -175,7 +182,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		if !found {
 			return errors.New("voice: stored reply disappeared")
 		}
-		if err := l.announceReply(&existing, epoch); err != nil {
+		if err := l.announceReply(&existing); err != nil {
 			return err
 		}
 		unlock()
@@ -279,8 +286,9 @@ type pendingReplyAnnouncement struct {
 // announceReply schedules the notification before persisting its marker, so
 // consent never waits on storage. A failed marker write is retried without a
 // second notification in this process; a crash before that write can repeat it.
-// The caller holds heldMu, which serializes delivery of replies in this loop.
-func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
+// The caller holds heldMu, which serializes delivery of replies in this loop,
+// and heldChanged is its delivery's.
+func (l *Loop) announceReply(item *storage.VoiceItem) error {
 	l.mu.Lock()
 	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
 	if !alreadyScheduled {
@@ -288,7 +296,7 @@ func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
 			l.unlock()
 			return nil
 		}
-		if l.heldEpoch != epoch {
+		if l.heldChanged[item.SessionID] {
 			l.unlock()
 			return errors.New("voice: meeting changed while reading the held reply")
 		}
@@ -311,6 +319,17 @@ func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
 	return nil
 }
 
+// heldChangedLocked records, for the delivery under way, that sessionIDs
+// ended or were deleted: its reply in one of them is then not announced.
+func (l *Loop) heldChangedLocked(sessionIDs ...string) {
+	if l.heldChanged == nil {
+		return
+	}
+	for _, id := range sessionIDs {
+		l.heldChanged[id] = true
+	}
+}
+
 func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
 	for id, pending := range l.pendingAnnouncements {
 		if pending.sessionID == sessionID {
@@ -320,21 +339,14 @@ func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
 }
 
 // cancelHeldSessionLocked cuts queued answer sounds and the waiting light
-// belonging to this session, without waiting for the recorder.
+// belonging to this session, without waiting for the recorder, and no other
+// session's sound.
 func (l *Loop) cancelHeldSessionLocked(sessionID string) {
 	if l.heldFor == sessionID {
 		l.clearHeldLightLocked()
 	}
-	cancelled := false
-	for sound := range l.sounds {
-		if sound.sessionID == sessionID && sessionID != "" {
-			sound.cancel()
-			delete(l.sounds, sound)
-			cancelled = true
-		}
-	}
-	if cancelled && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if sessionID != "" {
+		l.cutSoundsLocked(func(s *loopSound) bool { return s.sessionID == sessionID })
 	}
 }
 
