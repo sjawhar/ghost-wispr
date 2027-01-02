@@ -729,9 +729,10 @@ func isPhaseValue(values []ast.Expr) bool {
 // start may find that id taken and move to the next (startSession), so the
 // roster of joined agents (pull request #348), which reads this answer to
 // bind a join, would bind it to a session that never exists. It must
-// answer PhaseStarting with no session, as SettledSession does. The start
-// is held in the recorder, which it calls once it has claimed the id; the
-// id ActiveSession names meanwhile is the control that one is claimed, and
+// answer PhaseStarting with no session, as the meeting voice hears of no
+// start until it settled (meeting.Started). The start is held in the
+// recorder, which it calls once it has claimed the id; the id ActiveSession
+// names meanwhile is the control that one is claimed, and
 // the settled start, which MeetingPhase then names, is the control after.
 func TestAMeetingWhoseStartIsUnderWayNamesNoSession(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})

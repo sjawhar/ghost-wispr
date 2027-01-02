@@ -38,37 +38,34 @@ type Manager struct {
 	batchTranscriber   transcribe.BatchTranscriber
 	refinementWait     time.Duration
 	sessionSealed      func(sessionID string) error // SetSessionSealedHook; called concurrently, also for one session
-	sessionEnded       func(sessionID string)
-	sessionStarted     func(sessionID string, seq uint64)
-	meetingSink        func(Fact)       // SetMeetingSink; called under mu, in the hold where the manager does what the fact reports
-	clock              func() time.Time // SetClock; nil reads time.Now
+	meetingSink        func(Fact)                   // SetMeetingSink; called under mu, in the hold where the manager does what the fact reports
+	clock              func() time.Time             // SetClock; nil reads time.Now
 
-	mu                             sync.Mutex
-	currentSessionID               string
-	currentStartedAt               time.Time
-	manualSession                  bool
-	prevTimeout                    time.Duration
-	capturePaused                  bool                    // no session may start while true
-	sessionStarts                  int                     // session starts under way
-	startsBegun                    uint64                  // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
-	storedWordsGrace               time.Duration           // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
-	sessionSeq                     uint64                  // settled session starts so far; each start's sequence number (SessionMark)
-	starts                         map[uint64]settledStart // the last startIDsKept settled starts, by sequence number (SessionOfStart, StartSettledAt)
-	startsDone                     *sync.Cond              // signalled (with mu) when a session start finishes
-	endingSession                  bool                    // an end of the current session is under way
-	endsDone                       *sync.Cond              // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
-	endsRunning                    int                     // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
-	flushQueue                     []*takenWords           // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
-	sealedSession                  string                  // a session whose end is writing it: no flush takes words for it (endSession)
-	failedEnd                      sessionEnd              // how far an end of the current session that failed got
-	phaseOverride                  *Phase                  // set only by tests: the phase phaseLocked reports in place of the meeting's own, to reach a phase no state gives
-	finalizeWaiter                 chan struct{}           // closed by Deepgram's next Finalize reply; see AwaitFinalize
-	lastIDTime                     time.Time               // the start second the latest session ID names
-	stream                         LiveStream              // the live transcription's audio stream (SetLiveStream); nil until set
-	floor                          time.Duration           // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
-	resumes                        int                     // capture resumes so far
-	closings                       []*closing              // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
-	pausedWords                    []heldWord              // words finalized during a pause that its resume gave to the current session, or to the one ending: the next take takes them (takeWordsLocked)
+	mu               sync.Mutex
+	currentSessionID string
+	currentStartedAt time.Time
+	manualSession    bool
+	prevTimeout      time.Duration
+	capturePaused    bool          // no session may start while true
+	sessionStarts    int           // session starts under way
+	startsBegun      uint64        // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
+	storedWordsGrace time.Duration // how long past the shutdown's deadline StopBackground waits for the words flushes took and for its work
+	sessionSeq       uint64        // settled session starts so far; each start's sequence number (meeting.Started.Seq)
+	startsDone       *sync.Cond    // signalled (with mu) when a session start finishes
+	endingSession    bool          // an end of the current session is under way
+	endsDone         *sync.Cond    // signalled (with mu) when an end of the session finishes, when endsRunning falls, when a flush's words are stored, when a session start finishes, and when background work or a session end's context ends (StopBackground)
+	endsRunning      int           // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
+	flushQueue       []*takenWords // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
+	sealedSession    string        // a session whose end is writing it: no flush takes words for it (endSession)
+	failedEnd        sessionEnd    // how far an end of the current session that failed got
+	phaseOverride    *Phase        // set only by tests: the phase phaseLocked reports in place of the meeting's own, to reach a phase no state gives
+	finalizeWaiter   chan struct{} // closed by Deepgram's next Finalize reply; see AwaitFinalize
+	lastIDTime       time.Time     // the start second the latest session ID names
+	stream           LiveStream    // the live transcription's audio stream (SetLiveStream); nil until set
+	floor            time.Duration // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
+	resumes          int           // capture resumes so far
+	closings         []*closing    // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	pausedWords      []heldWord    // words finalized during a pause that its resume gave to the current session, or to the one ending: the next take takes them (takeWordsLocked)
 
 	// The owner of a word the manager takes (placeLocked, meeting.Owner).
 	// Words whose meeting is not fixed yet are Undecided in epoch, and the
@@ -78,11 +75,11 @@ type Manager struct {
 	// (sealEpochLocked), and its claim decides it: sealed holds those
 	// epochs until then. split is the one close an end attempt splits the
 	// words at, on the live stream's count (splitLocked), once splitSet.
-	epoch     uint64
-	epochUsed bool
-	sealed    []uint64
-	split     time.Duration
-	splitSet  bool
+	epoch                          uint64
+	epochUsed                      bool
+	sealed                         []uint64
+	split                          time.Duration
+	splitSet                       bool
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -108,10 +105,11 @@ type Manager struct {
 	// starts through Go, or runs inside Run. That is the work a session's end
 	// leaves running (its refinement and summary, and the sync, index and
 	// publish a summary starts), this manager's own entry points
-	// (RefineSession, SummarizeSession, the session-ended hook), and the app's
-	// background work on the store. Once stopped (backgroundStopped, under mu),
-	// nothing more starts. backgroundRunning, under mu, counts the work still
-	// running; endsDone is signalled when it falls.
+	// (RefineSession, SummarizeSession), the pump that hands the meeting
+	// voice its facts (FactPump.Run), and the app's background work on the
+	// store. Once stopped (backgroundStopped, under mu), nothing more
+	// starts. backgroundRunning, under mu, counts the work still running;
+	// endsDone is signalled when it falls.
 	background        context.Context
 	stopBackground    context.CancelCauseFunc
 	backgroundRunning int
@@ -1327,10 +1325,10 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// flushes that took words for it stored them before that write (the
 	// sealed wait above), and the end stored those it took since, up to its
 	// last take. Nothing that replaces them has begun: the hook runs before
-	// the session-ended hook, before a short session is discarded and before
-	// the refinement this end starts, which waits for the hook to report the
-	// lines sealed (awaitSessionSealed). The roster of joined agents fixes
-	// each join's last range in it, over the lines the unit stored.
+	// a short session is discarded and before the refinement this end
+	// starts, which waits for the hook to report the lines sealed
+	// (awaitSessionSealed). The roster of joined agents fixes each join's
+	// last range in it, over the lines the unit stored.
 	sealErr := m.runSessionSealedHook(sessionID)
 	// warnUnsealed logs, when the hook reported the lines unsealed, what
 	// follows on this end's path: only a refinement that waits calls the
@@ -2248,19 +2246,6 @@ func (m *Manager) moveSessionLocked(id string) {
 	}
 }
 
-// SettledSession is the current session once its start is done, or "" while
-// none is current or a start is under way: a start may find the id it claimed
-// taken and move to the next (startSession), and ActiveSession names the
-// candidate meanwhile.
-func (m *Manager) SettledSession() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessionStarts > 0 {
-		return ""
-	}
-	return m.currentSessionID
-}
-
 // SetSummarizer replaces the summarizer used for new sessions.
 // Safe to call concurrently.
 func (m *Manager) SetSummarizer(s Summarizer) {
@@ -2421,66 +2406,6 @@ func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation s
 		m.logger.Warn("the session's lines are still not sealed; its refinement waits", "operation", operation, "session_id", sessionID, "error", err)
 		wait = min(2*wait, sealRetryMost)
 	}
-}
-
-// SetSessionEndedHook sets what runs, in its own goroutine and as work
-// StopBackground waits for (Go), each time a session ends, kept or discarded:
-// the meeting voice drops the ended meeting's held results.
-func (m *Manager) SetSessionEndedHook(hook func(sessionID string)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sessionEnded = hook
-}
-
-// SetSessionStartedHook sets what runs, in its own goroutine, each time a
-// session starts, with the id its start settled on and the start's sequence
-// number, which counts settled starts from 1 with no gaps: the meeting voice
-// binds a session to the exchange that opened just before it (seq = the
-// exchange's open sequence plus one) and writes the lines it held for it.
-func (m *Manager) SetSessionStartedHook(hook func(sessionID string, seq uint64)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sessionStarted = hook
-}
-
-// settledStart is a session start that is done: the id it settled on, and when.
-type settledStart struct {
-	id string
-	at time.Time
-}
-
-// startIDsKept is how many settled starts' ids SessionOfStart can still name:
-// far more than can start during one exchange, which lasts minutes at most.
-const startIDsKept = 64
-
-// SessionMark is the settled session now (SettledSession) and the count of
-// settled session starts, read together: an exchange that opens with no
-// settled session reads them at its open, and its session is the start after
-// that count (SessionOfStart), the one under way or the next to begin.
-func (m *Manager) SessionMark() (sessionID string, starts uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessionStarts > 0 {
-		return "", m.sessionSeq
-	}
-	return m.currentSessionID, m.sessionSeq
-}
-
-// SessionOfStart is the id of the settled session start with sequence number
-// seq, counted from 1 with no gaps, whether or not that session has ended
-// since; "" while that start has not settled, or is older than startIDsKept.
-func (m *Manager) SessionOfStart(seq uint64) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.starts[seq].id
-}
-
-// StartSettledAt is when that start settled, on this process's own clock (its
-// monotonic reading); zero where SessionOfStart names no session.
-func (m *Manager) StartSettledAt(seq uint64) time.Time {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.starts[seq].at
 }
 
 func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
@@ -2769,35 +2694,27 @@ func (m *Manager) settleStartsLocked() {
 }
 
 // finishSessionStart ends a session start and, once the start has settled on
-// its id, runs the session-started hook with it, in its own goroutine: a
-// failed start left currentSessionID empty, and runs no hook. The hook runs
-// after the start settled, so a reader (the meeting voice) sees the settled
-// session, not a candidate a taken id moved past. In the same hold the
-// meeting voice is told of the start (meeting.Started), which decides every
-// epoch still undecided: began, the epoch of the words whose claim began the
-// start (none for a manual start), those of the claims that waited for it,
-// which return its id, and the current one; the buffer's words are its. A
-// start that failed decides began as no meeting's. A start that panicked
-// (returned false) after it named its candidate leaves began to its
-// claim's panic (claimTakenLocked).
+// its id, tells the meeting voice of it (meeting.Started), in the same hold:
+// a failed start left currentSessionID empty, and no start is told. The
+// voice hears of the start only once it settled, so it sees the settled
+// session, not a candidate a taken id moved past, with the start's sequence
+// number, which counts settled starts from 1 with no gaps, and the time it
+// settled on the manager's clock (SetClock). The start decides every epoch
+// still undecided: began, the epoch of the words whose claim began the start
+// (none for a manual start), those of the claims that waited for it, which
+// return its id, and the current one; the buffer's words are its. A start
+// that failed decides began as no meeting's. A start that panicked (returned
+// false) after it named its candidate leaves began to its claim's panic
+// (claimTakenLocked).
 func (m *Manager) finishSessionStart(began sealedEpoch, returned bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.sessionStarts--
 	m.startsDone.Broadcast()
 	m.endsDone.Broadcast() // an end waits for the start (endSession)
-	id, hook := m.currentSessionID, m.sessionStarted
-	var seq uint64
+	id := m.currentSessionID
 	if id != "" {
 		m.sessionSeq++
-		seq = m.sessionSeq
-		if m.starts == nil {
-			m.starts = map[uint64]settledStart{}
-		}
-		m.starts[seq] = settledStart{id: id, at: m.nowLocked()}
-		// The start startIDsKept back, in the counter's own wrapping
-		// arithmetic: before that many starts it names none, and across the
-		// counter's wrap it names the start the record must drop.
-		delete(m.starts, seq-startIDsKept)
 		epochs := m.sealed
 		m.sealed = nil
 		if began.ok && !returned {
@@ -2808,15 +2725,11 @@ func (m *Manager) finishSessionStart(began sealedEpoch, returned bool) {
 			epochs = append(epochs, m.epoch)
 		}
 		m.buffer.Decide(id)
-		m.appendFactLocked(meeting.Started{Session: id, Seq: seq, SettledAt: m.nowLocked(), Epochs: epochs})
+		m.appendFactLocked(meeting.Started{Session: id, Seq: m.sessionSeq, SettledAt: m.nowLocked(), Epochs: epochs})
 		m.epoch++
 		m.epochUsed = false
 	} else {
 		m.dropSealedLocked(began)
-	}
-	m.mu.Unlock()
-	if hook != nil && id != "" {
-		go hook(id, seq)
 	}
 }
 

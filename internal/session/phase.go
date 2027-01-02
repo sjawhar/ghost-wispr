@@ -13,8 +13,9 @@ const (
 	// PhaseNone: no session is current. Words heard now open one.
 	PhaseNone Phase = iota
 	// PhaseStarting: a session start is under way. The id it claimed may
-	// still move to the next (startSession), so MeetingPhase names none, as
-	// SettledSession does. Words wait for the start, and then go to it.
+	// still move to the next (startSession), so MeetingPhase names none, and
+	// the meeting voice hears of the start only once it settled
+	// (meeting.Started). Words wait for the start, and then go to it.
 	PhaseStarting
 	// PhaseRecording: the session records, and stores the words heard.
 	PhaseRecording

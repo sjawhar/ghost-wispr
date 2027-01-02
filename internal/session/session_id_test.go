@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -142,16 +144,44 @@ func (r *gatedRecorder) StartSession(sessionID string) error {
 	return r.takenRecorder.StartSession(sessionID)
 }
 
-// TestTheSettledSessionIsNoneWhileItsStartMayMoveIt fails if SettledSession
-// names a session whose start is still under way: the start may find its id
-// taken and move to the next, and what took the first id would name a
+// startLog records the starts a manager tells the meeting voice of
+// (meeting.Started), in the order it appends them to its sink.
+type startLog struct {
+	mu     sync.Mutex
+	starts []meeting.Started
+}
+
+// listen makes manager append its facts to l, which keeps the starts.
+func (l *startLog) listen(manager *Manager) *startLog {
+	manager.SetMeetingSink(func(f Fact) {
+		if s, ok := f.(meeting.Started); ok {
+			l.mu.Lock()
+			l.starts = append(l.starts, s)
+			l.mu.Unlock()
+		}
+	})
+	return l
+}
+
+// got returns the starts told so far.
+func (l *startLog) got() []meeting.Started {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.starts)
+}
+
+// TestTheMeetingNamesNoSessionWhileItsStartMayMoveIt fails if MeetingPhase
+// names a session whose start is still under way, or if the meeting voice is
+// told of the start (meeting.Started) before it settled: the start may find
+// its id taken and move to the next, and what took the first id would name a
 // session that never existed. ActiveSession names the candidate meanwhile.
-func TestTheSettledSessionIsNoneWhileItsStartMayMoveIt(t *testing.T) {
+func TestTheMeetingNamesNoSessionWhileItsStartMayMoveIt(t *testing.T) {
 	store := openIDStore(t)
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	const onDisk, free = "20261106140930", "20261106140931"
 	recorder := &gatedRecorder{takenRecorder: takenRecorder{taken: map[string]bool{onDisk: true}}, entered: make(chan string, 1), release: make(chan struct{})}
 	manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
+	starts := new(startLog).listen(manager)
 	done := make(chan error, 1)
 	go func() { done <- manager.ensureSessionStarted(started) }()
 	select {
@@ -162,136 +192,120 @@ func TestTheSettledSessionIsNoneWhileItsStartMayMoveIt(t *testing.T) {
 	if id, _ := manager.ActiveSession(); id != onDisk {
 		t.Fatalf("control: while the start is under way ActiveSession = %q, want the candidate %q", id, onDisk)
 	}
-	if id := manager.SettledSession(); id != "" {
-		t.Errorf("while the start is under way SettledSession = %q, want none: the start may move it", id)
+	if id, phase := manager.MeetingPhase(); id != "" || phase != PhaseStarting {
+		t.Errorf("while the start is under way MeetingPhase = (%q, %s), want no session, %s: the start may move it", id, phase, PhaseStarting)
 	}
-	if id, starts := manager.SessionMark(); id != "" || starts != 0 {
-		t.Errorf("while the start is under way SessionMark = (%q, %d), want (\"\", 0): no session and no settled start yet", id, starts)
+	if got := starts.got(); len(got) != 0 {
+		t.Errorf("while the start is under way the voice was told of the starts %+v, want none: no session and no settled start yet", got)
 	}
 	close(recorder.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if id := manager.SettledSession(); id != free {
-		t.Errorf("once the start is done SettledSession = %q, want %q", id, free)
+	if id, phase := manager.MeetingPhase(); id != free || phase != PhaseRecording {
+		t.Errorf("once the start is done MeetingPhase = (%q, %s), want (%q, %s)", id, phase, free, PhaseRecording)
 	}
-	if id, starts := manager.SessionMark(); id != free || starts != 1 {
-		t.Errorf("once the start is done SessionMark = (%q, %d), want (%q, 1)", id, starts, free)
-	}
-	if id := manager.SessionOfStart(1); id != free {
-		t.Errorf("SessionOfStart(1) = %q, want the id the start settled on, %q", id, free)
+	if got := starts.got(); len(got) != 1 || got[0].Session != free || got[0].Seq != 1 {
+		t.Errorf("once the start is done the voice was told of the starts %+v, want one, numbered 1, of the id the start settled on, %q", got, free)
 	}
 }
 
-// TestTheSessionStartedHookGetsTheSessionAsItStarted fails if the
-// session-started hook does not run once for each start, automatic and
-// manual, with the id the start settled on and its sequence number, which
-// counts settled starts from 1 with no gaps: the voice binds a session to the
-// exchange that opened just before it by that sequence.
-func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
+// TestEachStartIsToldOnceWithTheSessionAsItStarted fails if the meeting
+// voice is not told of each start, automatic and manual, once
+// (meeting.Started), with the id the start settled on, its sequence number,
+// which counts settled starts from 1 with no gaps, and the time it settled on
+// the manager's clock (SetClock), which is not the time that names the
+// session: the voice resolves the words a start decides by that start, and
+// compares the time with its own clock's.
+func TestEachStartIsToldOnceWithTheSessionAsItStarted(t *testing.T) {
 	store := openIDStore(t)
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	const onDisk, free = "20261106140930", "20261106140931"
 	manager := NewManager(store, &takenRecorder{taken: map[string]bool{onDisk: true}}, nil, nil, NewDetector(time.Hour), 0)
-	type start struct {
-		id  string
-		seq uint64
-	}
-	got := make(chan start, 4)
-	manager.SetSessionStartedHook(func(id string, seq uint64) { got <- start{id, seq} })
-	before := time.Now()
+	var clock atomic.Pointer[time.Time]
+	manager.SetClock(func() time.Time { return *clock.Load() })
+	first, second := time.Date(2031, 3, 4, 5, 6, 7, 0, time.UTC), time.Date(2031, 3, 4, 5, 9, 0, 0, time.UTC)
+	starts := new(startLog).listen(manager)
+	clock.Store(&first)
 	if err := manager.ensureSessionStarted(started); err != nil {
 		t.Fatal(err)
 	}
-	after := time.Now()
 	if err := manager.endCurrentSession(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	clock.Store(&second)
 	manual, err := manager.ManualStartSession(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	bySeq := map[uint64]string{}
-	for range 2 {
-		select {
-		case s := <-got:
-			bySeq[s.seq] = s.id
-		case <-time.After(5 * time.Second):
-			t.Fatalf("the hook ran for %v, want both starts %s (sequence 1) and %s (sequence 2)", bySeq, free, manual)
-		}
+	got := starts.got()
+	bySeq := map[uint64]meeting.Started{}
+	for _, s := range got {
+		bySeq[s.Seq] = s
 	}
-	if bySeq[1] != free || bySeq[2] != manual || len(bySeq) != 2 {
-		t.Errorf("the hook ran for %v, want sequence 1 -> %s and sequence 2 -> %s", bySeq, free, manual)
+	if len(got) != 2 || len(bySeq) != 2 || bySeq[1].Session != free || bySeq[2].Session != manual {
+		t.Fatalf("the voice was told of the starts %+v, want two, once each: sequence 1 -> %s and sequence 2 -> %s", got, free, manual)
 	}
-	select {
-	case s := <-got:
-		t.Errorf("the hook ran again, for %+v", s)
-	case <-time.After(50 * time.Millisecond):
+	if _, third := bySeq[3]; third {
+		t.Errorf("the voice was told of a start numbered 3, %+v: no third start", bySeq[3])
 	}
-	// The record keeps each start's id by its number, the ended one too.
-	for seq, want := range map[uint64]string{1: free, 2: manual, 3: ""} {
-		if id := manager.SessionOfStart(seq); id != want {
-			t.Errorf("SessionOfStart(%d) = %q, want %q", seq, id, want)
-		}
+	// And when each settled, on the manager's clock, which is not the time
+	// that names the session.
+	if at := bySeq[1].SettledAt; !at.Equal(first) {
+		t.Errorf("start 1 settled at %v, want %v, the manager's clock as it settled", at, first)
 	}
-	// And when it settled, which is not the time that names the session.
-	if at := manager.StartSettledAt(1); at.Before(before) || at.After(after) {
-		t.Errorf("StartSettledAt(1) = %v, want a time from %v to %v", at, before, after)
+	if at := bySeq[2].SettledAt; !at.Equal(second) || !at.After(bySeq[1].SettledAt) {
+		t.Errorf("start 2 settled at %v, want %v, after the first start, %v", at, second, bySeq[1].SettledAt)
 	}
-	if at := manager.StartSettledAt(2); at.Before(after) {
-		t.Errorf("StartSettledAt(2) = %v, want it after the first start, %v", at, after)
+	if last := got[len(got)-1]; last.Session != manual || last.Seq != 2 {
+		t.Errorf("the last start told is %+v, want the manual one, %s, numbered 2", last, manual)
 	}
-	if at := manager.StartSettledAt(3); !at.IsZero() {
-		t.Errorf("StartSettledAt(3) = %v, want none: no third start", at)
-	}
-	if id, starts := manager.SessionMark(); id != manual || starts != 2 {
-		t.Errorf("SessionMark = (%q, %d), want (%q, 2)", id, starts, manual)
+	if id, _ := manager.MeetingPhase(); id != manual {
+		t.Errorf("MeetingPhase names %q, want the manual start's %q", id, manual)
 	}
 }
 
-// TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping fails if the
-// record SessionOfStart reads keeps more than startIDsKept ids once the start
-// counter wraps past its largest value: the eviction skipped the starts
-// numbered below startIDsKept, so the record grew by one each start after the
-// wrap. It keeps the last startIDsKept starts on either side of the wrap.
-func TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping(t *testing.T) {
+// TestTheStartSequenceGoesOnAcrossTheCounterWrapping fails if a start's
+// sequence number (meeting.Started.Seq) does not follow the one before it
+// once the counter wraps past its largest value, or if a start is told with
+// another session than the one it settled on. The manager keeps no record of
+// past starts to bound: the voice keeps what it was told, within its own
+// bound.
+func TestTheStartSequenceGoesOnAcrossTheCounterWrapping(t *testing.T) {
 	manager := NewManager(openIDStore(t), &takenRecorder{}, nil, nil, NewDetector(time.Hour), 1)
-	seed := ^uint64(0) - startIDsKept - 2 // the counter wraps at the 67th start
+	const total = 2*64 + 3
+	seed := ^uint64(0) - 64 - 2 // the counter wraps at the 67th start
 	manager.mu.Lock()
 	manager.sessionSeq = seed
 	manager.mu.Unlock()
-	const total = 2*startIDsKept + 3
+	starts := new(startLog).listen(manager)
 	base := time.Now().UTC().Add(-total * time.Second).Truncate(time.Second)
 	ids := make(map[uint64]string, total)
 	for i := range uint64(total) {
 		if err := manager.ensureSessionStarted(base.Add(time.Duration(i) * time.Second)); err != nil {
 			t.Fatalf("start %d: %v", i+1, err)
 		}
-		id, seq := manager.SessionMark()
-		if want := seed + i + 1; seq != want {
-			t.Fatalf("start %d settled as number %d, want %d", i+1, seq, want)
+		got := starts.got()
+		if len(got) != int(i)+1 {
+			t.Fatalf("after start %d the voice was told of %d starts, want %d", i+1, len(got), i+1)
 		}
-		ids[seq] = id
+		s := got[i]
+		if want := seed + i + 1; s.Seq != want {
+			t.Fatalf("start %d settled as number %d, want %d", i+1, s.Seq, want)
+		}
+		if id, _ := manager.ActiveSession(); s.Session != id || id == "" {
+			t.Fatalf("start %d was told as %q, want the session it settled on, %q", i+1, s.Session, id)
+		}
+		if earlier, twice := ids[s.Seq]; twice {
+			t.Fatalf("start %d was told with number %d, which %s already had", i+1, s.Seq, earlier)
+		}
+		ids[s.Seq] = s.Session
 		if err := manager.endCurrentSession(context.Background()); err != nil {
 			t.Fatalf("end %d: %v", i+1, err)
 		}
 	}
-	manager.mu.Lock()
-	kept := len(manager.starts)
-	manager.mu.Unlock()
-	if kept != startIDsKept {
-		t.Errorf("after %d starts across the wrap the record keeps %d ids, want %d", total, kept, startIDsKept)
-	}
-	last := seed + total // wraps past the largest value
-	for back := range uint64(total) {
-		seq := last - back
-		want := ids[seq]
-		if back >= startIDsKept {
-			want = ""
-		}
-		if got := manager.SessionOfStart(seq); got != want {
-			t.Errorf("SessionOfStart(%d), %d starts back, = %q, want %q", seq, back, got, want)
-		}
+	if last := starts.got()[total-1].Seq; last != seed+total {
+		t.Errorf("the last start was told as number %d, want %d, past the wrap", last, seed+total)
 	}
 }
 

@@ -23,17 +23,10 @@ func (m *Manager) publishSessionStarted(sessionID string) {
 // (envoy.Publisher.PublishPendingLifecycleEvents).
 const sessionEndedEvent = "session_ended"
 
-// publishSessionEnded runs the session-ended hook, as work StopBackground
-// waits for (Go): the voice's part of it writes the store. A session that
-// ends after the stop runs no hook. A test session's end (ArmTestSessions)
-// runs the hook, which is the unit's own, and sends Envoy nothing.
+// publishSessionEnded sends the session_ended lifecycle event. A test
+// session's end (ArmTestSessions) sends Envoy nothing. The meeting voice
+// hears of the end in its place in the stream (meeting.Ended), not here.
 func (m *Manager) publishSessionEnded(sessionID string, test bool) {
-	m.mu.Lock()
-	hook := m.sessionEnded
-	m.mu.Unlock()
-	if hook != nil {
-		m.Go(func(context.Context) { hook(sessionID) })
-	}
 	if test {
 		return
 	}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -21,17 +22,20 @@ type sealedState struct {
 	lines     int
 	recording string
 	refining  int
-	endedHook int
+	closed    bool
 }
 
 // TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange fails if the
 // sealed hook runs while a flush of the session has not stored its line, if
 // the session is not ended in the store when it runs, if the roster could
-// still take the session as the one recording, or if the refinement that
-// replaces the lines, or the session-ended hook, has started before it: the
-// last range of each join is fixed in the hook, over the lines the unit
-// stored. It breaks if the hook moves before the EndSession write, before
-// the wait for the flushes, or after the refinement starts.
+// still take the session as the one recording, if the meeting voice was not
+// told yet that no word goes to the session any more (meeting.Closed), or if
+// the refinement that replaces the lines has started before it; and if the
+// voice is not told of the end (meeting.Ended) once, after the result whose
+// words the held flush stored: the last range of each join is fixed in the
+// hook, over the lines the unit stored. It breaks if the hook moves before
+// the EndSession write, before the wait for the flushes, before the last
+// take, or after the refinement starts.
 func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 	store := newStoreMock()
 	recorder := &recorderMock{}
@@ -47,8 +51,18 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 	manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
 	refining := make(chan string, 1)
 	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
-	endedHook := make(chan string, 1)
-	manager.SetSessionEndedHook(func(sessionID string) { endedHook <- sessionID })
+	var factsMu sync.Mutex
+	var facts []Fact
+	manager.SetMeetingSink(func(f Fact) {
+		factsMu.Lock()
+		facts = append(facts, f)
+		factsMu.Unlock()
+	})
+	told := func() []Fact {
+		factsMu.Lock()
+		defer factsMu.Unlock()
+		return slices.Clone(facts)
+	}
 	sealed := make(chan sealedState, 2)
 	manager.SetSessionSealedHook(func(sessionID string) error {
 		lines, err := store.GetSegments(sessionID)
@@ -58,15 +72,16 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 		store.mu.Lock()
 		status := store.status[sessionID]
 		store.mu.Unlock()
-		// SettledSession takes the manager's lock: a hook called under it
+		// MeetingPhase takes the manager's lock: a hook called under it
 		// would not return.
+		recording, _ := manager.MeetingPhase()
 		sealed <- sealedState{
 			sessionID: sessionID,
 			status:    status,
 			lines:     len(lines),
-			recording: manager.SettledSession(),
+			recording: recording,
 			refining:  len(refining),
-			endedHook: len(endedHook),
+			closed:    slices.Contains(told(), Fact(meeting.Closed{Session: sessionID})),
 		}
 		return nil
 	})
@@ -75,7 +90,11 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 		t.Fatalf("start session: %v", err)
 	}
 	sessionID := manager.currentSession()
-	plant(manager, spokenWord("the line the meeting ends on"))
+	line := spoken("the line the meeting ends on")
+	line.IsFinal = true
+	if kept, err := manager.MessageKept(line); err != nil || kept == nil {
+		t.Fatalf("control: the manager kept %v of the line, with %v; want the line", kept, err)
+	}
 	flushed := make(chan error, 1)
 	go func() { flushed <- manager.flushBuffer(context.Background()) }()
 	<-entered
@@ -116,18 +135,34 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 	if state.recording != "" {
 		t.Errorf("the manager still named %q as the session recording when the hook ran; want none", state.recording)
 	}
-	if state.refining != 0 || state.endedHook != 0 {
-		t.Errorf("when the hook ran the refinement had started %d times and the session-ended hook %d; want neither", state.refining, state.endedHook)
+	if state.refining != 0 {
+		t.Errorf("when the hook ran the refinement had started %d times; want none", state.refining)
+	}
+	if !state.closed {
+		t.Errorf("when the hook ran the voice had been told %v; want the session closed: no word goes to it after its last take", describeFacts(told()))
 	}
 	select {
 	case <-refining:
 	case <-time.After(2 * time.Second):
 		t.Error("the refinement never started after the hook")
 	}
-	select {
-	case <-endedHook:
-	case <-time.After(2 * time.Second):
-		t.Error("the session-ended hook never ran after the sealed one")
+	got := told()
+	words := slices.IndexFunc(got, func(f Fact) bool {
+		slot, ok := f.(*ResultFact)
+		if !ok {
+			return false
+		}
+		kept, _, _, ready := slot.Result()
+		return ready && kept != nil && kept.Channel.Alternatives[0].Transcript == line.Channel.Alternatives[0].Transcript
+	})
+	var endedAt []int
+	for i, f := range got {
+		if f == Fact(meeting.Ended{Session: sessionID}) {
+			endedAt = append(endedAt, i)
+		}
+	}
+	if words < 0 || len(endedAt) != 1 || endedAt[0] < words {
+		t.Errorf("the voice was told %v; want the end of %s once, after the result of the line the held flush stored", describeFacts(got), sessionID)
 	}
 	if err := manager.StopBackground(context.Background()); err != nil {
 		t.Fatalf("stop the background work: %v", err)
