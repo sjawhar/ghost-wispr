@@ -43,11 +43,8 @@ var ErrRefinementNotOwed = errors.New("this unit owes the session no refinement"
 // ErrSplicePending refuses an attempt at a session's refinement while a
 // deletion's cut of its recording is not finished: the recording still
 // holds the words the deletion took out of the text, and a refinement of it
-// would bring them back. The attempt gives way, and the text the deletion
-// left stands. A deletion in the run that made it does not refine the
-// session after its cut: the deletion runner makes the summary. Only the
-// start's recovery of a cut a stop left unfinished refines the session
-// after the cut.
+// would bring them back. The deletion refines the session after its cut
+// (the deletion runner, or the start's recovery of the cut).
 var ErrSplicePending = errors.New("a deletion's cut of the session's recording is not finished")
 
 // splicePending is the SQL condition of a session one of whose deletions
@@ -158,8 +155,8 @@ func (s *SQLiteStore) StartSummary(id string, under *RefinementClaim) (SummaryCl
 // (refinement_resume seal_wait or restoring: StartRefinement,
 // RestoreAudioForRefinement, or the write that made the refinement pending
 // and owes it, as OwesRefinement, MergeSessions and RecordKeptRecording
-// do), no deletion's cut of its recording is pending (the deletion makes
-// the summary after its cut), and, unless refinementMayBePending, the
+// do), no deletion's cut of its recording is pending (the deletion refines
+// the session after its cut), and, unless refinementMayBePending, the
 // refinement is neither pending nor running. That attempt's commit makes
 // the summary. Otherwise it starts nothing and returns sql.ErrNoRows. The
 // automatic retry's own mark (attempted) is not such a start's.
@@ -453,7 +450,7 @@ func scanRefinementStart(row *sql.Row, id string) (RefinementClaim, error) {
 // none removed (ErrRefinementNotOwed), nor while the refinement is running
 // (ErrRefinementRunning): the running attempt's outcome stands. Nor does it
 // start one while a deletion's cut of the recording is pending
-// (ErrSplicePending): the text the deletion left stands.
+// (ErrSplicePending): the deletion refines the session after its cut.
 func (s *SQLiteStore) StartRefinement(id string, opts ...EndOption) (RefinementClaim, error) {
 	if !owesRefinement(opts) {
 		return RefinementClaim{}, fmt.Errorf("start the refinement of session %s: %w", id, ErrRefinementNotOwed)
@@ -508,13 +505,11 @@ func (s *SQLiteStore) RefinementHeld(claim RefinementClaim) (bool, error) {
 // it claimed at, which the attempt's commit stores at (PublishRefinement,
 // FailRefinement), and clears the attempt's mark, but for the automatic
 // retry's own (attempted), which its end clears (FinishRefinementResume).
-// When claim no longer holds the refinement it returns ErrSuperseded. When
-// it holds it and a cut is pending it returns ErrSplicePending, and in the
-// same write clears the attempt's own mark (seal_wait, or restoring): the
-// recording still holds the deleted words, so the attempt gives way, and
-// nothing else would run it or clear the mark. The automatic retry's own
-// mark (attempted) stays, for its end to clear. When it holds it and the
-// session no longer names audioPath, it claims nothing and reports false.
+// When claim no longer holds the refinement it returns ErrSuperseded; when
+// it holds it and a cut is pending, ErrSplicePending: the recording still
+// holds the deleted words, and the deletion refines the session after its
+// cut. When it holds it and the session no longer names audioPath, it
+// claims nothing and reports false.
 //
 // An attempt reads the recording only after its claim. A cut's deletion
 // commits only while the refinement is completed, so while no claim is
@@ -534,20 +529,6 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 	if err == nil {
 		claim.generation, claim.claimed = generation, true
 		return claim, true, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
-	}
-	// A cut pending refuses an attempt that still holds the refinement: its
-	// own mark goes with the refusal, in this one write.
-	var refused int
-	err = s.db.QueryRow(`UPDATE sessions SET refinement_resume = ''
-		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0
-		  AND refinement_resume IN ('seal_wait', 'restoring') AND `+splicePending+`
-		RETURNING 1`,
-		claim.sessionID, claim.attempt).Scan(&refused)
-	if err == nil {
-		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, ErrSplicePending)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
