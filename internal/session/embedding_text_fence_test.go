@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -138,6 +139,13 @@ func waitForFence(t *testing.T, what string, c <-chan struct{}) {
 // one live segment for each word of text.
 func newFenceSession(t *testing.T, text string) *storage.SQLiteStore {
 	t.Helper()
+	return newRecordedFenceSession(t, text, "recording.mp3")
+}
+
+// newRecordedFenceSession stores session "s" as newFenceSession does,
+// recorded to recording.
+func newRecordedFenceSession(t *testing.T, text, recording string) *storage.SQLiteStore {
+	t.Helper()
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "fence.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +161,7 @@ func newFenceSession(t *testing.T, text string) *storage.SQLiteStore {
 			t.Fatal(err)
 		}
 	}
-	if err := store.EndSession("s", fenceStarted.Add(time.Duration(len(words))*time.Second), "recording.mp3", ""); err != nil {
+	if err := store.EndSession("s", fenceStarted.Add(time.Duration(len(words))*time.Second), recording, ""); err != nil {
 		t.Fatal(err)
 	}
 	return store
@@ -184,6 +192,18 @@ func publishFenceRefinement(t *testing.T, store *storage.SQLiteStore, id, text s
 func refineFence(t *testing.T, manager *Manager, store *storage.SQLiteStore, id, text string) {
 	t.Helper()
 	manager.summarizeUnder(context.Background(), id, fenceStarted, publishFenceRefinement(t, store, id, text))
+}
+
+// commitFenceRefinement refines session id, recorded to recording, as a
+// Retry does (RefineSession): the attempt transcribes the recording with the
+// manager's batch transcriber, and its commit publishes the words and makes
+// the summary the publication started (commitRefinement, summarizeUnder),
+// which indexes the refined text.
+func commitFenceRefinement(t *testing.T, manager *Manager, id, recording string) {
+	t.Helper()
+	if err := manager.RefineSession(context.Background(), id, recording, fenceStarted); err != nil {
+		t.Fatalf("refine session %s: %v", id, err)
+	}
 }
 
 // summarizeFence starts session id's summary and makes it, as an end with no
@@ -356,9 +376,9 @@ func (s *heldOnceSummarizer) Summarize(_ context.Context, _, transcript string) 
 // chunks and only those. The end's summary reads the live words (an end
 // that started no refinement, generateSummary); the refinement, late,
 // publishes other words at the same transcript generation, during the
-// summarizer call or during the index of the live words, and the summary
-// the publication started is made as the refinement's commit makes it
-// (refineFence). Then the end's summary, or its index, goes on.
+// summarizer call or during the index of the live words, through a Retry's
+// commit, which makes the summary the publication started
+// (commitFenceRefinement). Then the end's summary, or its index, goes on.
 func TestARefinementPublishedAfterTheSummaryReadTheLiveWordsIsIndexed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -396,9 +416,14 @@ func TestARefinementPublishedAfterTheSummaryReadTheLiveWordsIsIndexed(t *testing
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := newFenceSession(t, fenceLongText)
+			recording := filepath.Join(t.TempDir(), "recording.mp3")
+			if err := os.WriteFile(recording, []byte("synthetic fixture"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := newRecordedFenceSession(t, fenceLongText, recording)
 			manager, release := tc.start(t, store)
-			refineFence(t, manager, store, "s", fenceShortText)
+			manager.SetBatchTranscriber(batchTranscriberMock{transcript: fenceShortText, model: "nova-3"})
+			commitFenceRefinement(t, manager, "s", recording)
 			release()
 			stopFenceManager(t, manager)
 
