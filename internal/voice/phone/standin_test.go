@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -30,8 +31,9 @@ type write struct {
 }
 
 type standInComment struct {
-	ID     string `json:"id"`
-	Author Author `json:"author"`
+	ID       string `json:"id"`
+	IssueKey string `json:"issue_key"`
+	Author   Author `json:"author"`
 }
 
 // standInAct is a decision on an ask, as GET /answers lists it. The newest one
@@ -74,7 +76,7 @@ type standIn struct {
 }
 
 // servedWrites are the writes of /api/v2 that the phone makes.
-var servedWrites = regexp.MustCompile(`^(POST /issues(/[\w-]+/comments)?|POST /agents/[\w-]+/messages|POST /answers|PATCH /(issues|comments)/[\w-]+|DELETE /comments/[\w-]+)$`)
+var servedWrites = regexp.MustCompile(`^(POST /(issues|comments|answers)|PATCH /(issues|comments)/[\w-]+|DELETE /comments/[\w-]+)$`)
 
 func newStandIn() *standIn {
 	text := "2026-12-30T10:00:00Z"
@@ -163,7 +165,11 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				out(comment)
 				return
 			}
-			out(map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)})
+			thread := map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)}
+			if r.URL.Query().Get("include") == "deliveries" {
+				thread["deliveries"] = []map[string]any{{"id": "d1", "target": "session:s", "attempts": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}}}
+			}
+			out(thread)
 		case path == "":
 			recorded(w, "routes.json")
 		default:
@@ -174,6 +180,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	got := write{Method: r.Method, Path: path}
 	_ = json.Unmarshal(body, &got.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	s.mu.Lock()
 	hold, fail := s.hold, s.fail
 	s.mu.Unlock()
@@ -183,7 +190,8 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != nil && fail(w, r) {
 		return
 	}
-	if strings.HasPrefix(path, "/issues") && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
+	toAgent := path == "/comments" && (got.Body["agent"] != nil || strings.HasPrefix(fmt.Sprint(got.Body["reply_to"]), "msg-"))
+	if (strings.HasPrefix(path, "/issues") || path == "/comments" && !toAgent) && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
 		actor, _ := got.Body["actor"].(map[string]any)
 		id, _ := actor["id"].(string)
 		if actor["kind"] != "session" || strings.TrimSpace(id) == "" {
@@ -199,7 +207,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/") {
 		for i, original := range s.writes {
-			if original.Method != http.MethodPost || !strings.HasSuffix(original.Path, "/comments") || path != fmt.Sprintf("/comments/comment-%d", i+1) {
+			if original.Method != http.MethodPost || original.Path != "/comments" || path != fmt.Sprintf("/comments/comment-%d", i+1) {
 				continue
 			}
 			author, _ := original.Body["actor"].(map[string]any)
@@ -220,7 +228,17 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method == http.MethodPost && strings.HasSuffix(path, "/comments") {
+	if path == "/comments" {
+		places := 0
+		for _, place := range []string{"issue", "artifact", "agent", "reply_to", "ask"} {
+			if _, named := got.Body[place]; named {
+				places++
+			}
+		}
+		if places != 1 {
+			refuse(w, http.StatusBadRequest, "INVALID_INPUT")
+			return
+		}
 		got.Recipients = s.commentRecipients(got.Body)
 	}
 	s.writes = append(s.writes, got)
@@ -229,9 +247,10 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/answers":
 		w.WriteHeader(http.StatusCreated)
 		out(act)
-	case strings.HasSuffix(path, "/messages"):
-		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}})
-	case strings.HasSuffix(path, "/comments"):
+	case toAgent:
+		// Dispatch answers before it has tried to deliver the text.
+		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"id": "d1", "target": "session:s", "attempts": []map[string]any{{"attempt": 1, "state": "pending"}}}}})
+	case path == "/comments":
 		out(map[string]any{"id": fmt.Sprintf("comment-%d", n), "body": got.Body["body"]})
 	case path == "/issues":
 		project, _ := got.Body["project"].(string)
@@ -354,7 +373,7 @@ func recorded(w http.ResponseWriter, name string) {
 
 func (s *standIn) commentRecipients(body map[string]any) []string {
 	var recipients []string
-	askID, _ := body["ask_id"].(string)
+	askID, _ := body["ask"].(string)
 	for i := range s.asks {
 		if id := s.asks[i].AuthorSession(); s.asks[i].ID == askID && id != "" {
 			recipients = append(recipients, "session:"+id)

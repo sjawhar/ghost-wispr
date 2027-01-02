@@ -165,6 +165,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, r.Method+" "+r.URL.Path)
 		var body struct {
+			Issue string `json:"issue"`
 			Body  string `json:"body"`
 			Actor struct {
 				ID string `json:"id"`
@@ -173,7 +174,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if r.URL.Path == "/api/v2/issues/TEST-9/comments" {
+		if r.URL.Path == "/api/v2/comments" && body.Issue == "TEST-9" {
 			reason = body.Body
 			actor = body.Actor.ID
 		}
@@ -182,7 +183,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		case "POST /api/v2/issues":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v2/issues/TEST-1/comments", "POST /api/v2/issues/TEST-9/comments":
+		case "POST /api/v2/comments":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v2/asks":
@@ -224,7 +225,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		runAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i)
 	}
-	want := "[POST /api/v2/issues POST /api/v2/issues/TEST-1/comments POST /api/v2/issues/TEST-1/comments POST /api/v2/asks POST /api/v2/issues/TEST-9/comments PATCH /api/v2/issues/TEST-9 DELETE /api/v2/comments/comment-1 DELETE /api/v2/comments/comment-1 PATCH /api/v2/asks/ask-1]"
+	want := "[POST /api/v2/issues POST /api/v2/comments POST /api/v2/comments POST /api/v2/asks POST /api/v2/comments PATCH /api/v2/issues/TEST-9 DELETE /api/v2/comments/comment-1 DELETE /api/v2/comments/comment-1 PATCH /api/v2/asks/ask-1]"
 	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
 		t.Fatalf("requests %v reason %q actor %q", requests, reason, actor)
 	}
@@ -323,7 +324,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		case "POST /api/v2/issues":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v2/issues/TEST-1/comments":
+		case "POST /api/v2/comments":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v2/asks":

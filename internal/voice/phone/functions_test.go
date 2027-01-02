@@ -19,7 +19,7 @@ import (
 // than it was given, or returns no "done": the voice says what was done
 // from that result alone.
 func TestAWriteIsMadeInItsCall(t *testing.T) {
-	const watch = "/agents/11111111-aaaa-bbbb-cccc-000000000001/messages"
+	const watch = `"11111111-aaaa-bbbb-cccc-000000000001"`
 	const sessionActor = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
 	for _, tc := range []struct {
 		name, function, args, path string
@@ -35,11 +35,11 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 			map[string]string{"outcome": `"changes_requested"`, "reason": `"Add a rollback.\n\n(by voice)"`}},
 		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/answers",
 			map[string]string{"ask": `"ask-0001"`, "outcome": `"declined"`, "reason": `"Not mine.\n\n(by voice)"`, "expected_edited_at": `"2026-12-30T10:00:00Z"`}},
-		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
-			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
-		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
-		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, watch, map[string]string{"delivery": `"steer"`, "body": `"Stop the watch.\n\n(by voice)"`}},
-		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
+		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/comments",
+			map[string]string{"issue": `"WORK-12"`, "body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
+		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/comments", map[string]string{"ask": `"ask-0001"`, "actor": sessionActor}},
+		{"a message to an agent by name", "tell_agent", `{"agent":"Watcher","text":"Stop the watch."}`, "/comments", map[string]string{"agent": watch, "delivery": `"steer"`, "body": `"Stop the watch.\n\n(by voice)"`}},
+		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, "/comments", map[string]string{"agent": watch, "delivery": `"btw"`}},
 		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues",
 			map[string]string{"project": `"WORK"`, "title": `"Fix the page"`, "actor": sessionActor}},
 		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v2/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
@@ -89,9 +89,9 @@ func TestPhoneCommentRecipients(t *testing.T) {
 			s := newStandIn()
 			s.asks[0].Author = &Author{Kind: "session", ID: "ask-author"}
 			s.comments = map[string]standInComment{
-				"agent-comment":  {ID: "agent-comment", Author: Author{Kind: "session", ID: "comment-author"}},
-				"person-comment": {ID: "person-comment", Author: Author{Kind: "user", ID: "person@example.test"}},
-				"phone-comment":  {ID: "phone-comment", Author: Author{Kind: "session", ID: "ghost-wispr-phone"}},
+				"agent-comment":  {ID: "agent-comment", IssueKey: "ISSUE-1", Author: Author{Kind: "session", ID: "comment-author"}},
+				"person-comment": {ID: "person-comment", IssueKey: "ISSUE-1", Author: Author{Kind: "user", ID: "person@example.test"}},
+				"phone-comment":  {ID: "phone-comment", IssueKey: "ISSUE-1", Author: Author{Kind: "session", ID: "ghost-wispr-phone"}},
 			}
 			f := testFunctions(t, s)
 			var heard []string
@@ -104,8 +104,8 @@ func TestPhoneCommentRecipients(t *testing.T) {
 				t.Fatalf("comment: %+v", r)
 			}
 			writes := s.took()
-			if len(writes) != 1 || writes[0].Path != "/issues/ISSUE-1/comments" {
-				t.Fatalf("expected one issue comment, got %+v", writes)
+			if len(writes) != 1 || writes[0].Path != "/comments" {
+				t.Fatalf("expected one comment, got %+v", writes)
 			}
 			var want []string
 			if tc.recipient != "" {
@@ -127,6 +127,20 @@ func TestPhoneCommentRecipients(t *testing.T) {
 				t.Errorf("unexpected caller text: sent %q, spoken %q", body["body"], heard)
 			}
 		})
+	}
+}
+
+// TestAReplyGoesToTheIssueThatTheVoiceNamed fails if a reply is written on
+// another issue than the voice told Sami: Dispatch takes the comment alone. The
+// control: the same reply, with the comment's own issue.
+func TestAReplyGoesToTheIssueThatTheVoiceNamed(t *testing.T) {
+	for issue, want := range map[string]tools.Status{"ISSUE-2": tools.StatusRefused, "issue-1": tools.StatusOK} {
+		s := newStandIn()
+		s.comments = map[string]standInComment{"c-1": {ID: "c-1", IssueKey: "ISSUE-1", Author: Author{Kind: "user", ID: "person@example.test"}}}
+		r := call(t, testFunctions(t, s), "comment", `{"issue":"`+issue+`","reply_to":"c-1","body":"Yes."}`)
+		if r.Status != want || (len(s.took()) == 1) != (want == tools.StatusOK) {
+			t.Errorf("a reply on %s = %+v, and Dispatch took %+v, want %s", issue, r, s.took(), want)
+		}
 	}
 }
 
@@ -266,7 +280,7 @@ func TestUndoTakesBackTheLastWrite(t *testing.T) {
 	if _, ok := took[4].Body["actor"]; ok {
 		t.Errorf("unexpected actor on the agent withdrawal: %+v", took[4].Body["actor"])
 	}
-	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["in_reply_to"] != "msg-2" {
+	if body, _ := took[4].Body["body"].(string); !strings.Contains(body, "Ignore my last message") || took[4].Body["reply_to"] != "msg-2" || took[4].Body["agent"] != nil {
 		t.Errorf("the agent was told %+v, want the message withdrawn in its conversation", took[4].Body)
 	}
 	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "answer_ask again") {

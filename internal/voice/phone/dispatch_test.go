@@ -311,6 +311,40 @@ func TestTheLatestAttemptSaysWhatBecameOfAMessage(t *testing.T) {
 	}
 }
 
+// TestAPendingMessageIsReadAgain fails if the voice says that a text is on its
+// way though its delivery settled within the second after the write, or if a
+// read that fails makes the write one: Dispatch took the text.
+func TestAPendingMessageIsReadAgain(t *testing.T) {
+	const pending = `[{"attempts":[{"attempt":1,"state":"pending"}]}]`
+	for _, tc := range []struct{ name, later, want string }{
+		{"queued", `[{"attempts":[{"attempt":1,"state":"queued"}]}]`, "queued"},
+		{"failed, an entry for each attempt", `[{"attempt":1,"state":"failed","error":"no such session"}]`, "failed"},
+		{"not settled", pending, "pending"},
+		{"no such comment", "", "pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reads := 0
+			d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+				deliveries := pending
+				if r.Method == http.MethodGet {
+					if reads++; r.URL.RequestURI() != "/api/v2/comments/msg-1?include=deliveries" || tc.later == "" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if reads > 1 {
+						deliveries = tc.later
+					}
+				}
+				_, _ = io.WriteString(w, `{"id":"msg-1","body":"Stop.","deliveries":`+deliveries+`}`)
+			})
+			if sent, err := d.SendToAgent(t.Context(), "s", "Stop.", "steer", ""); err != nil || sent.ID != "msg-1" || sent.State != tc.want || reads == 0 {
+				t.Errorf("sent = %+v, %v after %d reads, want msg-1 %s", sent, err, reads, tc.want)
+			}
+		})
+	}
+}
+
 // TestTheRequestsNameTheProgram fails if Dispatch's request log cannot tell
 // the phone voice's calls from another program's.
 func TestTheRequestsNameTheProgram(t *testing.T) {

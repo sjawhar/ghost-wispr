@@ -149,17 +149,21 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	var answer struct {
 		ID string `json:"id"`
 	}
-	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
-		Body  string     `json:"body"`
-		Actor writeActor `json:"actor"`
-	}{quotePartyAddresses(body), actor}, &answer, false)
-	if err != nil {
+	if err := c.postComment(ctx, key, body, actor, &answer); err != nil {
 		return Created{}, err
 	}
 	if answer.ID == "" {
 		return Created{}, errors.New("dispatch: comment answer has no id")
 	}
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.ID}, nil
+}
+
+func (c *Client) postComment(ctx context.Context, key, body string, actor writeActor, into any) error {
+	return c.write(ctx, http.MethodPost, apiRoot+"comments", struct {
+		Issue string     `json:"issue"`
+		Body  string     `json:"body"`
+		Actor writeActor `json:"actor"`
+	}{key, quotePartyAddresses(body), actor}, into, false)
 }
 
 // OpenAsk opens a question on an issue.
@@ -241,10 +245,7 @@ func (c *Client) CloseIssue(ctx context.Context, key, reason string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
-		Body  string     `json:"body"`
-		Actor writeActor `json:"actor"`
-	}{quotePartyAddresses(reason), actor}, nil, false); err != nil {
+	if err := c.postComment(ctx, key, reason, actor, nil); err != nil {
 		return err
 	}
 	actor, err = c.writeActor()

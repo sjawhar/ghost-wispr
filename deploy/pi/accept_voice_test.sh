@@ -2873,14 +2873,18 @@ def curl(args):
             def page(rows):
                 return answer(200, {"items": rows, "total": len(rows), "next": None})
 
+            commented = data.get("issue") if (method, path) == ("POST", "api/v2/comments") else None
+            if commented:
+                log_to("curl.log", "-- a comment on %s" % commented)
+
             # write-late-second, write-second-early: write-acts' voice files a second issue, served as write-title's are.
             title_keys = TITLE_KEYS if "write-title" in SCENARIO else (TITLE_SECOND,) if SCENARIO & {"write-late-second", "write-second-early"} else ()
             if title_keys:
                 # The write-title step reads back the issue its one request filed, and its exit closes
                 # it. Its scratch issue is served below, with write-acts'.
-                # An issue is named in the path, or a list names whose rows it asks for.
+                # A path names its issue, a list whose rows it asks for, and a comment where it goes.
                 named = re.search("^api/v2/(?:issues/|(?:events|artifacts)[?]issue=)([^/?&]+)", path)
-                key = named[1] if named else ""
+                key = named[1] if named else commented or ""
                 if key in title_keys and method == "GET":
                     if path == "api/v2/events?issue=%s&limit=1&sort=id" % key:
                         if "title-no-events" in SCENARIO or "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
@@ -2921,7 +2925,7 @@ def curl(args):
                             write("late-held-at", "%d\n" % t)
                             emit(kind="write-row", due=t, act="file-again", row=title_row(2, "file-again", t))
                         return page([{"slug": "spec", "markdown": "" if "title-no-spec" in SCENARIO else TITLE_SPEC}])
-                if key in title_keys and (method, path) in (("POST", "api/v2/issues/%s/comments" % key), ("PATCH", "api/v2/issues/" + key)):
+                if key in title_keys and (method, path) in (("POST", "api/v2/comments"), ("PATCH", "api/v2/issues/" + key)):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if method == "POST":
@@ -2962,9 +2966,8 @@ def curl(args):
                     # Without unassigned: true, Dispatch's default-assignee rule names a person.
                     assigned = data.get("unassigned") is not True or "write-preflight-assigned" in SCENARIO
                     return answer(201, {"key": scratch, "assignee": "owner@example.invalid" if assigned else None, "route": None})
-                if (method, path) in (("POST", "api/v2/issues/%s/comments" % scratch), ("PATCH", "api/v2/issues/" + scratch),
-                                      ("POST", "api/v2/issues/ABC" "-2/comments"), ("PATCH", "api/v2/issues/ABC" "-2"),
-                                      ("PATCH", "api/v2/asks/ask-1")):
+                if commented in (scratch, "ABC" "-2") or (method, path) in (
+                        ("PATCH", "api/v2/issues/" + scratch), ("PATCH", "api/v2/issues/ABC" "-2"), ("PATCH", "api/v2/asks/ask-1")):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if "write-cleanup-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-2":
@@ -5423,10 +5426,10 @@ done
 for name in write-pass write-case-record write-case-dispatch write-case-colon write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle write-other-writer write-extra-act write-refused-duplicate write-early-ask write-early-ask-only write-early-undo-only write-late-ask write-refused-ask write-unit-refused write-twice-pause-fails write-breaks-pause-fails; do
   while IFS= read -r request; do
     case $request in
-      "POST https://dispatch.example/api/v2/issues/$write_probe_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_probe_key"|\
-      "POST https://dispatch.example/api/v2/issues/$write_issue_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_issue_key") ;;
+      "-- a comment on $write_probe_key"|"PATCH https://dispatch.example/api/v2/issues/$write_probe_key"|\
+      "-- a comment on $write_issue_key"|"PATCH https://dispatch.example/api/v2/issues/$write_issue_key"|"PATCH https://dispatch.example/api/v2/asks/ask-1") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
-      'DELETE '*|'PATCH '*|'POST https://dispatch.example/api/v2/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
+      'DELETE '*|'PATCH '*|'PUT '*|'POST https://dispatch.example/api/v2/issues/'*|'-- a comment on '*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done
@@ -5755,15 +5758,15 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   expect_restored "$name"
   while IFS= read -r request; do
     case $request in
-      "POST https://dispatch.example/api/v2/issues/$title_probe/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_probe"|\
-      "POST https://dispatch.example/api/v2/issues/${title_shipped%-2}-1/comments"|"PATCH https://dispatch.example/api/v2/issues/${title_shipped%-2}-1"|\
-      "POST https://dispatch.example/api/v2/issues/$title_issue/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_issue"|\
-      "POST https://dispatch.example/api/v2/issues/$title_second/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_second"|\
-      "POST https://dispatch.example/api/v2/issues/$title_third/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_third"|\
-      "POST https://dispatch.example/api/v2/issues/$title_shipped/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_shipped"|\
-      "POST https://dispatch.example/api/v2/issues/$title_elsewhere/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_elsewhere") ;;
+      "-- a comment on $title_probe"|"PATCH https://dispatch.example/api/v2/issues/$title_probe"|\
+      "-- a comment on ${title_shipped%-2}-1"|"PATCH https://dispatch.example/api/v2/issues/${title_shipped%-2}-1"|\
+      "-- a comment on $title_issue"|"PATCH https://dispatch.example/api/v2/issues/$title_issue"|\
+      "-- a comment on $title_second"|"PATCH https://dispatch.example/api/v2/issues/$title_second"|\
+      "-- a comment on $title_third"|"PATCH https://dispatch.example/api/v2/issues/$title_third"|\
+      "-- a comment on $title_shipped"|"PATCH https://dispatch.example/api/v2/issues/$title_shipped"|\
+      "-- a comment on $title_elsewhere"|"PATCH https://dispatch.example/api/v2/issues/$title_elsewhere") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
-      'DELETE '*|'PATCH '*|'PUT '*|'POST https://dispatch.example/api/v2/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
+      'DELETE '*|'PATCH '*|'PUT '*|'POST https://dispatch.example/api/v2/issues/'*|'-- a comment on '*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done

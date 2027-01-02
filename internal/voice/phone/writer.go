@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -54,12 +55,15 @@ func (p personWriter) Comment(ctx context.Context, issue, text string) (dispatch
 func (p personWriter) CommentThread(ctx context.Context, on *tools.CommentTarget, text string) (dispatch.Created, error) {
 	var replySession string
 	if on.Ask == "" && on.ReplyTo != "" {
-		author, err := p.f.cfg.Dispatch.commentAuthor(ctx, on.ReplyTo)
+		head, err := p.f.cfg.Dispatch.commentHead(ctx, on.ReplyTo)
 		if err != nil {
 			return dispatch.Created{}, &tools.WriteError{Status: tools.StatusError, Message: err.Error()}
 		}
-		if author.Kind == "session" && author.ID != phoneSessionID {
-			replySession = author.ID
+		if head.IssueKey != on.Issue {
+			return dispatch.Created{}, &tools.WriteError{Status: tools.StatusRefused, Message: fmt.Sprintf("That comment is not on %s, so nothing was written. Read the issue again and reply to one of its comments.", on.Issue)}
+		}
+		if head.Author.Kind == "session" && head.Author.ID != phoneSessionID {
+			replySession = head.Author.ID
 		}
 	}
 	id, err := sendWrite(ctx, p.f, "", false, func(ctx context.Context) (string, error) {
@@ -87,7 +91,7 @@ func (p personWriter) CloseIssue(ctx context.Context, key, reason string) error 
 	noteKey := uuid.NewSHA1(uuid.NameSpaceURL, []byte("dispatch://"+key+"/voice-withdrawal-reason")).String()
 	actor := voiceActor(p.f.cfg.Signature)
 	_, err := sendWrite(ctx, p.f, noteKey, false, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, d.call(ctx, http.MethodPost, "comment", path+"/comments", map[string]any{"body": reason, "actor": actor}, nil)
+		return struct{}{}, d.call(ctx, http.MethodPost, "comment", "/api/v2/comments", map[string]any{"issue": key, "body": reason, "actor": actor}, nil)
 	})
 	if err != nil {
 		return err

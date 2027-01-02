@@ -481,21 +481,25 @@ func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	return a, nil
 }
 
-func (d *Dispatch) commentAuthor(ctx context.Context, id string) (Author, error) {
+// commentHead is who wrote a comment, and the issue that it is on.
+type commentHead struct {
+	ID       string `json:"id"`
+	IssueKey string `json:"issue_key"`
+	Author   Author `json:"author"`
+}
+
+func (d *Dispatch) commentHead(ctx context.Context, id string) (commentHead, error) {
 	if !safeID(id) {
-		return Author{}, errors.New("a comment id is letters, digits and dashes")
+		return commentHead{}, errors.New("a comment id is letters, digits and dashes")
 	}
-	var answer struct {
-		ID     string `json:"id"`
-		Author Author `json:"author"`
+	var head commentHead
+	if err := d.call(ctx, http.MethodGet, "comment_head", "/api/v2/comments/"+id, nil, &head); err != nil {
+		return commentHead{}, err
 	}
-	if err := d.call(ctx, http.MethodGet, "comment_author", "/api/v2/comments/"+id, nil, &answer); err != nil {
-		return Author{}, err
+	if head.ID == "" || head.Author.Kind == "" || head.Author.ID == "" {
+		return commentHead{}, errors.New("GET comment: the answer has no comment or author")
 	}
-	if answer.ID == "" || answer.Author.Kind == "" || answer.Author.ID == "" {
-		return Author{}, errors.New("GET comment: the answer has no comment or author")
-	}
-	return answer.Author, nil
+	return head, nil
 }
 
 // VersionText reads one version of a document as markdown.
@@ -621,28 +625,32 @@ func voiceActor(signature string) map[string]any {
 }
 
 // Comment writes on an issue as the phone session and returns the comment
-// ID. It can write under an ask or reply to a comment. A receipt that includes
-// a body must match the text sent.
+// ID. It can write under an ask or reply to a comment: Dispatch takes one place
+// alone, so the issue of those is the caller's to check. A receipt that
+// includes a body must match the text sent.
 func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signature, replySession string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
 	in := map[string]any{"body": body, "actor": voiceActor(signature)}
-	if askID != "" {
-		in["ask_id"] = askID
-	} else if replyTo != "" {
+	switch {
+	case askID != "":
+		in["ask"] = askID
+	case replyTo != "":
 		in["reply_to"] = replyTo
 		if replySession != "" {
 			in["mentions"] = []map[string]string{{"target": "session:" + replySession}}
 			in["delivery"] = "steer"
 		}
+	default:
+		in["issue"] = key
 	}
 	var answer struct {
 		ID   string `json:"id"`
 		Body string `json:"body"`
 	}
-	if err := d.call(ctx, http.MethodPost, "comment", "/api/v2/issues/"+key+"/comments", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "comment", "/api/v2/comments", in, &answer); err != nil {
 		return "", err
 	}
 	switch {
@@ -722,9 +730,16 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id, signature string) erro
 	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, map[string]any{"actor": voiceActor(signature)}, nil)
 }
 
+const (
+	// Dispatch answers a text to an agent before it has tried to deliver it. Most
+	// tries end within a second, and the voice waits no longer.
+	settleWithin = time.Second
+	settleEvery  = 200 * time.Millisecond
+)
+
 // SendToAgent sends a session a message as the token's person, with the
 // delivery mode btw (a side question), aside or steer, and returns the
-// message's id and its delivery as the relay settled it. An answer that
+// message's id and what became of its delivery within a second. An answer that
 // gives the message's body must give the body sent; any other is
 // errNoReceipt.
 func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (MessageSent, error) {
@@ -733,58 +748,84 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 	}
 	in := map[string]string{"body": body, "delivery": delivery}
 	if inReplyTo != "" {
-		in["in_reply_to"] = inReplyTo
-	}
-	type attempt struct {
-		Attempt int     `json:"attempt"`
-		State   string  `json:"state"`
-		Error   *string `json:"error"`
+		in["reply_to"] = inReplyTo
+	} else {
+		in["agent"] = session
 	}
 	var answer struct {
-		ID   string `json:"id"`
-		Body string `json:"body"`
-		// Dispatch lists each attempt, or each recipient with its attempts.
-		Deliveries []struct {
-			attempt
-			Attempts []attempt `json:"attempts"`
-		} `json:"deliveries"`
+		ID         string     `json:"id"`
+		Body       string     `json:"body"`
+		Deliveries deliveries `json:"deliveries"`
 	}
-	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v2/agents/"+session+"/messages", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v2/comments", in, &answer); err != nil {
 		return MessageSent{}, err
 	}
-	out := MessageSent{ID: answer.ID}
 	switch {
-	case out.ID == "":
+	case answer.ID == "":
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer has no id", errNoReceipt)
 	case answer.Body != "" && answer.Body != body:
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer holds another body than was sent", errNoReceipt)
 	}
-	var deliveries []attempt
-	for _, to := range answer.Deliveries {
-		if to.Attempts == nil {
-			to.Attempts = []attempt{to.attempt}
+	out := MessageSent{ID: answer.ID}
+	out.State, out.Error = answer.Deliveries.latest()
+	settling, stop := context.WithTimeout(ctx, settleWithin)
+	defer stop()
+	for out.State == "pending" {
+		select {
+		case <-settling.Done():
+			return out, nil
+		case <-time.After(settleEvery):
 		}
-		deliveries = append(deliveries, to.Attempts...)
-	}
-	// The latest attempt is the one the relay settled now.
-	latest := -1
-	for i := range deliveries {
-		if latest < 0 || deliveries[i].Attempt >= deliveries[latest].Attempt {
-			latest = i
+		var settled struct {
+			Deliveries deliveries `json:"deliveries"`
 		}
-	}
-	if latest >= 0 {
-		out.State = deliveries[latest].State
-		if e := deliveries[latest].Error; e != nil {
-			out.Error = *e
+		if d.call(settling, http.MethodGet, "delivery", "/api/v2/comments/"+url.PathEscape(out.ID)+"?include=deliveries", nil, &settled) != nil {
+			// Dispatch has the text, whatever became of this read.
+			return out, nil
+		}
+		if state, problem := settled.Deliveries.latest(); state != "" {
+			out.State, out.Error = state, problem
 		}
 	}
 	return out, nil
 }
 
+// deliveries is what became of a text: an entry for each attempt, or one for
+// each recipient with its attempts.
+type deliveries []struct {
+	attempt
+	Attempts []attempt `json:"attempts"`
+}
+
+type attempt struct {
+	Attempt int     `json:"attempt"`
+	State   string  `json:"state"`
+	Error   *string `json:"error"`
+}
+
+// latest is the state and the error of the last attempt, both empty where there
+// is none.
+func (d deliveries) latest() (state, problem string) {
+	var last attempt
+	for _, to := range d {
+		if to.Attempts == nil {
+			to.Attempts = []attempt{to.attempt}
+		}
+		for _, a := range to.Attempts {
+			if a.Attempt >= last.Attempt {
+				last = a
+			}
+		}
+	}
+	if last.Error != nil {
+		problem = *last.Error
+	}
+	return last.State, problem
+}
+
 // MessageSent is a message Dispatch took: its id, and its latest delivery
 // attempt's state ("sent", "queued" for a session not running now,
-// "pending", "failed") and error, as the relay settled it within a second.
+// "pending", "failed") and error.
 type MessageSent struct {
 	ID, State, Error string
 }

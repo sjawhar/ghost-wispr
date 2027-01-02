@@ -3,6 +3,7 @@ package phone
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -24,7 +25,7 @@ func TestPhoneFilesAndUndoesATitleOnlyIssue(t *testing.T) {
 		t.Fatalf("undo the filing: %+v", r)
 	}
 	if got := s.took(); len(got) != 3 || got[0].Path != "/issues" || got[0].Body["spec"] != f.cfg.Signature || got[0].Body["unassigned"] != nil ||
-		got[1].Path != "/issues/WORK-7/comments" || got[1].Body["body"] != "Filed by mistake and taken back.\n\n"+f.cfg.Signature ||
+		got[1].Path != "/comments" || got[1].Body["issue"] != "WORK-7" || got[1].Body["body"] != "Filed by mistake and taken back.\n\n"+f.cfg.Signature ||
 		got[2].Method != http.MethodPatch || got[2].Path != "/issues/WORK-7" || got[2].Body["status"] != "done" {
 		t.Fatalf("Dispatch took %+v, want a signed filing using the default assignee, a signed reason and closure", got)
 	}
@@ -37,7 +38,7 @@ func TestPhoneClosesAnIssueAsTheVoiceSession(t *testing.T) {
 		t.Fatalf("close the issue: %v", err)
 	}
 	got := s.took()
-	if len(got) != 2 || got[0].Path != "/issues/WORK-7/comments" || got[1].Method != http.MethodPatch || got[1].Path != "/issues/WORK-7" {
+	if len(got) != 2 || got[0].Path != "/comments" || got[0].Body["issue"] != "WORK-7" || got[1].Method != http.MethodPatch || got[1].Path != "/issues/WORK-7" {
 		t.Fatalf("close sent %+v, want a withdrawal comment followed by a status change", got)
 	}
 	const want = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
@@ -51,7 +52,7 @@ func TestPhoneClosesAnIssueAsTheVoiceSession(t *testing.T) {
 func TestPhoneSentIncludesRefusedAndUnknownWrites(t *testing.T) {
 	s := newStandIn()
 	s.fail = func(w http.ResponseWriter, r *http.Request) bool {
-		if strings.Contains(r.URL.Path, "/WORK-1/") {
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), `"issue":"WORK-1"`) {
 			w.WriteHeader(http.StatusForbidden)
 		} else {
 			w.WriteHeader(http.StatusBadGateway)
@@ -435,7 +436,7 @@ func TestPhoneWriteEndsReviewContextBeforeSendingTheNote(t *testing.T) {
 	if r := c.answer(t, "file"); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "which project") {
 		t.Fatalf("filing while the comment note is blocked: %+v", r)
 	}
-	if got := s.took(); len(got) != 1 || got[0].Path != "/issues/WORK-1/comments" {
+	if got := s.took(); len(got) != 1 || got[0].Path != "/comments" || got[0].Body["issue"] != "WORK-1" {
 		t.Fatalf("writes = %+v, want only the comment", got)
 	}
 	release <- struct{}{}

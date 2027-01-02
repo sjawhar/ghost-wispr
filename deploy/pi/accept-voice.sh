@@ -2650,8 +2650,8 @@ write_request() {
 
 write_close() {
   local key=$1 body
-  body=$(jq -cn --arg id "$write_actor" '{body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
-  write_request POST "/api/v2/issues/$key/comments" "$body" || return 1
+  body=$(jq -cn --arg issue "$key" --arg id "$write_actor" '{issue:$issue,body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
+  write_request POST /api/v2/comments "$body" || return 1
   body=$(jq -cn --arg id "$write_actor" '{status:"done",actor:{kind:"session",id:$id}}')
   write_request PATCH "/api/v2/issues/$key" "$body"
 }
