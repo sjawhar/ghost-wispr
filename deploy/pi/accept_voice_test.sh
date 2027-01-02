@@ -2016,7 +2016,7 @@ def samplers_started_by(parent, path):
     return [pid for pid in samplers_of(path) if parent_of(pid) == parent]
 
 
-def arecord(args):
+def arecord(args, owner=None):
     if args[:1] == ["-l"]:
         print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]" if "no-loopback" not in SCENARIO else "")
         print("card 3: J75 [Jabra Speak2 75], device 0: USB Audio [USB Audio]")
@@ -2033,6 +2033,8 @@ def arecord(args):
             f.write(wav_header(seconds * 48000))
             f.write((array.array("h", [level, -level]) * (seconds * 12000)).tobytes())
         return 0
+    # The process the driver knows as arecord: this one, or the one recorder_server records for.
+    owner = owner or os.getpid()
     # The capture substream arecord holds, in the case's /proc/asound: its status names arecord as
     # owner_pid, with the trigger_time the kernel sets at every start, stop (an overrun's included),
     # suspend and resume, and its hw_params give the 40 ms buffer and 10 ms period arecord asks for,
@@ -2058,7 +2060,7 @@ def arecord(args):
             # capture-no-trigger: a status without trigger_time (Sol's review of #149 at 9b3d27cb).
             trigger_line = "" if "capture-no-trigger" in SCENARIO else "trigger_time: %s\n" % trigger[0]
             with open(os.path.join(substream, "status"), "w") as g:
-                g.write("state: %s\nowner_pid   : %d\n%s" % (state, os.getpid(), trigger_line))
+                g.write("state: %s\nowner_pid   : %d\n%s" % (state, owner, trigger_line))
 
     set_state("RUNNING")
 
@@ -2183,10 +2185,12 @@ def arecord(args):
     # recording's start early by as long, and with the 250 ms buffer the anchors could not make up
     # for it (Sol's review of #162 at 41b33cd7: under load the case read "did not hear the speech up
     # to the stop"). pid_seen is its own record that the pid file was there before its first sample,
-    # which a stat under the lock cannot show.
+    # which a stat under the lock cannot show. ready-recorder waits for it too: that recorder starts
+    # so soon that its first sample could land before the driver wrote the file, which takes a
+    # loaded machine seconds, and the driver would then keep no floor for the recording.
     pid_seen = False
-    if "arecord-lock-start" in SCENARIO and not reopen:
-        wait_until = time.monotonic() + 5
+    if SCENARIO & {"arecord-lock-start", "ready-recorder"} and not reopen:
+        wait_until = time.monotonic() + (60 if "ready-recorder" in SCENARIO else 5)
         while not os.path.exists(path + ".pid") and time.monotonic() < wait_until:
             time.sleep(0.005)
         pid_seen = os.path.exists(path + ".pid")
@@ -2352,7 +2356,7 @@ def arecord(args):
                 # driver must name (c28 of #156 hid a traceback behind "after its last anchor").
                 if "sampler-crash" in SCENARIO and substream:
                     with open(os.path.join(substream, "status"), "wb") as g:
-                        g.write(b"state: RUNNING\nowner_pid   : %d\ntrigger_time: %s\n\xff\n" % (os.getpid(), trigger[0].encode()))
+                        g.write(b"state: RUNNING\nowner_pid   : %d\ntrigger_time: %s\n\xff\n" % (owner, trigger[0].encode()))
             if SCENARIO & {"capture-silent-xrun", "capture-silent-restart"} and clipped is not None:
                 state = "XRUN" if t < clipped + (600 if "capture-silent-xrun" in SCENARIO else 30) else "RUNNING"
                 if state != shown:
@@ -2450,6 +2454,43 @@ def arecord(args):
         if f is not None and "arecord-final-rewrite" not in SCENARIO:
             f.close()
         render(path)
+
+
+def recorder_server():
+    """ready-recorder: the recorder of a case, started before its driver. The driver gives arecord 5 s
+    to its first sample from when its sampler knows arecord's process id, and a loaded machine takes
+    longer than that to start Python. The arecord on PATH writes its process id and arguments to
+    recorder-asks. A fork of this process records for it, as its owner, with its stderr and its
+    environment, whose LC_ALL=C is the driver's. recorder-answers then gives the fork's process id.
+    Once the fork ended, recorder-exit.OWNER holds its exit status, as a shell gives it."""
+    import select
+    for name in ("recorder-asks", "recorder-answers"):
+        os.mkfifo(spath(name))
+    asks, answers = (os.open(spath(name), os.O_RDWR) for name in ("recorder-asks", "recorder-answers"))
+    child = 0
+
+    def stop(*_):
+        if child:
+            os.kill(child, signal.SIGTERM)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    with open(spath("recorder-ready"), "w") as ready:
+        ready.write("ready\n")
+    while test_running():
+        if not select.select([asks], [], [], 0.5)[0]:
+            continue
+        owner, *args = os.read(asks, 65536).decode().split("\0")[:-1]
+        child = os.fork()
+        if child == 0:
+            os.dup2(os.open("/proc/%s/fd/2" % owner, os.O_WRONLY | os.O_APPEND), 2)
+            with open("/proc/%s/environ" % owner, errors="surrogateescape") as f:
+                os.environ.update(v.split("=", 1) for v in f.read().split("\0") if "=" in v)
+            return arecord(args, int(owner))
+        os.write(answers, b"%d\n" % child)
+        status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        child = 0
+        write("recorder-exit." + owner, "%d\n" % (status if status >= 0 else 128 - status))
 
 
 # ---- the journal ----
@@ -3557,6 +3598,8 @@ def main():
     if tool == "vendor-fast-server":
         vendor_fast_server()
         sys.exit(0)
+    if tool == "recorder-server":
+        sys.exit(recorder_server() or 0)
     sys.exit(handlers[tool](sys.argv[2:]) or 0)
 EOF
 printf '%s\n' 'import fakepi_lib' 'fakepi_lib.main()' >"$fakepi"
@@ -3612,6 +3655,28 @@ if [[ \${GW_FAKE_SCENARIO:-} == *vendor-close* && \${1:-} != -*l* ]]; then
   exec vendor-fast ss
 fi
 exec python3 $(printf '%q' "$fakepi") ss "\$@"
+EOF
+  elif [[ $tool == arecord ]]; then
+    # With ready-recorder, recorder_server records. This process is arecord to the driver: it holds
+    # the file open, its process id names the capture, and it passes the driver's stop on, once it
+    # knows the recorder. It opens recorder-answers to read alone, so that its read ends where the
+    # server and the recorder are both gone.
+    cat >"$root/bin/$tool" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *ready-recorder* && \${1:-} == -D && " \$* " != *" -d "* ]]; then
+  recorder='' stop='' status=1 ended=\$GW_FAKE_STATE/recorder-exit.\$\$
+  trap 'if [[ -n \$recorder ]]; then kill -TERM "\$recorder"; else stop=1; fi' TERM
+  exec 8<"\$GW_FAKE_STATE/recorder-answers" 9>"\${!#}"
+  printf '%s\\0' "\$\$" "\$@" >"\$GW_FAKE_STATE/recorder-asks"
+  IFS= read -r recorder <&8
+  [[ -z \$stop || -z \$recorder ]] || kill -TERM "\$recorder"
+  # recorder-answers carries nothing more, so a read that times out loses nothing. A stop that comes
+  # as read is about to wait is passed on only once read returns: within 0.1 s.
+  until [[ -e \$ended ]]; do read -r -t 0.1 _ <&8; ((\$? > 128)) || break; done
+  [[ ! -e \$ended ]] || read -r status <"\$ended"
+  exit "\$status"
+fi
+exec python3 $(printf '%q' "$fakepi") arecord "\$@"
 EOF
   else
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
@@ -3943,18 +4008,21 @@ launch() {
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
     mapfile -t vars < <(driver_env "$dir" "$scenario")
-    fast_pid=
-    if [[ $scenario == *vendor-close* ]]; then
-      mkfifo "$dir/state/vendor-fast-ready"
-      exec 9<>"$dir/state/vendor-fast-ready"
-      env "${vars[@]}" python3 "$fakepi" vendor-fast-server >"$dir/vendor-fast.log" 2>&1 &
+    # resident is the fake that starts before the driver, where the scenario has one.
+    fast_pid='' resident=''
+    [[ $scenario != *vendor-close* ]] || resident=vendor-fast
+    [[ $scenario != *ready-recorder* ]] || resident=recorder
+    if [[ -n $resident ]]; then
+      mkfifo "$dir/state/$resident-ready"
+      exec 9<>"$dir/state/$resident-ready"
+      env "${vars[@]}" python3 "$fakepi" "$resident-server" >"$dir/$resident.log" 2>&1 &
       fast_pid=$!
-      if IFS= read -r -t 30 ready <&9; then
+      if IFS= read -r -t 120 ready <&9; then
         :
       else
         kill "$fast_pid" 2>/dev/null
         wait "$fast_pid" 2>/dev/null
-        printf 'vendor fake did not start; see %s\n' "$dir/vendor-fast.log" >"$dir/out"
+        printf 'the resident fake did not start; see %s\n' "$dir/$resident.log" >"$dir/out"
         printf '1\n' >"$dir/rc"
         exit 0
       fi
@@ -5299,19 +5367,20 @@ check_early_ack_cases() {
 }
 
 run_delivery_cases() {
-# The driver's waits for an event are its own 60 s, as in the write-acts cases.
+# The driver's waits for an event are its own 60 s, as in the write-acts cases. Each case's recorder
+# starts before its driver (ready-recorder).
 local scenario
 for scenario in record-uncertain record-pending record-empty pause-said pause-late pause-split-later pause-pending no-settled settled-incomplete; do
-  launch "delivery-$scenario" "delivery,live-render,clip-at-fork,$scenario" '' -- --question @question.wav --second-question @second.wav
+  launch "delivery-$scenario" "delivery,live-render,ready-recorder,clip-at-fork,$scenario" '' -- --question @question.wav --second-question @second.wav
 done
-launch delivery-pass 'delivery,live-render,clip-at-fork' '' -- --question @question.wav --second-question @second.wav
-launch delivery-pause-foreign-settled 'delivery,live-render,clip-at-fork,pause-foreign-settled' '' -- --question @question.wav --second-question @second.wav
+launch delivery-pass 'delivery,live-render,ready-recorder,clip-at-fork' '' -- --question @question.wav --second-question @second.wav
+launch delivery-pause-foreign-settled 'delivery,live-render,ready-recorder,clip-at-fork,pause-foreign-settled' '' -- --question @question.wav --second-question @second.wav
 for scenario in pass no-ready held-said inside ack row-early ready-inside reply; do
-  launch "late-$scenario" "late-answer,live-render,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
+  launch "late-$scenario" "late-answer,live-render,ready-recorder,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
 done
 # 40 s, so that the driver's first read begins before its timeout also where each command starts slowly.
-launch late-stale-record 'late-answer,live-render,late-stale-record' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 40
-launch late-overdue 'late-answer,live-render,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
+launch late-stale-record 'late-answer,live-render,ready-recorder,late-stale-record' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 40
+launch late-overdue 'late-answer,live-render,ready-recorder,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --answer-timeout 20
 run_wake_text_cases
 }
 
