@@ -9572,7 +9572,10 @@ check_agent_join_cases() {
 # active at the start (UNKNOWN before any change). seal-killed kills the driver while its first stop
 # of the unit holds, with its hold in the database and the .env on the loopback: the next run
 # refuses that .env, changing nothing; once the .env is put back by hand, as that refusal asks, the
-# run after it finds the hold the killed one left, drops it with the unit stopped, and passes. The
+# run after it finds the hold the killed one left, drops it with the unit stopped, and passes.
+# seal-sigpipe closes the driver's output once its hold is in, as a Ctrl-C that ends the tee the
+# output goes through does: the driver's next write finds no reader, and its exit still drops the
+# hold and puts the unit back. The
 # step's waits for the fake are the driver's 60 s, as in agent-join, and real, as these cases run at
 # the Pi's pace (pi_pace); a case whose step waits for a wait line or a recovery line that never
 # comes waits all of them.
@@ -9628,6 +9631,26 @@ EOF
   case_driver[seal-killed]=$root/seal-killed.sh
   # shellcheck disable=SC2086
   launch seal-killed seal-retry,seal-killed '' -- $seal_args --runs 1
+  # seal-sigpipe's driver: the driver's output through a reader that stops reading, and closes the
+  # pipe, at the line that says the step's hold is in; the driver's stderr goes to a file of the case.
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'driver=%q\n' "$driver"
+    cat <<'EOF'
+bash "$driver" "$@" </dev/null 2>"$GW_FAKE_STATE/driver-stderr" | {
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    [[ $line != *': the hold is in '* ]] || break
+  done
+}
+status=${PIPESTATUS[0]}
+printf 'TEST: seal-sigpipe: the output closed once the hold was in; the driver ended with status %s\n' "$status"
+exit "$status"
+EOF
+  } >"$root/seal-sigpipe.sh"
+  case_driver[seal-sigpipe]=$root/seal-sigpipe.sh
+  # shellcheck disable=SC2086
+  launch seal-sigpipe seal-retry,seal-sigpipe '' -- $seal_args --runs 1
 }
 
 # seal_triggers DB: how many triggers named as the seal-retry step's hold the database DB holds, or
@@ -9808,6 +9831,13 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_line seal-killed 'holds the hold accept_voice_seal_retry_hold, which an earlier run of this step left when it was killed before its exit dropped it; the step stops ghost-wispr.service, drops it, and starts ghost-wispr.service again'
   expect_line seal-killed 'PASS: seal-retry: the hold an earlier run left: stopped ghost-wispr.service, dropped the hold ('
   expect_exact_line seal-killed "$proven_one"
+  # A write to an output with no reader: the driver exits through its cleanup, which drops the hold
+  # and puts the unit back (the checks below), and ends with SIGPIPE's status.
+  expect_rc seal-sigpipe 141
+  expect_exact_line seal-sigpipe 'TEST: seal-sigpipe: the output closed once the hold was in; the driver ended with status 141'
+  calls=$(seal_unit_calls seal-sigpipe)
+  [[ $calls == 'restart stop start' ]] \
+    || check_failed "seal-sigpipe: the fake systemctl's restarts, stops and starts were: ${calls:-none}; want the restart onto the loopback and the restore's stop and start"
   # seal_triggers' control: a database with the hold in it reads 1, so a 0 below is a count.
   control_db="$root/seal-control.db"
   python3 - "$control_db" "$repo_root/deploy/pi/seal-hold.sql" <<'PY' || check_failed 'seal-retry: cannot put the hold in a control database'
@@ -9823,7 +9853,7 @@ PY
   # restore could not write it), the hold or the saved capture state other than the step found them,
   # the killed run's hold included. Only the cases that end in an UNKNOWN or a pass are checked for
   # a FAIL line.
-  for name in seal "${seal_scenarios[@]/#/seal-}" seal-session-active seal-killed; do
+  for name in seal "${seal_scenarios[@]/#/seal-}" seal-session-active seal-killed seal-sigpipe; do
     expect_no_line "$name" 'PERSON: '
     expect_no_words "$name"
     if [[ $name != seal-env-restore-fails ]]; then
@@ -9868,13 +9898,13 @@ PY
 # almost nothing. In part 3, 5 at a time beside write-acts and delivery, it made that part's job take
 # 18 minutes on CI, against about 3 without it (2027-01-02).
 # Part 6 holds the seal-retry section alone, at the Pi's pace (pi_pace), and runs voice_part_jobs[5]
-# of its cases at once, all 22 of them: each waits on the fake's refinements and restarts, six wait
+# of its cases at once, all 23 of them: each waits on the fake's refinements and restarts, six wait
 # 60 s for a line that never comes, and each computes little beside its driver's reads of the
 # journal.
 # GW_TEST_JOBS overrides any of them.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join seal-retry)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state' 'agent-join' 'seal-retry')
-readonly voice_part_jobs=('' 9 5 '' 10 22)
+readonly voice_part_jobs=('' 9 5 '' 10 23)
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }

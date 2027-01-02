@@ -1966,7 +1966,9 @@ write_event_scope=false
 on_exit() {
   local status=$?
   trap - EXIT
-  trap '' INT TERM HUP
+  # The cleanup runs to its end: a signal, or a write to an output whose reader has gone, does not
+  # stop it (a write there fails, and the cleanup goes on).
+  trap '' INT TERM HUP PIPE
   if [[ $step == write-acts && $write_tracking == true ]]; then
     stop_recording
     stop_poller
@@ -2063,6 +2065,11 @@ trap on_exit EXIT
 trap 'interrupted INT 130' INT
 trap 'interrupted TERM 143' TERM
 trap 'interrupted HUP 129' HUP
+# A write to an output whose reader has gone (the tee of "... | tee log" that a Ctrl-C ended) raises
+# SIGPIPE, which by default ends the driver with no cleanup. It exits through on_exit instead, as the
+# other signals do, with the status the signal gives (141), and prints nothing, since the output is
+# gone.
+trap 'exit 141' PIPE
 
 for command in curl jq python3 systemctl journalctl sudo; do
   command -v "$command" >/dev/null || refuse "missing required command: $command"
