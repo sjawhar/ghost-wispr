@@ -89,29 +89,32 @@ The header of this file says what the check does and what FILE holds.
 EOF
 }
 
-pass() { printf 'PASS: %s\n' "$*"; }
-note() { printf 'NOTE: %s\n' "$*"; }
+# Each verdict line goes to the driver's own standard output (out_fd), also from a function whose
+# output a caller redirects to a file, so that a FAIL, UNKNOWN or REFUSED line is never lost.
+exec {out_fd}>&1
+pass() { printf 'PASS: %s\n' "$*" >&"$out_fd"; }
+note() { printf 'NOTE: %s\n' "$*" >&"$out_fd"; }
 # check_failed: a FAIL that lets the driver read on; the exit status says it.
 failed=false
 check_failed() {
-  printf 'FAIL: %s\n' "$*"
+  printf 'FAIL: %s\n' "$*" >&"$out_fd"
   failed=true
 }
 fail() {
-  printf 'FAIL: %s\n' "$*"
+  printf 'FAIL: %s\n' "$*" >&"$out_fd"
   exit 1
 }
 unknown() {
-  printf 'UNKNOWN: %s\n' "$*"
+  printf 'UNKNOWN: %s\n' "$*" >&"$out_fd"
   exit 2
 }
 refuse() {
-  printf 'REFUSED: %s\n' "$*"
+  printf 'REFUSED: %s\n' "$*" >&"$out_fd"
   exit 1
 }
 usage_error() {
-  printf 'REFUSED: %s\n' "$1"
-  usage
+  printf 'REFUSED: %s\n' "$1" >&"$out_fd"
+  usage >&"$out_fd"
   exit 1
 }
 
