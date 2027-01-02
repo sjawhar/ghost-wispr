@@ -7294,13 +7294,14 @@ step_agent_join() {
   # The meeting the step starts, which is no test session: its words reach the page, and its end
   # ends each join. Its exit deletes each meeting the step recorded (join_cleanup), from here on.
   join_started=true
-  # The agents register with the hub before the meeting starts, so that the step plays --speech
-  # straight after its resume. The voice keeps its Envoy session id across the restart
-  # (voice_envoy_session_id in app_state), so the agents send to the session read before it.
+  # The unit restarts on the loopback, and a plain resume opens the capture (start_unit_run). The
+  # voice keeps its Envoy session id across the restart (voice_envoy_session_id in app_state), so
+  # the agents send to the session read before it.
+  start_voice_run "$loopback_mic" "$loopback_speaker"
+  # The agents start after the restart and the /ws subscription, so that no process the step starts
+  # in the background holds their input open: stop_agents ends each by the end of its input.
   start_agent A
   start_agent B
-  # The unit restarts on the loopback, and a plain resume opens the capture (start_unit_run).
-  start_voice_run "$loopback_mic" "$loopback_speaker"
   wait_capture_state capturing "$step: the meeting"
   speak_now
   wait_meeting
