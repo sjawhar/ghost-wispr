@@ -2,9 +2,11 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -198,6 +200,40 @@ func TestNoFirstCheckCarriesDeletedWords(t *testing.T) {
 	for after := 1; after <= reads; after++ {
 		if reviews, checks, _ := play(t, after); reviews != 0 || checks != 0 {
 			t.Errorf("deleted after read %d of %d: %d reviews and %d request checks hold the words", after, reads, reviews, checks)
+		}
+	}
+}
+
+// Each of the two requests to a model, asked on a meeting read before a delete,
+// goes out on none of its readings. The control: with no delete both go out.
+func TestNeitherRequestGoesOutAfterADelete(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		var reviews, checks atomic.Int32
+		set := New(&Config{Writer: &actWriter{}, Store: &runnerStore{},
+			NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+				reviews.Add(1)
+				return ProjectNamed, nil
+			},
+			RequestStands: func(context.Context, *ProjectQuestion) (StandsVerdict, error) {
+				checks.Add(1)
+				return Stands, nil
+			}})
+		m := newMeeting()
+		m.room("Wispr, the sink drips.")
+		m.room("File it in garden.")
+		c := m.call("call-1", "GARDEN", "The sink drips")
+		r := &review{key: "GARDEN", title: "The sink drips", talk: c.Talk, heard: c.Heard}
+		before, _ := r.read()
+		if deleted {
+			m.erase()
+		}
+		_, _, _, err := set.ask(context.Background(), r, before, nil)
+		if errors.Is(err, errErased) != deleted || (reviews.Load() == 0) != deleted {
+			t.Errorf("deleted %v: %d reviews went out, %v", deleted, reviews.Load(), err)
+		}
+		_, err = set.requestStands(context.Background(), r, before, nil, nil)
+		if errors.Is(err, errErased) != deleted || (checks.Load() == 0) != deleted {
+			t.Errorf("deleted %v: %d request checks went out, %v", deleted, checks.Load(), err)
 		}
 	}
 }
