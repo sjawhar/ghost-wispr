@@ -1007,7 +1007,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/joined-agents": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the agents that listen to a meeting",
-					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent.",
+					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent. The unit asks Envoy about each agent still listening at most once a minute for all readers, so what Envoy says of an agent (its title, or that it has gone) may be up to a minute old; the joins and leaves are read at each call.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -1032,7 +1032,7 @@ func OpenAPISpec() map[string]any {
 							},
 						},
 						"403": map[string]any{"description": "Invalid session id"},
-						"404": map[string]any{"description": "No such session"},
+						"404": map[string]any{"description": "No such session, or a discarded one, which has no page"},
 						"500": map[string]any{"description": "The sessions of the page, or their agents, could not be read"},
 					},
 				},

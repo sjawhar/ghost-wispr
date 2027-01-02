@@ -3920,10 +3920,11 @@ def echo_api(method, path, body, answer):
 
 # How many reads of the page give an agent an empty title in join-late-title. The JOIN reads the
 # agent's title from Envoy's registry (lookupTitle), and here that read did not answer in its 5 s.
-# Each page read reads the registry state of each open join too, and here the first
-# TITLE_LATE_READS of them do not answer either, so the page lists the join as the table holds it;
-# the next page read whose registry read answers fills the title. It is counted in reads, not in
-# milliseconds, so the step meets the same page on a fast machine and a loaded one.
+# The unit reads the registry state of each open join again for the page, at most once a minute for
+# each agent (voice, listedReadEvery), and in each round of the agent; until one of those reads
+# answers, the page lists the join as the table holds it. The fake gives the title after
+# TITLE_LATE_READS page reads. It is counted in reads, not in milliseconds, so the step meets the
+# same page on a fast machine and a loaded one; what it checks is that the step waits for the title.
 TITLE_LATE_READS = 3
 
 
