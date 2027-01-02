@@ -753,28 +753,40 @@ func TestAWakeFromBeforeAStopIsRefusedOutLoud(t *testing.T) {
 			t.Errorf("%d error sounds and refusals %q, want the control's one", n, lines)
 		}
 	})
-	t.Run("Wispr's own words, heard back from before the stop", func(t *testing.T) {
-		r := newLoopRig(t, false, nil)
-		c := r.wake("what is happening?")
-		const line = "Wispr here: the voice issue is in review."
-		id := c.startSpeaking(t)
-		if !c.send(TalkEvent{Kind: Said, Text: line, Speech: id}) {
-			t.Fatal("the loop did not take the voice's words")
-		}
-		c.endSpeaking(t, id)
-		r.clock.Advance(time.Second)
-		echo := r.result(line, true) // the Jabra's echo of it, captured before the stop
-		r.closeGate()
-		r.l.Heard(echo)
-		other := r.result("Wispr, and the budget?", true)
-		other.Closings = 0
-		r.l.Heard(other) // control: a wake from before the stop that opened nothing
-		eventually(t, "the control's refusal", func() bool { return len(refused(r)) >= 1 && r.count("error_sound") >= 1 })
-		drainRecord(t, r)
-		if n, lines := r.count("error_sound"), refused(r); n != 1 || len(lines) != 1 {
-			t.Errorf("%d error sounds and refusals %q, want the control's one", n, lines)
-		}
-	})
+	// The echo of an answer said at once falls near the exchange's own wake;
+	// that of an answer said two seconds after the wake does not, so only its
+	// being Wispr's own words keeps it from being refused.
+	for _, c := range []struct {
+		name        string
+		answerAfter time.Duration
+	}{
+		{"Wispr's own words, heard back from before the stop", 0},
+		{"Wispr's own words of a later answer, heard back from before the stop", 2 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newLoopRig(t, false, nil)
+			tk := r.wake("what is happening?")
+			r.clock.Advance(c.answerAfter)
+			const line = "Wispr here: the voice issue is in review."
+			id := tk.startSpeaking(t)
+			if !tk.send(TalkEvent{Kind: Said, Text: line, Speech: id}) {
+				t.Fatal("the loop did not take the voice's words")
+			}
+			tk.endSpeaking(t, id)
+			r.clock.Advance(time.Second)
+			echo := r.result(line, true) // the Jabra's echo of it, captured before the stop
+			r.closeGate()
+			r.l.Heard(echo)
+			other := r.result("Wispr, and the budget?", true)
+			other.Closings = 0
+			r.l.Heard(other) // control: a wake from before the stop that opened nothing
+			eventually(t, "the control's refusal", func() bool { return len(refused(r)) >= 1 && r.count("error_sound") >= 1 })
+			drainRecord(t, r)
+			if n, lines := r.count("error_sound"), refused(r); n != 1 || len(lines) != 1 {
+				t.Errorf("%d error sounds and refusals %q, want the control's one", n, lines)
+			}
+		})
+	}
 }
 
 // TestOwnSpeechWakesNothing fails if Wispr's own words, heard back, count as
