@@ -144,7 +144,7 @@ var (
 	callSubnet = netip.MustParsePrefix("10.126.0.64/26")
 	// podPrefixes are the Pod ranges the subnet routers route to the
 	// tailnet.
-	podPrefixes = []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("10.116.0.0/14")}
+	podPrefixes = []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("10.116.0.0/14"), netip.MustParsePrefix("10.16.0.0/12")}
 )
 
 func inPrefixes(prefixes []netip.Prefix, addr netip.Addr) bool {
