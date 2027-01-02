@@ -242,8 +242,18 @@ func TestTheRefinementAndTheSummaryReadTheLastTakesWords(t *testing.T) {
 // which transcribes "Base Late", the session must hold Late once; with none,
 // the summary must read Late.
 func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testing.T) {
-	for _, refine := range []bool{true, false} {
-		t.Run(map[bool]string{true: "with a refinement", false: "with no refinement"}[refine], func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		refine bool
+		stop   bool // the stop begins while they wait
+	}{
+		{"with a refinement", true, false},
+		{"with no refinement", false, false},
+		{"with a refinement, the stop while it waits", true, true},
+		{"with no refinement, the stop while the summary waits", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refine := tc.refine
 			within(t, time.Minute, func() {
 				synctest.Test(t, func(t *testing.T) {
 					recording := filepath.Join(t.TempDir(), "session.mp3")
@@ -291,12 +301,22 @@ func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testi
 						t.Fatalf("the end = %v", err)
 					}
 					synctest.Wait()
+					why := "while the last take's words waited behind the next session's flush"
+					stopped := make(chan error, 1)
+					if tc.stop {
+						why += ", once the stop had begun"
+						go func() { stopped <- manager.StopBackground(context.Background()) }()
+						synctest.Wait() // the stop waits for the words in the queue
+					}
 					close(store.release)
 					if err := <-flushed; err != nil {
 						t.Fatalf("the flush of Next = %v", err)
 					}
 					synctest.Wait()
-					if err := manager.StopBackground(context.Background()); err != nil {
+					if !tc.stop {
+						stopped <- manager.StopBackground(context.Background())
+					}
+					if err := <-stopped; err != nil {
 						t.Error(err)
 					}
 					store.mu.Lock()
@@ -314,13 +334,13 @@ func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testi
 						t.Fatalf("the session holds %q, and no refined segment: the refinement did not replace its words", texts)
 					}
 					if lates != 1 {
-						t.Errorf("the session holds %q, with Late %d times, want once: the refinement started while the last take's words waited behind the next session's flush", texts, lates)
+						t.Errorf("the session holds %q, with Late %d times, want once: the refinement started %s", texts, lates, why)
 					}
 					summarizer.mu.Lock()
 					read := strings.Join(summarizer.read, " | ")
 					summarizer.mu.Unlock()
 					if !strings.Contains(read, "Late") {
-						t.Errorf("the summary read %q, want Late in it: it read the session while the last take's words waited behind the next session's flush", read)
+						t.Errorf("the summary read %q, want Late in it: it read the session %s", read, why)
 					}
 				})
 			})
@@ -420,6 +440,18 @@ func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (str
 	return "title", "summary", "default", "{}", nil
 }
 
+// twelveSecondStream is a second live stream, 12 s into its capture, whose
+// count places a point at its own offset, as tenSecondStream does.
+type twelveSecondStream struct{}
+
+func (twelveSecondStream) CapturedSince(at time.Duration) time.Duration { return 12*time.Second - at }
+
+func (twelveSecondStream) Captured() time.Duration { return 12 * time.Second }
+
+func (twelveSecondStream) CapturedBefore(at time.Duration) time.Duration { return at }
+
+func (twelveSecondStream) MaxBehind() time.Duration { return time.Minute }
+
 // TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession
 // fails if a word captured before a session's recording closed, and
 // finalized after the last take of an end that came while the session's
@@ -436,7 +468,9 @@ func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (str
 // (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged). A word
 // captured before a resume that comes once the end has returned is under
 // the resume's floor, which main drops it by: it gets neither line, and no
-// session holds it.
+// session holds it, also when a second live stream starts and capture
+// resumes on it before the word comes on the first (main compares the word
+// with the floor whatever its stream).
 func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -447,18 +481,20 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 		buffered bool // a word waits in the buffer for the end to flush
 		moved    bool // the word goes to the next session, not lost
 		resume   bool // capture pauses and resumes once the end has returned
+		second   bool // then a second live stream starts, and capture pauses and resumes on it; the word comes on the first
 	}{
-		{"control: the start settled before the end, the word during the summary", "summary", 0, false, false, false, false, false},
-		{"the word during the discard of a short session", "discard", 3, false, true, false, true, false},
-		{"the word during the refinement's claim", "claim", 0, false, true, false, true, false},
-		{"the word during the summary", "summary", 0, false, true, false, true, false},
-		{"the word once the end has returned", "returned", 0, false, true, false, true, false},
-		{"a stop during the start, the word during the summary", "summary", 0, true, true, false, true, false},
-		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true, false},
-		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false, false},
-		{"a resume once the end has returned, the word under its floor", "returned", 0, false, true, false, false, true},
-		{"a stop during the start, a resume once it has returned, the word under its floor", "returned", 0, true, true, false, false, true},
-		{"the start settled before the end, a resume once it has returned, the word under its floor", "returned", 0, false, false, false, false, true},
+		{"control: the start settled before the end, the word during the summary", "summary", 0, false, false, false, false, false, false},
+		{"the word during the discard of a short session", "discard", 3, false, true, false, true, false, false},
+		{"the word during the refinement's claim", "claim", 0, false, true, false, true, false, false},
+		{"the word during the summary", "summary", 0, false, true, false, true, false, false},
+		{"the word once the end has returned", "returned", 0, false, true, false, true, false, false},
+		{"a stop during the start, the word during the summary", "summary", 0, true, true, false, true, false, false},
+		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true, false, false},
+		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false, false, false},
+		{"a resume once the end has returned, the word under its floor", "returned", 0, false, true, false, false, true, false},
+		{"a stop during the start, a resume once it has returned, the word under its floor", "returned", 0, true, true, false, false, true, false},
+		{"the start settled before the end, a resume once it has returned, the word under its floor", "returned", 0, false, false, false, false, true, false},
+		{"a resume once the end has returned, then one on a second stream, the word under their floors from the first", "returned", 0, false, true, false, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			within(t, time.Minute, func() {
@@ -522,11 +558,22 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 							manager.PauseCapture()
 							manager.ResumeCapture()
 						}
+						if tc.second {
+							manager.SetLiveStream(twelveSecondStream{})
+							manager.PauseCapture()
+							manager.ResumeCapture()
+						}
 					}
 					if entered != nil {
 						<-entered
 					}
-					if _, err := manager.MessageKept(spokenBy(t, 1, 5*time.Second, "Late")); err != nil {
+					late := spokenBy(t, 1, 5*time.Second, "Late")
+					if tc.second {
+						_, err := manager.MessageKeptOn(tenSecondStream{}, late)
+						if err != nil {
+							t.Error(err)
+						}
+					} else if _, err := manager.MessageKept(late); err != nil {
 						t.Error(err)
 					}
 					close(store.release)

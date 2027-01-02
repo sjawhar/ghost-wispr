@@ -65,7 +65,7 @@ type Manager struct {
 	resumes                        int                     // capture resumes so far
 	closings                       []*closing              // sessions ended whose last takes have not run; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
 	sealedClose                    sealedClose             // the close of the last session whose last take has run: a word from before it that no closing takes is lost (keptLocked)
-	resumeFloor                    sealedClose             // the floor the latest resume raised, on its live stream (ResumeCapture): a word from before it is dropped with no line, as on main (keptLocked)
+	resumeFloor                    time.Duration           // on the live stream's Captured() count, the floor the resumes raised, reset with the floor (SetLiveStream): a word the floor drops from under it is dropped with no line, as on main (keptLocked)
 	pausedWords                    []transcribe.Word       // words finalized during a pause that its resume found while the current session ended: they go to it (takeWordsLocked)
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
@@ -394,6 +394,7 @@ func (m *Manager) SetLiveStream(stream LiveStream) {
 	m.mu.Lock()
 	m.stream = stream
 	m.floor = 0 // a mark on the old stream's count
+	m.resumeFloor = 0
 	m.mu.Unlock()
 	if m.recorder == nil {
 		return
@@ -1088,17 +1089,20 @@ func (m *Manager) endSessionFrom(ctx context.Context, want string, duringStart b
 
 	// Both wait until no word the end took for the session waits in the
 	// queue of words to store: a take whose deadline passed left its words
-	// to the flush ahead of it (waitQueuedFor).
+	// to the flush ahead of it (waitQueuedFor). A stop does not cut that
+	// wait short: it waits for those words too.
 	if batchTranscriber != nil && strings.TrimSpace(end.audioPath) != "" {
 		m.Go(func(ctx context.Context) {
-			m.waitQueuedFor(ctx, sessionID)
-			m.runBatchRefinement(ctx, sessionID, end.audioPath)
+			if m.waitQueuedFor(sessionID) {
+				m.runBatchRefinement(ctx, sessionID, end.audioPath)
+			}
 		})
 	}
 
 	m.Go(func(ctx context.Context) {
-		m.waitQueuedFor(ctx, sessionID)
-		m.generateSummary(ctx, sessionID, startedAt)
+		if m.waitQueuedFor(sessionID) {
+			m.generateSummary(ctx, sessionID, startedAt)
+		}
 	})
 	return nil
 }
@@ -2186,7 +2190,7 @@ func (m *Manager) ResumeCapture() {
 	m.buffer.Flush()
 	if m.stream != nil {
 		m.floor = max(m.floor, m.stream.Captured())
-		m.resumeFloor = sealedClose{stream: m.stream, at: m.stream.Captured()}
+		m.resumeFloor = max(m.resumeFloor, m.stream.Captured())
 	}
 	m.resumes++
 	m.capturePaused = false
@@ -2386,19 +2390,27 @@ func (m *Manager) storeLateLocked(ctx context.Context, id string, take func() []
 }
 
 // waitQueuedFor waits until no words taken for session id wait in
-// flushQueue, or ctx ends. A take whose caller's deadline passed while the
-// words ahead of it were stored left its words there, to the flush ahead of
-// it (storeTakenLocked), and its end went on: the end's refinement and its
+// flushQueue, and reports whether none do; it gives up, and reports false,
+// once endsOver ends. A take whose caller's deadline passed while the words
+// ahead of it were stored left its words there, to the flush ahead of it
+// (storeTakenLocked), and its end went on: the end's refinement and its
 // summary wait here for them, so they read every word the session keeps. The
 // refinement would otherwise replace the session's words before such a word
-// is stored, and keep it twice.
-func (m *Manager) waitQueuedFor(ctx context.Context, id string) {
+// is stored, and keep it twice; the summary would read the session without
+// it. A stop cancels the background context but waits for those words too,
+// up to its limit, so the wait ends with endsOver, not with the stop's start.
+func (m *Manager) waitQueuedFor(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer m.wakeEndsAtDeadline(ctx)()
-	for ctx.Err() == nil && slices.ContainsFunc(m.flushQueue, func(queued *takenWords) bool { return queued.sessionID == id }) {
+	over := m.endsOver
+	defer m.wakeEndsAtDeadline(over)()
+	for slices.ContainsFunc(m.flushQueue, func(queued *takenWords) bool { return queued.sessionID == id }) {
+		if over.Err() != nil {
+			return false
+		}
 		m.endsDone.Wait()
 	}
+	return true
 }
 
 // beforeFloorLocked reports whether the point at seconds into stream was
@@ -2464,7 +2476,7 @@ func (m *Manager) afterFloorLocked(stream LiveStream, mr *api.MessageResponse) *
 // end that came while the start was under way: such an end, without its wait
 // for the start, found no row to end and left the recording open, and the
 // words went on to the next session, where they still go. A word captured
-// before the latest resume (resumeFloor) is dropped with no line either way,
+// before a resume's floor (resumeFloor) is dropped with no line either way,
 // as main drops it. It must be called with m.mu held.
 func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, late afterSeal) {
 	late.id = m.sealedClose.id
@@ -2476,8 +2488,9 @@ func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) (kept *
 		switch {
 		case m.keepLocked(stream, word):
 		case stream != m.sealedClose.stream || word.CapturedMid >= m.sealedClose.at:
-		case stream == m.resumeFloor.stream && word.CapturedMid < m.resumeFloor.at:
-			// Under a resume's floor: dropped with no line, as on main.
+		case word.CapturedMid < m.resumeFloor:
+			// Under a resume's floor: dropped with no line, as on main,
+			// which compares it with the floor whatever its stream.
 		case m.sealedClose.startWaited:
 			m.buffer.AddWords([]transcribe.Word{word})
 			late.moved++
