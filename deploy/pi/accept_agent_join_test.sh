@@ -273,8 +273,6 @@ def http(url):
     now = time.time()
     with state() as s:
         s["requests"].append(u.path + ("?" + u.query if u.query else ""))
-        if "meeting-changes" in s["scenario"] and s.get("change_due") and now >= s["change_due"]:
-            s["meeting"] = "20270102110000"
         if u.path == "/api/version":
             return 200, {"version": "dev", "commit": s["unit_commit"]}
         if u.path == "/api/status":
@@ -373,8 +371,11 @@ def dispatch(args):
                 if b.get("reads", True) and b.get("reads_round", round_number) == round_number:
                     log_read(s, b.get("reader") or opts["session"], b.get("read_session") or s["meeting"], 0,
                              int(at * 1000), at, b.get("late_reads", 0))
-                if has(s, "meeting-changes") and a["skills"] and not s.get("change_due"):
-                    s["change_due"] = now + 0.5
+                # meeting-changes: the unit records another meeting from the moment the last of the
+                # nine has the join request, so the driver's next read, as it waits for the joins,
+                # finds it with each of the nine asked.
+                if has(s, "meeting-changes") and set(s["nine"]) <= set(asked):
+                    s["meeting"] = "20270102110000"
             elif opts["body"] == LEAVE:
                 if b.get("leaves", True):
                     leave(s, opts["session"], at)
