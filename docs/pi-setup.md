@@ -3010,10 +3010,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 each asked through Dispatch, join a meeting that the unit records, read its lines from the unit's
 API, and leave. It runs on a tailnet member device, not on the Pi, from the root of a Ghost Wispr
 checkout at the commit the driver comes from, with `dispatch` signed in as a session whose
-credential may send to an agent (the person scope), `gh` signed in, and `jq`. It reaches the unit
-through Tailscale SSH as `ghost-wispr`, on the socket of the device's own `tailscaled`, and reads
-the unit's API on the Pi's loopback and the unit's journal there (`sudo -n journalctl`). It prints
-ids, counts and times, never a word of the meeting.
+credential may send to an agent (the person scope), and `gh` signed in. It needs `tailscale`,
+`jq`, `dispatch`, `git`, `base64` and `timeout` on the device, and `gh` for `--runs`.
+It reaches the unit through Tailscale SSH as `ghost-wispr`, on the socket of the device's own
+`tailscaled`, and reads the unit's API on the Pi's loopback and the unit's journal there
+(`sudo -n journalctl`, whose lines the Pi filters to the segments reads). It prints ids, counts and
+times, never a word of the meeting: it reads each range to a discard on the Pi, and of
+`GET /api/sessions/ID` it takes only the test session flag, which `jq` on the Pi picks out.
 
 ```bash
 git fetch origin
@@ -3036,16 +3039,21 @@ The agents file is JSON, and stays out of the checkout: it names private session
   keeps as the joined agent and logs as the reader. Each session must have started after the
   catalog's pin moved: the driver reads the start from the id, a version 7 UUID.
 - `control` is one agent session without the skill.
-- `exec` runs one shell command in the session's own environment: the driver adds the command as
-  one more argument, for example `["ssh", "HOST"]` or `[..., "--", "bash", "-lc"]`.
+- `exec` runs one shell command in the session's own environment, the environment and working
+  directory of the agent session's own process: the driver adds the command as one more argument.
+  A plain `["ssh", "HOST"]` is not that: a fresh ssh login reads the login's environment and
+  directory, not the session's, so the `GHOST_WISPR_HOST` and `omp skill list` preconditions would
+  read another environment. Use a command that runs its argument with the session process's
+  environment (`/proc/PID/environ`) in its directory, as the driver runs `agent-probe` with the
+  unit's.
 
 The driver names both revisions (`REVISIONS: driver R unit C`), then reads four preconditions and
-stops before it asks any agent anything if one fails: each session prints `GHOST_WISPR_HOST` as
-`https://` and `PI_HOST`; the catalog pins the plugin at the `pin` commit, each session started
-after that, and each lists `ghost-wispr` in `omp skill list` (the control session must not); the
-unit runs a commit that holds the driver's commit; and the unit records a meeting that is not a test
-session, whose list of joined agents answers. So run it during a meeting that people hold, not a
-test recording.
+stops before it asks any agent anything if one fails: each session, the control session too,
+prints `GHOST_WISPR_HOST` as `https://` and `PI_HOST`; the catalog pins the plugin at the `pin`
+commit, each session started after that, and each lists `ghost-wispr` in `omp skill list` (the
+control session must not); the unit runs a commit that holds the driver's commit; and the unit
+records a meeting that is not a test session, whose list of joined agents answers. So run it during
+a meeting that people hold, not a test recording.
 
 Then the control, in both directions. The driver's own test Envoy session (`ghost-wispr
 agent-probe` on the unit, as the unit runs it) sends the voice `JOIN`; the list must show it, the
@@ -3070,8 +3078,10 @@ Dispatch gives the session), waits for `done` on the terminal, and then for the 
 then it sends the session the leave request, and the list must drop it.
 
 Each run prints `PASS`, `FAIL`, `UNKNOWN`, `REFUSED` and `NOTE` lines and one `RESULT` line. Exit
-status: 0 all passed, 1 a check failed or the driver refused to start, 2 `UNKNOWN`. When the driver
-stops early, it sends each session it asked to join the leave request.
+status: 0 all passed, 1 a check failed or the driver refused to start, 2 `UNKNOWN`, 130 interrupted.
+A meeting that ends during the controls or the runs, or between two runs, is `UNKNOWN`: the joins
+the driver asked for were for that meeting. When the driver stops early, it sends each session it
+asked to join the leave request, and its test Envoy session sends `LEAVE`.
 
 ## Accept slice 1
 

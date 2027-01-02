@@ -20,9 +20,11 @@
 # plugin in it, and the commit of sjawhar/ghost-wispr the catalog must pin. agents are the nine
 # agent sessions, three in each of three groups (the places the sessions run), each by its Dispatch
 # session id, which is its Envoy session id, the reader id the unit logs. control is one agent
-# session without the skill. exec runs one shell command in that agent session's own environment:
-# the driver appends the command as one more argument (for example an ssh login to where the
-# session runs).
+# session without the skill. exec runs one shell command in that agent session's own environment,
+# the environment and working directory of the session's own process: the driver appends the
+# command as one more argument. A plain ssh login to where the session runs is not that: it reads
+# the login's environment, so preconditions 1 and 2 would read another environment than the
+# session's.
 #
 # With --runs N the driver first names both revisions: the driver's, the checkout's HEAD, with no
 # change under deploy/pi; and the unit's, the commit /api/version gives. Then it reads four
@@ -51,7 +53,8 @@
 # the list of agents that still listen (a row with no left_at: the list keeps the rows of agents that
 # left), and the journal must hold a segments read of the meeting with its session id as the reader.
 # Then each gets "Leave Ghost Wispr", and each that joined must drop from the list of agents that
-# still listen. The meeting must stay the one the run began in.
+# still listen. The meeting must stay the one the run began in: a meeting that ends during the
+# controls or the runs, or between two runs, stops the driver as UNKNOWN.
 #
 # --tell-agent SESSION is the tell_agent part, run once with a person at the unit: the person asks
 # the voice to have that agent join, and the agent must be in the list within the window; the driver
@@ -646,7 +649,7 @@ precondition_fails() {
   precondition_failed=true
 }
 
-# uuid_ms ID: the Unix ms a version 7 UUID carries; 1 for another UUID.
+# uuid_ms ID: prints the Unix ms a version 7 UUID carries; returns 1 for another UUID.
 uuid_ms() {
   [[ ${1:14:1} == 7 ]] || return 1
   printf '%s\n' "$((16#${1:0:8}${1:9:4}))"
