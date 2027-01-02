@@ -147,6 +147,9 @@ type fakeTalkVoice struct {
 	openEnded chan openEnd // each gated Open's end
 	talks     []*fakeTalk
 	opened    chan *fakeTalk
+	// wrap, when set, is the conversation Open returns for each fakeTalk:
+	// one that adds an engine's optional methods (Sayer, Instructs).
+	wrap func(*fakeTalk) Conversation
 }
 
 // openEnd is how a gated Open ended.
@@ -189,6 +192,9 @@ func (v *fakeTalkVoice) Open(ctx context.Context, s *Start) (Conversation, error
 	v.talks = append(v.talks, c)
 	v.mu.Unlock()
 	v.opened <- c
+	if v.wrap != nil {
+		return v.wrap(c), nil
+	}
 	return c, nil
 }
 

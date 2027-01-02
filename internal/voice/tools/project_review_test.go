@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,14 +23,31 @@ func roomNamedIt(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 }
 
 // waitsForGarden reports whether out has another issue wait for the answer about
-// GARDEN, and sends no question itself.
+// GARDEN, and sends no question itself: the voice is told that this call adds
+// none, and to call again once the room has answered.
 func waitsForGarden(out string) bool {
-	return strings.Contains(out, "at a time, and first about GARDEN") && !strings.Contains(out, "Do you mean")
+	return strings.Contains(out, "at a time, and first about GARDEN. This call adds no question. When they have answered, call file_issue again for the GARDEN issue") && !strings.Contains(out, "Do you mean")
 }
 
-// byKeyAlone reports whether out has the room say key, and sends no question.
+// byKeyAlone reports whether out has the room say key, in the review's refused
+// text or in the unit's sentence, and sends no question.
 func byKeyAlone(out, key string) bool {
-	return strings.Contains(out, "saying the project's key, "+key+",") && !strings.Contains(out, "Do you mean")
+	return (strings.Contains(out, "saying the project's key, "+key+",") || sentenceTold(out, key)) && !strings.Contains(out, "Do you mean")
+}
+
+// sentenceTold reports whether out, a result's output, has the voice say the
+// unit's sentence about key as it is written.
+func sentenceTold(out, key string) bool {
+	return strings.Contains(out, `Tell the room exactly this: \"`+KeySentence(key)+`\"`)
+}
+
+// toldIn reports whether out holds want. A want that has the room say a key,
+// "saying the project's key, KEY", holds in either text that does (byKeyAlone).
+func toldIn(out, want string) bool {
+	if key, ok := strings.CutPrefix(want, "saying the project's key, "); ok {
+		return byKeyAlone(out, strings.TrimSuffix(key, ","))
+	}
+	return strings.Contains(out, want)
 }
 
 // always is a review that gives every filing the same verdict.
@@ -42,17 +60,41 @@ func always(v ProjectVerdict) func(context.Context, *ProjectQuestion) (ProjectVe
 func reviewedCall(t *testing.T, review func(context.Context, *ProjectQuestion) (ProjectVerdict, error), heard, args string) (Result, *actWriter, *actStore) {
 	t.Helper()
 	writer, store := &actWriter{}, &actStore{}
-	set := New(&Config{Writer: writer, Store: store, NamesProject: review, Logf: t.Logf, ProjectKeys: func() []string { return []string{"GARDEN", "KITCHEN"} }})
+	set := New(&Config{Writer: writer, Store: store, RequestStands: standsToAll, NamesProject: review, Logf: t.Logf, ProjectKeys: func() []string { return []string{"GARDEN", "KITCHEN"} }})
 	result := set.Run(context.Background(), Call{ID: "call-1", Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: 1,
 		At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Heard: heard})
 	return result, writer, store
 }
 
+// toldTo is what call n was told in told, as playOrder gives it.
+func toldTo(told []string, n int) string {
+	for _, line := range told {
+		if strings.HasPrefix(line, strconv.Itoa(n)+" ") {
+			return line
+		}
+	}
+	return ""
+}
+
+// byLastAnswer is a review that reads the conversation as the voice's last
+// question and the room's words after it (lastAnswer): a yes files when the
+// answer ends with "Yes." to the question about the project chosen, or when the
+// answer has the key in any form, a longer word included.
+func byLastAnswer(q *ProjectQuestion) ProjectVerdict {
+	asked, answer, _ := lastAnswer(q)
+	if asked == q.Chosen && strings.HasSuffix(answer, "Yes.") || strings.Contains(strings.ToUpper(answer), q.Chosen) {
+		return ProjectNamed
+	}
+	return ProjectUnsure
+}
+
 // A project the voice chose is filed in only when the review says that the room
-// named it. On a no the voice is sent to ask which project; when the review is
-// unsure, to ask whether the room means this one, by its key. A unit with no
-// review set, or whose review gives none of the three verdicts, files nothing.
-// The first case is the control: a review that says yes files the same guess.
+// named it. On a no the voice is sent to ask which project, and on a refusal it
+// is told that only the key files there; when the review is unsure, to ask
+// whether the room means this one, by its key. A unit with no review set, or
+// whose review gives none of the verdicts, files nothing. For the latter the
+// voice is told that the check gave no verdict: the model did answer. The first
+// case is the control: a review that says yes files the same guess.
 func TestFileIssueFilesOnlyWhereTheReviewSaysTheRoomNamedTheProject(t *testing.T) {
 	const heard, guess = "Wispr, the garden gate sticks. Please file an issue.", `{"project":"garden","title":"The gate sticks"}`
 	for _, tc := range []struct {
@@ -64,8 +106,9 @@ func TestFileIssueFilesOnlyWhereTheReviewSaysTheRoomNamedTheProject(t *testing.T
 	}{
 		{"control: yes", roomNamedIt, StatusOK, 1, ""},
 		{"no", always(ProjectNotNamed), StatusRefused, 0, "which project"},
+		{"refused", always(ProjectRefused), StatusRefused, 0, "only saying the project's key, GARDEN, files the issue there"},
 		{"unsure", always(ProjectUnsure), StatusRefused, 0, "Do you mean the GARDEN project?"},
-		{"no verdict", always(""), StatusError, 0, "nothing was filed"},
+		{"no verdict", always(""), StatusError, 0, "the check whether the room named this project gave no verdict"},
 		{"no review is set", nil, StatusError, 0, "nothing was filed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,65 +127,65 @@ func TestFileIssueFilesOnlyWhereTheReviewSaysTheRoomNamedTheProject(t *testing.T
 }
 
 // After an unsure review the issue is filed once, on the room's yes, and on
-// nothing else. The unit gives the reviewer the question and only what the room
-// said since, and takes no yes when the room said nothing since. The reviewer
-// here takes "Yes." for a yes, and an empty answer too, which the unit must not.
+// nothing else. The review reads the request, the voice's question and what the
+// room said after it, in order. The yes is spent once its issue is filed: a call
+// for another issue in the project gets a question of its own.
 func TestAnUnsureProjectIsFiledOnceAndOnlyOnTheRoomsYes(t *testing.T) {
-	const request, args = "Wispr, the garden gate sticks. Please file an issue.", `{"project":"GARDEN","title":"The gate sticks"}`
-	const question = "Do you mean the GARDEN project?"
+	const request, question = "Wispr, the garden gate sticks. Please file an issue.", "Do you mean the GARDEN project?"
 	for _, tc := range []struct {
-		name     string
-		heard    string // what the room had said in the exchange by the second call
-		exchange int
-		asked    string // the question and the answer that the reviewer gets then
-		answer   string
-		filed    int
+		name   string
+		answer func(m *meeting)
+		filed  int
 	}{
-		{"yes", request + " Yes.", 1, question, "Yes.", 1},
-		{"yes, and the recorder rewrote the request", "Wispr, the Garden gate sticks, please file an issue. Yes.", 1, question, "Yes.", 1},
-		{"yes, in the next exchange", "Yes.", 2, question, "Yes.", 1},
-		{"no", request + " No.", 1, question, "No.", 0},
-		{"another topic", request + " So, who books the room?", 1, question, "So, who books the room?", 0},
-		{"the room has not answered", request, 1, question, "", 0},
-		{"a yes two exchanges later answers something else", "Yes.", 3, "", "", 0},
+		{"yes", func(m *meeting) { m.room("Yes.") }, 1},
+		{"yes, and the recorder rewrote the request", func(m *meeting) {
+			m.rewrite(1, "Wispr, the Garden gate sticks, please file an issue.")
+			m.room("Yes.")
+		}, 1},
+		{"yes, in the next exchange", func(m *meeting) { m.next(); m.room("Wispr, yes.") }, 1},
+		{"no", func(m *meeting) { m.room("No.") }, 0},
+		{"another topic", func(m *meeting) { m.room("So, who books the room?") }, 0},
+		{"the room has not answered", func(*meeting) {}, 0},
+		{"a yes two exchanges later answers something else", func(m *meeting) { m.next(); m.next(); m.room("Wispr, yes.") }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var asked []ProjectQuestion
-			writer := &actWriter{}
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				asked = append(asked, *q)
-				if q.Asked != "" && (q.Answer == "Yes." || q.Answer == "") {
-					return ProjectNamed, nil
-				}
-				return ProjectUnsure, nil
+			var asked []*ProjectQuestion
+			writer, m := &actWriter{}, newMeeting()
+			var mu sync.Mutex // a call's readings are reviewed side by side
+			set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: func(ctx context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+				mu.Lock()
+				asked = append(asked, q)
+				mu.Unlock()
+				return idealReview(ctx, q)
 			}})
-			call := func(id, args, heard string, exchange int) Result {
-				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: exchange, Heard: heard})
-			}
-			if first := call("call-1", args, request, 1); first.Status != StatusRefused || !strings.Contains(first.Output, question) || len(writer.issues) != 0 {
+			m.room(request)
+			first := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+			if first.Status != StatusRefused || !strings.Contains(first.Output, question) || len(writer.issues) != 0 {
 				t.Fatalf("the first call: %+v, writes %+v; want the question %q and no write", first, writer.issues, question)
 			}
-			second := call("call-2", args, tc.heard, tc.exchange)
+			m.wispr(spoken(first))
+			tc.answer(m)
+			second := set.Run(context.Background(), m.call("call-2", "GARDEN", "The gate sticks"))
 			if len(writer.issues) != tc.filed || (second.Status == StatusOK) != (tc.filed == 1) {
 				t.Fatalf("the second call: %+v, writes %+v; want %d issues", second, writer.issues, tc.filed)
 			}
-			if len(asked) != 2 || asked[1].Asked != tc.asked || asked[1].Answer != tc.answer {
-				t.Fatalf("the reviewer was asked %+v; want, the second time, the question %q and the answer %q", asked, tc.asked, tc.answer)
+			var want []Said
+			for _, l := range m.talk(1).Lines {
+				want = append(want, Said{l.Exchange, []string{"room", "assistant"}[l.Speaker], l.Words})
 			}
-			if tc.asked != "" && asked[1].Room != request {
-				t.Fatalf("the reviewer got the room's words %q; want those before the question, %q", asked[1].Room, request)
+			if len(asked) != 2 || !slices.Equal(asked[1].Conversation, want) {
+				t.Fatalf("the reviewer was asked %+v; want, the second time, the conversation %+v", asked, want)
 			}
 			if tc.filed == 0 {
 				return
 			}
-			// The same call again is not reviewed: its issue is there.
-			if again := call("call-3", args, tc.heard, tc.exchange); again.Status != StatusRefused || !strings.Contains(again.Output, "TEST-9") || len(asked) != 2 {
+			m.wispr(spoken(second))
+			if again := set.Run(context.Background(), m.call("call-3", "GARDEN", "The gate sticks")); again.Status != StatusRefused || !strings.Contains(again.Output, "TEST-9") || len(asked) != 2 {
 				t.Fatalf("the same call again: %+v, after %d reviews; want the issue that is filed, and no review", again, len(asked))
 			}
-			// The yes is spent: a call for another issue is a new question.
-			other := call("call-4", `{"project":"GARDEN","title":"The lamp is out"}`, tc.heard, tc.exchange)
-			if other.Status != StatusRefused || len(writer.issues) != 1 || asked[2].Asked != "" {
-				t.Fatalf("a call for another issue: %+v, writes %+v, asked %+v; want no second issue on the same yes", other, writer.issues, asked[2])
+			other := set.Run(context.Background(), m.call("call-4", "GARDEN", "The lamp is out"))
+			if other.Status != StatusRefused || len(writer.issues) != 1 || !strings.Contains(other.Output, question) {
+				t.Fatalf("a call for another issue: %+v, writes %+v; want no second issue on the same yes, and the question", other, writer.issues)
 			}
 		})
 	}
@@ -152,25 +195,25 @@ func TestAnUnsureProjectIsFiledOnceAndOnlyOnTheRoomsYes(t *testing.T) {
 // on the room's one yes file one issue.
 func TestTwoCallsAtOnceOnOneYesFileOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const request = "Wispr, the garden gate sticks. Please file an issue."
-		both := make(chan struct{})
-		writer := &actWriter{}
-		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-			if q.Asked == "" {
+		both, writer, m := make(chan struct{}), &actWriter{}, newMeeting()
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			if _, answer, _ := lastAnswer(q); answer == "" {
 				return ProjectUnsure, nil
 			}
 			<-both
 			return ProjectNamed, nil
 		}})
-		call := func(id, heard string) Result {
-			return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-		}
-		if first := call("call-1", request); first.Status != StatusRefused {
+		m.room("Wispr, the garden gate sticks. Please file an issue.")
+		first := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+		if first.Status != StatusRefused {
 			t.Fatalf("the first call: %+v; want the question", first)
 		}
+		m.wispr(spoken(first))
+		m.room("Yes.")
 		results := make(chan Result, 2)
 		for _, id := range []string{"call-2", "call-3"} {
-			go func() { results <- call(id, request+" Yes.") }()
+			c := m.call(id, "GARDEN", "The gate sticks")
+			go func() { results <- set.Run(context.Background(), c) }()
 		}
 		synctest.Wait() // both are in their reviews
 		close(both)
@@ -182,35 +225,37 @@ func TestTwoCallsAtOnceOnOneYesFileOnce(t *testing.T) {
 	})
 }
 
-// A yes still files its issue when a call for another issue ends while the yes
-// is in its review. The other issue gets no question: a yes could then be to
-// either one.
+// A yes still files its issue when a call for another project's issue ends
+// while the yes is in its review. That call gets its own question: the review
+// sees which question a yes follows.
 func TestAYesHoldsWhenAnotherCallAsksMeanwhile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const request = "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."
-		review := make(chan struct{})
-		writer := &actWriter{}
-		set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-			if q.Asked == "" || q.Chosen != "GARDEN" {
-				return ProjectUnsure, nil
+		review, writer, m := make(chan struct{}), &actWriter{}, newMeeting()
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(ctx context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			if _, answer, _ := lastAnswer(q); q.Chosen == "GARDEN" && answer == "Yes." {
+				<-review
 			}
-			<-review
-			return ProjectNamed, nil
+			return idealReview(ctx, q)
 		}})
-		call := func(id, args, heard string) Result {
-			return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-		}
-		const garden, kitchen = `{"project":"GARDEN","title":"The gate sticks"}`, `{"project":"KITCHEN","title":"The tap drips"}`
-		if first := call("call-1", garden, request); first.Status != StatusRefused {
+		m.room("Wispr, the gate sticks and the tap drips. Please file two issues.")
+		if first := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")); first.Status != StatusRefused {
 			t.Fatalf("the first call: %+v; want the question", first)
+		} else {
+			m.wispr(spoken(first))
 		}
-		call("call-2", kitchen, request) // waits for the answer about GARDEN
+		if out := set.Run(context.Background(), m.call("call-2", "KITCHEN", "The tap drips")).Output; !waitsForGarden(out) {
+			t.Fatalf("KITCHEN before the answer: %s; want it to wait for GARDEN", out)
+		}
+		m.room("Yes.")
 		yes := make(chan Result, 1)
-		go func() { yes <- call("call-3", garden, request+" Yes.") }()
+		garden := m.call("call-3", "GARDEN", "The gate sticks")
+		go func() { yes <- set.Run(context.Background(), garden) }()
 		synctest.Wait() // the yes is in its review
-		if other := call("call-4", kitchen, request+" Yes."); !byKeyAlone(string(other.Output), "KITCHEN") {
-			t.Fatalf("the other issue: %+v; want its key asked for, and no question", other)
+		other := set.Run(context.Background(), m.call("call-4", "KITCHEN", "The tap drips"))
+		if !strings.Contains(other.Output, "Do you mean the KITCHEN project?") {
+			t.Fatalf("the other issue: %+v; want its question", other)
 		}
+		m.wispr(spoken(other))
 		close(review)
 		if got := <-yes; got.Status != StatusOK || len(writer.issues) != 1 || writer.issues[0].Project != "GARDEN" {
 			t.Fatalf("the yes: %+v, writes %+v; want the GARDEN issue filed", got, writer.issues)
@@ -221,38 +266,20 @@ func TestAYesHoldsWhenAnotherCallAsksMeanwhile(t *testing.T) {
 // One request can ask for two issues whose projects are both unclear. The room
 // is asked about one at a time, so its yes has one meaning.
 func TestTheRoomIsAskedAboutOneProjectAtATime(t *testing.T) {
-	const request = "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."
-	writer := &actWriter{}
-	set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-		switch {
-		case q.Answer == "":
-			return ProjectUnsure, nil
-		case strings.Contains(q.Asked, q.Chosen):
-			return ProjectNamed, nil
-		}
-		return ProjectNotNamed, nil
-	}})
-	call := func(id, project, title, heard string) Result {
-		args := `{"project":"` + project + `","title":"` + title + `"}`
-		return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-	}
-	garden := call("call-1", "GARDEN", "The gate sticks", request)
-	kitchen := call("call-2", "KITCHEN", "The tap drips", request)
-	if out := string(garden.Output); garden.Status != StatusRefused || !strings.Contains(out, "Do you mean the GARDEN project?") {
-		t.Errorf("the GARDEN call: %+v; want its question", garden)
-	}
-	if out := string(kitchen.Output); kitchen.Status != StatusRefused || !waitsForGarden(out) {
-		t.Errorf("the KITCHEN call: %+v; want it to wait for GARDEN, with no question", kitchen)
-	}
+	rig := orderRig{request: "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."}
 	// The room says yes, and the voice calls for the other issue first.
-	if r := call("call-3", "KITCHEN", "The tap drips", request+" Yes."); r.Status != StatusRefused || len(writer.issues) != 0 {
-		t.Fatalf("a yes to GARDEN on the KITCHEN call: %+v, writes %+v; want nothing filed", r, writer.issues)
+	filed, told := rig.play(t, "GARDEN/The gate sticks|KITCHEN/The tap drips|Yes.|KITCHEN/The tap drips|GARDEN/The gate sticks|KITCHEN/The tap drips")
+	if !strings.Contains(toldTo(told, 1), "Do you mean the GARDEN project?") || !waitsForGarden(toldTo(told, 2)) {
+		t.Errorf("before the answer: %q; want the question about GARDEN, and KITCHEN waiting for it", told[:2])
 	}
-	if r := call("call-4", "GARDEN", "The gate sticks", request+" Yes."); r.Status != StatusOK || len(writer.issues) != 1 || writer.issues[0].Project != "GARDEN" {
-		t.Fatalf("a yes to GARDEN on the GARDEN call: %+v, writes %+v; want one GARDEN issue", r, writer.issues)
+	if out := toldTo(told, 3); strings.Contains(out, `"key"`) {
+		t.Errorf("a yes to GARDEN on the KITCHEN call: %s; want nothing filed", out)
 	}
-	if r := call("call-5", "KITCHEN", "The tap drips", request+" Yes."); r.Status != StatusRefused || !strings.Contains(string(r.Output), "Do you mean the KITCHEN project?") {
-		t.Fatalf("the KITCHEN call after GARDEN was filed: %+v; want its question", r)
+	if out := toldTo(told, 5); !strings.Contains(out, "Do you mean the KITCHEN project?") {
+		t.Errorf("the KITCHEN call after GARDEN was filed: %s; want its question", out)
+	}
+	if !slices.Equal(filed, []string{"GARDEN/The gate sticks"}) {
+		t.Errorf("filed %q; want the GARDEN issue alone\n%s", filed, strings.Join(told, "\n"))
 	}
 }
 
@@ -260,84 +287,42 @@ func TestTheRoomIsAskedAboutOneProjectAtATime(t *testing.T) {
 // replace the question of the other, also when the room spoke in between: the
 // voice has been told to ask the first, and the room has not heard it yet.
 func TestACallMadeBeforeTheQuestionDoesNotReplaceIt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const request = "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."
-		review := make(chan struct{})
-		writer := &actWriter{}
-		set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-			if q.Chosen == "KITCHEN" {
-				<-review
-			}
-			return ProjectUnsure, nil
-		}})
-		heard := request
-		call := func(id, project, title string) Result {
-			args := `{"project":"` + project + `","title":"` + title + `"}`
-			return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: 1, Heard: request, HeardNow: func() string { return heard }})
-		}
-		kitchen := make(chan Result, 1)
-		go func() { kitchen <- call("call-2", "KITCHEN", "The tap drips") }()
-		synctest.Wait() // it is in its review
-		garden := call("call-1", "GARDEN", "The gate sticks")
-		heard = request + " Thanks."
-		close(review)
-		if out := string(garden.Output); !strings.Contains(out, "Do you mean the GARDEN project?") {
-			t.Errorf("the GARDEN call: %s; want its question", out)
-		}
-		if out := string((<-kitchen).Output); !waitsForGarden(out) {
-			t.Errorf("the KITCHEN call: %s; want it to wait for GARDEN, with no question", out)
-		}
-	})
+	rig := orderRig{judge: func(*ProjectQuestion) ProjectVerdict { return ProjectUnsure }}
+	_, told := rig.play(t, "hold KITCHEN/The tap drips|quiet GARDEN/The gate sticks|Thanks.|end 1|say 2")
+	if out := toldTo(told, 2); !strings.Contains(out, "Do you mean the GARDEN project?") {
+		t.Errorf("the GARDEN call: %s; want its question", out)
+	}
+	if out := toldTo(told, 1); !waitsForGarden(out) {
+		t.Errorf("the KITCHEN call: %s; want it to wait for GARDEN, with no question", out)
+	}
 }
 
 // Two unclear issues whose calls come one after the other: a late word of the
-// request between the calls is no answer to the first question, so the second
-// call waits for it too. The second issue gets its own question once the first
-// was filed. While the first is open, only the key files the second.
+// request, before the voice said the first question, is no answer to it, so the
+// second call waits for it too. The second issue gets its own question once the
+// first was filed, or once the room has answered the first question.
 func TestALateWordBetweenTwoCallsDoesNotReplaceTheQuestion(t *testing.T) {
-	const request = "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."
+	rig := orderRig{request: "Wispr, the garden gate sticks and the kitchen tap drips. Please file two issues."}
+	const waiting = "quiet GARDEN/The gate sticks|Thanks.|KITCHEN/The tap drips|KITCHEN/The tap drips|say 1"
 	for _, tc := range []struct {
-		answer string
-		filed  []string
-	}{{" Yes.", []string{"GARDEN"}}, {" No, leave the gate.", []string{"KITCHEN"}}} {
-		t.Run(tc.answer, func(t *testing.T) {
-			writer := &actWriter{}
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				if strings.Contains(q.Asked, q.Chosen) && q.Answer == "Yes." || strings.HasSuffix(q.Answer, "Kitchen.") && q.Chosen == "KITCHEN" {
-					return ProjectNamed, nil
-				}
-				return ProjectUnsure, nil
-			}})
-			call := func(id, project, title, heard string) string {
-				args := `{"project":"` + project + `","title":"` + title + `"}`
-				return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: 1, Heard: heard}).Output)
+		order string
+		filed []string
+	}{
+		{waiting + "|Yes.|GARDEN/The gate sticks|KITCHEN/The tap drips", []string{"GARDEN/The gate sticks"}},
+		{waiting + "|No, leave the gate.|KITCHEN/The tap drips|Kitchen.|KITCHEN/The tap drips", []string{"KITCHEN/The tap drips"}},
+	} {
+		filed, told := rig.play(t, tc.order)
+		for _, n := range []int{2, 3} {
+			if out := toldTo(told, n); !waitsForGarden(out) {
+				t.Errorf("%s: call %d: %s; want it to wait for GARDEN, with no question", tc.order, n, out)
 			}
-			call("call-1", "GARDEN", "The gate sticks", request)
-			heard := request + " Thanks."
-			for _, id := range []string{"call-2", "call-3"} {
-				if out := call(id, "KITCHEN", "The tap drips", heard); !waitsForGarden(out) {
-					t.Fatalf("%s, for KITCHEN with no answer yet: %s; want it to wait for GARDEN, with no question", id, out)
-				}
-			}
-			if tc.answer == " Yes." {
-				call("call-4", "GARDEN", "The gate sticks", request+tc.answer)
-				if out := call("call-5", "KITCHEN", "The tap drips", heard+tc.answer); !strings.Contains(out, "Do you mean the KITCHEN project?") {
-					t.Errorf("KITCHEN after GARDEN was filed: %s; want its question", out)
-				}
-			} else {
-				if out := call("call-4", "KITCHEN", "The tap drips", heard+tc.answer); !byKeyAlone(out, "KITCHEN") {
-					t.Errorf("KITCHEN after the answer %q: %s; want its key asked for, and no question", tc.answer, out)
-				}
-				call("call-5", "KITCHEN", "The tap drips", heard+tc.answer+" Kitchen.")
-			}
-			var filed []string
-			for _, issue := range writer.issues {
-				filed = append(filed, issue.Project)
-			}
-			if !slices.Equal(filed, tc.filed) {
-				t.Errorf("after %q filed in %q; want %q", tc.answer, filed, tc.filed)
-			}
-		})
+		}
+		if out := toldTo(told, 5); !strings.Contains(out, "Do you mean the KITCHEN project?") && !strings.Contains(toldTo(told, 4), "Do you mean the KITCHEN project?") {
+			t.Errorf("%s: KITCHEN after the answer about GARDEN: %q; want its question", tc.order, told)
+		}
+		if !slices.Equal(filed, tc.filed) {
+			t.Errorf("%s: filed %q; want %q", tc.order, filed, tc.filed)
+		}
 	}
 }
 
@@ -364,72 +349,118 @@ func TestALongerWordThanTheKeyIsAskedAbout(t *testing.T) {
 		{"the key said another way", "OPS", "Wispr, put it in operations, the rule skips the weekend.", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writer := &actWriter{}
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: roomNamedIt})
-			call := func(id, heard string) Result {
-				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + tc.project + `","title":"It is broken"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-			}
-			first := call("call-1", tc.room)
-			if asks := strings.Contains(string(first.Output), "Do you mean the "+tc.project+" project?"); asks != tc.asks || (len(writer.issues) == 0) != tc.asks {
+			writer, m := &actWriter{}, newMeeting()
+			set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
+			m.room(tc.room)
+			first := set.Run(context.Background(), m.call("call-1", tc.project, "It is broken"))
+			if asks := strings.Contains(first.Output, "Do you mean the "+tc.project+" project?"); asks != tc.asks || (len(writer.issues) == 0) != tc.asks {
 				t.Fatalf("%q: %+v, writes %+v; want a question %v", tc.room, first, writer.issues, tc.asks)
 			}
 			if !tc.asks {
 				return
 			}
+			m.wispr(spoken(first))
 			// The review can take the same name in the answer for a yes too.
-			again := tc.room + " No, I mean " + strings.Fields(tc.room[strings.Index(tc.room, " the ")+5:])[0] + "."
-			if r := call("call-2", again); r.Status != StatusRefused || len(writer.issues) != 0 {
-				t.Fatalf("%q: %+v, writes %+v; want nothing filed", again, r, writer.issues)
+			m.room("No, I mean " + strings.Fields(tc.room[strings.Index(tc.room, " the ")+5:])[0] + ".")
+			again := set.Run(context.Background(), m.call("call-2", tc.project, "It is broken"))
+			if again.Status != StatusRefused || len(writer.issues) != 0 {
+				t.Fatalf("the same name in the answer: %+v, writes %+v; want nothing filed", again, writer.issues)
 			}
-			if r := call("call-3", again+" Yes."); r.Status != StatusOK || len(writer.issues) != 1 {
+			m.wispr(spoken(again))
+			m.room("Yes.")
+			if r := set.Run(context.Background(), m.call("call-3", tc.project, "It is broken")); r.Status != StatusOK || len(writer.issues) != 1 {
 				t.Fatalf("the yes: %+v, writes %+v; want one issue", r, writer.issues)
 			}
 		})
 	}
 }
 
+// A yes of the review files nothing when the room said the key only as the start
+// of a longer word: "website" is not the WEB project, so the voice asks whether
+// the room means it. The control: "web" files once.
+func TestAYesForAWordThatStartsWithTheKeyFilesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		said  string
+		filed int
+	}{
+		{"website", 0},
+		{"web", 1},
+	} {
+		writer, m := &actWriter{}, newMeeting()
+		set := New(&Config{Writer: writer, Store: &actStore{}, ProjectKeys: func() []string { return []string{"WEB", "DOCS"} }, RequestStands: standsToAll, NamesProject: roomNamedIt})
+		m.room("Wispr, the login page is slow. File it in " + tc.said + ".")
+		r := set.Run(context.Background(), m.call("call-1", "WEB", "The login page is slow"))
+		if len(writer.issues) != tc.filed || tc.filed == 0 && !strings.Contains(r.Output, "Do you mean the WEB project?") {
+			t.Errorf("%q: %s, filed %d; want %d, and the question where nothing is filed", tc.said, r.Output, len(writer.issues), tc.filed)
+		}
+	}
+}
+
 // A longer form of a key files when the room said the key too: "The garden gate
 // sticks. Gardens." is for GARDEN. It files neither project when that form is, or
-// starts, another project's key: the room can mean either.
+// starts, another project's key, or the other way round: the room can mean
+// either. A correction after a no is no surer.
 func TestALongerFormThatCanBeAnotherKeyFilesNeither(t *testing.T) {
-	const said = " The garden gate sticks. Gardens."
+	const said = "The garden gate sticks. Gardens."
 	for name, tc := range map[string]struct {
 		keys, calls []string // the projects that there are, and those that a call names
 		said        string
 		files       bool
 	}{
-		"no other key":                     {[]string{"GARDEN", "DOCS"}, []string{"GARDEN"}, said, true},
-		"the form is another key":          {[]string{"GARDEN", "GARDENS"}, []string{"GARDEN", "GARDENS"}, said, false},
-		"the form starts another key":      {[]string{"GARDEN", "GARDENSHED"}, []string{"GARDEN", "GARDENSHED"}, said, false},
-		"another key that the form is not": {[]string{"GARDEN", "GARDENING"}, []string{"GARDEN"}, said, true},
-		"a correction to the other key":    {[]string{"GARDEN", "GARDENS"}, []string{"GARDENS"}, " In garden. Hmm, no, gardens.", true},
-		"the key that was corrected":       {[]string{"GARDEN", "GARDENS"}, []string{"GARDEN"}, " In garden. Hmm, no, gardens.", false},
+		"no other key":                      {[]string{"GARDEN", "DOCS"}, []string{"GARDEN"}, said, true},
+		"the form is another key":           {[]string{"GARDEN", "GARDENS"}, []string{"GARDEN", "GARDENS"}, said, false},
+		"the form starts another key":       {[]string{"GARDEN", "GARDENSHED"}, []string{"GARDEN", "GARDENSHED"}, said, false},
+		"another key that the form is not":  {[]string{"GARDEN", "GARDENING"}, []string{"GARDEN"}, said, true},
+		"a correction to the other key":     {[]string{"GARDEN", "GARDENS"}, []string{"GARDENS"}, "In garden. Hmm, no, gardens.", false},
+		"the key that was corrected":        {[]string{"GARDEN", "GARDENS"}, []string{"GARDEN"}, "In garden. Hmm, no, gardens.", false},
+		"a word that starts the longer key": {[]string{"KIT", "KITCHEN"}, []string{"KIT"}, "The kit is broken. Kitchens.", false},
+		"a word after the longer key":       {[]string{"KIT", "KITCHEN"}, []string{"KIT"}, "The kit is broken. Kitchenware.", false},
+		"the longer key itself":             {[]string{"KIT", "KITCHEN"}, []string{"KIT"}, "The kit is broken. File an issue in kitchen.", false},
 	} {
 		for _, answers := range []bool{false, true} {
 			for _, project := range tc.calls {
 				t.Run(fmt.Sprintf("%s, %s, an answer %v", name, project, answers), func(t *testing.T) {
-					writer, unsure := &actWriter{}, answers
-					set := New(&Config{Writer: writer, Store: &actStore{}, ProjectKeys: func() []string { return tc.keys }, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+					writer, m, unsure := &actWriter{}, newMeeting(), answers
+					var mu sync.Mutex // a call's readings are reviewed side by side
+					set := New(&Config{Writer: writer, Store: &actStore{}, ProjectKeys: func() []string { return tc.keys }, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+						mu.Lock()
+						defer mu.Unlock()
 						if unsure {
 							unsure = false
 							return ProjectUnsure, nil
 						}
 						return ProjectNamed, nil
 					}})
-					heard := "Wispr, please file it."
-					call := func(id string) Result {
-						return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-					}
+					m.room("Wispr, please file it.")
 					if answers {
-						call("call-1")
+						m.wispr(spoken(set.Run(context.Background(), m.call("call-1", project, "The gate sticks"))))
 					}
-					heard += tc.said
-					r := call("call-2")
+					m.room(tc.said)
+					r := set.Run(context.Background(), m.call("call-2", project, "The gate sticks"))
 					if filed := len(writer.issues) == 1; filed != tc.files {
 						t.Errorf("filed %v; want %v: %+v", filed, tc.files, r)
 					}
 				})
 			}
+		}
+	}
+}
+
+// The doubt reads the room's words since the last question about this issue
+// that the room answered, also when that question was about another project:
+// a form of either key said before it does not doubt the key in the answer.
+// The control: after a question about another issue, the same words doubt it.
+func TestTheDoubtReadsFromTheLastQuestionAboutTheIssue(t *testing.T) {
+	rig := orderRig{keys: []string{"GARDEN", "KIT", "KITCHEN"}}
+	for _, tc := range []struct {
+		order string
+		filed []string
+	}{
+		{"The tap drips by the kitchens.|GARDEN/tap|No, kit.|KIT/tap", []string{"KIT/tap"}},
+		{"The tap drips by the kitchens.|GARDEN/lamp|No, kit.|KIT/tap", nil},
+	} {
+		if filed, told := rig.play(t, tc.order); !slices.Equal(filed, tc.filed) {
+			t.Errorf("%s\nfiled %q; want %q\n%s", tc.order, filed, tc.filed, strings.Join(told, "\n"))
 		}
 	}
 }
@@ -440,7 +471,8 @@ func TestALongerFormThatCanBeAnotherKeyFilesNeither(t *testing.T) {
 func TestTheRoomIsAskedAboutAProjectAtMostTwice(t *testing.T) {
 	const request = "Wispr, put it in the gardening project: a gate sticks."
 	unsure := func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-		if strings.HasSuffix(q.Answer, "Garden.") || strings.HasSuffix(q.Answer, "Yes.") {
+		last := q.Conversation[len(q.Conversation)-1]
+		if last.Speaker == "room" && (strings.HasSuffix(last.Words, "Garden.") || strings.HasSuffix(last.Words, "Yes.")) {
 			return ProjectNamed, nil
 		}
 		return ProjectUnsure, nil
@@ -449,17 +481,19 @@ func TestTheRoomIsAskedAboutAProjectAtMostTwice(t *testing.T) {
 		name, answer, last string
 		review             func(context.Context, *ProjectQuestion) (ProjectVerdict, error)
 	}{
-		{"a yes with a longer word, then the key", " Yes, gardening.", " Garden.", roomNamedIt},
-		{"a yes with a longer word, then a plain one, and the key", " Yes, gardening.", " Yes. Garden.", roomNamedIt},
-		{"a doubt, then the key", " Hmm, well.", " Garden.", unsure},
+		{"a yes with a longer word, then the key", "Yes, gardening.", "Garden.", roomNamedIt},
+		{"a yes with a longer word, then a plain one, and the key", "Yes, gardening.", "Yes. Garden.", roomNamedIt},
+		{"a doubt, then the key", "Hmm, well.", "Garden.", unsure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writer := &actWriter{}
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: tc.review})
-			heard, calls := request, 0
+			writer, m, calls := &actWriter{}, newMeeting(), 0
+			set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: tc.review})
+			m.room(request)
 			call := func() string {
 				calls++
-				return string(set.Run(context.Background(), Call{ID: "call-" + strconv.Itoa(calls), Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"A gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard}).Output)
+				r := set.Run(context.Background(), m.call("call-"+strconv.Itoa(calls), "GARDEN", "A gate sticks"))
+				m.wispr(spoken(r))
+				return r.Output
 			}
 			const question = "Do you mean the GARDEN project?"
 			for asked := 1; asked <= 2; asked++ {
@@ -469,15 +503,17 @@ func TestTheRoomIsAskedAboutAProjectAtMostTwice(t *testing.T) {
 						t.Fatalf("after %d questions: %s; want the question", asked-1, out)
 					}
 				}
-				heard += tc.answer
+				m.room(tc.answer)
 			}
-			for _, more := range []string{"", tc.answer, " Yes."} {
-				heard += more
-				if out := call(); strings.Contains(out, question) || !strings.Contains(out, "key, GARDEN") || len(writer.issues) != 0 {
-					t.Fatalf("after two answers%s: %s, writes %+v; want no question, the key and nothing filed", more, out, writer.issues)
+			for _, more := range []string{"", tc.answer, "Yes."} {
+				if more != "" {
+					m.room(more)
+				}
+				if out := call(); strings.Contains(out, question) || !byKeyAlone(out, "GARDEN") || len(writer.issues) != 0 {
+					t.Fatalf("after two answers and %q: %s, writes %+v; want no question, the key and nothing filed", more, out, writer.issues)
 				}
 			}
-			heard += tc.last
+			m.room(tc.last)
 			if out := call(); len(writer.issues) != 1 {
 				t.Errorf("after %q: %s, writes %+v; want one issue", tc.last, out, writer.issues)
 			}
@@ -485,188 +521,321 @@ func TestTheRoomIsAskedAboutAProjectAtMostTwice(t *testing.T) {
 	}
 }
 
+// The question's limit holds in a later exchange, and for another issue in the
+// project: after the room was asked twice about GARDEN for the gate and it is
+// still not clear, a call for the tap in GARDEN two exchanges later gets no
+// question, and the voice has the room say the key. A bare yes then files
+// nothing, also with a review that says yes to everything; the key files once.
+func TestTheQuestionsLimitHoldsInALaterExchangeForAnotherIssue(t *testing.T) {
+	const question = "Do you mean the GARDEN project?"
+	writer, review := &actWriter{}, &switchable{review: func(*ProjectQuestion) ProjectVerdict { return ProjectUnsure }}
+	set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, NamesProject: review.names, RequestStands: standsToAll})
+	m, calls := newMeeting(), 0
+	call := func(title string) Result {
+		calls++
+		r := set.Run(context.Background(), m.call("call-"+strconv.Itoa(calls), "GARDEN", title))
+		if said := spoken(r); said != "" {
+			m.wispr(said)
+		}
+		return r
+	}
+	m.room("Wispr, the gate and the tap by the garden need work. Please file them.")
+	for range 2 {
+		if r := call("The gate squeaks"); !strings.Contains(r.Output, question) {
+			t.Fatalf("call %d for the gate: %s; want the question", calls, r.Output)
+		}
+		m.room("Hmm, which one was that?")
+	}
+	if r := call("The gate squeaks"); !byKeyAlone(r.Output, "GARDEN") || !strings.Contains(r.Output, "still not clear") {
+		t.Fatalf("the third call for the gate: %s; want the question's limit, and the key", r.Output)
+	}
+	// Two exchanges later, the tap's review reads none of the gate's lines.
+	m.next()
+	m.next()
+	m.room("Wispr, and the tap drips.")
+	if r := call("The tap drips"); !byKeyAlone(r.Output, "GARDEN") {
+		t.Fatalf("the tap in GARDEN two exchanges later: %s; want no question, and the key", r.Output)
+	}
+	review.mu.Lock()
+	review.review = yesToAll
+	review.mu.Unlock()
+	m.room("Yes.")
+	if r := call("The tap drips"); len(writer.issues) != 0 || !byKeyAlone(r.Output, "GARDEN") {
+		t.Fatalf("a bare yes after that: %s, filed %d; want nothing filed, and the key", r.Output, len(writer.issues))
+	}
+	m.room("Garden.")
+	if r := call("The tap drips"); r.Status != StatusOK || len(writer.issues) != 1 {
+		t.Fatalf("the key after that: %s, filed %d; want one issue", r.Output, len(writer.issues))
+	}
+}
+
+// The question's limit needs the key by itself: here the voice says each
+// question without the key, "Should I put it there?", and the room answers
+// only "Yes.", which the review is unsure of. After the limit, a call for the
+// tap in GARDEN two exchanges later gets no question, and the voice has the
+// room say the key.
+func TestTheQuestionsLimitNeedsTheKeyAfterAYesToAQuestionSaidWithoutIt(t *testing.T) {
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, RequestStands: standsToAll,
+		NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return ProjectUnsure, nil }})
+	m, calls := newMeeting(), 0
+	call := func(title string) Result {
+		calls++
+		return set.Run(context.Background(), m.call("call-"+strconv.Itoa(calls), "GARDEN", title))
+	}
+	m.room("Wispr, the gate and the tap by the garden need work. Please file them.")
+	for range 2 {
+		if r := call("The gate squeaks"); !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+			t.Fatalf("call %d for the gate: %s; want the question", calls, r.Output)
+		}
+		m.wispr("Should I put it there?")
+		m.room("Yes.")
+	}
+	if r := call("The gate squeaks"); !byKeyAlone(r.Output, "GARDEN") || !strings.Contains(r.Output, "still not clear") {
+		t.Fatalf("the third call for the gate: %s; want the question's limit, and the key", r.Output)
+	}
+	m.next()
+	m.next()
+	m.room("Wispr, and the tap drips.")
+	if r := call("The tap drips"); len(writer.issues) != 0 || !byKeyAlone(r.Output, "GARDEN") {
+		t.Fatalf("the tap in GARDEN two exchanges later: %s, filed %d; want no question, nothing filed, and the key", r.Output, len(writer.issues))
+	}
+}
+
+// The readings before the room's later words start where the voice said the
+// question, not where the unit sent it: the room says "Garden." before the
+// voice says the question, without the key, and then doubts it, says yes and
+// goes on. The reading up to the room's first line after the question is the
+// doubt, which is no yes: nothing is filed, and the room has to say the key.
+// The key then files.
+func TestTheReadingsBeforeLaterWordsStartWhereTheVoiceSaidTheQuestion(t *testing.T) {
+	judge := func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+		for i := len(q.Conversation) - 1; i >= 0; i-- {
+			if said := q.Conversation[i]; said.Speaker == "room" {
+				switch said.Words {
+				case "Garden.", "Yes.":
+					return ProjectNamed, nil
+				case "Hmm, are we sure?":
+					return ProjectUnsure, nil
+				}
+			}
+		}
+		return ProjectUnsure, nil
+	}
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "KITCHEN"} }, NamesProject: judge, RequestStands: standsToAll})
+	m := newMeeting()
+	m.room("Wispr, the tap drips. Please file it.")
+	if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The tap drips")); !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+		t.Fatalf("the first call: %s; want the question", r.Output)
+	}
+	m.room("Garden.")
+	m.wispr("Should I put it there?")
+	m.room("Hmm, are we sure?")
+	m.room("Yes.")
+	m.room("The kitchen is cold.")
+	if r := set.Run(context.Background(), m.call("call-2", "GARDEN", "The tap drips")); len(writer.issues) != 0 || !byKeyAlone(r.Output, "GARDEN") {
+		t.Fatalf("after a doubt of the question that the voice said late: %s, filed %d; want nothing filed, and the key", r.Output, len(writer.issues))
+	}
+	m.room("Garden.")
+	if r := set.Run(context.Background(), m.call("call-3", "GARDEN", "The tap drips")); r.Status != StatusOK || len(writer.issues) != 1 {
+		t.Fatalf("the key after that: %s, filed %d; want one issue", r.Output, len(writer.issues))
+	}
+}
+
 // Which question a call sends the voice to ask, with more than one unclear
-// project in an exchange. The review here is sure of a yes to the question about
-// its own project, and of another project that the answer names.
+// project in an exchange. One question waits for the room at a time: until the
+// voice said it and the room spoke after it. The review here reads only the
+// answer to the last question (byLastAnswer), so it takes a key said in passing
+// for a yes; with no question it is sure of "in" and the key, and it takes "the
+// other one" for a yes.
 func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
-	const request, garden, kitchen, key = "Wispr, the gate sticks, the tap drips and the light is out. Please file them.", "Do you mean the GARDEN project?", "Do you mean the KITCHEN project?", "saying the project's key, GARDEN"
-	const waits, kitchenKey = "at a time, and first about GARDEN", "saying the project's key, KITCHEN"
+	const garden, kitchen, key = "Do you mean the GARDEN project?", "Do you mean the KITCHEN project?", "saying the project's key, GARDEN"
+	const waits, kitchenKey, kitchenFirst = "at a time, and first about GARDEN", "saying the project's key, KITCHEN", "at a time, and first about KITCHEN"
+	judge := func(q *ProjectQuestion) ProjectVerdict {
+		asked, answer, before := lastAnswer(q)
+		if byLastAnswer(q) == ProjectNamed || asked == "" && strings.Contains(strings.ToUpper(before), "IN "+q.Chosen) || strings.HasSuffix(answer, "the other one.") {
+			return ProjectNamed
+		}
+		return ProjectUnsure
+	}
+	rig := orderRig{request: "Wispr, the gate sticks, the tap drips and the light is out. Please file them.", judge: judge}
 	type step struct{ project, title, said, want string }
 	for name, tc := range map[string]struct {
 		steps []step
 		filed []string
 	}{
 		"a second issue in the waiting project waits too": {[]step{
-			{"GARDEN", "The gate sticks", "", garden},
+			{"quiet GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The light is out", " Thanks.", waits},
-			{"GARDEN", "The gate sticks", " Yes.", ""},
+			{"KITCHEN", "The light is out", "Thanks.", waits},
+			{"GARDEN", "The gate sticks", "say 1|Yes.", ""},
 		}, []string{"GARDEN"}},
 		"a question asked twice does not come for another issue, nor again after its question": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
-			{"GARDEN", "The gate sticks", " Well.", key},
-			{"KITCHEN", "The tap drips", "", kitchenKey},
-			{"GARDEN", "The gate sticks", " So.", key},
-			{"GARDEN", "The gate sticks", " Yes.", key},
-			{"GARDEN", "The gate sticks", " Garden.", ""},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
+			{"GARDEN", "The gate sticks", "Well.", key},
+			{"KITCHEN", "The tap drips", "", kitchen},
+			{"GARDEN", "The gate sticks", "So.", key},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+			{"GARDEN", "The gate sticks", "Garden.", ""},
 		}, []string{"GARDEN"}},
 		"after two questions another issue's call does not send a third": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
-			{"KITCHEN", "The tap drips", " Well.", waits},
-			{"KITCHEN", "The light is out", "", waits},
-			{"GARDEN", "The gate sticks", "", key},
-			{"KITCHEN", "The tap drips", "", kitchenKey},
-			{"KITCHEN", "The tap drips", " Yes.", kitchenKey},
-			{"KITCHEN", "The tap drips", " Kitchen.", ""},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
+			{"KITCHEN", "The tap drips", "Well.", kitchen},
+			{"KITCHEN", "The light is out", "", kitchen},
+			{"GARDEN", "The gate sticks", "", kitchenFirst},
+			{"KITCHEN", "The tap drips", "", kitchen},
+			{"KITCHEN", "The tap drips", "Yes.", ""},
+			{"KITCHEN", "The tap drips", "Kitchen.", "already_filed"},
 		}, []string{"KITCHEN"}},
 		"the other one is no name of the other issue's project": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " No, but do file the other one.", kitchenKey},
-			{"KITCHEN", "The tap drips", " Kitchen.", ""},
+			{"KITCHEN", "The tap drips", "No, but do file the other one.", kitchen},
+			{"KITCHEN", "The tap drips", "Kitchen.", ""},
 		}, []string{"KITCHEN"}},
 		"the other one is no name of another project for the same issue": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The gate sticks", " No, the other one.", kitchen},
-			{"KITCHEN", "The gate sticks", " Yes.", ""},
+			{"KITCHEN", "The gate sticks", "No, the other one.", kitchen},
+			{"KITCHEN", "The gate sticks", "Yes.", ""},
 		}, []string{"KITCHEN"}},
-		"a yes to the wish for a key files neither issue": {[]step{
+		"a yes to the next question files its issue": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Hmm.", kitchenKey},
-			{"KITCHEN", "The tap drips", " Yes.", kitchenKey},
-			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", " Kitchen.", ""},
-			{"GARDEN", "The gate sticks", " Yes.", ""},
-		}, []string{"KITCHEN", "GARDEN"}},
-		"a yes after a project given up for one with no question left": {[]step{
+			{"KITCHEN", "The tap drips", "Hmm.", kitchen},
+			{"KITCHEN", "The tap drips", "Yes.", ""},
+			// The room said "Hmm." to GARDEN's question and more after it.
+			{"GARDEN", "The gate sticks", "", key},
+			{"KITCHEN", "The tap drips", "Kitchen.", "already_filed"},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+		}, []string{"KITCHEN"}},
+		"a project given up for one with no question left": {[]step{
 			{"KITCHEN", "The tap drips", "", kitchen},
-			{"KITCHEN", "The tap drips", " Hmm.", kitchen},
-			{"KITCHEN", "The tap drips", " Kitchen.", ""},
+			{"KITCHEN", "The tap drips", "Hmm.", kitchen},
+			{"KITCHEN", "The tap drips", "Kitchen.", ""},
 			{"GARDEN", "The light is out", "", garden},
-			{"KITCHEN", "The light is out", " No, kitchens.", kitchenKey},
-			{"KITCHEN", "The light is out", " Yes.", kitchenKey},
-			{"KITCHEN", "The light is out", " Kitchen.", ""},
+			{"KITCHEN", "The light is out", "No, kitchens.", kitchenKey},
+			{"KITCHEN", "The light is out", "Yes.", kitchenKey},
+			{"KITCHEN", "The light is out", "Kitchen.", ""},
 		}, []string{"KITCHEN", "KITCHEN"}},
-		"a yes to the question holds beside the wish for a key": {[]step{
+		"a yes to a question that the voice then replaced": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Yes.", kitchenKey},
-			{"GARDEN", "The gate sticks", "", ""},
-		}, []string{"GARDEN"}},
-		"with two keys to say, a yes files neither issue": {[]step{
+			{"KITCHEN", "The tap drips", "Yes.", kitchen},
+			{"GARDEN", "The gate sticks", "", kitchenFirst},
+		}, nil},
+		"with two keys to say, a yes to the last question": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
-			{"GARDEN", "The gate sticks", " Well.", key},
-			{"KITCHEN", "The tap drips", "", kitchenKey},
-			{"GARDEN", "The gate sticks", " Yes.", key},
-			{"KITCHEN", "The tap drips", "", kitchenKey},
-			{"GARDEN", "The gate sticks", " Garden.", ""},
-		}, []string{"GARDEN"}},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
+			{"GARDEN", "The gate sticks", "Well.", key},
+			{"KITCHEN", "The tap drips", "", kitchen},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+			{"KITCHEN", "The tap drips", "", ""},
+			{"GARDEN", "The gate sticks", "Garden.", ""},
+		}, []string{"KITCHEN", "GARDEN"}},
 		"with two keys to say, in the other order": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Well.", kitchenKey},
-			{"GARDEN", "The gate sticks", "", key},
-			{"GARDEN", "The gate sticks", " Yes.", key},
-			{"GARDEN", "The gate sticks", " Garden.", ""},
+			{"KITCHEN", "The tap drips", "Well.", kitchen},
+			{"GARDEN", "The gate sticks", "", kitchenFirst},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+			{"GARDEN", "The gate sticks", "Garden.", ""},
 		}, []string{"GARDEN"}},
-		"a key said before the wish for another key makes a later yes no clearer": {[]step{
+		// The reading up to the voice's KITCHEN question is no yes to GARDEN.
+		"a key said before the next question makes a later yes no clearer": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " The garden is cold.", kitchenKey},
-			{"GARDEN", "The gate sticks", " Yes.", garden},
-			{"GARDEN", "The gate sticks", " Garden.", ""},
+			{"KITCHEN", "The tap drips", "The garden is cold.", kitchen},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+			{"GARDEN", "The gate sticks", "Garden.", ""},
 		}, []string{"GARDEN"}},
 		"a key said before another question makes a later yes no clearer": {[]step{
-			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Hmm.", kitchenKey},
-			{"GARDEN", "The gate sticks", " The kitchen is cold.", garden},
-			{"KITCHEN", "The tap drips", " Yes.", waits},
-			{"GARDEN", "The gate sticks", "", ""},
-		}, []string{"GARDEN"}},
-		"a key said between two wishes for another key makes a later yes no clearer": {[]step{
-			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Hmm.", kitchenKey},
-			{"KITCHEN", "The tap drips", " The garden is cold.", kitchenKey},
-			{"GARDEN", "The gate sticks", " Yes.", garden},
+			{"KITCHEN", "The tap drips", "", kitchen},
+			{"DOCS", "The guide is old", "", "at a time, and first about KITCHEN"},
+			{"DOCS", "The guide is old", "The kitchen is cold.", "Do you mean the DOCS project?"},
+			{"KITCHEN", "The tap drips", "Yes.", kitchenKey},
 		}, nil},
-		"a key said before the wish for a third one makes a later yes no clearer": {[]step{
+		"a key said between two questions makes a later yes no clearer": {[]step{
+			{"GARDEN", "The gate sticks", "", garden},
+			{"KITCHEN", "The tap drips", "", waits},
+			{"KITCHEN", "The tap drips", "Hmm.", kitchen},
+			{"KITCHEN", "The tap drips", "The garden is cold.", kitchen},
+			{"GARDEN", "The gate sticks", "Yes.", key},
+		}, nil},
+		"a key said before the question about a third makes a later yes no clearer": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
 			{"KITCHEN", "The tap drips", "", waits},
 			{"DOCS", "The guide is old", "", waits},
-			{"KITCHEN", "The tap drips", " Hmm.", kitchenKey},
-			{"DOCS", "The guide is old", " The kitchen is cold.", "saying the project's key, DOCS"},
-			{"KITCHEN", "The tap drips", " Yes.", kitchenKey},
-			{"GARDEN", "The gate sticks", "", garden},
+			{"KITCHEN", "The tap drips", "Hmm.", kitchen},
+			{"DOCS", "The guide is old", "The kitchen is cold.", "Do you mean the DOCS project?"},
+			{"KITCHEN", "The tap drips", "Yes.", kitchenKey},
+			{"GARDEN", "The gate sticks", "", key},
 		}, nil},
-		"a wish for a key outlives the filing of the issue that was asked about": {[]step{
+		"the key asked for outlives the filing of the issue that was asked about": {[]step{
 			{"GARDEN", "The light is out", "", garden},
-			{"GARDEN", "The gate sticks", " Um.", garden},
+			{"GARDEN", "The gate sticks", "Um.", garden},
 			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " No, in docs.", kitchenKey},
-			{"DOCS", "The gate sticks", "", ""},
-			{"GARDEN", "The light is out", "", key},
-			{"GARDEN", "The light is out", " Yes.", key},
-			{"GARDEN", "The light is out", " Garden.", ""},
-		}, []string{"DOCS", "GARDEN"}},
-		"another issue named in the answer leaves the question open": {[]step{
+			{"KITCHEN", "The tap drips", "No, in docs.", kitchen},
+			{"DOCS", "The gate sticks", "", kitchenFirst},
+			{"GARDEN", "The light is out", "", kitchenFirst},
+			{"GARDEN", "The light is out", "Yes.", key},
+			{"GARDEN", "The light is out", "Garden.", ""},
+		}, []string{"GARDEN"}},
+		"another issue named in the answer ends the wait for it": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"DOCS", "The guide is old", " The guide in docs.", ""},
-			{"KITCHEN", "The tap drips", "", waits},
-			{"KITCHEN", "The tap drips", " Yes.", kitchenKey},
-			{"GARDEN", "The gate sticks", "", ""},
-		}, []string{"DOCS", "GARDEN"}},
+			{"DOCS", "The guide is old", "The guide in docs.", ""},
+			{"KITCHEN", "The tap drips", "", kitchen},
+			{"KITCHEN", "The tap drips", "Yes.", ""},
+			{"GARDEN", "The gate sticks", "", key},
+		}, []string{"DOCS", "KITCHEN"}},
 		"a filing in another project does not start the count again": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"GARDEN", "The gate sticks", " Hmm.", garden},
-			{"DOCS", "The guide is old", " The guide in docs.", ""},
+			{"GARDEN", "The gate sticks", "Hmm.", garden},
+			{"DOCS", "The guide is old", "The guide in docs.", ""},
 			{"GARDEN", "The gate sticks", "", key},
-			{"GARDEN", "The gate sticks", " Garden.", ""},
+			{"GARDEN", "The gate sticks", "Garden.", ""},
 		}, []string{"DOCS", "GARDEN"}},
 		"a project the room gave up for another is not asked about again": {[]step{
 			{"GARDEN", "The tap drips", "", garden},
-			{"KITCHEN", "The tap drips", " No, kitchens.", kitchen},
-			{"KITCHEN", "The tap drips", " Yes.", ""},
+			{"KITCHEN", "The tap drips", "No, kitchens.", kitchen},
+			{"KITCHEN", "The tap drips", "Yes.", ""},
 		}, []string{"KITCHEN"}},
 		"the late end of the request does not give up the first issue": {[]step{
-			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", " The tap in kitchens.", waits},
-			{"GARDEN", "The gate sticks", " Yes.", ""},
+			{"quiet GARDEN", "The gate sticks", "", garden},
+			{"KITCHEN", "The tap drips", "The tap in kitchens.", waits},
+			{"GARDEN", "The gate sticks", "say 1|Yes.", ""},
 		}, []string{"GARDEN"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			writer, heard := &actWriter{}, request
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				if strings.Contains(q.Asked, q.Chosen) && strings.HasSuffix(q.Answer, "Yes.") || strings.Contains(strings.ToUpper(q.Answer), q.Chosen) ||
-					q.Asked == "" && strings.Contains(strings.ToUpper(q.Room), "IN "+q.Chosen) || strings.HasSuffix(q.Answer, "the other one.") { // the model says yes to that
-					return ProjectNamed, nil
+			var order []string
+			for _, st := range tc.steps {
+				if st.said != "" {
+					order = append(order, st.said)
 				}
-				return ProjectUnsure, nil
-			}})
+				order = append(order, st.project+"/"+st.title)
+			}
+			filed, told := rig.play(t, strings.Join(order, "|"))
 			for i, st := range tc.steps {
-				heard += st.said
-				r := set.Run(context.Background(), Call{ID: "call-" + strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"` + st.project + `","title":"` + st.title + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-				out := string(r.Output)
-				if (st.want == "") != (r.Status == StatusOK) || !strings.Contains(out, st.want) || strings.Contains(out, garden) && st.want != garden || strings.Contains(out, kitchen) && st.want != kitchen {
+				out := toldTo(told, i+1)
+				ok := strings.Contains(out, `"key"`) && !strings.Contains(out, "already_filed")
+				if (st.want == "") != ok || !toldIn(out, st.want) || strings.Contains(out, garden) && st.want != garden || strings.Contains(out, kitchen) && st.want != kitchen {
 					t.Errorf("call %d, %s %q after %q: %s; want %q", i+1, st.project, st.title, st.said, out, st.want)
 				}
 			}
-			var filed []string
-			for _, issue := range writer.issues {
-				filed = append(filed, issue.Project)
+			var projects []string
+			for _, is := range filed {
+				project, _, _ := strings.Cut(is, "/")
+				projects = append(projects, project)
 			}
-			if !slices.Equal(filed, tc.filed) {
-				t.Errorf("filed in %q; want %q", filed, tc.filed)
+			if !slices.Equal(projects, tc.filed) {
+				t.Errorf("filed in %q; want %q", projects, tc.filed)
 			}
 		})
 	}
@@ -681,36 +850,43 @@ func TestNoOrderOfCallsSendsAQuestionAThirdTime(t *testing.T) {
 	const question, orders, steps = "Do you mean the GARDEN project?", 5 * 5 * 5 * 5 * 5 * 5, 6
 	most := 0
 	for order := range orders {
-		set := New(&Config{Writer: &actWriter{}, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-			if q.Chosen == "DOCS" && strings.Contains(q.Room+q.Answer, "Hmm.") || strings.Contains(q.Asked, q.Chosen) && strings.HasSuffix(q.Answer, "Yes.") {
+		m := newMeeting()
+		set := New(&Config{Writer: &actWriter{}, Store: &actStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			asked, answer, before := lastAnswer(q)
+			if q.Chosen == "DOCS" && strings.Contains(before+answer, "Hmm.") || asked == q.Chosen && strings.HasSuffix(answer, "Yes.") {
 				return ProjectNamed, nil
 			}
 			return ProjectUnsure, nil
 		}})
-		heard, last, sent := "Wispr, please file these.", "", 0
+		m.room("Wispr, please file these.")
+		last, sent := -1, 0
 		// A yes means the project that Wispr asked about in its last turn, or
 		// else the one it named there first.
 		asked, meant, spoke, confirmed := "", "", false, map[string]bool{}
 		var script []string
 		for i, rest := 0, order; i < steps; i, rest = i+1, rest/5 {
-			step := []string{"GARDEN", "KITCHEN", "DOCS", " Hmm.", " Yes."}[rest%5]
+			step := []string{"GARDEN", "KITCHEN", "DOCS", "Hmm.", "Yes."}[rest%5]
 			script = append(script, step)
-			if strings.HasPrefix(step, " ") {
-				if step == " Yes." {
+			if strings.HasSuffix(step, ".") {
+				if step == "Yes." {
 					confirmed[meant] = true
 				}
-				heard += step
+				m.room(step)
 				asked, spoke = "", false
 				continue
 			}
-			r := set.Run(context.Background(), Call{ID: strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"` + step + `","title":"About ` + step + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-			out := string(r.Output)
+			r := set.Run(context.Background(), m.call(strconv.Itoa(i), step, "About "+step))
+			out := r.Output
+			m.wispr(spoken(r))
 			switch {
 			case r.Status == StatusOK:
 				if step != "DOCS" && !confirmed[step] {
 					t.Fatalf("%q: %s is filed, and the room said no yes to that", script, step)
 				}
 				confirmed[step] = false
+				if asked == step {
+					asked = "" // its filing answers the question
+				}
 			case strings.Contains(out, "Do you mean the "+step+" project?"):
 				if asked != "" && asked != step {
 					t.Fatalf("%q: the question about %s is sent in one turn with the one about %s", script, step, asked)
@@ -730,8 +906,8 @@ func TestNoOrderOfCallsSendsAQuestionAThirdTime(t *testing.T) {
 				t.Fatalf("%q: the %s call sends the question about GARDEN: %s", script, step, out)
 			}
 			// A second call before the room has spoken is the same question.
-			if heard != last {
-				sent, last = sent+1, heard
+			if n := len(m.talk(1).Lines); n != last {
+				sent, last = sent+1, n
 			}
 		}
 		if most = max(most, sent); sent > 2 {
@@ -743,18 +919,24 @@ func TestNoOrderOfCallsSendsAQuestionAThirdTime(t *testing.T) {
 	}
 }
 
-// The question holds in the next exchange, and so does its count.
+// The question holds in the next exchange, and so does its count. Past it, the
+// project needs its key for the rest of the meeting.
 func TestTheCountOfAQuestionHoldsInTheNextExchange(t *testing.T) {
-	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}, NamesProject: always(ProjectUnsure)})
+	set, m := New(&Config{Writer: &actWriter{}, Store: &actStore{}, RequestStands: standsToAll, NamesProject: always(ProjectUnsure)}), newMeeting()
 	const request = "Wispr, the garden gate sticks. Please file an issue."
 	for i, tc := range []struct {
 		exchange int
 		heard    string
 		asks     bool
-	}{{1, request, true}, {1, request + " Hmm.", true}, {2, "Wispr, well.", false}, {4, request, true}} {
-		out := string(set.Run(context.Background(), Call{ID: strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: tc.exchange, Heard: tc.heard}).Output)
-		if strings.Contains(out, "Do you mean the GARDEN project?") != tc.asks {
-			t.Errorf("call %d, in exchange %d: %s; want the question %v", i+1, tc.exchange, out, tc.asks)
+	}{{1, request, true}, {1, "Hmm.", true}, {2, "Wispr, well.", false}, {4, "Wispr, the gate sticks. Please file an issue.", false}} {
+		for m.exchange < tc.exchange {
+			m.next()
+		}
+		m.room(tc.heard)
+		r := set.Run(context.Background(), m.call(strconv.Itoa(i), "GARDEN", "The gate sticks"))
+		m.wispr(spoken(r))
+		if strings.Contains(r.Output, "Do you mean the GARDEN project?") != tc.asks || !tc.asks && !byKeyAlone(r.Output, "GARDEN") {
+			t.Errorf("call %d, in exchange %d: %s; want the question %v, else the key", i+1, tc.exchange, r.Output, tc.asks)
 		}
 	}
 }
@@ -763,398 +945,161 @@ func TestTheCountOfAQuestionHoldsInTheNextExchange(t *testing.T) {
 // issue in both. The second call to end does not replace the question of the
 // first: only GARDEN's question is given up.
 func TestAProjectNamedInsteadDoesNotReplaceANewerQuestion(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const request, answer = "Wispr, the tap drips. Please file it.", " No, kitchens, or the docsite."
-		set, release := heldReview(&actWriter{}, "KITCHEN", "The tap drips")
-		call := func(id, project, heard string) string {
-			return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"The tap drips"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard}).Output)
-		}
-		call("call-1", "GARDEN", request)
-		kitchen := make(chan string, 1)
-		go func() { kitchen <- call("call-2", "KITCHEN", request+answer) }()
-		synctest.Wait()
-		if out := call("call-3", "DOCS", request+answer); !strings.Contains(out, "Do you mean the DOCS project?") {
-			t.Errorf("the DOCS call: %s; want its question", out)
-		}
-		close(release)
-		if out := <-kitchen; !strings.Contains(out, "first about DOCS") || strings.Contains(out, "Do you mean") {
-			t.Errorf("the KITCHEN call: %s; want it to wait for DOCS, with no question", out)
-		}
-	})
+	rig := orderRig{request: "Wispr, the tap drips. Please file it.", judge: byLastAnswer}
+	_, told := rig.play(t, "GARDEN/The tap drips|No, kitchens, or the docsite.|hold KITCHEN/The tap drips|DOCS/The tap drips|end 2")
+	if out := toldTo(told, 3); !strings.Contains(out, "Do you mean the DOCS project?") {
+		t.Errorf("the DOCS call: %s; want its question", out)
+	}
+	if out := toldTo(told, 2); !strings.Contains(out, "first about DOCS") || strings.Contains(out, "Do you mean") {
+		t.Errorf("the KITCHEN call: %s; want it to wait for DOCS, with no question", out)
+	}
 }
 
 // A call can still be in its review when the room answers a later question.
-// That yes files what the later question was about, once, and nothing else. A
-// project's key files at any time.
-func TestAYesFilesOnlyWhatTheLastQuestionWasAbout(t *testing.T) {
-	const request = "Wispr, the gate sticks and the lamp is out. Please file them."
-	type issue struct{ project, title string }
+// That review judges the words it read; the room's answer counts for the calls
+// that come after it. A project's key files at any time.
+func TestAYesCountsForTheCallsThatComeAfterIt(t *testing.T) {
 	for name, tc := range map[string]struct {
-		answer    string // to the question about GARDEN and the gate
-		held, now issue  // the call in review, and the one that is sent the later question
-		reply     string // to that one
-		filed     []string
-	}{
-		"another project's question": {" No, sheds.", issue{"GARDEN", "The lamp is out"}, issue{"SHED", "The gate sticks"}, " Yes.", []string{"SHED"}},
-		"another, and then the key":  {" No, sheds.", issue{"GARDEN", "The lamp is out"}, issue{"SHED", "The gate sticks"}, " The lamp in garden.", []string{"GARDEN"}},
-		"the same question again":    {" Hmm.", issue{"GARDEN", "The lamp is out"}, issue{"GARDEN", "The gate sticks"}, " Yes.", []string{"GARDEN"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				writer := &actWriter{}
-				set, release := heldReview(writer, tc.held.project, tc.held.title)
-				heard := request
-				call := func(id string, is issue) string {
-					return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + is.project + `","title":"` + is.title + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard, HeardNow: func() string { return heard }}).Output)
-				}
-				call("call-1", issue{"GARDEN", "The gate sticks"})
-				heard += tc.answer
-				held := make(chan string, 1)
-				go func() { held <- call("call-2", tc.held) }()
-				synctest.Wait()
-				if out := call("call-3", tc.now); !strings.Contains(out, "Do you mean the "+tc.now.project+" project?") {
-					t.Errorf("the later call: %s; want its question", out)
-				}
-				heard += tc.reply
-				close(release)
-				first := <-held
-				second := call("call-4", tc.now)
-				var filed []string
-				for _, is := range writer.issues {
-					filed = append(filed, is.Project)
-				}
-				if !slices.Equal(filed, tc.filed) {
-					t.Errorf("filed in %q; want %q\nthe held call: %s\nthe later one: %s", filed, tc.filed, first, second)
-				}
-				if tc.now.project == "GARDEN" && !strings.Contains(second, "key, GARDEN") {
-					t.Errorf("after the question came twice: %s; want the key", second)
-				}
-			})
-		})
-	}
-}
-
-// The question about GARDEN is sent again after the room's yes, and then
-// another call files on that yes. The question sent again is still open, so
-// KITCHEN waits for it, also when the room has said something in between. The
-// room's next yes files its issue, unless that is the one that was just filed.
-func TestAQuestionSentAgainAfterAYesStaysOpen(t *testing.T) {
-	for name, tc := range map[string]struct {
-		held  string // the issue of the call that takes the first yes
-		more  string // what the room says before that call files
+		order string
 		filed []string
 	}{
-		"for another issue":                   {"The lamp is out", "", []string{"GARDEN, The lamp is out", "GARDEN, The gate sticks"}},
-		"for another issue, and words":        {"The lamp is out", " Um.", []string{"GARDEN, The lamp is out", "GARDEN, The gate sticks"}},
-		"for the issue then filed":            {"The gate sticks", "", []string{"GARDEN, The gate sticks"}},
-		"for the issue then filed, and words": {"The gate sticks", " Um.", []string{"GARDEN, The gate sticks"}},
-		"for the issue then filed, and a key": {"The gate sticks", " Garden.", []string{"GARDEN, The gate sticks"}},
+		"another project's question": {"GARDEN/gate|No, sheds.|hold GARDEN/lamp|SHED/gate|Yes.|end 2|SHED/gate", []string{"SHED/gate"}},
+		"another, and then the key":  {"GARDEN/gate|No, sheds.|hold GARDEN/lamp|SHED/gate|The lamp in garden.|end 2|SHED/gate|GARDEN/lamp", []string{"SHED/gate", "GARDEN/lamp"}},
+		"the same question again":    {"GARDEN/gate|Hmm.|hold GARDEN/lamp|GARDEN/gate|Yes.|GARDEN/gate|end 2", []string{"GARDEN/gate"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				writer, heard, release := &actWriter{}, "Wispr, the gate sticks, the lamp is out and the tap drips. Please file them.", make(chan struct{})
-				set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-					if q.Answer == "Yes." {
-						<-release
-					}
-					if strings.Contains(q.Asked, q.Chosen) && (strings.HasSuffix(q.Answer, "Yes.") || tc.more != "" && q.Answer == "Yes. Thanks."+tc.more) {
-						return ProjectNamed, nil
-					}
-					return ProjectUnsure, nil
-				}})
-				call := func(id, project, title string) string {
-					c := Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"` + title + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard}
-					if tc.more != "" {
-						c.HeardNow = func() string { return heard }
-					}
-					return string(set.Run(context.Background(), c).Output)
-				}
-				call("call-1", "GARDEN", "The gate sticks")
-				heard += " Yes."
-				held := make(chan string, 1)
-				go func() { held <- call("call-2", "GARDEN", tc.held) }()
-				synctest.Wait()
-				heard += " Thanks."
-				if out := call("call-3", "GARDEN", "The gate sticks"); !strings.Contains(out, "Do you mean the GARDEN project?") {
-					t.Fatalf("the gate, after more words: %s; want its question again", out)
-				}
-				heard += tc.more
-				close(release)
-				<-held
-				if out := call("call-4", "KITCHEN", "The tap drips"); !strings.Contains(out, "first about GARDEN") || strings.Contains(out, "Do you mean") {
-					t.Errorf("KITCHEN: %s; want it to wait for GARDEN, with no question", out)
-				}
-				heard += " Yes."
-				call("call-5", "KITCHEN", "The tap drips")
-				call("call-6", "GARDEN", "The gate sticks")
-				var filed []string
-				for _, is := range writer.issues {
-					filed = append(filed, is.Project+", "+is.Title)
-				}
-				if !slices.Equal(filed, tc.filed) {
-					t.Errorf("filed %q; want %q", filed, tc.filed)
-				}
-			})
-		})
-	}
-}
-
-// Where only the project's key counts, the review gets the question that the
-// voice was told to ask there. With "Do you mean the GARDEN project?" it takes
-// a yes to something else for one to GARDEN, and a key said in passing makes
-// that count.
-func TestWhereOnlyTheKeyCountsTheReviewIsAskedForIt(t *testing.T) {
-	const ask, which = "Do you mean the GARDEN project?", "Which project does the issue go in? Say the project's key."
-	type step struct{ said, project, asked string } // asked: what the review gets
-	for name, tc := range map[string]struct {
-		steps []step
-		filed []string
-	}{
-		"another key was asked for": {[]step{
-			{"", "GARDEN", ""}, {"", "KITCHEN", ""}, {" Hmm.", "KITCHEN", ""},
-			{" Yes. The garden is cold.", "GARDEN", which}, // once more asked about, since it is not clear
-			{" Yes.", "GARDEN", ask},
-		}, []string{"GARDEN"}},
-		"this key was asked for": {[]step{
-			{"", "GARDEN", ""}, {" Hmm.", "GARDEN", ask}, {" Hmm.", "GARDEN", ask},
-			{" Yes. The garden is cold.", "GARDEN", which}, {" Garden.", "GARDEN", which},
-		}, []string{"GARDEN"}},
-		"the issue that waits, by its key": {[]step{
-			{"", "KITCHEN", ""}, {"", "GARDEN", ""}, {" Hmm.", "GARDEN", ""},
-			{" Yes. The garden is cold.", "GARDEN", which}, {" Garden.", "GARDEN", which},
-		}, []string{"GARDEN"}},
-		"no answer yet": {[]step{{"", "GARDEN", ""}, {"", "GARDEN", ask}}, nil},
-		"a yes to the question, the key in passing": {[]step{
-			{"", "GARDEN", ""}, {" Yes. The garden is cold.", "GARDEN", ask},
-		}, []string{"GARDEN"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var got *ProjectQuestion
-			writer, heard := &actWriter{}, "Wispr, the gate sticks and the tap drips. Please file them."
-			set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				got = q
-				if strings.Contains(q.Asked, q.Chosen) && strings.Contains(q.Answer, "Yes.") || strings.HasSuffix(q.Answer, "Garden.") {
-					return ProjectNamed, nil
-				}
-				return ProjectUnsure, nil
-			}})
-			for i, step := range tc.steps {
-				heard += step.said
-				out := set.Run(context.Background(), Call{ID: "call-" + strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"` + step.project + `","title":"An issue for ` + step.project + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard}).Output
-				if got.Asked != step.asked {
-					t.Errorf("step %d, %s after %q: the review was asked %q; want %q\n%s", i+1, step.project, step.said, got.Asked, step.asked, out)
-				}
-				if last := i == len(tc.steps)-1; !last && len(writer.issues) != 0 {
-					t.Fatalf("step %d, %s after %q filed: %s", i+1, step.project, step.said, out)
-				}
-			}
-			var filed []string
-			for _, is := range writer.issues {
-				filed = append(filed, is.Project)
-			}
-			if !slices.Equal(filed, tc.filed) {
-				t.Errorf("filed in %q; want %q", filed, tc.filed)
+			if filed, told := runOrder(t, tc.order); !slices.Equal(filed, tc.filed) {
+				t.Errorf("%s\nfiled %q; want %q\n%s", tc.order, filed, tc.filed, strings.Join(told, "\n"))
 			}
 		})
 	}
 }
 
-// A call of an exchange that a later one has followed gets no question: the
-// room's yes there came before it.
-func TestALateCallOfTheExchangeBeforeSendsNoQuestion(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const request, answer = "Wispr, the gate sticks and the tap drips. Please file them.", "Wispr, yes."
-		writer := &actWriter{}
-		set, release := heldReview(writer, "KITCHEN", "The tap drips")
-		call := func(id, project, title string, exchange int, heard string) string {
-			return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"` + title + `"}`), SessionID: "meeting-1", Exchange: exchange, Heard: heard}).Output)
-		}
-		call("call-1", "GARDEN", "The gate sticks", 1, request)
-		kitchen := make(chan string, 1)
-		go func() { kitchen <- call("call-2", "KITCHEN", "The tap drips", 1, request) }()
-		synctest.Wait()
-		call("call-3", "GARDEN", "The gate sticks", 2, answer)
-		close(release)
-		if out := <-kitchen; !byKeyAlone(out, "KITCHEN") {
-			t.Errorf("the late KITCHEN call: %s; want its key asked for, and no question", out)
-		}
-		call("call-4", "KITCHEN", "The tap drips", 2, answer)
-		if len(writer.issues) != 1 || writer.issues[0].Project != "GARDEN" {
-			t.Errorf("writes %+v; want the GARDEN issue alone", writer.issues)
-		}
-	})
-}
-
-// No call of the later exchange has come yet, but the room has said its yes
-// there: the question would come after it. The key that the late call asks for
-// instead can be what the yes is to, so it does not file the open issue either.
-func TestACallThatEndsWithALaterExchangeOpenSendsNoQuestion(t *testing.T) {
-	const request, question = "Wispr, the gate sticks and the tap drips. Please file them.", "Do you mean the GARDEN project?"
-	for name, tc := range map[string]struct {
-		open   bool // GARDEN's question is open, and the late call is KITCHEN's
-		answer string
-	}{
-		"with no question open":                             {false, "Wispr, yes."},
-		"with another project's question open":              {true, "Wispr, yes."},
-		"with another project's question open, and its key": {true, "Wispr, the garden is cold. Yes."}, // the key came before the wish
-	} {
-		t.Run(name, func(t *testing.T) {
-			writer := &actWriter{}
-			set, _ := heldReview(writer, "", "")
-			call := func(id, project string, exchange int, heard string, later bool) string {
-				return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"About ` + project + `"}`), SessionID: "meeting-1", Exchange: exchange, Heard: heard, HeardNow: func() string { return heard }, HeardLater: func() (string, bool) { return "", later }}).Output)
-			}
-			late := "GARDEN"
-			if tc.open {
-				late = "KITCHEN"
-				call("call-1", "GARDEN", 1, request, false)
-			}
-			if out := call("call-2", late, 1, request, true); !byKeyAlone(out, late) {
-				t.Errorf("the late call: %s; want its key asked for, and no question", out)
-			}
-			if out := call("call-3", "GARDEN", 2, tc.answer, false); !strings.Contains(out, question) || len(writer.issues) != 0 {
-				t.Errorf("the call of the later exchange: %s, writes %+v; want the question, and nothing filed", out, writer.issues)
-			}
-			if out := call("call-4", "GARDEN", 2, tc.answer+" Yes.", false); len(writer.issues) != 1 {
-				t.Errorf("after a yes to that question: %s, writes %+v; want one issue", out, writer.issues)
-			}
-		})
-	}
-}
-
-// The room can answer a question in the next exchange, so no other project gets
-// one there. In the exchange after that the question has ended.
+// The room can answer a question in the next exchange, so while the voice has
+// not said it, no other project gets one there. Once the voice said it and the
+// room spoke, the next project's question can come. In the exchange after that
+// the question has ended.
 func TestAQuestionLeftOpenHoldsBackOthersInTheNextExchange(t *testing.T) {
-	set, _ := heldReview(&actWriter{}, "", "")
-	call := func(id, project, title string, exchange int, heard string) string {
-		return string(set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"` + title + `"}`), SessionID: "meeting-1", Exchange: exchange, Heard: heard}).Output)
-	}
-	call("call-1", "GARDEN", "The gate sticks", 1, "Wispr, the gate sticks. Please file it.")
-	const request = "Wispr, the tap drips. Please file it."
-	if out := call("call-2", "KITCHEN", "The tap drips", 2, request); !byKeyAlone(out, "KITCHEN") {
-		t.Errorf("KITCHEN in the next exchange: %s; want its key asked for, and no question", out)
-	}
-	if out := call("call-3", "KITCHEN", "The tap drips", 3, request); !strings.Contains(out, "Do you mean the KITCHEN project?") {
-		t.Errorf("KITCHEN in the exchange after that: %s; want its question", out)
-	}
-}
-
-// A review that says no has the room asked which project it means, so in the
-// answer only a key after a "no" counts, also when the review takes one before it.
-// The control is the same answer to no question.
-func TestANoCountsInTheAnswerToWhichProject(t *testing.T) {
-	for name, tc := range map[string]struct {
-		asked bool
-		want  int
-	}{"asked which project": {true, 0}, "asked nothing": {false, 1}} {
-		t.Run(name, func(t *testing.T) {
-			writer, verdict := &actWriter{}, ProjectNotNamed
-			set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return verdict, nil }})
-			call := func(id, project, heard string) Result {
-				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
-			}
-			if tc.asked {
-				call("call-1", "KITCHEN", "Wispr, the gate sticks. Please file it.")
-			}
-			verdict = ProjectNamed
-			result := call("call-2", "GARDEN", "Wispr, the gate sticks. Please file it. Garden. No, docs.")
-			if len(writer.issues) != tc.want {
-				t.Errorf("filed %d, and the voice was told %s; want %d", len(writer.issues), result.Output, tc.want)
-			}
-		})
-	}
-}
-
-// The words of an exchange can be forgotten, as after a pause. Then a no to the
-// question can be among them, so a yes in the next exchange files nothing.
-func TestAYesAfterForgottenWordsFilesNothing(t *testing.T) {
-	for name, tc := range map[string]struct {
-		said string
-		want int
-	}{"forgotten": {"", 0}, "nothing more was said": {"Wispr, the gate sticks. Please file it.", 1}} {
-		t.Run(name, func(t *testing.T) {
-			writer := &actWriter{}
-			set, _ := heldReview(writer, "", "")
-			said := "Wispr, the gate sticks. Please file it."
-			call := func(id string, exchange int, heard string) Result {
-				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: exchange, Heard: heard, HeardNow: func() string {
-					if exchange == 2 {
-						return heard
-					}
-					return said
-				}})
-			}
-			call("call-1", 1, said)
-			said = tc.said
-			result := call("call-2", 2, "Wispr, yes.")
-			if len(writer.issues) != tc.want {
-				t.Errorf("filed %d, and the voice was told %s; want %d", len(writer.issues), result.Output, tc.want)
-			}
-		})
-	}
-}
-
-// heldReview is a unit that files with writer, whose review takes a yes for the
-// project it was asked about and any word that starts with the project's key. It
-// holds the call for title in project until the channel is closed.
-func heldReview(writer *actWriter, project, title string) (*Set, chan struct{}) {
-	release := make(chan struct{})
-	return New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-		if q.Chosen == project && q.Title == title {
-			<-release
+	rig := orderRig{judge: func(*ProjectQuestion) ProjectVerdict { return ProjectUnsure }}
+	for _, tc := range []struct{ first, next string }{{"quiet ", "first about GARDEN"}, {"", "Do you mean the KITCHEN project?"}} {
+		_, told := rig.play(t, tc.first+"GARDEN/The gate sticks|next|The tap drips. Please file it.|KITCHEN/The tap drips|next|KITCHEN/The tap drips")
+		if out := toldTo(told, 2); !strings.Contains(out, tc.next) {
+			t.Errorf("%sGARDEN, then KITCHEN in the next exchange: %s; want %q", tc.first, out, tc.next)
 		}
-		answer := strings.ToUpper(q.Answer)
-		if strings.Contains(q.Asked, q.Chosen) && strings.HasSuffix(answer, "YES.") || strings.Contains(answer, q.Chosen) {
-			return ProjectNamed, nil
+		if out := toldTo(told, 3); tc.first != "" && !strings.Contains(out, "Do you mean the KITCHEN project?") {
+			t.Errorf("KITCHEN in the exchange after that: %s; want its question", out)
 		}
-		return ProjectUnsure, nil
-	}}), release
+	}
 }
 
-// Words that come during the second review have been read by no review. They
-// are no answer to a question that the room has not been asked yet, and with
-// them a yes of that review is not sure.
-func TestWordsDuringTheSecondReviewFileNothing(t *testing.T) {
-	const request = "Wispr, the garden gate sticks. Please file an issue."
+// Words said while the model reads are judged before the write. The first
+// verdict here is yes or unsure; what was said meanwhile decides.
+func TestWordsSaidDuringTheReviewAreJudgedBeforeTheWrite(t *testing.T) {
+	const named, unnamed = "Wispr, file an issue in garden: the gate sticks.", "Wispr, the garden gate sticks. Please file an issue."
 	for name, tc := range map[string]struct {
-		verdict ProjectVerdict // of both reviews of the first call
-		more    string         // what the room says during the second
+		request string
+		verdict ProjectVerdict // of the first review
+		more    string         // what the room says during it
+		status  Status
 	}{
-		"a yes to somebody else before the question": {ProjectUnsure, " The one by the shed? Yes."},
-		"a correction after a yes":                   {ProjectNamed, " No, put it in kitchen."},
+		"a correction after a yes":                   {named, ProjectNamed, "No, put it in kitchen.", StatusRefused},
+		"a take-back after a yes":                    {named, ProjectNamed, "Never mind.", StatusRefused},
+		"no, never mind, after a yes":                {named, ProjectNamed, "No, never mind.", StatusRefused},
+		"stop, after a yes":                          {named, ProjectNamed, "Stop, cancel that.", StatusRefused},
+		"thanks after a yes":                         {named, ProjectNamed, "Thanks.", StatusOK},
+		"a yes to somebody else before the question": {unnamed, ProjectUnsure, "The one by the shed? Yes.", StatusRefused},
 	} {
 		t.Run(name, func(t *testing.T) {
-			writer := &actWriter{}
-			var heard string
+			writer, store, m := &actWriter{}, &actStore{}, newMeeting()
 			var asked []*ProjectQuestion
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				asked = append(asked, q)
-				switch len(asked) {
-				case 1:
-					heard = request
-					return tc.verdict, nil
-				case 2:
-					heard = request + tc.more
+			var mu sync.Mutex // a call's readings are reviewed side by side
+			set := New(&Config{Writer: writer, Store: store, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if asked = append(asked, q); len(asked) == 1 {
+					m.room(tc.more)
 					return tc.verdict, nil
 				}
-				return ProjectNamed, nil
+				return idealJudge(q), nil
 			}})
-			call := func(id, atCall string) Result {
-				heard = atCall
-				return set.Run(context.Background(), Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: atCall, HeardNow: func() string { return heard }})
+			m.room(tc.request)
+			first := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+			if first.Status != tc.status || (len(writer.issues) == 1) != (tc.status == StatusOK) || store.rows[0].Status != string(tc.status) {
+				t.Fatalf("%d reviews, %+v, writes %+v, row %+v; want %s", len(asked), first, writer.issues, store.rows[0], tc.status)
 			}
-			first := call("call-1", "Wispr, the garden gate sticks. Please")
-			if len(asked) != 2 || first.Status != StatusRefused || !strings.Contains(string(first.Output), "Do you mean the GARDEN project?") || len(writer.issues) != 0 {
-				t.Fatalf("%d reviews, %+v, writes %+v; want two and the question", len(asked), first, writer.issues)
+			if tc.verdict == ProjectNamed {
+				if len(asked) != 2 || asked[1].Conversation[len(asked[1].Conversation)-1].Words != tc.more {
+					t.Fatalf("the reviews %+v; want a second one that ends with %q", asked, tc.more)
+				}
+				return
 			}
-			if again := call("call-2", request+tc.more); again.Status != StatusRefused || len(writer.issues) != 0 {
-				t.Fatalf("a call before the room answered: %+v, writes %+v; want nothing filed", again, writer.issues)
+			// The question came after the words during the review: they answer none of it.
+			m.wispr(spoken(first))
+			if again := set.Run(context.Background(), m.call("call-2", "GARDEN", "The gate sticks")); !strings.Contains(again.Output, "Do you mean the GARDEN project?") || len(writer.issues) != 0 {
+				t.Fatalf("a call before the room answered: %+v, writes %+v; want the same question", again, writer.issues)
 			}
-			if q := asked[2]; q.Answer != "" || q.Room != request+tc.more {
-				t.Errorf("before the answer the review gets %+v; want every word in Room and no answer", q)
-			}
-			if yes := call("call-3", request+tc.more+" Yes."); yes.Status != StatusOK || len(writer.issues) != 1 {
+			m.room("Yes.")
+			if yes := set.Run(context.Background(), m.call("call-3", "GARDEN", "The gate sticks")); yes.Status != StatusOK || len(writer.issues) != 1 {
 				t.Fatalf("the yes: %+v, writes %+v; want one issue", yes, writer.issues)
+			}
+		})
+	}
+}
+
+// Before each write the unit takes the meeting's words again. With the same
+// words from the room, capitals, points and line breaks apart, it writes with no
+// more review: Wispr's own words take nothing back. With more words from the
+// room, echoes among them, it judges all of them once more, and a yes is unsure
+// when the room spoke again during that review. With words deleted it writes
+// nothing.
+func TestTheWriteWaitsForTheWordsSaidMeanwhile(t *testing.T) {
+	const request = "Wispr, file an issue in the garden"
+	for _, tc := range []struct {
+		name    string
+		between func(m *meeting) // after the first review
+		during  func(m *meeting) // during the second
+		reviews int
+		status  Status
+		told    string
+	}{
+		{"nothing said meanwhile", func(*meeting) {}, nil, 1, StatusOK, `"key"`},
+		{"the same words, rewritten", func(m *meeting) { m.rewrite(1, "Wispr. File an issue in the Garden.") }, nil, 1, StatusOK, `"key"`},
+		{"a longer name came meanwhile", func(m *meeting) { m.rewrite(1, "Wispr, file an issue in the garden shed: the door sticks.") }, nil, 2, StatusRefused, "which project"},
+		{"more words during the second review", func(m *meeting) { m.room("The gate sticks.") }, func(m *meeting) { m.room("Thanks.") }, 2, StatusRefused, "Do you mean the GARDEN project?"},
+		{"Wispr speaks during the first review", func(m *meeting) { m.wispr("One moment, I am filing that.") }, nil, 1, StatusOK, `"key"`},
+		{"Wispr speaks during both, the room too", func(m *meeting) { m.room("The gate sticks."); m.wispr("One moment,") }, func(m *meeting) { m.wispr("I am filing that.") }, 2, StatusOK, `"key"`},
+		{"an echo during the first review", func(m *meeting) { m.echo("Thanks.") }, nil, 3, StatusOK, `"key"`},
+		{"words the recorder took for Wispr's", func(m *meeting) { m.echo("No, not garden.") }, nil, 3, StatusRefused, "saying the project's key, GARDEN,"},
+		{"words deleted meanwhile", func(m *meeting) { m.deleteLast() }, nil, 1, StatusRefused, "saying the project's key, GARDEN,"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex // a meeting with echoes is read twice at once
+			writer, store, m, reviews := &actWriter{}, &actStore{}, newMeeting(), 0
+			set := New(&Config{Writer: writer, Store: store, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+				mu.Lock()
+				reviews++
+				n := reviews
+				mu.Unlock()
+				switch {
+				case n == 1:
+					tc.between(m)
+					return ProjectNamed, nil
+				case tc.during != nil:
+					tc.during(m)
+				}
+				if strings.Contains(q.Conversation[0].Words, "garden shed") {
+					return ProjectNotNamed, nil // the name of another place
+				}
+				return idealJudge(q), nil
+			}})
+			m.room(request)
+			c := m.call("call-1", "GARDEN", "The door sticks")
+			result := set.Run(context.Background(), c)
+			if reviews != tc.reviews || result.Status != tc.status || (len(writer.issues) == 1) != (tc.status == StatusOK) || !toldIn(result.Output, tc.told) {
+				t.Fatalf("%d reviews, %+v, writes %+v; want %d, status %s and %q", reviews, result, writer.issues, tc.reviews, tc.status, tc.told)
+			}
+			if row := store.rows[0]; row.Status != string(tc.status) || tc.status != StatusOK && row.Reason == "" {
+				t.Fatalf("row %+v; want status %s with a reason", row, tc.status)
 			}
 		})
 	}
@@ -1165,44 +1110,46 @@ func TestWordsDuringTheSecondReviewFileNothing(t *testing.T) {
 func TestTheAnswerToAnUnsureProjectCanNameAnother(t *testing.T) {
 	const request = "Wispr, the garden sink drips. Please file an issue."
 	var asked []ProjectQuestion
-	writer := &actWriter{}
-	set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+	writer, m := &actWriter{}, newMeeting()
+	var mu sync.Mutex // a call's readings are reviewed side by side
+	set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+		mu.Lock()
 		asked = append(asked, *q)
+		mu.Unlock()
 		if q.Chosen == "KITCHEN" {
 			return ProjectNamed, nil
 		}
 		return ProjectUnsure, nil
 	}})
-	for i, call := range []Call{
-		{Args: json.RawMessage(`{"project":"GARDEN","title":"The sink drips"}`), Heard: request},
-		{Args: json.RawMessage(`{"project":"KITCHEN","title":"The sink drips"}`), Heard: request + " No, kitchen."},
-	} {
-		call.ID, call.Name, call.SessionID, call.Exchange = fmt.Sprintf("call-%d", i), "file_issue", "meeting-1", 1
-		set.Run(context.Background(), call)
-	}
-	if len(asked) != 2 || asked[1].Room != request || asked[1].Asked != "Do you mean the GARDEN project?" || asked[1].Answer != "No, kitchen." || asked[1].Chosen != "KITCHEN" {
-		t.Fatalf("the reviewer was asked %+v; want, the second time, KITCHEN with the question about GARDEN and the answer to it", asked)
+	m.room(request)
+	m.wispr(spoken(set.Run(context.Background(), m.call("call-1", "GARDEN", "The sink drips"))))
+	m.room("No, kitchen.")
+	set.Run(context.Background(), m.call("call-2", "KITCHEN", "The sink drips"))
+	want := []Said{{1, "room", request}, {1, "assistant", "Do you mean the GARDEN project?"}, {1, "room", "No, kitchen."}}
+	if len(asked) != 2 || !slices.Equal(asked[1].Conversation, want) || asked[1].Chosen != "KITCHEN" {
+		t.Fatalf("the reviewer was asked %+v; want, the second time, KITCHEN with %+v", asked, want)
 	}
 	if len(writer.issues) != 1 || writer.issues[0].Project != "KITCHEN" {
 		t.Fatalf("writes %+v; want one issue in KITCHEN", writer.issues)
 	}
 }
 
-// With no answer from the reviewer nothing is filed, and the voice can say so.
-// The other service's text is in the log alone: from "no access" the voice
-// would tell the room that the project denied it.
+// With no answer from the reviewer nothing is filed, and the voice can say so,
+// and why: the model that checks whether the room named the project gave no
+// answer. The other service's text is in the log alone: from "no access" the
+// voice would tell the room that the project denied it.
 func TestFileIssueFilesNothingWhenTheReviewFails(t *testing.T) {
 	const vendor = "403: no access to this model"
 	var logged []string
 	writer, store := &actWriter{}, &actStore{}
 	set := New(&Config{Writer: writer, Store: store,
-		NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+		RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 			return ProjectNamed, errors.New(vendor)
 		},
 		Logf: func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }})
 	result := set.Run(context.Background(), Call{ID: "call-1", Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1})
-	if result.Status != StatusError || len(writer.issues) != 0 || !strings.Contains(result.Output, "nothing was filed") || strings.Contains(result.Output, vendor) {
-		t.Fatalf("result %+v, writes %+v; want an error that says that nothing was filed, without the other service's text, and no write", result, writer.issues)
+	if result.Status != StatusError || len(writer.issues) != 0 || !strings.Contains(result.Output, "nothing was filed: the model that checks whether the room named this project gave no answer") || strings.Contains(result.Output, vendor) {
+		t.Fatalf("result %+v, writes %+v; want an error that says that nothing was filed and which check gave no answer, without the other service's text, and no write", result, writer.issues)
 	}
 	if len(store.rows) != 1 || store.rows[0].Status != string(StatusError) || store.rows[0].Reason == "" || strings.Contains(store.rows[0].Reason, vendor) {
 		t.Fatalf("record %+v; want one error row with a reason, without the other service's text", store.rows)
@@ -1212,15 +1159,55 @@ func TestFileIssueFilesNothingWhenTheReviewFails(t *testing.T) {
 	}
 }
 
+// A filing admitted without a review is not sent: the check before the write
+// stops it, so no other path can file what the review never let pass.
+func TestAFilingThatNoReviewLetPassIsNotSent(t *testing.T) {
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: &actStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
+	c := fileIssueCall("call-1", "GARDEN", "The gate sticks", 1, "Wispr, file the gate in garden.")
+	set.mu.Lock()
+	a, refused, ok := set.admitAct(context.Background(), &c)
+	set.mu.Unlock()
+	if !ok {
+		t.Fatalf("admitted: %+v; want the act", refused)
+	}
+	_, err := set.executeAct(context.Background(), &a)
+	var stopped *writeStopped
+	if !errors.As(err, &stopped) || len(writer.issues) != 0 || !strings.Contains(stopped.result.Output, "not checked") {
+		t.Fatalf("err %v, writes %+v; want the write stopped as not checked", err, writer.issues)
+	}
+}
+
+// The check before the write takes the same words from another speaker as new
+// words: the room's yes and the same yes taken for Wispr's own voice are read
+// differently. Capitals, points and Wispr's own lines change nothing.
+func TestTheSameWordsFromAnotherSpeakerAreNewWords(t *testing.T) {
+	talk := func(lines ...Line) Talk { return Talk{Lines: lines} }
+	yes := Line{Seq: 1, Speaker: SpeakerRoom, Words: "Yes."}
+	for _, tc := range []struct {
+		a, b Talk
+		same bool
+	}{
+		{talk(yes), talk(Line{Seq: 1, Speaker: SpeakerRoom, Words: "yes"}), true},
+		{talk(yes), talk(yes, Line{Seq: 2, Speaker: SpeakerWispr, Words: "It is filed."}), true},
+		{talk(yes), talk(Line{Seq: 1, Speaker: SpeakerEcho, Words: "Yes."}), false},
+	} {
+		if got := sameWords(tc.a, tc.b); got != tc.same {
+			t.Errorf("sameWords(%+v, %+v) = %v; want %v", tc.a, tc.b, got, tc.same)
+		}
+	}
+}
+
 // The reviewer judges the room's words, the current keys, and the project and
 // title that would be filed. A call the unit refuses anyway does not reach it.
+// Without the meeting's lines, the room's words of the call are one line.
 func TestTheReviewerGetsWhatWouldBeFiled(t *testing.T) {
 	const heard = "Wispr, file an issue in garden: the gate sticks."
 	for _, tc := range []struct {
 		args string
 		want *ProjectQuestion // nil: not asked
 	}{
-		{`{"project":" garden ","title":" The gate sticks "}`, &ProjectQuestion{Room: heard, Projects: []string{"GARDEN", "KITCHEN"}, Chosen: "GARDEN", Title: "The gate sticks"}},
+		{`{"project":" garden ","title":" The gate sticks "}`, &ProjectQuestion{Conversation: []Said{{1, "room", heard}}, Projects: []string{"GARDEN", "KITCHEN"}, Chosen: "GARDEN", Title: "The gate sticks"}},
 		{`{"project":"SHED","title":"The gate sticks"}`, nil},
 		{`{"project":"GARDEN","title":" "}`, nil},
 		{`{"title":"The gate sticks"}`, nil},
@@ -1236,7 +1223,7 @@ func TestTheReviewerGetsWhatWouldBeFiled(t *testing.T) {
 			}
 			continue
 		}
-		if len(asked) != 1 || asked[0].Room != tc.want.Room || !slices.Equal(asked[0].Projects, tc.want.Projects) || asked[0].Chosen != tc.want.Chosen || asked[0].Title != tc.want.Title || asked[0].Asked != "" {
+		if len(asked) != 1 || !slices.Equal(asked[0].Conversation, tc.want.Conversation) || !slices.Equal(asked[0].Projects, tc.want.Projects) || asked[0].Chosen != tc.want.Chosen || asked[0].Title != tc.want.Title {
 			t.Errorf("%s: the reviewer was asked %+v; want %+v", tc.args, asked, tc.want)
 		}
 		if len(writer.issues) != 1 || writer.issues[0].Project != tc.want.Chosen || writer.issues[0].Title != tc.want.Title {
@@ -1245,62 +1232,12 @@ func TestTheReviewerGetsWhatWouldBeFiled(t *testing.T) {
 	}
 }
 
-// The recorder's last words can come after the call. A verdict on the words so
-// far is given once more when others came meanwhile, whichever it was: "in the
-// garden" can go on with "shed". It is not given again for the same words with
-// other capitals and points, nor a third time.
-func TestAFilingIsReviewedAgainWithTheWordsThatCameMeanwhile(t *testing.T) {
-	const cut, whole, longer = "Wispr, file an issue: the gate sticks. Put it", "Wispr, file an issue: the gate sticks. Put it in garden.", "Wispr, file an issue: the gate sticks. Put it in garden. Thanks."
-	const early, late = "Wispr, file an issue in the garden", "Wispr, file an issue in the garden shed: the door sticks."
-	for _, tc := range []struct {
-		name    string
-		heard   string
-		now     []string // what HeardNow gives, one a call, then the last again; nil: no HeardNow
-		namedIn string
-		asked   []string
-		status  Status
-	}{
-		{"the project came meanwhile", cut, []string{whole}, whole, []string{cut, whole}, StatusOK},
-		{"nothing came meanwhile", cut, []string{cut}, whole, []string{cut}, StatusRefused},
-		{"more comes after the second verdict", cut, []string{whole, longer}, longer, []string{cut, whole}, StatusRefused},
-		{"the words are the call's alone", cut, nil, whole, []string{cut}, StatusRefused},
-		{"a longer name came meanwhile", early, []string{late}, early, []string{early, late}, StatusRefused},
-		{"the same words, rewritten", early, []string{"Wispr. File an issue in the Garden."}, early, []string{early}, StatusOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var asked []string
-			writer := &actWriter{}
-			set := New(&Config{Writer: writer, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
-				asked = append(asked, q.Room)
-				if q.Room == tc.namedIn {
-					return ProjectNamed, nil
-				}
-				return ProjectNotNamed, nil
-			}})
-			call := Call{ID: "call-1", Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: 1, Heard: tc.heard}
-			if now := tc.now; now != nil {
-				call.HeardNow = func() string {
-					text := now[0]
-					if len(now) > 1 {
-						now = now[1:]
-					}
-					return text
-				}
-			}
-			result := set.Run(context.Background(), call)
-			if result.Status != tc.status || (len(writer.issues) == 1) != (tc.status == StatusOK) || !slices.Equal(asked, tc.asked) {
-				t.Fatalf("result %+v, writes %+v, asked about %q; want status %s after %q", result, writer.issues, asked, tc.status, tc.asked)
-			}
-		})
-	}
-}
-
 // A pause or a press of Mute during the review files nothing.
 func TestFileIssueCancelledDuringTheReviewFilesNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	writer, store := &actWriter{}, &actStore{}
-	set := New(&Config{Writer: writer, Store: store, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+	set := New(&Config{Writer: writer, Store: store, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 		cancel()
 		return ProjectNamed, nil
 	}})
@@ -1313,19 +1250,23 @@ func TestFileIssueCancelledDuringTheReviewFilesNothing(t *testing.T) {
 // reviewClient answers every request with answer, and keeps what it was asked.
 type reviewClient struct {
 	llm.Client
+	mu       sync.Mutex
 	answer   string
 	messages []llm.Message
 }
 
 func (c *reviewClient) CompleteJSON(_ context.Context, messages []llm.Message, _ map[string]any) (json.RawMessage, error) {
+	c.mu.Lock() // a call's readings are reviewed side by side
+	defer c.mu.Unlock()
 	c.messages = messages
 	return json.RawMessage(c.answer), nil
 }
 
-// Only a yes about a project is a yes. An answer with none of the three
-// verdicts, or no answer, is an error, which files nothing.
+// Only a yes about a project is a yes, and only a no of the kind "refused" is a
+// refusal. An answer with none of the three verdicts, or no answer, is an
+// error, which files nothing.
 func TestReviewProjectTakesOnlyAVerdict(t *testing.T) {
-	q := &ProjectQuestion{Room: "Wispr, file an issue in garden: the gate sticks.", Projects: []string{"GARDEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
+	q := &ProjectQuestion{Conversation: []Said{{1, "room", "Wispr, file an issue in garden: the gate sticks."}}, Projects: []string{"GARDEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
 	for _, tc := range []struct {
 		answer string
 		want   ProjectVerdict // "": an error
@@ -1333,9 +1274,12 @@ func TestReviewProjectTakesOnlyAVerdict(t *testing.T) {
 		{`{"evidence":"in garden","kind":"project","verdict":"yes"}`, ProjectNamed},
 		{`{"evidence":"in garden","kind":"project","verdict":" Yes "}`, ProjectNamed},
 		{`{"evidence":"on the garden shelf","kind":"place","verdict":"yes"}`, ProjectUnsure},
+		{`{"evidence":"never mind","kind":"refused","verdict":"yes"}`, ProjectUnsure},
 		{`{"evidence":"garden gate","kind":"project","verdict":"unsure"}`, ProjectUnsure},
 		{`{"evidence":"in kitchen","kind":"project","verdict":"no"}`, ProjectNotNamed},
 		{`{"evidence":"","kind":"none","verdict":"no"}`, ProjectNotNamed},
+		{`{"evidence":"not garden","kind":"refused","verdict":"no"}`, ProjectRefused},
+		{`{"evidence":"not garden","kind":"refused","verdict":"refused"}`, ""},
 		{`{"evidence":"in garden","kind":"project","verdict":"maybe"}`, ""},
 		{`{"evidence":"in garden","kind":"project"}`, ""},
 		{`yes`, ""},
@@ -1348,34 +1292,20 @@ func TestReviewProjectTakesOnlyAVerdict(t *testing.T) {
 	}
 }
 
-// The reviewer model gets instructions, and as data the room's words, the keys,
-// the project and the title. After a question it also gets that question and
-// the room's answer, and the same instructions with more of them: what an
-// answer to it means.
+// The reviewer model gets one set of instructions, and as data the conversation
+// in order, the keys, the project and the title, in that order.
 func TestReviewProjectSendsTheInstructionsAndTheQuestion(t *testing.T) {
-	first := ProjectQuestion{Room: "Wispr, the garden gate sticks. Please file an issue.", Projects: []string{"GARDEN", "KITCHEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
-	second := first
-	second.Asked, second.Answer = "Do you mean the GARDEN project?", "Yes."
-	instructions := make([]string, 0, 2)
-	for _, q := range []ProjectQuestion{first, second} {
-		client := &reviewClient{answer: `{"evidence":"","kind":"none","verdict":"no"}`}
-		if _, err := ReviewProject(context.Background(), client, &q); err != nil {
-			t.Fatal(err)
-		}
-		if len(client.messages) != 2 || client.messages[0].Role != "system" || client.messages[1].Role != "user" {
-			t.Fatalf("the reviewer was sent %+v; want its instructions, then the question", client.messages)
-		}
-		instructions = append(instructions, client.messages[0].Content)
-		var sent ProjectQuestion
-		if err := json.Unmarshal([]byte(client.messages[1].Content), &sent); err != nil {
-			t.Fatal(err)
-		}
-		if sent.Room != q.Room || sent.Chosen != q.Chosen || sent.Title != q.Title || sent.Asked != q.Asked || sent.Answer != q.Answer || !slices.Equal(sent.Projects, q.Projects) {
-			t.Errorf("the reviewer was sent %+v; want %+v", sent, q)
-		}
+	q := ProjectQuestion{Conversation: []Said{{1, "room", "Wispr, the garden gate sticks. Please file an issue."}, {1, "assistant", "Do you mean the GARDEN project?"}, {2, "room or assistant", "Yes."}}, Projects: []string{"GARDEN", "KITCHEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
+	client := &reviewClient{answer: `{"evidence":"","kind":"none","verdict":"no"}`}
+	if _, err := ReviewProject(context.Background(), client, &q); err != nil {
+		t.Fatal(err)
 	}
-	if more, same := strings.CutPrefix(instructions[1], instructions[0]); strings.TrimSpace(instructions[0]) == "" || !same || strings.TrimSpace(more) == "" {
-		t.Errorf("the instructions without a question before are %q, and with one %q; want some, and the same with more", instructions[0], instructions[1])
+	if len(client.messages) != 2 || client.messages[0].Role != "system" || client.messages[0].Content != projectReviewPrompt || client.messages[1].Role != "user" {
+		t.Fatalf("the reviewer was sent %+v; want its instructions, then the question", client.messages)
+	}
+	const want = `{"conversation":[{"exchange":1,"speaker":"room","words":"Wispr, the garden gate sticks. Please file an issue."},{"exchange":1,"speaker":"assistant","words":"Do you mean the GARDEN project?"},{"exchange":2,"speaker":"room or assistant","words":"Yes."}],"projects":["GARDEN","KITCHEN"],"chosen":"GARDEN","title":"The gate sticks"}`
+	if got := client.messages[1].Content; got != want {
+		t.Errorf("the reviewer was sent\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -1394,6 +1324,253 @@ func TestReviewProjectGivesUpAfter15Seconds(t *testing.T) {
 		got, err := ReviewProject(context.Background(), waitingClient{}, &ProjectQuestion{Chosen: "GARDEN"})
 		if took := time.Since(began); err == nil || got != "" || took != 15*time.Second {
 			t.Fatalf("a reviewer that never answers: verdict %q, error %v, after %v; want an error after 15s", got, err, took)
+		}
+	})
+}
+
+// The kind is read as the verdict is, whatever its capitals and spaces: a
+// refusal in capitals is a refusal, and a yes about a "Project" is a yes.
+func TestReviewProjectReadsTheKindAsItReadsTheVerdict(t *testing.T) {
+	q := &ProjectQuestion{Conversation: []Said{{1, "room", "Wispr, file an issue in garden: the gate sticks."}}, Projects: []string{"GARDEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
+	for _, tc := range []struct {
+		answer string
+		want   ProjectVerdict
+	}{
+		{`{"evidence":"not garden","kind":"refused","verdict":"no"}`, ProjectRefused},
+		{`{"evidence":"not garden","kind":"Refused","verdict":"no"}`, ProjectRefused},
+		{`{"evidence":"not garden","kind":" REFUSED ","verdict":"no"}`, ProjectRefused},
+		{`{"evidence":"in garden","kind":"Project","verdict":"yes"}`, ProjectNamed},
+		{`{"evidence":"in garden","kind":" project","verdict":"yes"}`, ProjectNamed},
+		{`{"evidence":"on the garden shelf","kind":"Place","verdict":"yes"}`, ProjectUnsure},
+		{`{"evidence":"in kitchen","kind":"Project","verdict":"no"}`, ProjectNotNamed},
+	} {
+		got, err := ReviewProject(context.Background(), &reviewClient{answer: tc.answer}, q)
+		if got != tc.want || err != nil {
+			t.Errorf("answer %q: verdict %q, error %v; want %q", tc.answer, got, err, tc.want)
+		}
+	}
+}
+
+// A no of the kind "unasked" says that the room did not ask for this issue:
+// nothing is filed, the voice tells the room so and asks nothing, and the unit
+// keeps no refusal and no need of the key, so the room's own request later files
+// with a yes. Side by side with another reading it is less sure than unsure
+// and more sure than a plain no.
+func TestAnIssueTheRoomDidNotAskForIsNeitherFiledNorAskedAbout(t *testing.T) {
+	q := &ProjectQuestion{Conversation: []Said{{1, "room", "Wispr, the gate sticks."}}, Projects: []string{"GARDEN"}, Chosen: "GARDEN", Title: "The gate sticks"}
+	for answer, want := range map[string]ProjectVerdict{
+		`{"evidence":"","kind":"unasked","verdict":"no"}`:  ProjectUnasked,
+		`{"evidence":"","kind":" Unasked","verdict":"no"}`: ProjectUnasked,
+		`{"evidence":"","kind":"unasked","verdict":"yes"}`: ProjectUnsure,
+	} {
+		if got, err := ReviewProject(context.Background(), &reviewClient{answer: answer}, q); got != want || err != nil {
+			t.Errorf("answer %s: %q, %v; want %q", answer, got, err, want)
+		}
+	}
+	writer, judge := &actWriter{}, &switchable{review: func(*ProjectQuestion) ProjectVerdict { return ProjectUnasked }}
+	set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, RequestStands: standsToAll, NamesProject: judge.names})
+	m := newMeeting()
+	m.room("Wispr, the garden gate sticks, somebody should look at it.")
+	r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+	if r.Status != StatusRefused || !strings.Contains(r.Output, unaskedTold[1]) || strings.Contains(r.Output, "Do you mean") || strings.Contains(r.Output, "the project's key") || len(writer.issues) != 0 {
+		t.Fatalf("an issue the room did not ask for: %+v, filed %d; want nothing filed and no question", r, len(writer.issues))
+	}
+	m.wispr("Understood.")
+	judge.review = idealJudge
+	m.next()
+	m.room("Wispr, yes, please file it in garden.")
+	if r := set.Run(context.Background(), m.call("call-2", "GARDEN", "The gate sticks")); r.Status != StatusOK || len(writer.issues) != 1 {
+		t.Fatalf("the room's own request later: %+v, filed %d; want one issue", r, len(writer.issues))
+	}
+	for _, tc := range []struct{ with, without, want ProjectVerdict }{
+		{ProjectUnsure, ProjectUnasked, ProjectUnasked},
+		{ProjectUnasked, ProjectNotNamed, ProjectNotNamed},
+		{ProjectNamed, ProjectUnasked, ProjectUnasked},
+	} {
+		set := New(&Config{Writer: &actWriter{}, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			for _, said := range q.Conversation {
+				if said.Speaker == "room or assistant" {
+					return tc.with, nil
+				}
+			}
+			return tc.without, nil
+		}})
+		m := newMeeting()
+		m.room("Wispr, the garden gate sticks.")
+		m.echo("the garden project")
+		got, _, _, err := set.ask(context.Background(), &review{key: "GARDEN", title: "The gate sticks"}, m.talk(0), nil)
+		if got != tc.want || err != nil {
+			t.Errorf("readings %q and %q: %q, %v; want %q", tc.with, tc.without, got, err, tc.want)
+		}
+	}
+}
+
+// A project that the room names by a name that only begins like a key, and
+// holds no whole key, gets the question when the judge's kind is not "project".
+// The control: the kind "project" files.
+func TestANameThatOnlyBeginsLikeAKeyGetsTheQuestion(t *testing.T) {
+	for kind, filed := range map[string]int{"name": 0, "thing": 0, "project": 1} {
+		writer, m := &actWriter{}, newMeeting()
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, RequestStands: standsToAll, NamesProject: func(ctx context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			return ReviewProject(ctx, &reviewClient{answer: `{"evidence":"the Gardner project","kind":"` + kind + `","verdict":"yes"}`}, q)
+		}})
+		m.room("Wispr, log a ticket in the Gardner project: the gate sticks.")
+		r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+		if len(writer.issues) != filed || filed == 0 && !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+			t.Errorf("kind %q: %s, filed %d; want %d, and the question where nothing is filed", kind, r.Output, len(writer.issues), filed)
+		}
+	}
+}
+
+// A refusal of the issue in one project does not end the question about it in
+// another, which the voice has not said yet: a call for a third project still
+// waits for that question. The control: without the refusal, it waits too.
+func TestARefusalElsewhereKeepsAnUnsaidQuestion(t *testing.T) {
+	for _, refused := range []bool{true, false} {
+		review := &switchable{review: idealJudge}
+		set := New(&Config{Writer: &actWriter{}, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS", "KITCHEN"} }, RequestStands: standsToAll, NamesProject: review.names})
+		m := newMeeting()
+		m.room("Wispr, the tap leaks and the lamp flickers. Please file them.")
+		if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The tap leaks")); !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+			t.Fatalf("the first call: %s; want the question about GARDEN", r.Output)
+		}
+		m.room("Not in docs.")
+		if refused {
+			review.review = func(*ProjectQuestion) ProjectVerdict { return ProjectRefused }
+			set.Run(context.Background(), m.call("call-2", "DOCS", "The tap leaks"))
+		}
+		review.review = func(*ProjectQuestion) ProjectVerdict { return ProjectUnsure }
+		if r := set.Run(context.Background(), m.call("call-3", "KITCHEN", "The lamp flickers")); !waitsForGarden(r.Output) {
+			t.Errorf("DOCS refused %v, then an unsure KITCHEN call: %s; want it to wait for GARDEN's question", refused, r.Output)
+		}
+	}
+}
+
+// The answer "unasked" leaves the question about another project open: while
+// the voice has not said the question about GARDEN, a call for KITCHEN waits
+// for it also after a call for the issue in DOCS that the room did not ask
+// for. The control: with no such call, it waits too.
+func TestAnUnaskedIssueLeavesTheQuestionOpen(t *testing.T) {
+	unsure := func(*ProjectQuestion) ProjectVerdict { return ProjectUnsure }
+	for _, unasked := range []bool{true, false} {
+		review := &switchable{review: unsure}
+		set := New(&Config{Writer: &actWriter{}, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS", "KITCHEN"} }, RequestStands: standsToAll, NamesProject: review.names})
+		m := newMeeting()
+		m.room("Wispr, the gate sticks and the tap drips. Please file them.")
+		if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")); !strings.Contains(r.Output, "Do you mean the GARDEN project?") {
+			t.Fatalf("the first call: %s; want the question about GARDEN", r.Output)
+		}
+		m.room("The lamp is nice.")
+		if unasked {
+			review.review = func(*ProjectQuestion) ProjectVerdict { return ProjectUnasked }
+			if r := set.Run(context.Background(), m.call("call-2", "DOCS", "The gate sticks")); !strings.Contains(r.Output, unaskedTold[1]) {
+				t.Fatalf("the DOCS call: %s; want the issue not asked for", r.Output)
+			}
+			review.review = unsure
+		}
+		if r := set.Run(context.Background(), m.call("call-3", "KITCHEN", "The tap drips")); !waitsForGarden(r.Output) {
+			t.Errorf("an unasked call between %v, then an unsure KITCHEN call: %s; want it to wait for GARDEN's question", unasked, r.Output)
+		}
+	}
+}
+
+// unaskedTold is what the voice is told on a no of the kind "unasked", beside
+// that nothing was filed.
+var unaskedTold = []string{"Tell the room in one short sentence that you filed nothing", "because you did not hear it ask for this issue", "that it can ask again", "Ask no question."}
+
+// On a no of the kind "unasked" the voice tells the room that nothing was filed,
+// why, and that it can ask again, so a request does not go without a word: at
+// the review, and at the check right before the write after a yes. It asks no
+// question and offers no key. When the room then asks again with the key and
+// the review says yes, the issue files once, with no question.
+func TestTheRoomHearsThatNothingWasFiledForAnIssueItDidNotAskFor(t *testing.T) {
+	for _, atWrite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("at the check before the write %v", atWrite), func(t *testing.T) {
+			writer, m := &actWriter{}, newMeeting()
+			var (
+				mu       sync.Mutex
+				readings int
+				unasked  = true
+			)
+			set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				readings++
+				switch {
+				case !unasked:
+					return ProjectNamed, nil
+				case atWrite && readings == 1:
+					m.room("Somebody should look at it.") // while the review reads the request
+					return ProjectNamed, nil
+				}
+				return ProjectUnasked, nil
+			}})
+			m.room("Wispr, the garden gate sticks.")
+			r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+			if len(writer.issues) != 0 || r.Status != StatusRefused || !strings.Contains(r.Output, "Nothing was filed") || strings.Contains(r.Output, "Do you mean") || strings.Contains(r.Output, "the project's key") {
+				t.Fatalf("%+v, filed %d; want nothing filed, no question and no key", r, len(writer.issues))
+			}
+			for _, told := range unaskedTold {
+				if !strings.Contains(r.Output, told) {
+					t.Errorf("%s; want the voice told %q", r.Output, told)
+				}
+			}
+			if atWrite && readings < 2 {
+				t.Fatalf("%d readings; want the check before the write to read too", readings)
+			}
+			m.wispr("I filed nothing: I did not hear you ask for it. You can ask again.")
+			m.next()
+			m.room("Wispr, please file the gate sticks in garden.")
+			mu.Lock()
+			unasked = false
+			mu.Unlock()
+			if r := set.Run(context.Background(), m.call("call-2", "GARDEN", "The gate sticks")); r.Status != StatusOK || len(writer.issues) != 1 {
+				t.Fatalf("the room asks again with the key: %+v, filed %d; want one issue and no question", r, len(writer.issues))
+			}
+		})
+	}
+}
+
+// The readings of one review run side by side, not one after another, since
+// the room waits for them: the meeting and the two readings before the room's
+// later words each wait until all three have started, and the issue files.
+func TestTheReadingsOfAReviewRunSideBySide(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer := &actWriter{}
+		var (
+			mu      sync.Mutex
+			armed   bool
+			started int
+		)
+		all := make(chan struct{})
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, ProjectKeys: func() []string { return []string{"GARDEN", "DOCS"} }, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			mu.Lock()
+			wait := armed
+			if started++; wait && started == 3 {
+				close(all)
+			}
+			mu.Unlock()
+			if wait {
+				select {
+				case <-all:
+				case <-time.After(time.Second):
+					return "", errors.New("the other readings did not start")
+				}
+			}
+			return idealJudge(q), nil
+		}})
+		m := askedGarden(t, set, "Wispr, the gate sticks. Please file it.", "The gate sticks")
+		for _, words := range []string{"Yes.", "Thanks.", "Bye."} {
+			m.room(words)
+		}
+		mu.Lock()
+		armed, started = true, 0
+		mu.Unlock()
+		r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks"))
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Status != StatusOK || len(writer.issues) != 1 || started != 3 {
+			t.Fatalf("%s, filed %d, %d readings; want three readings at once and one issue", r.Output, len(writer.issues), started)
 		}
 	})
 }

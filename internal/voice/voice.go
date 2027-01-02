@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"time"
@@ -224,6 +225,26 @@ type Conversation interface {
 	Pending() int
 	Saved() []SeedTurn
 	Close() error
+}
+
+// Sayer is a Conversation that can speak the loop's own words as written, with
+// no model wording them: the loop's notice when a voice let the room's answer
+// pass with nothing said (quietWaited). Say returns once the words begin to
+// come, ErrSayRefused when the engine would not speak them then, or another
+// error when it is not known whether they come.
+type Sayer interface {
+	Say(ctx context.Context, text string) error
+}
+
+// ErrSayRefused is a Say that the engine refused, as it does while the room or
+// its voice speaks: nothing of it is spoken.
+var ErrSayRefused = errors.New("voice: the engine refused to say the words now")
+
+// Instructs is a Conversation whose engine has no way to speak words as
+// written, but whose model can be told what to do next: Instruct adds text to
+// its instructions. The model words what it then says itself.
+type Instructs interface {
+	Instruct(ctx context.Context, text string) error
 }
 
 // ProgramNote begins each message the program, not the person, gives the

@@ -210,3 +210,74 @@ func TestAFilingIsReviewedByTheBackendModel(t *testing.T) {
 		t.Fatalf("the same filing with a review that says yes: %+v; want the write's own error", result)
 	}
 }
+
+// TestTheRequestCheckAsksTheBackendModel fails if the unit's file_issue, when
+// the room said more than one line, does not ask voice.backend_model at medium
+// reasoning effort, twice for the one reading, whether the request still
+// stands, with that question's own prompt and the line that marks what the
+// room said later, or files when the answer is that the request falls.
+func TestTheRequestCheckAsksTheBackendModel(t *testing.T) {
+	const keyEnv = "EXAMPLE_LIVE_KEY"
+	type request struct {
+		Model    string `json:"model"`
+		Effort   string `json:"reasoning_effort"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	asked := make(chan request, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got request
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("the check's request: %v", err)
+		}
+		asked <- got
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"evidence\":\"after Monday\",\"kind\":\"ends\",\"verdict\":\"falls\"}"}}]}`))
+	}))
+	defer srv.Close()
+	held := fixedConfig(config.Config{
+		Providers: map[string]config.Provider{
+			"office-live": {API: config.APIOpenAI, URL: srv.URL + "/v1", Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}},
+		},
+		ProviderKeys: map[string]string{keyEnv: "sk-1"},
+		Voice:        config.Voice{Engine: config.VoiceEngineDGAgent, BackendModel: "gpt-backend-example", GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"}},
+	})
+	store := voiceStore(t)
+	if err := store.CreateSession("meeting", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	client, err := dispatch.NewClient("http://localhost", "dispatch-token", http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := voiceFunctions(client, store, nil, nil, &unitAgents{lifetime: &envoyLifetime{}},
+		voiceFunctionOptions{projectKeys: func() []string { return []string{"GARDEN"} }, namesProject: roomNamedIt, requestStands: requestStands(&held)})
+	talk := tools.Talk{Lines: []tools.Line{
+		{Seq: 1, Exchange: 1, Words: "Wispr, file an issue in GARDEN: the gate sticks."},
+		{Seq: 2, Exchange: 1, Words: "Better after Monday, when the gate is painted."},
+	}}
+	result := set.Run(context.Background(), tools.Call{ID: "file", Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`),
+		SessionID: "meeting", Exchange: 1, Talk: func(int) tools.Talk { return talk }})
+	if result.Status != tools.StatusRefused || !strings.Contains(result.Output, `Tell the room exactly this: \"`+tools.KeySentence("GARDEN")+`\"`) {
+		t.Fatalf("a filing whose request falls: %+v; want a refusal that asks for the key", result)
+	}
+	// The request check is asked twice for each reading; here there is one.
+	// A check asked less often fails here after a while, not at the timeout.
+	var got, again request
+	for i, r := range []*request{&got, &again} {
+		select {
+		case *r = <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the check was asked %d times; want twice", i)
+		}
+	}
+	if got.Model != "gpt-backend-example" || got.Effort != "medium" || again.Model != got.Model || again.Effort != got.Effort || len(asked) != 0 {
+		t.Fatalf("the check asked %s at %q, %s at %q, and %d more times; want gpt-backend-example at medium, twice", got.Model, got.Effort, again.Model, again.Effort, len(asked))
+	}
+	if len(got.Messages) != 2 || !strings.Contains(got.Messages[0].Content, "would they still file this issue") || strings.Contains(got.Messages[0].Content, "Do you mean the GARDEN project?") ||
+		!strings.Contains(got.Messages[1].Content, `"(checking the request)"`) {
+		t.Fatalf("the check's messages %+v; want the request check's prompt, and the question with the line that marks the later words", got.Messages)
+	}
+}

@@ -241,7 +241,7 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: v.cfg.Instructions + "\n\n" + liveEngine,
+			Instructions: v.cfg.Instructions + "\n\n" + liveEngine(start.Functions),
 			Store:        false,
 			Delegation: delegation{Type: "responses", Responses: responses{
 				Model:             v.cfg.BackendModel,
@@ -674,7 +674,10 @@ type callState struct {
 	answered   bool
 }
 
-var _ voice.Conversation = (*session)(nil)
+var (
+	_ voice.Conversation = (*session)(nil)
+	_ voice.Instructs    = (*session)(nil)
+)
 
 func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn) *session {
 	ctx, cancel := context.WithCancel(parent)
@@ -1744,6 +1747,16 @@ func (s *session) Context(ctx context.Context, text string) error {
 		}
 	}
 	return nil
+}
+
+// Instruct adds text to the session's instructions
+// (session.instructions.append): the loop's notice when the model let the
+// room's answer pass with nothing said. GPT-Live speaks no words as written
+// but from an audio clip, so its model words what it then says, and it may
+// say nothing. The event holds at most 500 tokens; the loop's notice is far
+// shorter.
+func (s *session) Instruct(ctx context.Context, text string) error {
+	return s.sendContext(ctx, instructionsAppend{Type: evInstructionsAppend, Content: text})
 }
 
 func conservativeChunks(text string, limit int) []string {

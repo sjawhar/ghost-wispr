@@ -318,8 +318,9 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 }
 
 type voiceFunctionOptions struct {
-	projectKeys  func() []string
-	namesProject func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
+	projectKeys   func() []string
+	namesProject  func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
+	requestStands func(context.Context, *tools.ProjectQuestion) (tools.StandsVerdict, error)
 }
 
 // projectReviewEffort is the reasoning effort of the model that reviews a
@@ -327,25 +328,43 @@ type voiceFunctionOptions struct {
 // filings whose project the room named.
 const projectReviewEffort = "medium"
 
-// projectReview reviews the project of each issue a voice files, whichever
-// voice runs, by the settings saved last: it asks voice.backend_model on
+// projectReviewClient is the model that reviews each issue a voice files,
+// whichever voice runs, by the settings saved last: voice.backend_model on
 // GPT-Live's provider.
+func projectReviewClient(store interface{ Get() config.Config }) (llm.Client, error) {
+	cfg := store.Get()
+	model := strings.TrimSpace(cfg.Voice.BackendModel)
+	if model == "" {
+		return nil, errors.New("set voice.backend_model to the model that reviews a filing's project")
+	}
+	p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+	if err != nil {
+		return nil, err
+	}
+	return llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
+}
+
+// projectReview reviews the project of each issue a voice files
+// (projectReviewClient).
 func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
 	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-		cfg := store.Get()
-		model := strings.TrimSpace(cfg.Voice.BackendModel)
-		if model == "" {
-			return "", errors.New("set voice.backend_model to the model that reviews a filing's project")
-		}
-		p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-		if err != nil {
-			return "", err
-		}
-		client, err := llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
+		client, err := projectReviewClient(store)
 		if err != nil {
 			return "", err
 		}
 		return tools.ReviewProject(ctx, client, q)
+	}
+}
+
+// requestStands asks the model that reviews a filing (projectReviewClient)
+// whether its request still stands after what the room said later.
+func requestStands(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.StandsVerdict, error) {
+	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.StandsVerdict, error) {
+		client, err := projectReviewClient(store)
+		if err != nil {
+			return "", err
+		}
+		return tools.CheckRequestStands(ctx, client, q)
 	}
 }
 
@@ -354,7 +373,7 @@ func projectReview(store interface{ Get() config.Config }) func(context.Context,
 func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize}
 	if len(options) != 0 {
-		c.ProjectKeys, c.NamesProject = options[0].projectKeys, options[0].namesProject
+		c.ProjectKeys, c.NamesProject, c.RequestStands = options[0].projectKeys, options[0].namesProject, options[0].requestStands
 	}
 	if agents != nil {
 		c.Agents = agents

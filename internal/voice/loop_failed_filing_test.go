@@ -54,7 +54,7 @@ func TestTheRoomIsToldThatAnIssueCouldNotBeFiled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			writer := filingWriter{filed: make(chan dispatch.NewIssue, 4)}
 			r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
-				cfg.Tools = tools.New(&tools.Config{Writer: writer, Store: filingStore{}, NamesProject: tc.review})
+				cfg.Tools = tools.New(&tools.Config{Writer: writer, Store: filingStore{}, RequestStands: standsToAll, NamesProject: tc.review})
 			})
 			c := r.wake("file an issue in garden: the gate sticks.")
 			c.send(TalkEvent{Kind: Call, HandedAt: r.clock.Now(), Call: tools.Call{ID: "c1", Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`)}})
@@ -100,8 +100,14 @@ func TestTheRoomsYesFilesAnIssueInAProjectItWasAskedAbout(t *testing.T) {
 	runParallel(t)
 	const question = "Do you mean the GARDEN project?"
 	review := func(_ context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-		if q.Asked == question && strings.HasSuffix(q.Answer, "yes.") {
-			return tools.ProjectNamed, nil
+		asked := false
+		for _, s := range q.Conversation {
+			switch {
+			case s.Speaker == "assistant" && s.Words == question:
+				asked = true
+			case asked && s.Speaker == "room" && strings.HasSuffix(s.Words, "yes."):
+				return tools.ProjectNamed, nil
+			}
 		}
 		return tools.ProjectUnsure, nil
 	}
@@ -117,7 +123,7 @@ func TestTheRoomsYesFilesAnIssueInAProjectItWasAskedAbout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			writer := filingWriter{filed: make(chan dispatch.NewIssue, 4)}
 			r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
-				cfg.Tools = tools.New(&tools.Config{Writer: writer, Store: filingStore{}, NamesProject: review})
+				cfg.Tools = tools.New(&tools.Config{Writer: writer, Store: filingStore{}, RequestStands: standsToAll, NamesProject: review})
 			})
 			c := r.wake("the garden gate sticks. Please file an issue.")
 			file := func(id string, answers int) tools.Result {
@@ -128,6 +134,7 @@ func TestTheRoomsYesFilesAnIssueInAProjectItWasAskedAbout(t *testing.T) {
 			if asked := file("c1", 1); asked.Status != tools.StatusRefused || !strings.Contains(asked.Output, question) || len(writer.filed) != 0 {
 				t.Fatalf("the first call: %+v, %d issues filed; want the question %q and none", asked, len(writer.filed), question)
 			}
+			c.say(t, question)
 			if tc.next {
 				r.clock.Advance(ExchangeQuietWait + time.Second)
 				eventually(t, "the exchange's end", func() bool { return !r.exchangeOpen() })

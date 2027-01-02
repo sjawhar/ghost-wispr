@@ -21,14 +21,17 @@ import (
 )
 
 const (
-	SessionStart       = "session.start"
-	SessionClose       = "session.close"
-	SessionMute        = "session.input_audio.mute"
-	SessionUnmute      = "session.input_audio.unmute"
-	SessionThinking    = "session.thinking.append"
-	SessionAudioAppend = "session.input_audio.append"
-	ResponseItemCreate = "response.item.create"
-	ResponseCreate     = "response.create"
+	SessionStart    = "session.start"
+	SessionClose    = "session.close"
+	SessionMute     = "session.input_audio.mute"
+	SessionUnmute   = "session.input_audio.unmute"
+	SessionThinking = "session.thinking.append"
+	// SessionInstructions, like SessionThinking, needs an explicit null
+	// delegation_id for the session's own context.
+	SessionInstructions = "session.instructions.append"
+	SessionAudioAppend  = "session.input_audio.append"
+	ResponseItemCreate  = "response.item.create"
+	ResponseCreate      = "response.create"
 
 	// defaultWait bounds a wait for something a test is owed: a connection,
 	// a client event, the stream's queued audio. The wait returns as soon as
@@ -296,8 +299,8 @@ func decodeClientEvent(raw []byte) (ClientEvent, error) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return ClientEvent{}, err
 	}
-	if event.Type == SessionThinking && string(decoded.DelegationID) != "null" {
-		return ClientEvent{}, fmt.Errorf("thinking context requires explicit null delegation_id: %s", raw)
+	if (event.Type == SessionThinking || event.Type == SessionInstructions) && string(decoded.DelegationID) != "null" {
+		return ClientEvent{}, fmt.Errorf("%s requires explicit null delegation_id: %s", event.Type, raw)
 	}
 	if event.Type == ResponseItemCreate && (event.Item.Type != "function_call_output" || len(decoded.Item) != 3 || decoded.Item["call_id"] == nil || decoded.Item["output"] == nil) {
 		return ClientEvent{}, fmt.Errorf("function output requires function_call_output, call_id and output only: %s", raw)

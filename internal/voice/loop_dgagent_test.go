@@ -233,7 +233,7 @@ func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, 
 	if v.r.wrap != nil {
 		conv = v.r.wrap(o)
 	}
-	return &closeReturns{Conversation: conv, done: o.closeDone}, nil
+	return withNotice(&closeReturns{Conversation: conv, done: o.closeDone}, c), nil
 }
 
 // closesAtTheEnd is a conversation that closes itself as its exchange ends

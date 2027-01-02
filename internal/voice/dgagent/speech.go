@@ -139,7 +139,8 @@ func (s *session) replyLocked() *speech {
 }
 
 // newReplyLocked begins a reply of its own, which takes the agent's audio
-// and words from now on: a call's answer. A reply still under way, which
+// and words from now on: a call's answer, or an injection (Say), which it
+// tells that Deepgram speaks it. A reply still under way, which
 // has had no AgentAudioDone, is continued by it (speech.cont): its own
 // AgentAudioDone does not come, and the one that seals the new reply seals
 // it too. A reply a hold, a failure or the backlog dropped plays nothing
@@ -152,6 +153,10 @@ func (s *session) newReplyLocked() *speech {
 	sp := s.replyLocked()
 	if prev != nil && !prev.sealed && !prev.dropped {
 		prev.cont, sp.prev = sp, prev
+	}
+	if s.injected != nil {
+		s.injected <- nil
+		s.injected = nil
 	}
 	return sp
 }

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/mail"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,9 @@ type Act struct {
 	// sent says its request to Dispatch or Envoy went out: stopped after
 	// that, whether it was made is not known.
 	sent bool
+	// review is what the review of a filing judged (reviewProject), which
+	// recheck compares with what was said by the time of each write.
+	review *review
 }
 
 type actArgs struct {
@@ -155,11 +159,11 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 		if a.Project == "" || a.Title == "" {
 			return Act{}, refusedResult("A project key and a title are required."), false
 		}
-		key, _, found := s.projectOf(args.Project)
+		key, found := s.projectOf(c, args.Project)
 		if !found {
 			return Act{}, refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean."), false
 		}
-		a.Project, a.Target = key, key
+		a.Project, a.Target, a.review = key, key, c.review
 	case "comment":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" || a.Body == "" {
@@ -225,6 +229,7 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		created, err = s.executeAct(ctx, a)
 	}
 	c.created, c.unanswered = created, a.sent && created.Link == "" && unanswered(ctx, err)
+	var stopped *writeStopped
 	if err != nil && ctx.Err() != nil && created.Link == "" {
 		if a.sent {
 			s.setActRow(a, string(StatusUnknown), "", "stopped after its request was sent")
@@ -239,6 +244,10 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		s.setActRow(a, string(StatusCancelled), "", reason)
 		return Result{Status: StatusCancelled}
 	}
+	if errors.As(err, &stopped) {
+		s.setActRow(a, string(stopped.result.Status), "", stopped.result.reason)
+		return stopped.result
+	}
 	if err != nil {
 		// The voice is told the error and Dispatch's code as they came; the
 		// record keeps only actReason, as another service's text can echo
@@ -249,7 +258,10 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 			code = refusal.Code
 		}
 		message := "Dispatch refused the write: " + code
-		if created.Link != "" {
+		switch {
+		case a.Kind == "undo" && created.Link != "":
+			message = undoFailed(ctx, err, created.Link)
+		case created.Link != "":
 			message = "Dispatch created " + created.Link + " but the write was not confirmed: " + code
 		}
 		result := Result{Status: StatusError, Output: errorOutput(errors.New(message)), reason: actReason(err)}
@@ -265,12 +277,29 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	if a.Kind == "ask_person" {
 		waitsOn = a.For
 	}
+	// A filing and the undo of an issue start with what the voice tells the
+	// room, so the room hears the project's key, and that it is undone: a
+	// result that starts with the act, key and link often gets no word of
+	// the voice's. The undo of a comment, notes, an ask or a message keeps
+	// that result, since the issue stays open and a message already received
+	// is not erased.
+	var filed, undone string
+	switch a.Kind {
+	case "file_issue":
+		filed = "The issue is filed as " + key + ", and the room has not heard it. Tell the room exactly this: \"Filed as " + key + ".\""
+	case "undo":
+		if created.Link != "" && !strings.Contains(strings.TrimPrefix(created.Link, "dispatch://"), "/") {
+			undone = key + " is undone, and the room has not heard it. Tell the room exactly this: \"Undone.\""
+		}
+	}
 	return jsonResult(struct {
+		Filed   string `json:"filed,omitempty"`
+		Undone  string `json:"undone,omitempty"`
 		Act     string `json:"act"`
 		Key     string `json:"key"`
 		Link    string `json:"link,omitempty"`
 		WaitsOn string `json:"waits_on,omitempty"`
-	}{a.ID, key, created.Link, waitsOn})
+	}{filed, undone, a.ID, key, created.Link, waitsOn})
 }
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
@@ -292,6 +321,16 @@ func (s *Set) logError(msg, act string, err error) {
 	default:
 		slog.Error(msg, "error", err)
 	}
+}
+
+// logf logs a line through Config.Logf when it is set, else at info on slog's
+// default logger.
+func (s *Set) logf(format string, args ...any) {
+	if s.actConfig.Logf != nil {
+		s.actConfig.Logf(format, args...)
+		return
+	}
+	slog.Info(fmt.Sprintf(format, args...))
 }
 
 // liveActs is what the function set knows now of a session's acts, which a
@@ -562,6 +601,19 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
+	// What the room said since the review is judged before each filing, and
+	// each filing of a project waits for its turn to be checked and written
+	// (takeTurn), which a panic or a cancelled write also gives up.
+	if a.Kind == "file_issue" {
+		release, err := s.takeTurn(ctx, a.SessionID, sameAs(a.Project))
+		if err != nil {
+			return dispatch.Created{}, err
+		}
+		defer release()
+		if err := s.recheck(ctx, a); err != nil {
+			return dispatch.Created{}, err
+		}
+	}
 	a.sent = true
 	switch a.Kind {
 	case "file_issue":
@@ -573,8 +625,15 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
 			}
+			// Dispatch made nothing of the first write.
+			a.sent = false
+			if err := s.recheck(ctx, a); err != nil {
+				return dispatch.Created{}, err
+			}
+			a.sent = true
 			created, err = cfg.Writer.CreateIssue(ctx, n)
 		}
+		s.noteFiled(ctx, a, created, err)
 		return created, remote("the Dispatch write", err)
 	case "comment", "put_notes":
 		created, err := cfg.Writer.Comment(ctx, a.Target, body)
@@ -585,6 +644,26 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
 	}
+}
+
+// undoFailed is what the voice is told when the undo of the act at link ended
+// with err: that Dispatch refused the undo and the act is still there, or, with
+// no clear answer (unanswered), that it can still be there and the room is to
+// look in Dispatch. An issue is open; a comment or an ask is unchanged.
+func undoFailed(ctx context.Context, err error, link string) string {
+	state, maybe := " is still open.", " can still be open."
+	if strings.Contains(strings.TrimPrefix(link, "dispatch://"), "/") {
+		state, maybe = " is unchanged.", " can be unchanged."
+	}
+	if unanswered(ctx, err) {
+		return "Dispatch gave no clear answer to the undo. " + link + maybe + " Tell the room to look in Dispatch."
+	}
+	why := err.Error()
+	var refusal *dispatch.Refusal
+	if errors.As(err, &refusal) {
+		why = strconv.Itoa(refusal.Status)
+	}
+	return "The undo failed: Dispatch refused it (" + why + "). " + link + state
 }
 
 func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error) {

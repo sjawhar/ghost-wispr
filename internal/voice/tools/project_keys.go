@@ -21,17 +21,20 @@ func projectKey(input string, keys []string) (string, bool) {
 	return match, match != ""
 }
 
-// projectOf resolves the project a file_issue call gives against the latest
-// snapshot, which it returns too.
-func (s *Set) projectOf(project string) (key string, keys []string, found bool) {
-	if s.actConfig.ProjectKeys != nil {
-		keys = s.actConfig.ProjectKeys()
+// projectOf resolves the project a file_issue call gives against c's look at
+// the project keys: the latest snapshot when c first asks, and the same one
+// after that, so that the review and admitAct judge one list of keys.
+func (s *Set) projectOf(c *Call, project string) (key string, found bool) {
+	if !c.keysRead {
+		if s.actConfig.ProjectKeys != nil {
+			c.keys = s.actConfig.ProjectKeys()
+		}
+		c.keysRead = true
 	}
-	if len(keys) != 0 {
+	if len(c.keys) != 0 {
 		project = strings.TrimSpace(project)
 	}
-	key, found = projectKey(project, keys)
-	return key, keys, found
+	return projectKey(project, c.keys)
 }
 
 // projectKeyInstructions describes the snapshot at session open. Admission

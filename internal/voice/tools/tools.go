@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -34,17 +35,24 @@ type Call struct {
 	Heard     string
 	HeardFrom time.Time
 	HeardTo   time.Time
-	// HeardNow is Heard with the room's words that came since the call; nil:
-	// none came. HeardLater is what the room has said in later exchanges, and
-	// whether there is one, open or ended; nil: there is none.
-	HeardNow       func() string
-	HeardLater     func() (said string, followed bool)
+	// Talk is what was said in the call's meeting from exchange from on, up to
+	// now, later exchanges than the call's included. nil: Heard alone.
+	Talk           func(from int) Talk
 	act            string
 	resolvedPerson string
 	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct
 	created        dispatch.Created // what runAct made, also when Dispatch did not confirm it
 	unanswered     bool             // Dispatch can have made it: runAct sent it and got no answer
 	filing         *filing          // the issue that this call files (filedAlready)
+	// keys is the one look at the project keys (Config.ProjectKeys) that the
+	// review and admitAct share, once keysRead; review is what reviewProject
+	// judged when it let a file_issue call pass.
+	keys     []string
+	keysRead bool
+	review   *review
+	// reviewed is the review of a file_issue call, also one it held back:
+	// Run logs a held write from it.
+	reviewed *review
 
 	// Record, when set, reads the rows of recorder session SessionID as the
 	// caller would tell them: the voice loop first writes what its exchanges
@@ -78,6 +86,10 @@ type Result struct {
 	// error of its own, or remoteReason of a call to another service; never
 	// text another service answered.
 	reason string
+	// toldKey is the project's key when the voice is to ask the room about
+	// that project (question) or to tell it that only the key files the issue.
+	toldKey  string
+	question bool
 }
 
 // Config supplies the dependencies individual functions need. Logf, when
@@ -93,13 +105,20 @@ type Config struct {
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
-	// NamesProject is asked before file_issue files: whether the room named
+	// NamesProject is asked before file_issue files, and again before the
+	// write when the room has said more: whether the room wants the issue in
 	// the project the voice chose. The voice's own instructions do not keep it
 	// from choosing one. Only ProjectNamed files. With nil no issue is filed.
 	NamesProject func(context.Context, *ProjectQuestion) (ProjectVerdict, error)
-	GitHub       GitHub
-	Clock        func() time.Time
-	Logf         func(format string, args ...any)
+	// RequestStands is asked beside NamesProject when the room said more than
+	// one line in what the review reads, or issues were filed from it
+	// (ProjectQuestion.Filed): whether the request still stands after what
+	// the room said later, which follows the line "(checking the request)".
+	// Only Stands lets a yes file. With nil no issue is filed then.
+	RequestStands func(context.Context, *ProjectQuestion) (StandsVerdict, error)
+	GitHub        GitHub
+	Clock         func() time.Time
+	Logf          func(format string, args ...any)
 }
 
 // Records reads the Dispatch record.
@@ -184,12 +203,14 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
-	// asked holds, by session, the question whether the room means a project
-	// (reviewProject), until a yes or, by its key, a filing of the same
-	// issue, and then how often each question was sent.
-	asked map[string]*projectAsk
+	// reviews holds, by session, what reviewProject keeps between calls: where
+	// in the meeting refusals and questions were, never the room's words.
+	reviews map[string]*projectState
 	// filings holds, by issue, the call that files or has filed it.
 	filings map[issueKey]*filing
+	// writing holds, by session and project (an issueKey with no title), the
+	// turn to check and write a filing there (takeTurn).
+	writing map[issueKey]chan struct{}
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -200,8 +221,9 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
-		asked:     make(map[string]*projectAsk),
+		reviews:   make(map[string]*projectState),
 		filings:   make(map[issueKey]*filing),
+		writing:   make(map[issueKey]chan struct{}),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -244,7 +266,34 @@ func (s *Set) Functions() []Function {
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
-	return s.endFiling(&call, s.runCall(ctx, &call))
+	noteTold := s.telling(&call)
+	result := s.endFiling(&call, s.runCall(ctx, &call))
+	if noteTold != nil {
+		noteTold(result)
+	}
+	r := call.reviewed
+	if r == nil {
+		return result
+	}
+	// A held write logs one line, once its call has ended: the review said
+	// yes on the whole meeting, and the unit then held the write back. The
+	// project is named only by its key: without a list of keys it is the
+	// voice's own text.
+	if r.yes && r.held != "" {
+		project := "(not a key)"
+		if slices.Contains(r.keys, r.key) {
+			project = r.key
+		}
+		s.logf("voice: held a write: %s project %s call %s", r.held, project, r.call)
+	}
+	// What the voice now says about the key is the unit's line.
+	if result.toldKey != "" {
+		now, _ := r.read()
+		s.mu.Lock()
+		s.stateLocked(r.session).toldKeyLocked(result.toldKey, now, !result.question)
+		s.mu.Unlock()
+	}
+	return result
 }
 
 func (s *Set) runCall(ctx context.Context, call *Call) Result {

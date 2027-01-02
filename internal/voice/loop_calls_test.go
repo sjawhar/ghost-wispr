@@ -329,7 +329,8 @@ func TestACancelledCallIsNotAnswered(t *testing.T) {
 
 // TestACallCarriesItsExchangesHeardText fails if a call does not carry what
 // the room said in its exchange, from the wake word on, by the call's
-// arrival, with its capture times, and nothing else.
+// arrival, with its capture times, and nothing else; or if its Talk lacks
+// what the room said after it, in its exchange and in later ones.
 func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 	runParallel(t)
 	t.Run("the wake's words arrive 1.5 s after they were said", func(t *testing.T) {
@@ -369,31 +370,32 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		c := r.wake("file an issue:")
 		c.call(t, "c1", r.clock.Now())
 		call := r.tools.waitRun(t)
-		if now := call.HeardNow(); now != call.Heard {
-			t.Errorf("HeardNow is %q, want the call's %q while nothing more came", now, call.Heard)
+		talk := func(from int) []string { return talkLines(talkAt(t, &call, from)) }
+		if got, want := talk(1), []string{"1 room: Wispr, file an issue:"}; !slices.Equal(got, want) {
+			t.Errorf("Talk is %q, want %q while nothing more came", got, want)
 		}
 		r.hear("the tap leaks.", true)
-		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." || call.Heard != "Wispr, file an issue:" {
-			t.Errorf("HeardNow is %q and Heard %q, want the later words in the first alone", now, call.Heard)
+		if got, want := talk(1), []string{"1 room: Wispr, file an issue:", "1 room: the tap leaks."}; !slices.Equal(got, want) || call.Heard != "Wispr, file an issue:" {
+			t.Errorf("Talk is %q and Heard %q, want %q and the later words in Talk alone", got, call.Heard, want)
 		}
 		r.endExchange()
-		if said, followed := call.HeardLater(); said != "" || followed || r.exchangeOpen() {
-			t.Errorf("after the exchange, HeardLater is %q, %v; want no later one", said, followed)
+		if got := talk(2); len(got) != 0 || r.exchangeOpen() {
+			t.Errorf("after the exchange, Talk from the next is %q; want no later one", got)
 		}
 		r.hear("Wispr, no, docs.", true)
-		if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
-			t.Errorf("HeardLater is %q, %v; want the words of the exchange that is open now", said, followed)
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of the exchange that is open now: %q", got, want)
 		}
 		r.endExchange()
-		if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
-			t.Errorf("HeardLater is %q, %v; want the words of the later exchange, which has ended", said, followed)
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of the later exchange, which has ended: %q", got, want)
 		}
 		r.hear("Wispr, one more thing.", true)
-		if said, followed := call.HeardLater(); said != "Wispr, no, docs. Wispr, one more thing." || !followed {
-			t.Errorf("HeardLater is %q, %v; want the words of both later exchanges", said, followed)
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs.", "3 room: Wispr, one more thing."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of both later exchanges: %q", got, want)
 		}
-		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." {
-			t.Errorf("HeardNow is %q; want the words of the call's own exchange", now)
+		if got := talk(1); len(got) != 4 || got[1] != "1 room: the tap leaks." {
+			t.Errorf("Talk is %q; want the words of the call's own exchange first", got)
 		}
 	})
 	for _, lc := range lifecycles {
@@ -410,11 +412,11 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 				r.endExchange()
 				eventually(t, "the later exchange's session to close", later.isClosed)
 			}
-			if said, followed := call.HeardLater(); said != "Wispr, no, docs." || !followed {
-				t.Errorf("HeardLater is %q, %v; want the words of the later exchange, which has ended", said, followed)
+			if got, want := talkLines(talkAt(t, &call, 2)), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+				t.Errorf("Talk from the next exchange is %q, want the words of the later exchange, which has ended: %q", got, want)
 			}
-			if now := call.HeardNow(); now != "Wispr, file an issue:" {
-				t.Errorf("HeardNow is %q; want the words of the call's own exchange, which has ended", now)
+			if got := talkLines(talkAt(t, &call, 1)); len(got) != 2 || got[0] != "1 room: Wispr, file an issue:" {
+				t.Errorf("Talk is %q; want the words of the call's own exchange, which has ended, first", got)
 			}
 		})
 	}

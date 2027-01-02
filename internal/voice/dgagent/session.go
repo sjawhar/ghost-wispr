@@ -94,11 +94,16 @@ type session struct {
 	// have all returned; nil while none is. The agent's words and audio wait
 	// for it (waitAnswerLocked). answersSent counts the answers that went
 	// out, and turns the room's turns and UserStartedSpeaking, so that an
-	// answer not sent puts back only the boundary nothing moved since.
+	// answer not sent puts back only the boundary nothing moved since. An
+	// injection (Say) counts as an answer here: it moves the boundary too.
 	answerSent      chan struct{}
 	answersInFlight int
 	answersSent     int
 	turns           int
+	// injected waits for Deepgram's reply to the injection under way (Say):
+	// nil once its words or audio begin a reply, voice.ErrSayRefused at
+	// InjectionRefused. It is nil while no injection waits.
+	injected chan error
 	// context is how many characters of prompt and History Deepgram holds:
 	// the Settings', and every update's since (Context).
 	context int
@@ -131,6 +136,7 @@ func (c *call) pending(now time.Time) bool {
 
 var (
 	_ voice.Conversation = (*session)(nil)
+	_ voice.Sayer        = (*session)(nil)
 	_ voice.Prompter     = (*session)(nil)
 )
 
@@ -331,6 +337,96 @@ type answerBoundary struct {
 	newWords, newAudio bool
 	last               *speech
 	textFloor          int
+}
+
+// Say has Deepgram speak text as written, with no model wording it
+// (InjectAgentMessage), and with the behavior that Deepgram refuses while the
+// room or the agent is mid-turn: Say then returns voice.ErrSayRefused. Else it
+// returns once the words or their audio begin to come, or ctx or the session
+// ends. Like a call's answer, the words begin a reply of their own, so they are
+// not taken for late words of a reply that ended; a refusal, or a send that
+// failed, puts that boundary back if nothing moved it since, as Answer does.
+// One injection waits at a time.
+func (s *session) Say(ctx context.Context, text string) error {
+	s.mu.Lock()
+	switch {
+	case s.ended:
+		s.mu.Unlock()
+		return ErrClosed
+	case s.injected != nil:
+		s.mu.Unlock()
+		return errors.New("dgagent: an injection already waits for Deepgram")
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	prior := answerBoundary{newWords: s.newWords, newAudio: s.newAudio, last: s.last, textFloor: s.textFloor}
+	turns := s.turns
+	s.newWords, s.newAudio = true, true
+	s.last = nil
+	for s.textFloor < len(s.speeches) && s.speeches[s.textFloor].sealed {
+		s.textFloor++
+	}
+	reply := make(chan error, 1)
+	s.injected = reply
+	s.answersInFlight++
+	if s.answerSent == nil {
+		s.answerSent = make(chan struct{})
+	}
+	s.mu.Unlock()
+	err := s.writeJSON(injectAgentMessage{Type: "InjectAgentMessage", Message: text, Behavior: "default"})
+	s.mu.Lock()
+	if err == nil {
+		s.answersSent++
+	}
+	sent := s.answersSent
+	s.answersInFlight--
+	if s.answersInFlight == 0 {
+		close(s.answerSent)
+		s.answerSent = nil
+	}
+	s.mu.Unlock()
+	wrote := err == nil
+	if wrote {
+		select {
+		case err = <-reply:
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-s.ctx.Done():
+			err = ErrClosed
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.injected == reply {
+		s.injected = nil
+	}
+	// Deepgram speaks none of it: its next words and audio are what they
+	// were. After a wait that ran out it may still speak, so the boundary
+	// stays then.
+	unsaid := !wrote || errors.Is(err, voice.ErrSayRefused)
+	if unsaid && s.answersSent == sent && s.newWords && s.newAudio {
+		s.newWords, s.newAudio = prior.newWords, prior.newAudio
+		if s.turns == turns {
+			if s.last == nil {
+				s.last = prior.last
+			}
+			s.textFloor = prior.textFloor
+		}
+	}
+	return err
+}
+
+// injectionRefused takes Deepgram's InjectionRefused: it speaks nothing of
+// the injection that waits (Say).
+func (s *session) injectionRefused() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.injected != nil {
+		s.injected <- voice.ErrSayRefused
+		s.injected = nil
+	}
 }
 
 // waitAnswerLocked waits, s.mu released meanwhile, while an answer's send is
@@ -591,6 +687,8 @@ func (s *session) handle(m *serverMessage) {
 		s.audioDone()
 	case "UserStartedSpeaking":
 		s.userSpoke()
+	case "InjectionRefused":
+		s.injectionRefused()
 	case "Warning":
 		s.logProblem(slog.LevelWarn, "Voice Agent warning", m)
 	case "Error":

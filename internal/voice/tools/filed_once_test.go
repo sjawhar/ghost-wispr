@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -47,7 +48,8 @@ func fileCall(id, project, title string, exchange int) Call {
 }
 
 // An issue is filed once in a meeting: a later call for the same project and
-// title files nothing, and the voice gets the issue that is there.
+// title files nothing, and the voice gets the issue that is there, with the
+// first issue's key to tell the room.
 func TestAnIssueIsFiledOnceInAMeeting(t *testing.T) {
 	gate := fileCall("", "GARDEN", "The gate sticks", 1)
 	other := gate
@@ -72,7 +74,7 @@ func TestAnIssueIsFiledOnceInAMeeting(t *testing.T) {
 		"in another meeting":              {&countingWriter{}, []Call{gate, other}, 2, "GARDEN-2", StatusOK},
 	} {
 		t.Run(name, func(t *testing.T) {
-			set := New(&Config{Writer: tc.writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+			set := New(&Config{Writer: tc.writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
 			var last Result
 			for i, call := range tc.calls {
 				call.ID = "call-" + strconv.Itoa(i)
@@ -80,6 +82,9 @@ func TestAnIssueIsFiledOnceInAMeeting(t *testing.T) {
 			}
 			if len(tc.writer.issues) != tc.filed || last.Status != tc.status || !strings.Contains(last.Output, `"key":"`+tc.key+`"`) {
 				t.Errorf("issues %+v, the last call: %+v; want %d issues, status %s and %s", tc.writer.issues, last, tc.filed, tc.status, tc.key)
+			}
+			if tell := "This call filed nothing more. Tell the room that it is filed as " + tc.key + "."; tc.status == StatusRefused && !strings.Contains(last.Output, tell) {
+				t.Errorf("the last call: %s; want it to hold %q", last.Output, tell)
 			}
 		})
 	}
@@ -103,7 +108,7 @@ func TestAFilingNamesTheSameTitleInAnotherProject(t *testing.T) {
 		"in another meeting":          {[]Call{other, kitchen}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			set := New(&Config{Writer: &countingWriter{}, Store: &runnerStore{}, NamesProject: roomNamedIt})
+			set := New(&Config{Writer: &countingWriter{}, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
 			var last Result
 			for i, call := range tc.calls {
 				call.ID = "call-" + strconv.Itoa(i)
@@ -113,6 +118,27 @@ func TestAFilingNamesTheSameTitleInAnotherProject(t *testing.T) {
 				t.Errorf("the filing in KITCHEN: %+v; want its key, and GARDEN-1 named %v", last, tc.named)
 			}
 		})
+	}
+}
+
+// After a filing, a later call for its title reads the meeting from the exchange
+// before its own, as one for a new issue does: the words that filed it in one
+// project are not read again for another.
+func TestAfterAFilingItsTitleIsReadFromTheNewExchange(t *testing.T) {
+	review, m := &switchable{review: idealJudge}, newMeeting()
+	set := New(&Config{Writer: &countingWriter{}, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: review.names})
+	m.room("Wispr, the tap in garden.")
+	if r := set.Run(context.Background(), m.call("call-1", "GARDEN", "The tap")); r.Status != StatusOK {
+		t.Fatalf("the tap in GARDEN: %+v; want it filed", r)
+	}
+	m.next()
+	m.next()
+	m.room("Wispr, and the tap in kitchen.")
+	set.Run(context.Background(), m.call("call-2", "KITCHEN", "The tap"))
+	for _, said := range review.asked[len(review.asked)-1].Conversation {
+		if said.Exchange < 2 {
+			t.Errorf("the KITCHEN call read %+v; want nothing before exchange 2", said)
+		}
 	}
 }
 
@@ -129,7 +155,7 @@ func TestTwoCallsAtOnceForOneIssueFileItOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				writer, reviewed := &countingWriter{hold: make(chan struct{}), first: tc.first}, make(chan struct{})
-				set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+				set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 					<-reviewed
 					return ProjectNamed, nil
 				}})
@@ -155,7 +181,7 @@ func TestTwoCallsAtOnceForOneIssueFileItOnce(t *testing.T) {
 func TestACallThatStopsWhileAnotherFilesItsIssueFilesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		writer := &countingWriter{hold: make(chan struct{})}
-		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
 		results := make(chan Result, 2)
 		go func() { results <- set.Run(context.Background(), fileCall("call-1", "GARDEN", "The gate sticks", 1)) }()
 		synctest.Wait()
@@ -173,26 +199,92 @@ func TestACallThatStopsWhileAnotherFilesItsIssueFilesNothing(t *testing.T) {
 	})
 }
 
-// A call that is reviewed again, since the room said more, holds no other one up.
-func TestACallFilesWhileAnotherIsReviewedAgain(t *testing.T) {
+// A call whose filing is judged again before its write, since the room said
+// more, keeps its claim on the issue: another call for it waits, and gets the
+// key that the first one files.
+func TestACallJudgedAgainBeforeItsWriteHoldsItsIssue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		m := newMeeting()
+		m.room("Wispr, file the gate in garden.")
 		writer, again, reviews := &countingWriter{}, make(chan struct{}), 0
-		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
-			if reviews++; reviews == 2 {
+		var mu sync.Mutex // a call's readings are reviewed side by side
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			mu.Lock()
+			reviews++
+			n := reviews
+			mu.Unlock()
+			switch n {
+			case 1:
+				m.room("It sticks a lot.") // said while the model reads
+			case 2:
 				<-again
 			}
-			return ProjectNamed, nil
+			return idealJudge(q), nil
 		}})
-		first := fileCall("call-1", "GARDEN", "The gate sticks", 1)
-		heard := first.Heard + " It sticks a lot."
-		first.HeardNow = func() string { return heard }
-		results := make(chan Result, 1)
-		go func() { results <- set.Run(context.Background(), first) }()
-		synctest.Wait() // it is in its second review
-		second := set.Run(context.Background(), fileCall("call-2", "GARDEN", "The gate sticks", 1))
+		results := make(chan Result, 2)
+		go func() { results <- set.Run(context.Background(), m.call("call-1", "GARDEN", "The gate sticks")) }()
+		synctest.Wait() // the first call is judged again before its write
+		go func() { results <- set.Run(context.Background(), m.call("call-2", "GARDEN", "The gate sticks")) }()
+		synctest.Wait()
+		if len(writer.issues) != 0 || reviews != 2 {
+			t.Fatalf("issues %+v after %d reviews; want none while the first call is judged again, and no review of the second", writer.issues, reviews)
+		}
 		close(again)
-		if told := <-results; len(writer.issues) != 1 || second.Status != StatusOK || told.Status != StatusRefused || !strings.Contains(told.Output, "GARDEN-1") {
-			t.Errorf("issues %+v, the second call %+v, the first %+v; want one issue, filed by the second, and its key told to the first", writer.issues, second, told)
+		first, second := <-results, <-results
+		if len(writer.issues) != 1 || first.Status != StatusOK || second.Status != StatusRefused || !strings.Contains(second.Output, "GARDEN-1") {
+			t.Errorf("issues %+v, the first call %+v, the second %+v; want one issue, filed by the first, and its key told to the second", writer.issues, first, second)
+		}
+	})
+}
+
+// A call that took the room's yes while another call filed its issue files
+// nothing, so it gives the yes back: the lamp, whose question the yes answered,
+// files on it after.
+func TestAYesTakenByACallThatFiledNothingIsGivenBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMeeting()
+		m.room("Wispr, the tap in garden. And the lamp.")
+		writer, reviews := &countingWriter{}, 0
+		gates := map[int]chan struct{}{2: make(chan struct{}), 3: make(chan struct{}), 4: make(chan struct{})}
+		var mu sync.Mutex // a call's readings are reviewed side by side
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			mu.Lock()
+			reviews++
+			n := reviews
+			mu.Unlock()
+			if gate := gates[n]; gate != nil {
+				<-gate
+			}
+			return idealJudge(q), nil
+		}})
+		lamp := set.Run(context.Background(), m.call("call-1", "GARDEN", "The lamp"))
+		if !strings.Contains(lamp.Output, "Do you mean the GARDEN project?") {
+			t.Fatalf("the lamp: %+v; want the question about GARDEN", lamp)
+		}
+		m.wispr(spoken(lamp))
+		results := make(chan Result, 2)
+		tap := func(id string) {
+			call := m.call(id, "GARDEN", "The tap")
+			go func() { results <- set.Run(context.Background(), call) }()
+			synctest.Wait()
+		}
+		tap("call-2") // its review reads the words before the yes
+		m.room("Yes.")
+		tap("call-3") // its review reads the yes
+		close(gates[2])
+		synctest.Wait() // the first tap is judged again before its write
+		close(gates[3])
+		synctest.Wait() // the second takes the yes and waits for the first one's write
+		close(gates[4])
+		filed, other := <-results, <-results
+		if filed.Status != StatusOK {
+			filed, other = other, filed
+		}
+		if filed.Status != StatusOK || !strings.Contains(other.Output, "filed already") {
+			t.Fatalf("the taps: %+v and %+v; want one filed, and the other told that it is filed", filed, other)
+		}
+		if r := set.Run(context.Background(), m.call("call-4", "GARDEN", "The lamp")); r.Status != StatusOK || len(writer.issues) != 2 {
+			t.Errorf("the lamp on its yes: %+v, issues %+v; want it filed", r, writer.issues)
 		}
 	})
 }
@@ -201,16 +293,18 @@ func TestACallFilesWhileAnotherIsReviewedAgain(t *testing.T) {
 // that write fails, and the room has said no to the project.
 func TestANoWhileACallWaitsForAnotherFilesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		writer, later := &countingWriter{hold: make(chan struct{}), first: dispatch.ErrNoActor}, ""
-		set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+		m := newMeeting()
+		m.room("Wispr, file the gate in garden.")
+		writer := &countingWriter{hold: make(chan struct{}), first: dispatch.ErrNoActor}
+		set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: idealReview})
 		results := make(chan Result, 2)
 		for _, id := range []string{"call-1", "call-2"} {
-			call := fileCall(id, "GARDEN", "The gate sticks", 1)
-			call.HeardLater = func() (string, bool) { return later, later != "" }
+			call := m.call(id, "GARDEN", "The gate sticks")
 			go func() { results <- set.Run(context.Background(), call) }()
 			synctest.Wait()
 		}
-		later = "Wispr, no, docs."
+		m.next()
+		m.room("Wispr, no, docs.")
 		close(writer.hold)
 		first, second := <-results, <-results
 		if len(writer.issues) != 0 || first.Status != StatusError || second.Status != StatusRefused {
@@ -229,6 +323,7 @@ func TestAnIssueThatCanBeInDispatchIsNotFiledAgain(t *testing.T) {
 		says   string
 	}{
 		"no answer":        {fmt.Errorf("%w: read write answer: timeout", dispatch.ErrUnreachable), 0, StatusRefused, "look for it in Dispatch"},
+		"a 408":            {&dispatch.Refusal{Status: http.StatusRequestTimeout}, 0, StatusRefused, "look for it in Dispatch"},
 		"a gateway's 504":  {&dispatch.Refusal{Status: http.StatusGatewayTimeout}, 0, StatusRefused, "look for it in Dispatch"},
 		"no clear answer":  {dispatch.ErrUnreadable, 0, StatusRefused, "look for it in Dispatch"},
 		"refused":          {&dispatch.Refusal{Status: http.StatusForbidden}, 1, StatusOK, "GARDEN-1"},
@@ -237,12 +332,47 @@ func TestAnIssueThatCanBeInDispatchIsNotFiledAgain(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			writer := &countingWriter{first: tc.first}
-			set := New(&Config{Writer: writer, Store: &runnerStore{}, NamesProject: roomNamedIt})
+			set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
 			first := set.Run(context.Background(), fileCall("call-1", "GARDEN", "The gate sticks", 1))
 			second := set.Run(context.Background(), fileCall("call-2", "GARDEN", "The gate sticks", 1))
 			if first.Status == StatusOK || len(writer.issues) != tc.filed || second.Status != tc.status || !strings.Contains(second.Output, tc.says) {
 				t.Errorf("first %+v, second %+v, issues %+v; want %d issues and the second %s with %q", first, second, writer.issues, tc.filed, tc.status, tc.says)
 			}
 		})
+	}
+}
+
+// An issue is the same whatever the capitals, spaces, points and hyphens of its
+// project and title, also without a snapshot of the project keys. Titles of
+// marks alone are not all one issue.
+func TestAnIssueIsTheSameWhateverItsSpacesAndMarks(t *testing.T) {
+	for _, tc := range []struct {
+		project, title string
+		same           bool
+	}{
+		{" garden ", "The gate sticks", true},
+		{"GARDEN", "The gate sticks.", true},
+		{"GARDEN", "The gate-sticks", true},
+		{"garden", "the gate, sticks", true},
+		{"GARDEN", "The gate sticks again", false},
+	} {
+		for _, keys := range [][]string{nil, {"GARDEN"}} {
+			writer := &actWriter{}
+			set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt, ProjectKeys: func() []string { return keys }})
+			for i, is := range [][2]string{{"GARDEN", "The gate sticks"}, {tc.project, tc.title}} {
+				set.Run(context.Background(), fileIssueCall("call-"+strconv.Itoa(i), is[0], is[1], 1, "File in GARDEN: the gate sticks."))
+			}
+			if same := len(writer.issues) == 1; same != tc.same {
+				t.Errorf("%q %q after GARDEN %q, keys %v: %d issues; want the same issue %v", tc.project, tc.title, "The gate sticks", keys, len(writer.issues), tc.same)
+			}
+		}
+	}
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: &runnerStore{}, RequestStands: standsToAll, NamesProject: roomNamedIt})
+	for i, title := range []string{"?!", "..."} {
+		set.Run(context.Background(), fileIssueCall("marks-"+strconv.Itoa(i), "GARDEN", title, 1, "File in GARDEN."))
+	}
+	if len(writer.issues) != 2 {
+		t.Errorf("the titles %q and %q: %d issues; want two", "?!", "...", len(writer.issues))
 	}
 }

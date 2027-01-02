@@ -15,7 +15,7 @@ import (
 func fileIssue(t *testing.T, args string) (Result, *actWriter, *actStore) {
 	t.Helper()
 	writer, store := &actWriter{}, &actStore{}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store})
 	result := set.Run(context.Background(), Call{ID: "call-1", Name: "file_issue", Args: json.RawMessage(args),
 		SessionID: "meeting-1", Exchange: 1, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)})
 	return result, writer, store
@@ -124,7 +124,7 @@ func TestFileIssueSendsAGivenDescriptionUnchanged(t *testing.T) {
 // the voice to ask for what it does not need, which is the question this
 // change removes.
 func TestFileIssueRequiresInItsSchemaWhatTheUnitRefusesWithout(t *testing.T) {
-	set := New(&Config{NamesProject: roomNamedIt, Writer: &actWriter{}, Store: &actStore{}})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: &actWriter{}, Store: &actStore{}})
 	var schema struct {
 		Properties map[string]json.RawMessage `json:"properties"`
 		Required   []string                   `json:"required"`
@@ -166,7 +166,7 @@ func TestFileIssueRequiresInItsSchemaWhatTheUnitRefusesWithout(t *testing.T) {
 // the title is what tells them apart.
 func TestUndoNamesAnIssueFiledOnATitleAloneByItsTitle(t *testing.T) {
 	writer, store := &actWriter{}, &actStore{}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store})
 	runAct(t, set, "file_issue", `{"project":"TEST","title":"The kettle leaks"}`, 1)
 	runAct(t, set, "file_issue", `{"project":"TEST","title":"The door sticks"}`, 2)
 	runAct(t, set, "file_issue", `{"project":"TEST","title":"The lamp hums","body":"It hums at night."}`, 3)
@@ -186,14 +186,14 @@ func TestUndoNamesAnIssueFiledOnATitleAloneByItsTitle(t *testing.T) {
 // such acts apart is the issue each went on.
 func TestUndoNamesNotesWithAnEmptySummaryByTheirIssue(t *testing.T) {
 	writer, store := &actWriter{}, &actStore{}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store,
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store,
 		Summarize: func(context.Context, string, string) (string, error) { return "", nil }})
 	runAct(t, set, "put_notes", `{"issue":"TEST-7"}`, 1)
 	runAct(t, set, "put_notes", `{"issue":"TEST-9"}`, 2)
 	// Control: a meeting the summarizer did describe is named by its summary, not by its issue, so
 	// this test cannot pass on a unit that always reads the issue.
 	summarized, summarizedStore := &actWriter{}, &actStore{}
-	withSummary := New(&Config{NamesProject: roomNamedIt, Writer: summarized, Store: summarizedStore,
+	withSummary := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: summarized, Store: summarizedStore,
 		Summarize: func(context.Context, string, string) (string, error) {
 			return "The room agreed to ship on Friday.", nil
 		}})
@@ -219,7 +219,7 @@ func TestUndoNamesNotesWithAnEmptySummaryByTheirIssue(t *testing.T) {
 func TestATitleOnlyIssueUnderARefusingParentStartsWithTheRequestedParent(t *testing.T) {
 	line := requestLine(t)
 	writer, store := &actWriter{refuseParent: true}, &actStore{}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store})
 	runAct(t, set, "file_issue", `{"project":"TEST","title":"The kettle leaks","parent":"TEST-2"}`, 1)
 	if len(writer.issues) != 2 || writer.issues[1].Parent != "" {
 		t.Fatalf("Dispatch writes %+v; want a second write with no parent", writer.issues)
@@ -246,11 +246,15 @@ func TestATitleOnlyIssueUnderARefusingParentStartsWithTheRequestedParent(t *test
 }
 
 // The model that calls file_issue is told what filing an issue needs in its
-// prompt's routes and in the function's description.
+// prompt's routes and in the function's description. A voice without file_issue
+// is not told it.
 func TestFilingAnIssueIsExplainedInTheRoutesAndTheDescription(t *testing.T) {
 	functions := New(&Config{Writer: &actWriter{}}).Functions()
 	i := slices.IndexFunc(functions, func(f Function) bool { return f.Name == "file_issue" })
 	if i < 0 || strings.TrimSpace(IssueGuidance) == "" || !strings.Contains(functions[i].Description, IssueGuidance) || !slices.Contains(Routing(functions), IssueGuidance) {
 		t.Fatalf("the routes %q and file_issue's description lack %q", Routing(functions), IssueGuidance)
+	}
+	if routes := Routing([]Function{{Name: "comment"}}); slices.Contains(routes, IssueGuidance) {
+		t.Fatalf("with no file_issue, the routes are %q; want none about filing an issue", routes)
 	}
 }
