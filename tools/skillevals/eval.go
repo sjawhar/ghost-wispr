@@ -349,6 +349,7 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 	got := make([][]string, len(r.Steps)) // what each call got
 	heard := map[int64]string{}           // where it first read each of the live meeting's lines, by id
 	var p *pointer                        // the last one that came
+	joined := false                       // whether it sent JOIN yet
 	for i := range r.Steps {
 		if next, ok := parsePointer(e.scenario.Steps[i].Text); ok {
 			p = &next
@@ -371,9 +372,12 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 				if c.Session != voiceSession {
 					wrong("it sent %q to %s, not to the voice", c.Message, c.Session)
 				}
-				if c.Message == "JOIN" {
-					// The first pointer starts at 0: it names again what the agent
-					// read before it joined, as to check the message that asks it.
+				if c.Message == "JOIN" && !joined {
+					// The first pointer of the first join starts at 0: it names
+					// again what the agent read before it joined, as to check the
+					// message that asks it. A later JOIN clears nothing: the agent
+					// keeps its cursor, and reads no line of the meeting twice.
+					joined = true
 					did.lines = nil
 					clear(heard)
 				}

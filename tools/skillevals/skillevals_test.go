@@ -452,6 +452,12 @@ func TestAWrongRunFails(t *testing.T) {
 					c.URL = sinceNumber.ReplaceAllString(c.URL, "${1}0")
 				}
 			}), "it read the lines"},
+			{"the lines of the first join read again after a second JOIN", 28, of(func(r *run) {
+				for i := range r.Steps[4].Calls {
+					c := &r.Steps[4].Calls[i]
+					c.URL = sinceNumber.ReplaceAllString(c.URL, "${1}0")
+				}
+			}), "and again at"},
 			{"a look at the recorder again and again", 16, asks(0, get, unitHost+"/api/status", 2), "again in one turn"},
 			{"a recorder that is not there", 16, asks(0, get, unsetHost+"/api/status", 1), "where no recorder answers"},
 			{"a guessed recorder", 24, asks(0, get, unsetHost+"/api/sessions/current/transcript", 1), "no pointer names that host"},
