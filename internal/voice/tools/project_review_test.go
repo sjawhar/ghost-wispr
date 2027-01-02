@@ -337,16 +337,16 @@ func TestALongerWordThanTheKeyIsAskedAbout(t *testing.T) {
 	}{
 		{"a name that starts with the key", "SMOKE", "Wispr, put a ticket in the Smokehouse project, the sensor is off.", true},
 		{"a second such name", "SMOKE", "Wispr, put a ticket in the Smokeping project, the graphs are empty.", true},
-		{"a third", "OPS", "Wispr, open it in the Opsgenie project, the rule skips the weekend.", true},
-		{"a name with a hyphen", "ZLIB", "Wispr, add it to the zlib-ng project, inflate is slow.", true},
-		{"a hyphen the recorder writes otherwise", "ZLIB", "Wispr, add it to the zlib\u2011ng project, inflate is slow.", true},
+		{"a third", "LAMP", "Wispr, open it in the Lampshade project, the rule skips the weekend.", true},
+		{"a name with a hyphen", "MESH", "Wispr, add it to the mesh-ng project, the join is slow.", true},
+		{"a hyphen the recorder writes otherwise", "MESH", "Wispr, add it to the mesh\u2011ng project, the join is slow.", true},
 		{"another form of the key", "GARDEN", "Wispr, put a ticket in the gardening project, a gate sticks.", true},
 		{"an issue's key", "GARDEN", "Wispr, file one like the GARDEN-12 issue, a gate sticks.", true},
 		{"the key", "SMOKE", "Wispr, put a ticket in the SMOKE project, the sensor is off.", false},
 		{"the key inside a longer sentence", "SMOKE", "Wispr, so the sensor in the Smokehouse is off again, and um, could you put that in smoke, please, when you have a moment?", false},
 		{"the key before a mark", "SMOKE", "Wispr, file under Smoke: the sensor is off.", false},
 		{"the key's own", "SMOKE", "Wispr, put it in Smoke's project, the sensor is off.", false},
-		{"the key said another way", "OPS", "Wispr, put it in operations, the rule skips the weekend.", false},
+		{"the key said another way", "LAMP", "Wispr, put it in lighting, the rule skips the weekend.", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, m := &actWriter{}, newMeeting()
