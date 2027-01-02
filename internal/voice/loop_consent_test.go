@@ -168,6 +168,46 @@ func TestNoFunctionRunsAfterAPause(t *testing.T) {
 	}
 }
 
+// TestAPauseRefusesACallThatWaitsForItsExchangesMeeting fails if a consent
+// event that closes an exchange whose meeting no fact decided leaves a call
+// of it that waits for that meeting neither refused nor logged: the event
+// decides no meeting for the exchange, so the call is refused with the
+// journal line, and never answered, as its conversation closed, and a later
+// start does not run it.
+func TestAPauseRefusesACallThatWaitsForItsExchangesMeeting(t *testing.T) {
+	runParallel(t)
+	for _, ev := range consentEvents {
+		if ev.name == "shutdown" {
+			continue // a closed loop starts nothing later
+		}
+		for _, lc := range lifecycles {
+			t.Run(ev.name+", "+lc.name, func(t *testing.T) {
+				r := newLoopRig(t, lc.keeps, nil)
+				r.ended("sess-1")
+				r.mu.Lock()
+				epoch := r.epoch
+				r.mu.Unlock()
+				// A wake taken after the end's clear, while its closing is
+				// live: a pause would give its words to sess-1, a start to
+				// the next meeting.
+				r.heard(r.result("Wispr, what is happening?", true), placed(undecided("sess-1", epoch)))
+				c := r.waitOpen()
+				c.call(t, "c1", r.clock.Now())
+				c.barrier(t)
+				ev.do(r)
+				eventually(t, "the session to close", c.isClosed)
+				if !r.logged("voice: refused 1 calls of an exchange that ended unbound: " + refusedUnbound) {
+					t.Errorf("the log holds %q, want the waiting call refused", r.logsNow())
+				}
+				r.started("sess-2")
+				never(t, "the waiting call ran or was answered", 100*time.Millisecond, func() bool {
+					return len(r.tools.runsNow()) > 0 || len(c.answersNow()) > 0
+				})
+			})
+		}
+	}
+}
+
 // TestAPauseRecordsNoCallOfAConversationGoneBeforeIt fails if a call that comes
 // after a pause gets a row, though its conversation was gone before the pause.
 func TestAPauseRecordsNoCallOfAConversationGoneBeforeIt(t *testing.T) {

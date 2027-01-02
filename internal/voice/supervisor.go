@@ -3048,6 +3048,13 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 			continue
 		}
 		delete(tk.calls, id)
+		if !c.ex.bound && tk.consent.reason != "" {
+			// A consent event decides no meeting for an exchange it closes
+			// (consentLocked): a call that waits for one is refused, with
+			// its journal line, and nothing answers it.
+			l.refuseUnboundLocked(c.ex, c)
+			continue
+		}
 		c.settled = true
 		if c.cancel != nil {
 			c.cancel()
