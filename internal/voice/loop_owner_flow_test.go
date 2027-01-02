@@ -32,8 +32,8 @@ func (r *loopRig) logged(parts ...string) bool {
 
 // placed is a placement of every word of a result, and the exchange a wake
 // in it opens, in o.
-func placed(o meeting.Owner) meeting.Placement {
-	return meeting.Placement{Meeting: o, Before: o, After: o}
+func placed(o meeting.Owner) *meeting.Placement {
+	return &meeting.Placement{Meeting: o, Before: o, After: o}
 }
 
 // TestAResultOfNoOwnerPanicsAsItIsHeard fails if the loop takes a result
@@ -54,7 +54,7 @@ func TestAResultOfNoOwnerPanicsAsItIsHeard(t *testing.T) {
 		}()
 		r.l.Heard(tr)
 	}()
-	r.heard(r.result("the bridge is open", true), r.placement())
+	r.l.Heard(r.result("the bridge is open", true)) // placed as the rig places it
 	r.l.mu.Lock()
 	n := len(r.l.recent)
 	r.l.mu.Unlock()
@@ -66,7 +66,9 @@ func TestAResultOfNoOwnerPanicsAsItIsHeard(t *testing.T) {
 // TestAWakeOfAnotherMeetingEndsTheOpenExchange fails if a wake whose words
 // are another meeting's, or another epoch's, joins the open exchange or
 // leaves it open beside the new one, or if a result of another epoch that is
-// no wake joins it.
+// no wake joins it. It also fails if the conversation of the ended exchange,
+// whose voice had not begun to answer, stays open until that exchange's
+// quiet, as one cut short by a meeting's end or start does.
 func TestAWakeOfAnotherMeetingEndsTheOpenExchange(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -104,6 +106,10 @@ func TestAWakeOfAnotherMeetingEndsTheOpenExchange(t *testing.T) {
 			}
 			if !r.logged("voice: exchange ended (a wake of another meeting)") {
 				t.Errorf("the log holds %q, want the exchange's end for the other wake", r.logsNow())
+			}
+			if !lc.keeps {
+				r.clock.Advance(loopCheckEvery)
+				eventually(t, "the conversation of the ended exchange closed at the next check", c1.isClosed)
 			}
 		})
 	}
@@ -152,7 +158,7 @@ func TestAStartEndsOnlyTheOpenExchangeOfAnotherMeeting(t *testing.T) {
 			if !r.logged("voice: exchange ended (another meeting started)") {
 				t.Fatalf("the log holds %q, want the exchange of sess-1 ended by the start", r.logsNow())
 			}
-			r.heard(r.result("the bridge is open", true), r.placement())
+			r.l.Heard(r.result("the bridge is open", true)) // placed as the rig places it
 			r.l.mu.Lock()
 			var joined bool
 			for _, tk := range r.l.talks {
@@ -194,6 +200,44 @@ func TestAStartEndsOnlyTheOpenExchangeOfAnotherMeeting(t *testing.T) {
 		}()
 		r.l.Apply(meeting.Started{Session: "sess-2", Seq: 2, SettledAt: r.clock.Now()}) // decides no epoch
 	})
+}
+
+// TestAnEndLeavesOpenAnExchangeItsEpochHasNotDecided fails if the end of a
+// meeting ends an exchange that is still undecided between that meeting and
+// the next one: a wake taken while the meeting's closing was live, whose
+// epoch a later fact gives to the meeting or to the next start. The exchange
+// stays open until that fact, and its call waits; once the next start takes
+// its words, it is that meeting's exchange: the start leaves it open, and its
+// call runs in that meeting.
+func TestAnEndLeavesOpenAnExchangeItsEpochHasNotDecided(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.mu.Lock()
+			epoch := r.epoch
+			r.mu.Unlock()
+			r.heard(r.result("Wispr, what is happening?", true), placed(undecided("sess-1", epoch)))
+			c := r.waitOpen()
+			c.call(t, "c1", r.clock.Now())
+			c.barrier(t)
+			r.ended("sess-1")
+			if !r.exchangeOpen() || r.logged("voice: exchange ended") {
+				t.Fatalf("the end of sess-1 ended the exchange whose epoch no fact decided (log %q)", r.logsNow())
+			}
+			never(t, "the call ran or was answered before its exchange's meeting was decided", 100*time.Millisecond, func() bool {
+				return len(r.tools.runsNow()) > 0 || len(c.answersNow()) > 0
+			})
+			r.started("sess-2") // decides the wake's epoch to sess-2
+			call := r.tools.waitRun(t)
+			if call.SessionID != "sess-2" || call.Heard != "Wispr, what is happening?" {
+				t.Errorf("the call ran as session %q hearing %q, want sess-2 hearing the question", call.SessionID, call.Heard)
+			}
+			if !r.exchangeOpen() || r.logged("voice: exchange ended") {
+				t.Errorf("the start that took the exchange's words ended it (log %q)", r.logsNow())
+			}
+		})
+	}
 }
 
 // startedAt has id start recording, as started does, its start settled at on
@@ -485,7 +529,7 @@ func TestACallIsRefusedOnceTheWordsItHeardAreNoMeetingsWords(t *testing.T) {
 				r.tools.hold = true
 				// A wake said while sess-1 is saved: its exchange is sess-1's,
 				// its words wait for the end's outcome.
-				r.heard(r.result("Wispr, what is happening?", true), meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
+				r.heard(r.result("Wispr, what is happening?", true), &meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
 				c := r.waitOpen()
 				c.call(t, "c1", r.clock.Now())
 				r.tools.waitRun(t)
@@ -526,7 +570,7 @@ func TestASeedHoldsOnlyWordsItsMeetingKeeps(t *testing.T) {
 	t.Run("a result split between two owners", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		tr := r.result("ALPHA-MARK budget BRAVO-MARK launch", true)
-		r.heard(tr, meeting.Placement{Meeting: decided("sess-1"), Before: decided("sess-1"), After: undecided("", 1), Split: 2})
+		r.heard(tr, &meeting.Placement{Meeting: decided("sess-1"), Before: decided("sess-1"), After: undecided("", 1), Split: 2})
 		c := r.wake("what is happening?")
 		if !seedHas(c.start.Seed, "ALPHA-MARK") || seedHas(c.start.Seed, "BRAVO-MARK") {
 			t.Errorf("the seed of sess-1 is %+v, want the words before the split and none after it", c.start.Seed)
@@ -1057,7 +1101,7 @@ func TestAnExchangeRecordsOnlyWordsOfItsMeeting(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newLoopRig(t, false, nil)
 			tr := r.result("Wispr, what is happening?", true)
-			r.heard(tr, splitWake)
+			r.heard(tr, &splitWake)
 			conv := r.waitOpen()
 			conv.say(t, "It is in review.")
 			r.quiet()
@@ -1096,7 +1140,7 @@ func TestAnExchangeWhoseWordsAreAllUndecidedRecordsThemOnlyInTheirMeeting(t *tes
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	tr := r.result("Wispr, what is happening?", true)
-	r.heard(tr, meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
+	r.heard(tr, &meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)})
 	c := r.waitOpen()
 	c.say(t, "It is in review.")
 	r.quiet()
@@ -1212,6 +1256,187 @@ func TestAnExchangeEndedOnAnInterimRecordsWhatItsFinalDecides(t *testing.T) {
 	}
 }
 
+// TestACallAfterItsMeetingClosedHearsTheInterimItsExchangeEndedWith fails if
+// the close of a meeting takes from its exchange the words of the interim the
+// exchange ended with: a call of the exchange made after the close hears what
+// the room said, as no final replaced it, while no heard row holds those
+// words, as no final can take them to the meeting any more.
+func TestACallAfterItsMeetingClosedHearsTheInterimItsExchangeEndedWith(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, false, nil)
+	r.heard(r.result("Wispr, what is happening", false), placed(decided("sess-1")))
+	c := r.waitOpen()
+	r.ended("sess-1")
+	r.closed("sess-1")
+	drainRecord(t, r)
+	c.call(t, "c1", r.clock.Now())
+	if call := r.tools.waitRun(t); call.Heard != "Wispr, what is happening" {
+		t.Errorf("the call heard %q, want the interim's words", call.Heard)
+	}
+	drainRecord(t, r)
+	if rows := r.rec.rows("heard"); len(rows) != 0 {
+		t.Errorf("heard rows %+v, want none", rows)
+	}
+}
+
+// TestACallOfAWakeSaidWhileItsMeetingIsSavedHearsItsQuestion fails if a call
+// of an exchange opened by a wake said while its meeting was saved does not
+// hear the question its exchange heard, once the next meeting's start took
+// those words: the person asked it of that meeting, and the call is its
+// answer. No heard row of the meeting holds them. It also fails if such a
+// call hears words the next meeting stores when its exchange's wake was said
+// before the meeting's recording closed, or was said after a failed end that
+// stores no word, or when its exchange opened after the meeting's end; or if
+// a call reaches a function once its conversation closed.
+func TestACallOfAWakeSaidWhileItsMeetingIsSavedHearsItsQuestion(t *testing.T) {
+	runParallel(t)
+	const question = "Wispr, what is happening?"
+	saved := meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)}
+	// endAndStart ends sess-1, closes it, and starts sess-2 with the words of
+	// epoch 5.
+	endAndStart := func(r *loopRig) {
+		r.ended("sess-1")
+		r.closed("sess-1")
+		r.l.Apply(meeting.Started{Session: "sess-2", Seq: 2, SettledAt: r.clock.Now(), Epochs: []uint64{5}})
+	}
+	for _, lc := range lifecycles {
+		t.Run(lc.name+", a wake said while its meeting is saved", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.heard(r.result(question, true), &saved)
+			c := r.waitOpen()
+			endAndStart(r)
+			c.call(t, "c1", r.clock.Now())
+			if call := r.tools.waitRun(t); call.SessionID != "sess-1" || call.Heard != question {
+				t.Errorf("the call ran as session %q hearing %q, want sess-1 hearing %q", call.SessionID, call.Heard, question)
+			}
+			drainRecord(t, r)
+			if rows := r.rec.rows("heard"); len(rows) != 0 {
+				t.Errorf("heard rows %+v, want none: sess-2 stores every word", rows)
+			}
+		})
+		t.Run(lc.name+", control: a wake said before the close", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.heard(r.result(question, true), placed(decided("sess-1")))
+			c := r.waitOpen()
+			r.heard(r.result("and the gate", true), &saved) // said after the close, it joins the open exchange
+			endAndStart(r)
+			c.call(t, "c1", r.clock.Now())
+			if call := r.tools.waitRun(t); call.Heard != question {
+				t.Errorf("the call heard %q, want only %q: sess-2 stores the words said after the close", call.Heard, question)
+			}
+		})
+		t.Run(lc.name+", control: a wake said after a failed end that stores no word", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			sealed := meeting.Placement{Meeting: decided("sess-1"), Before: undecided("", 5), After: undecided("", 5)}
+			r.heard(r.result(question, true), &sealed)
+			c := r.waitOpen()
+			endAndStart(r)
+			c.call(t, "c1", r.clock.Now())
+			if call := r.tools.waitRun(t); call.Heard != "" {
+				t.Errorf("the call heard %q, want nothing: sess-1 stores none of its words", call.Heard)
+			}
+		})
+		t.Run(lc.name+", control: an exchange opened after its meeting's end", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.heard(r.result(question, true), &saved)
+			first := r.waitOpen()
+			endAndStart(r)
+			r.heard(r.result("Wispr, and the gate?", true), placed(decided("sess-2")))
+			c := r.waitOpen()
+			if c == first {
+				t.Fatal("the wake of sess-2 reopened the conversation of sess-1")
+			}
+			c.call(t, "c1", r.clock.Now())
+			if call := r.tools.waitRun(t); call.SessionID != "sess-2" || call.Heard != "Wispr, and the gate?" {
+				t.Errorf("the call ran as session %q hearing %q, want sess-2 hearing only its own question", call.SessionID, call.Heard)
+			}
+		})
+		t.Run(lc.name+", control: a call once its conversation closed", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.heard(r.result(question, true), &saved)
+			c := r.waitOpen()
+			endAndStart(r)
+			r.quiet()
+			r.clock.Advance(loopCheckEvery)
+			eventually(t, "the conversation closed at its exchange's quiet", c.isClosed)
+			c.offer(TalkEvent{Kind: Call, Call: tools.Call{ID: "c1", Name: "dispatch_read"}, HandedAt: r.clock.Now()}, 100*time.Millisecond)
+			never(t, "a call of the closed conversation reached a function", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 0 })
+		})
+	}
+}
+
+// TestACallOfAWakeSaidWhileItsMeetingIsSavedIsRefusedForADeletedLineOfTheNext
+// fails if a call of an exchange opened by a wake said while its meeting was
+// saved runs on, is answered done, or starts, once the words of its question
+// are in a deleted line of the next meeting: that meeting's start decided
+// them after the notice of the delete. Such a call heard those words, so it
+// is refused as a call of a deleted line of its own meeting is, with the same
+// journal line. Control: a delete of another line of the next meeting
+// refuses nothing.
+func TestACallOfAWakeSaidWhileItsMeetingIsSavedIsRefusedForADeletedLineOfTheNext(t *testing.T) {
+	runParallel(t)
+	saved := meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)}
+	for _, lc := range lifecycles {
+		for _, d := range []struct {
+			name    string
+			covers  bool
+			running bool // the call runs when the delete comes; else it comes after the start
+		}{
+			{"a call under way, its question's line deleted", true, true},
+			{"a call after the start, its question's line deleted", true, false},
+			{"control: a call under way, another line deleted", false, true},
+			{"control: a call after the start, another line deleted", false, false},
+		} {
+			t.Run(lc.name+", "+d.name, func(t *testing.T) {
+				r := newLoopRig(t, lc.keeps, nil)
+				r.tools.hold = true
+				tr := r.result("Wispr, what is happening?", true)
+				r.heard(tr, &saved)
+				c := r.waitOpen()
+				if d.running {
+					c.call(t, "c1", r.clock.Now())
+					r.tools.waitRun(t)
+				}
+				r.ended("sess-1")
+				r.closed("sess-1")
+				span := meeting.Span{From: tr.Words[1].At.Add(-time.Second), To: tr.Words[1].At.Add(time.Second)}
+				if !d.covers {
+					span = meeting.Span{From: tr.Words[0].At.Add(-time.Hour), To: tr.Words[0].At.Add(-time.Minute)}
+				}
+				r.l.SegmentsDeleted("sess-2", []meeting.Span{span}) // its notice comes before the start's fact
+				r.l.Apply(meeting.Started{Session: "sess-2", Seq: 2, SettledAt: r.clock.Now(), Epochs: []uint64{5}})
+				if !d.running {
+					c.call(t, "c1", r.clock.Now())
+				}
+				if !d.covers {
+					if !d.running {
+						r.tools.waitRun(t)
+					}
+					r.tools.release("c1", okResult)
+					eventually(t, "the call answered", func() bool { return answeredOK(c, "c1") })
+					if r.logged("refused a call") {
+						t.Errorf("the log holds %q, want no refusal", r.logsNow())
+					}
+					return
+				}
+				eventually(t, "the call refused", func() bool { return refusedWith(c, "c1", refusedErased) })
+				if !r.logged("voice: refused a call of exchange 1 of meeting sess-1: " + refusedErased) {
+					t.Errorf("the log holds %q, want the refused call named", r.logsNow())
+				}
+				if d.running {
+					if ctx := r.tools.ctxOf("c1"); ctx == nil || ctx.Err() == nil {
+						t.Error("the refused call runs on")
+					}
+					r.tools.release("c1", okResult)
+				} else if runs := r.tools.runsNow(); len(runs) != 0 {
+					t.Errorf("the refused call ran: %+v", runs)
+				}
+				never(t, "the refused call answered done", 100*time.Millisecond, func() bool { return answeredOK(c, "c1") })
+			})
+		}
+	}
+}
+
 // TestAnEndCutsOnlyItsOwnMeetingsSounds fails if the end of a meeting cuts an
 // answer sound of another meeting, or leaves its own playing.
 func TestAnEndCutsOnlyItsOwnMeetingsSounds(t *testing.T) {
@@ -1261,6 +1486,34 @@ func TestAWakeTellsTheHeldResultsTheRecordHeldAtTheWake(t *testing.T) {
 	eventually(t, "the held results told at the wake", func() bool {
 		return slices.ContainsFunc(c.contextsNow()[from:], func(s string) bool { return strings.Contains(s, answer) })
 	})
+}
+
+// TestAWakeThatOpensAKeptVoiceTellsTheHeldResultsTheRecordHeldAtTheWake fails
+// if a wake that opens a voice that keeps its session, while no conversation
+// closes, leaves the read of its meeting's held results to the opening: an end
+// of the meeting that came right after the wake has cleared them by then.
+func TestAWakeThatOpensAKeptVoiceTellsTheHeldResultsTheRecordHeldAtTheWake(t *testing.T) {
+	runParallel(t)
+	const answer = "Posted the note."
+	r, rec, c := lateAnswerRig(t, true)
+	decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, answer)...)
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	if texts := heldTexts(rec); !slices.Equal(texts, []string{answer}) {
+		t.Fatalf("control: the record holds %q before the wake, want the held answer", texts)
+	}
+	r.voice = newFakeTalkVoice(true)
+	r.hear("Wispr, go ahead", true)
+	r.ended("sess-1") // as the wake's hold ends, before the opening runs
+	drainRecord(t, r)
+	if texts := heldTexts(rec); len(texts) != 0 {
+		t.Fatalf("control: the record holds %q after the end, want the held answers cleared", texts)
+	}
+	next := r.waitOpen()
+	next.toldAtOpen(t)
+	if told := next.contextsNow()[0]; !strings.Contains(told, answer) {
+		t.Errorf("the new voice was told %q at its open, want the held answer the record held at the wake", told)
+	}
 }
 
 // scopeStore is a record with sessions ids.

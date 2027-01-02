@@ -267,6 +267,56 @@ func TestAReplyAfterTheSessionEndedIsNotHeld(t *testing.T) {
 		t.Fatalf("late reply: %+v", rows)
 	}
 }
+
+// TestAStoredReplyOfAMeetingNotRecordingIsNotAnnounced fails if a reply that
+// the store still holds as held in a meeting that is not the one recording
+// now, as a store kept across a restart can hold it, is announced when it is
+// delivered again: the waiting light and the answer sound would tell the room
+// of a reply of another meeting, or of none. Its meeting ended before this
+// delivery began, so no change during the delivery refuses it. The control is
+// the same delivery while its meeting records: it is announced once.
+func TestAStoredReplyOfAMeetingNotRecordingIsNotAnnounced(t *testing.T) {
+	runParallel(t)
+	for _, c := range []struct {
+		name      string
+		now       func(r *loopRig)
+		announced bool
+	}{
+		{"another meeting records", func(r *loopRig) { r.ended("sess-1"); r.started("sess-2") }, false},
+		{"no meeting records", func(r *loopRig) { r.ended("sess-1") }, false},
+		{"control: its meeting records", func(*loopRig) {}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, rec, light := heldRig(t)
+			c.now(r)
+			drainRecord(t, r) // the end's clear of sess-1's held replies ran before the reply is stored
+			m := message()
+			if _, inserted, err := rec.AddVoiceItem(storage.VoiceItem{
+				SessionID: "sess-1", Kind: "reply", EventID: m.EventID, Text: m.Text, At: loopBase, Held: true,
+			}); err != nil || !inserted {
+				t.Fatalf("control: insert: %v, %v", inserted, err)
+			}
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatalf("delivery: %v", err)
+			}
+			if c.announced {
+				r.oneAnswerSound("the delivery in its meeting")
+				if !light.lit() || r.count("answer_ready") != 1 {
+					t.Fatalf("control: the delivery in its meeting lit the light %v, ready %d; want it announced once", light.lit(), r.count("answer_ready"))
+				}
+				return
+			}
+			waitSounds(t, r.l)
+			if r.count("answer_chime") != 0 || r.count("answer_ready") != 0 || light.lit() || len(light.callsCopy()) != 0 {
+				t.Errorf("a reply of sess-1 delivered while it does not record was announced: chime %d, ready %d, light calls %v",
+					r.count("answer_chime"), r.count("answer_ready"), light.callsCopy())
+			}
+			if rows := heldRows(rec); len(rows) != 1 || rows[0].AnnouncedAt != nil {
+				t.Errorf("stored replies %+v, want the one held and not marked announced", rows)
+			}
+		})
+	}
+}
 func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 	runParallel(t)
 	var notice string

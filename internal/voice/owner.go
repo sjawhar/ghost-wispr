@@ -187,7 +187,7 @@ func (l *Loop) partOfLocked(exchange, part meeting.Owner) bool {
 // decided every epoch still open and ended every open exchange of another
 // meeting: the open exchange is its meeting's. Any other case is a broken
 // claim, and panics. An undecided result joins an exchange of its own epoch.
-func (l *Loop) joinsLocked(ex *loopExchange, p meeting.Placement) bool {
+func (l *Loop) joinsLocked(ex *loopExchange, p *meeting.Placement) bool {
 	rm, re := l.resolveLocked(p.Meeting), l.resolveLocked(ex.meeting)
 	switch rm.Kind {
 	case meeting.Decided:
@@ -564,7 +564,8 @@ func (l *Loop) saidSpanLocked(ex *loopExchange) (time.Time, time.Time) {
 // holds only the parts its meeting keeps, and none with no such part. An
 // interim it ended with is decided by its final (finalOfInterimLocked): the
 // row waits for it, or, at Closed, holds none of the interim's words, as no
-// final can take them to the meeting then.
+// final can take them to the meeting then. The exchange keeps them: a call of
+// it still hears what the room said.
 func (l *Loop) heardRowLocked(ex *loopExchange) {
 	if !ex.ended || ex.heardDone {
 		return
@@ -584,11 +585,12 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 		done()
 		return
 	}
+	noInterim := false
 	if len(ex.interim) > 0 {
 		if !l.closedIDs[id] {
 			return // the interim's final may still come, and decides its words
 		}
-		ex.interim = nil
+		noInterim = true
 	}
 	for _, p := range ex.heardParts() {
 		if _, pd := l.meetingOfLocked(p.owner); !pd && !l.closedIDs[id] {
@@ -597,7 +599,7 @@ func (l *Loop) heardRowLocked(ex *loopExchange) {
 	}
 	text, from, to, n := l.heardOfLocked(ex, func(p heardPart) bool {
 		pid, pd := l.meetingOfLocked(p.owner)
-		return pd && pid == id && l.dropReasonLocked(p.owner, p.from, p.to) == ""
+		return pd && pid == id && l.dropReasonLocked(p.owner, p.from, p.to) == "" && (!noInterim || !slices.Contains(ex.interim, p))
 	})
 	done()
 	if n > 0 {

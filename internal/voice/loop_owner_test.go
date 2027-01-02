@@ -369,7 +369,7 @@ func TestAResultJoinsOnlyAnExchangeOfItsMeeting(t *testing.T) {
 	} {
 		var got bool
 		p := r.locked(func() {
-			got = r.l.joinsLocked(&loopExchange{meeting: c.exchange}, meeting.Placement{Meeting: c.result, Before: c.result, After: c.result})
+			got = r.l.joinsLocked(&loopExchange{meeting: c.exchange}, &meeting.Placement{Meeting: c.result, Before: c.result, After: c.result})
 		})
 		if c.panics != "" {
 			if p == nil || !strings.Contains(fmt.Sprint(p), c.panics) {

@@ -850,18 +850,14 @@ type fakeLoopRecorder struct {
 	items []storage.VoiceItem
 	next  int64
 	// erasures are the spans line deletes erased each session's words in, as
-	// the store keeps them (VoiceErasures); erasuresErr fails their read.
-	erasures    map[string][]storage.ErasedSpan
-	erasuresErr error
+	// the store keeps them (VoiceErasures).
+	erasures map[string][]storage.ErasedSpan
 }
 
 // VoiceErasures reads the fake's erasure rows of sessionID.
 func (r *fakeLoopRecorder) VoiceErasures(sessionID string) ([]storage.ErasedSpan, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.erasuresErr != nil {
-		return nil, r.erasuresErr
-	}
 	return slices.Clone(r.erasures[sessionID]), nil
 }
 
@@ -873,13 +869,6 @@ func (r *fakeLoopRecorder) addErasure(sessionID string, span storage.ErasedSpan)
 		r.erasures = map[string][]storage.ErasedSpan{}
 	}
 	r.erasures[sessionID] = append(r.erasures[sessionID], span)
-}
-
-// failErasures makes each later read of the erasure rows fail with err.
-func (r *fakeLoopRecorder) failErasures(err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.erasuresErr = err
 }
 
 //nolint:gocritic // hugeParam: Recorder's contract passes the row by value.
@@ -1346,8 +1335,8 @@ func (r *loopRig) placement() meeting.Placement {
 }
 
 // heard delivers tr placed at p.
-func (r *loopRig) heard(tr *Transcript, p meeting.Placement) {
-	tr.Placement = p
+func (r *loopRig) heard(tr *Transcript, p *meeting.Placement) {
+	tr.Placement = *p
 	r.l.Heard(tr)
 }
 
