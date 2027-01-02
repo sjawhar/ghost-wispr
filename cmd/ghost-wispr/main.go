@@ -32,6 +32,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
 	"github.com/sjawhar/ghost-wispr/internal/indicator"
+	"github.com/sjawhar/ghost-wispr/internal/jabra"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
@@ -1020,6 +1021,12 @@ func main() {
 	os.Args = takeFaultFlags(os.Args, os.Stderr, os.Exit)
 	if len(os.Args) > 1 && os.Args[1] == "link-versions" {
 		os.Exit(runLinkVersionsCommand(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "press" {
+		os.Exit(runPressCommand(os.Args[1:], inputDevices, inputDevRoot, time.Sleep, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "jabra-ring" {
+		os.Exit(runJabraRingCommand(os.Args[1:], inputDevices, inputDevRoot, jabra.Ioctl, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "google-id-token" {
 		cfg, _, err := config.Load(configPath)

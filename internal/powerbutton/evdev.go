@@ -17,11 +17,35 @@ var ErrNoPowerButton = errors.New("power button not found")
 
 var eventHandler = regexp.MustCompile(`\bevent\d+\b`)
 
-// Linux input-event-codes.h values for a power key press.
+// Linux input-event-codes.h values for a power key press, and the size of a
+// 64-bit input_event.
 const (
-	evKey    = 1
-	keyPower = 116
+	eventSize = 24
+	evSyn     = 0
+	evKey     = 1
+	synReport = 0
+	keyPower  = 116
 )
+
+// Press is one press of the power key as a program writes it to the key's
+// evdev node: the key down (value 1), SYN_REPORT, the key up (value 0) and
+// SYN_REPORT, each input_event with a zero time, which the kernel stamps
+// itself. The kernel passes each event written to the node to every reader of
+// the device (drivers/input/evdev.c, evdev_write; drivers/input/input.c,
+// input_inject_event), so a reader such as ReadEvents sees a press released at
+// once, a tap. An EV_KEY event goes to the device's readers alone, never to
+// the device (input_get_disposition).
+func Press() []byte {
+	buf := make([]byte, 0, 4*eventSize)
+	for _, event := range [][3]int32{{evKey, keyPower, 1}, {evSyn, synReport, 0}, {evKey, keyPower, 0}, {evSyn, synReport, 0}} {
+		var record [eventSize]byte
+		binary.LittleEndian.PutUint16(record[16:18], uint16(event[0]))
+		binary.LittleEndian.PutUint16(record[18:20], uint16(event[1]))
+		binary.LittleEndian.PutUint32(record[20:24], uint32(event[2]))
+		buf = append(buf, record[:]...)
+	}
+	return buf
+}
 
 // FindDevice returns the evdev path for the Raspberry Pi 5 pwr_button device.
 func FindDevice(procDevices, devRoot string) (string, error) {
