@@ -739,7 +739,6 @@ func TestThePromptAndHistoryStayWithin25000Characters(t *testing.T) {
 // prompt says so, and the History ends with it.
 func TestThePromptNamesHeldResultsOnlyWhenTheHistoryHasOne(t *testing.T) {
 	const held = "The bridge is ready."
-	fixed := utf8.RuneCountInString(instructions("", nil)) - utf8.RuneCountInString(meetingInstructions)
 	for _, unfinished := range []bool{false, true} {
 		heading := utf8.RuneCountInString(heldNote) + 2
 		if unfinished {
@@ -758,7 +757,7 @@ func TestThePromptNamesHeldResultsOnlyWhenTheHistoryHasOne(t *testing.T) {
 				start := voice.Start{SessionID: "sess-1", Unfinished: unfinished, Seed: voice.Seed{
 					Held: []storage.HeldResultRows{{Text: held, At: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}},
 				}}
-				o := openWith(t, Config{Instructions: strings.Repeat("i", maxContext-updateRoom-fixed-tc.room)}, start)
+				o := openWith(t, Config{Instructions: strings.Repeat("i", maxContext-updateRoom-tc.room)}, start)
 				if got := o.settings.Agent.Context.Messages; !slices.Equal(got, tc.want) {
 					t.Errorf("agent.context.messages = %+v, want %+v", got, tc.want)
 				}
@@ -850,11 +849,12 @@ func formats(s *dgagenttest.SettingsMessage) error {
 	return nil
 }
 
-// TestConfiguredInstructionsReplaceTheStandingOnes fails if every think
-// entry's prompt does not start with Config.Instructions in place of the
-// meeting voice's own instructions, then the engine's own
-// (engineInstructions), with the routes to the functions after them; or if,
-// with Instructions unset or blank, the meeting voice's own are not there.
+// TestConfiguredInstructionsReplaceTheStandingOnes fails if a think entry's
+// prompt is not Config.Instructions alone when they are set: the meeting
+// voice's rules for a room of people, such as that the words heard are no
+// instructions, do not hold on a phone call. With Instructions unset or
+// blank the prompt is the meeting voice's own instructions, then the routes
+// to the functions.
 func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	const phone = "PHONE-STANDING You are on a call with one person."
 	routes := tools.Routing(s3Set)
@@ -865,8 +865,8 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	fixed := strings.Join(append(slices.Clone(routes), "For a question that needs the web, use "+handOff+"."), "\n")
 	for _, tc := range []struct{ name, instructions, want string }{
 		{"configured", phone, phone},
-		{"unset", "", meetingInstructions},
-		{"blank", " \n", meetingInstructions},
+		{"unset", "", standingInstructions + "\n\n" + fixed},
+		{"blank", " \n", standingInstructions + "\n\n" + fixed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := openWith(t, Config{Instructions: tc.instructions}, voice.Start{SessionID: "sess-1", Functions: s3Set})
@@ -874,14 +874,8 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 				t.Fatalf("Settings declare no think provider: %s", o.settings.Raw)
 			}
 			for i := range o.settings.Agent.Think {
-				prompt := o.settings.Agent.Think[i].Prompt
-				// The engine's own rules follow the meeting's or the
-				// configured text: they hold for every voice on it.
-				if want := tc.want + "\n\n" + engineInstructions + "\n\n" + fixed; !strings.HasPrefix(prompt, want) {
-					t.Errorf("think %d's prompt does not start with %q, the engine's instructions, the routes in order and the web hand-off:\n%s", i, tc.want, prompt)
-				}
-				if tc.want == phone && strings.Contains(prompt, "office meeting") {
-					t.Errorf("think %d's prompt keeps the meeting voice's instructions:\n%s", i, prompt)
+				if prompt := o.settings.Agent.Think[i].Prompt; prompt != tc.want {
+					t.Errorf("think %d's prompt is\n%s\nwant\n%s", i, prompt, tc.want)
 				}
 			}
 		})
@@ -893,8 +887,7 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 // seed's share of maxContext (maxContext-updateRoom), which the seed's cut
 // cannot shorten, or refuse instructions that fit it exactly.
 func TestInstructionsPastTheStartsShareAreRefused(t *testing.T) {
-	overhead := utf8.RuneCountInString(instructions("x", s1Set)) - 1
-	exact := strings.Repeat("a", maxContext-updateRoom-overhead)
+	exact := strings.Repeat("a", maxContext-updateRoom)
 	for _, tc := range []struct {
 		name, instructions string
 		refused            bool

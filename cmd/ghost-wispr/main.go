@@ -448,7 +448,7 @@ type voiceListener interface {
 // (session.Manager.MessageKeptOn): words from before the latest pause are
 // dropped, and the voice reads exactly what is left.
 type keptMessager interface {
-	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error)
+	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error)
 }
 
 // The build fails if the session manager stops reporting what its transcript
@@ -482,7 +482,7 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 		if c.stream != nil {
 			stream = c.stream
 		}
-		kept, err = manager.MessageKeptOn(stream, mr)
+		kept, err = manager.MessageKeptOn(stream, mr, nil)
 	default:
 		err = manager.Message(mr)
 	}
@@ -1935,6 +1935,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
+			slog.Warn("voice.tools names functions the unit cannot give the voice", "names", missing)
+		}
 		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,

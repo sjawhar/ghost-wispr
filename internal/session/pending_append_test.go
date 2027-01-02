@@ -14,6 +14,14 @@ func spokenWord(text string) []transcribe.Word {
 	return []transcribe.Word{{PunctuatedWord: text, Start: 0, End: 1}}
 }
 
+// plant puts words in the manager's buffer as the take of a final does:
+// placed in the meeting's phase (placeLocked), with no carry.
+func plant(m *Manager, words []transcribe.Word) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.buffer.Add(placedWords(words, m.placeLocked(words), nil))
+}
+
 // TestTheEarliestPendingAppendIsTheOldestStampNotYetStored fails if a
 // segment's stamp is not pending while the flush that took it is between its
 // stamp and the insert that stores it, if a newer flush moves the oldest
@@ -52,7 +60,7 @@ func TestTheEarliestPendingAppendIsTheOldestStampNotYetStored(t *testing.T) {
 	}
 	sessionID := manager.currentSession()
 
-	manager.buffer.AddWords(spokenWord("the first line"))
+	plant(manager, spokenWord("the first line"))
 	first := make(chan error, 1)
 	go func() { first <- manager.flushBuffer(context.Background()) }()
 	<-entered
@@ -61,7 +69,7 @@ func TestTheEarliestPendingAppendIsTheOldestStampNotYetStored(t *testing.T) {
 		t.Fatal("nothing is pending while a flush is between its stamp and its insert")
 	}
 
-	manager.buffer.AddWords(spokenWord("the second line"))
+	plant(manager, spokenWord("the second line"))
 	second := make(chan error, 1)
 	go func() { second <- manager.flushBuffer(context.Background()) }()
 	if !waitForManager(manager, func() bool { return len(manager.flushQueue) == 2 }) {
@@ -166,7 +174,7 @@ func TestARefusedAppendLeavesNoStampPending(t *testing.T) {
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
 		t.Fatalf("start session: %v", err)
 	}
-	manager.buffer.AddWords(spokenWord("a line the store refuses"))
+	plant(manager, spokenWord("a line the store refuses"))
 	if err := manager.flushBuffer(context.Background()); err == nil {
 		t.Fatal("control: the refusing store took the segment")
 	}

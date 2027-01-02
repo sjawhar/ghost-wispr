@@ -75,7 +75,7 @@ func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
 		t.Fatalf("start session: %v", err)
 	}
 	sessionID := manager.currentSession()
-	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	plant(manager, spokenWord("the line the meeting ends on"))
 	flushed := make(chan error, 1)
 	go func() { flushed <- manager.flushBuffer(context.Background()) }()
 	<-entered
@@ -155,7 +155,7 @@ func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
 		t.Fatalf("start session: %v", err)
 	}
 	sessionID := manager.currentSession()
-	manager.buffer.AddWords(spokenWord("one line only"))
+	plant(manager, spokenWord("one line only"))
 	if err := manager.flushBuffer(context.Background()); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
@@ -188,7 +188,7 @@ func endedMeeting(t *testing.T, manager *Manager) string {
 		t.Fatalf("start session: %v", err)
 	}
 	sessionID := manager.currentSession()
-	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	plant(manager, spokenWord("the line the meeting ends on"))
 	if err := manager.flushBuffer(context.Background()); err != nil {
 		t.Fatalf("flush: %v", err)
 	}

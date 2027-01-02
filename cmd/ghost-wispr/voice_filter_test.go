@@ -19,7 +19,7 @@ type resumeFilter struct {
 	messages  int
 }
 
-func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse, _ any) (*api.MessageResponse, error) {
 	f.messages++
 	alt := mr.Channel.Alternatives[0]
 	var kept []api.Word
@@ -45,7 +45,7 @@ func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageRespon
 }
 
 func (f *resumeFilter) Message(mr *api.MessageResponse) error {
-	_, err := f.MessageKeptOn(nil, mr)
+	_, err := f.MessageKeptOn(nil, mr, nil)
 	return err
 }
 func (*resumeFilter) UtteranceEnd(*api.UtteranceEndResponse) error { return nil }

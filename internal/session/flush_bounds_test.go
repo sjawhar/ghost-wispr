@@ -468,11 +468,11 @@ func TestAFlushOfTwoSpeakersStoresItsSegmentsTogether(t *testing.T) {
 							<-release
 						}
 					}
-					manager.buffer.AddWords(speakerWords(0, "Alpha", "Bravo"))
+					plant(manager, speakerWords(0, "Alpha", "Bravo"))
 					first := make(chan error, 1)
 					go func() { first <- manager.flushBuffer(context.Background()) }()
 					<-entered
-					manager.buffer.AddWords(speakerWords(2, "Charlie"))
+					plant(manager, speakerWords(2, "Charlie"))
 					if !atOnce {
 						close(release)
 						if err := <-first; err != nil {
