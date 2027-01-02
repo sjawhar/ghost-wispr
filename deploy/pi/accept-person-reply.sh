@@ -37,12 +37,16 @@
 #             time would count too: the driver prints each event id it counts.
 #
 # The driver reads each thread through dispatch api, because dispatch read has no JSON output and
-# prints a post's body lines unmarked, so a body line can look like a post's header. It reads the
-# routes that dispatch read --message and --comment read: GET /api/v1/messages/{id} and
-# /api/v1/comments/{id}. Dispatch reads a direct conversation only for its recipient, a reply's
-# author, or a credential with the person scope (the route's own text in GET /api/v1). The session
-# that dispatch read --message names, the operator's, is none of these, so the driver names the
-# recipient, the voice's session.
+# prints a post's body lines unmarked, so a body line can look like a post's header. It reads GET
+# /api/v2/comments/{id}, which answers the comment's own fields at the top level and its replies,
+# oldest first: a thread head lists the whole thread, replies below a reply too. A person's direct
+# message is a comment with the message's id. Dispatch reads a direct conversation only for a
+# credential with the person scope, or for the session that the query key session= names, in a
+# thread whose root targets that session or that the session replied in (the route text of GET
+# /api/v2/messages/{id}). The operator's session is none of these, so the person case names the
+# recipient, the voice's session: GET /api/v2/comments/{message}?session={voice}. The operator
+# needs a dispatch CLI whose dispatch api accepts /api/v2 paths; an older one refuses the path, and
+# the case is UNKNOWN with its refusal.
 #
 # It prints ids and counts, never the words of a post.
 #
@@ -223,59 +227,63 @@ take_counts() {
   voice_replies=("${fields[@]:2}")
 }
 
-# read_message_thread reads the person's message with its conversation, and counts the replies
-# under it: those whose in_reply_to is the message. It returns 1 when it cannot read them, and 2
-# when the message is not a person's message to the voice; read_error says which.
+# read_message_thread reads the person's message as a comment, with its whole thread, and counts
+# the replies under it: those whose reply_to is the message. The thread lists the replies below a
+# reply too, such as the voice's answer to a later post of the person's; those are no answer to the
+# message. The voice is the message's recipient when its target, a mention's target or a
+# delivery's target is session:<voice>. It returns 1 when it cannot read them, and 2 when the
+# message is not a person's message to the voice; read_error says which.
 read_message_thread() {
   local thread="$tmp/message.json" counted
-  dispatch_read "/api/v1/messages/$message?session=$voice" "$thread" || return 1
+  dispatch_read "/api/v2/comments/$message?session=$voice" "$thread" || return 1
   counted=$(jq -r -s --arg m "$message" --arg voice "$voice" '
     def by_voice: .author.kind == "session" and .author.id == $voice;
     if length != 1 then "unreadable" else .[0] end
-    | if type != "object" or (.message | type) != "object" or (.replies | type) != "array" then "unreadable"
-    else ([.message] + .replies | map(select(type == "object" and .id == $m))) as $found
-      | if ($found | length) != 1 then "absent"
-        elif $found[0].author.kind != "user" then "author \($found[0].author.kind)"
-        elif $found[0].target != "session:\($voice)" then "target \($found[0].target)"
-        else [.replies[] | select(type == "object" and .in_reply_to == $m)] as $under
+    | if type != "object" or .id != $m or (.replies | type) != "array" then "unreadable"
+    else ([.target, (.mentions | arrays | .[] | objects | .target), (.deliveries | arrays | .[] | objects | .target)]
+        | map(strings) | unique) as $recipients
+      | (if (.author | type) == "object" then .author.kind else null end) as $author
+      | if $author != "user" then "author \($author)"
+        elif ($recipients | index("session:\($voice)")) == null then "target \(if $recipients == [] then "none" else ($recipients | join(",")) end)"
+        else [.replies[] | select(type == "object" and .reply_to == $m)] as $under
           | "ok \([$under[] | select(by_voice | not)] | length) \([$under[] | select(by_voice) | .id | tostring] | join(" "))"
         end
     end' "$thread" 2>/dev/null) || counted=unreadable
   case $counted in
     ok\ *) take_counts "$counted" ;;
-    absent)
-      read_error="the conversation that Dispatch answered for message $message does not hold it"
-      return 1
-      ;;
     author\ *)
       read_error="message $message was not written by a person: its author is a ${counted#author }"
       return 2
       ;;
+    "target none")
+      read_error="message $message was not sent to the voice's session: it names no recipient"
+      return 2
+      ;;
     target\ *)
-      read_error="message $message was not sent to the voice's session: its target is ${counted#target }"
+      read_error="message $message was not sent to the voice's session: its recipients are ${counted#target }"
       return 2
       ;;
     *)
-      read_error="GET /api/v1/messages/$message answered no message with a list of replies"
+      read_error="GET /api/v2/comments/$message?session=$voice answered no comment $message with a list of replies"
       return 1
       ;;
   esac
 }
 
-# read_comment_thread ID reads comment ID with its thread, and counts its replies. It returns 1
-# when it cannot read them; read_error says why.
+# read_comment_thread ID reads comment ID with its whole thread, and counts every reply in it. It
+# returns 1 when it cannot read them; read_error says why.
 read_comment_thread() {
   local thread="$tmp/comment.json" counted
-  dispatch_read "/api/v1/comments/$1" "$thread" || return 1
+  dispatch_read "/api/v2/comments/$1" "$thread" || return 1
   counted=$(jq -r -s --arg id "$1" --arg voice "$voice" '
     def by_voice: .author.kind == "session" and .author.id == $voice;
     if length != 1 then "unreadable" else .[0] end
-    | if type == "object" and (.comment | type) == "object" and .comment.id == $id and (.replies | type) == "array"
+    | if type == "object" and .id == $id and (.replies | type) == "array"
     then [.replies[] | select(type == "object")] as $replies
       | "ok \([$replies[] | select(by_voice | not)] | length) \([$replies[] | select(by_voice) | .id | tostring] | join(" "))"
     else "unreadable" end' "$thread" 2>/dev/null) || counted=unreadable
   if [[ $counted != ok\ * ]]; then
-    read_error="GET /api/v1/comments/$1 answered no comment $1 with a list of replies"
+    read_error="GET /api/v2/comments/$1 answered no comment $1 with a list of replies"
     return 1
   fi
   take_counts "$counted"

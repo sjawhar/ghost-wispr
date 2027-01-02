@@ -100,9 +100,14 @@ esac
 EOF
 
 # The fake dispatch: the two commands the driver may run, with the state of a Dispatch in
-# $TEST_STATE. A reply shows in a comment's thread from the read it names in _from on, as a reply
-# takes a moment to come: the voice's answer from the thread's second read, and with
-# TEST_LATE_REPLY a second answer from its third. The person's message already has its replies.
+# $TEST_STATE. It answers GET /api/v2/comments/{id} as Dispatch does: the comment's own fields at
+# the top level, and its replies; TEST_ANSWER_SHAPE gives another shape (v1, the comment wrapped in
+# .comment beside .replies; other-id, another comment's id; no-replies, no list of replies). A
+# person's direct message is a comment with the message's id, which the driver reads with
+# session=, the voice's session. A reply shows in a comment's thread from the read it names in
+# _from on, as a reply takes a moment to come: the voice's answer from the thread's second read,
+# and with TEST_LATE_REPLY a second answer from its third. The person's message already has its
+# replies.
 cat >"$bin/dispatch" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -180,7 +185,7 @@ case ${1:-} in
     fi
     # Someone else answers in every thread too: only the voice's session's replies count.
     jq -n --arg id "$id" --arg key "$key" --arg voice "$TEST_VOICE" --arg other "$TEST_OTHER" --arg words "$TEST_WORDS" \
-      '{comment: {id: $id, issue_key: $key, reply_to: null, author: {kind: "session", id: "operator-session"}, body: $words},
+      '{id: $id, issue_key: $key, reply_to: null, author: {kind: "session", id: "operator-session"}, body: $words,
         replies: ([$ARGS.positional | range(0; length; 2) as $i
           | {id: .[$i], reply_to: $id, author: {kind: "session", id: $voice}, body: $words, _from: (.[$i + 1] | tonumber)}]
           + [{id: ($id | sub("^cc000000"; "ab000000")), reply_to: $id, author: {kind: "session", id: $other}, body: $words, _from: 2}])}' \
@@ -191,25 +196,35 @@ case ${1:-} in
   api)
     (($# == 3)) && [[ $2 == --path ]] || bad "api: arguments the driver must not give: $*"
     path=$3
+    # shape: the answer on standard input, in the shape TEST_ANSWER_SHAPE names.
+    shape() {
+      case ${TEST_ANSWER_SHAPE:-} in
+        '') cat ;;
+        v1) jq '{comment: del(.replies), replies: .replies}' ;;
+        other-id) jq '.id = "0f0f0f0f-0000-4000-8000-000000000000"' ;;
+        no-replies) jq 'del(.replies)' ;;
+        *) bad "TEST_ANSWER_SHAPE names no shape: $TEST_ANSWER_SHAPE" ;;
+      esac
+    }
     case $path in
-      "/api/v1/messages/$TEST_DM?session=$TEST_VOICE")
+      "/api/v2/comments/$TEST_DM?session=$TEST_VOICE")
         if [[ -n ${TEST_DM_REFUSED:-} ]]; then
           printf 'dispatch: status: 403\nACTOR_SESSION_MISMATCH: the session is not in this conversation\n' >&2
           exit 1
         fi
         # The CLI's help: a host configuration warning can precede JSON on standard output.
         printf 'dispatch: warning: DISPATCH_HOST names no host this machine knows\n'
-        jq . "$state/dm.json"
+        jq . "$state/dm.json" | shape
         ;;
-      /api/v1/comments/*)
-        id=${path#/api/v1/comments/}
+      /api/v2/comments/*)
+        id=${path#/api/v2/comments/}
         if [[ ! -f $state/comment-$id.json ]]; then
-          printf 'dispatch: status: 404\nNOT_FOUND: not found\n' >&2
+          printf 'dispatch: status: 404\nCOMMENT_NOT_FOUND: no comment has this id\n' >&2
           exit 1
         fi
         reads=$(($(<"$state/comment-$id.reads") + 1))
         printf '%s\n' "$reads" >"$state/comment-$id.reads"
-        jq --argjson reads "$reads" '.replies |= map(select(._from <= $reads) | del(._from))' "$state/comment-$id.json"
+        jq --argjson reads "$reads" '.replies |= map(select(._from <= $reads) | del(._from))' "$state/comment-$id.json" | shape
         ;;
       *) bad "api: a path the driver must not read: $path" ;;
     esac
@@ -239,9 +254,11 @@ entry() {
 } >"$work_dir/journal-before.jsonl"
 [[ $(wc -l <"$work_dir/journal-before.jsonl") == 2 ]] || fail "the journal from before the run holds no two entries"
 
-# dm_thread AUTHOR...: the person's direct message to the voice, with one reply under it by each
-# AUTHOR (voice, or other for another session); then the person answers the first reply and the
-# voice answers that, two posts of the conversation that are no reply to the person's message.
+# dm_thread AUTHOR...: the person's direct message to the voice, as GET /api/v2/comments/{id}
+# answers it: the message's own fields, with the voice's session as its target and the target of
+# its delivery, and its whole thread in replies. Under it one reply by each AUTHOR (voice, or other
+# for another session); then the person answers the first reply and the voice answers that, two
+# posts of the thread whose reply_to is another post, so no reply to the person's message.
 dm_thread() {
   local author n=0 by
   local -a under=()
@@ -256,14 +273,13 @@ dm_thread() {
   done
   jq -n --arg dm "$dm" --arg voice "$voice" --arg person "$person" --arg words "$words" \
     '[$ARGS.positional | range(0; length; 2) as $i
-        | {id: .[$i], author: {kind: "session", id: .[$i + 1]}, in_reply_to: $dm, target: null, body: $words}] as $under
-      | {message: {id: $dm, issue_key: null, author: {kind: "user", id: $person}, target: "session:\($voice)",
-          in_reply_to: null, body: $words, deliveries: [{attempt: 1, state: "sent", session_id: $voice}]},
+        | {id: .[$i], author: {kind: "session", id: .[$i + 1]}, reply_to: $dm, body: $words}] as $under
+      | {id: $dm, issue_key: null, author: {kind: "user", id: $person}, target: "session:\($voice)", reply_to: null,
+        body: $words, mentions: [], deliveries: [{attempt: 1, state: "sent", session_id: $voice, target: "session:\($voice)"}],
         replies: ($under + (if $under == [] then [] else [
-          {id: "bc000000-0000-4000-8000-000000000001", author: {kind: "user", id: $person}, target: "session:\($voice)",
-            in_reply_to: $under[0].id, body: $words},
-          {id: "bc000000-0000-4000-8000-000000000002", author: {kind: "session", id: $voice}, target: null,
-            in_reply_to: "bc000000-0000-4000-8000-000000000001", body: $words}] end))}' \
+          {id: "bc000000-0000-4000-8000-000000000001", author: {kind: "user", id: $person}, reply_to: $under[0].id, body: $words},
+          {id: "bc000000-0000-4000-8000-000000000002", author: {kind: "session", id: $voice},
+            reply_to: "bc000000-0000-4000-8000-000000000001", body: $words}] end))}' \
     --args "${under[@]}"
 }
 dm_thread voice >"$work_dir/dm-one-reply.json"
@@ -448,8 +464,100 @@ test_an_unreadable_dispatch_answer() {
   TEST_DM_REFUSED=1 run_case
   expect_rc 75
   clean
-  has_line_like "^UNKNOWN person: cannot read message $dm with its replies: dispatch api --path /api/v1/messages/$dm\\?session=$voice failed \\(exit 1\\): dispatch: status: 403"
+  has_line_like "^UNKNOWN person: cannot read message $dm with its replies: dispatch api --path /api/v2/comments/$dm\\?session=$voice failed \\(exit 1\\): dispatch: status: 403"
   summary_is 2 0 1
+}
+
+# The thread's only reply by the voice answers the person's later post, whose reply_to is the
+# message: the voice answered that post, not the message, so the person case fails.
+test_a_voice_reply_to_another_post() {
+  name='a voice reply to another post'
+  new_case reply-to-a-post
+  jq --arg dm "$dm" --arg voice "$voice" --arg person "$person" --arg words "$words" \
+    '.replies = [{id: "bc000000-0000-4000-8000-000000000001", author: {kind: "user", id: $person}, reply_to: $dm, body: $words},
+      {id: "bc000000-0000-4000-8000-000000000002", author: {kind: "session", id: $voice},
+        reply_to: "bc000000-0000-4000-8000-000000000001", body: $words}]' \
+    "$work_dir/dm-one-reply.json" >"$case_dir/dm.json"
+  run_case
+  expect_rc 1
+  clean
+  has_line "FAIL person: message $dm has 0 replies by the voice's session and 1 by other authors, want 1 by the voice's session"
+  summary_is 2 1 0
+}
+
+# The voice is the message's recipient when its target, a mention's target or a delivery's target
+# names the voice's session: each alone passes.
+test_a_recipient_in_any_field() {
+  local field
+  for field in target mentions deliveries; do
+    name="the voice as the recipient by $field alone"
+    new_case "recipient-$field"
+    jq --arg field "$field" --arg to "session:$voice" --arg voice "$voice" \
+      '.target = null | .mentions = [] | .deliveries = []
+        | if $field == "target" then .target = $to
+          elif $field == "mentions" then .mentions = [{target: $to}]
+          else .deliveries = [{attempt: 1, state: "sent", session_id: $voice, target: $to}] end' \
+      "$work_dir/dm-one-reply.json" >"$case_dir/dm.json"
+    run_case
+    expect_rc 0
+    clean
+    has_line "PASS person: message $dm has one reply by the voice's session, bb000000-0000-4000-8000-000000000001, and the person saw its row in their Inbox"
+    summary_is 3 0 0
+  done
+}
+
+# A person's message to another session, named by a mention, or one that names no recipient: it
+# cannot show the voice's answer to a person, so UNKNOWN, never a pass or a fail.
+test_a_message_not_to_the_voice() {
+  name='a message to another session'
+  new_case to-another-session
+  jq --arg to "session:$other" --arg other "$other" \
+    '.target = null | .mentions = [{target: $to}] | .deliveries = [{attempt: 1, state: "sent", session_id: $other, target: $to}]' \
+    "$work_dir/dm-one-reply.json" >"$case_dir/dm.json"
+  run_case
+  expect_rc 75
+  clean
+  has_line "UNKNOWN person: message $dm was not sent to the voice's session: its recipients are session:$other, so it cannot show the voice's answer to a person"
+  summary_is 2 0 1
+
+  name='a message that names no recipient'
+  new_case to-nobody
+  jq '.target = null | .mentions = [] | .deliveries = []' "$work_dir/dm-one-reply.json" >"$case_dir/dm.json"
+  run_case
+  expect_rc 75
+  clean
+  has_line "UNKNOWN person: message $dm was not sent to the voice's session: it names no recipient, so it cannot show the voice's answer to a person"
+  summary_is 2 0 1
+}
+
+# A message that a session wrote is no person's message: UNKNOWN.
+test_a_message_not_by_a_person() {
+  name='a message not by a person'
+  new_case session-author
+  jq --arg other "$other" '.author = {kind: "session", id: $other}' "$work_dir/dm-one-reply.json" >"$case_dir/dm.json"
+  run_case
+  expect_rc 75
+  clean
+  has_line "UNKNOWN person: message $dm was not written by a person: its author is a session, so it cannot show the voice's answer to a person"
+  summary_is 2 0 1
+}
+
+# An answer that is not the comment asked for with its list of replies: the comment wrapped in
+# .comment beside .replies (the shape of Dispatch's first API version), another comment's id, or no
+# list of replies. Each read of it is UNKNOWN, never a pass or a fail.
+test_an_answer_of_another_shape() {
+  local answer_shape
+  for answer_shape in v1 other-id no-replies; do
+    name="an answer of another shape ($answer_shape)"
+    new_case "shape-$answer_shape"
+    TEST_ANSWER_SHAPE=$answer_shape run_case
+    expect_rc 75
+    clean
+    has_line "UNKNOWN person: cannot read message $dm with its replies: GET /api/v2/comments/$dm?session=$voice answered no comment $dm with a list of replies"
+    has_line "UNKNOWN comment: cannot read comment cc000000-0000-4000-8000-000000000001 with its replies: GET /api/v2/comments/cc000000-0000-4000-8000-000000000001 answered no comment cc000000-0000-4000-8000-000000000001 with a list of replies"
+    has_line "UNKNOWN followed: cannot read comment cc000000-0000-4000-8000-000000000004 with its replies: GET /api/v2/comments/cc000000-0000-4000-8000-000000000004 answered no comment cc000000-0000-4000-8000-000000000004 with a list of replies"
+    summary_is 0 0 3
+  done
 }
 
 # A comment that links the voice answered twice at once: each delivery must be answered once.
@@ -617,7 +725,9 @@ test_a_missing_argument() {
 
 cases=(test_every_case_passes test_no_reply_under_the_message
   test_two_replies_under_the_message test_a_reply_by_another_author test_the_person_does_not_see_the_row
-  test_no_answer_from_the_person test_an_unreadable_dispatch_answer test_a_comment_answered_twice
+  test_no_answer_from_the_person test_an_unreadable_dispatch_answer test_a_voice_reply_to_another_post
+  test_a_recipient_in_any_field test_a_message_not_to_the_voice test_a_message_not_by_a_person
+  test_an_answer_of_another_shape test_a_comment_answered_twice
   test_a_second_answer_that_comes_later test_a_unit_that_records test_an_unreadable_status
   test_a_unit_with_no_revision test_a_unit_that_starts_to_record test_a_journal_that_enumerates_nothing
   test_a_journal_the_driver_cannot_read test_a_journal_without_the_followed_line test_a_journal_that_dropped_lines
