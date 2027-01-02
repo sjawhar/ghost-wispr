@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -191,9 +192,43 @@ func TestAPendingCallAtTheCapReadsDropped(t *testing.T) {
 	}
 }
 
-// deleteRows runs the rows every delete must pass, del deleting sess-1 (its
-// segments, or the session once it ended).
-func deleteRows(t *testing.T, del func(r *loopRig)) {
+// deleteRows runs the rows every delete must pass, del deleting sess-1: the
+// lines said so far (linesSaidSoFar), or the session once it ended. Each row
+// then says the next wake (nextWake).
+func deleteRows(t *testing.T, del func(r *loopRig), sessionGone bool) {
+	// nextWake says the next wake, after the deleted lines. After a line
+	// delete it opens a voice whose seed holds none of marks. After the
+	// session's delete, the next wake of that session opens no voice, so no
+	// seed: the error sound plays, and the log says why, with no word.
+	nextWake := func(t *testing.T, r *loopRig, marks ...string) {
+		t.Helper()
+		r.clock.Advance(2 * time.Second) // its words come after the deleted lines
+		if !sessionGone {
+			next := r.wake("and when does it ship?")
+			for _, mark := range marks {
+				if seedHas(next.start.Seed, mark) {
+					t.Errorf("the next seed %+v holds deleted words", next.start.Seed)
+				}
+			}
+			return
+		}
+		// The seed the loop would give a voice of sess-1 holds none of
+		// marks, as the next seed did not before the wake was refused.
+		var seed Seed
+		r.locked(func() { seed, _ = r.l.seedLocked(decided("sess-1")) })
+		for _, mark := range marks {
+			if seedHas(seed, mark) {
+				t.Errorf("the seed the loop holds for sess-1 %+v holds deleted words", seed)
+			}
+		}
+		sounds := r.count("error_sound")
+		r.hear("Wispr, and when does it ship?", true)
+		r.noOpen("the next wake of the deleted session opened a voice", 200*time.Millisecond)
+		eventually(t, "the error sound of the next wake", func() bool { return r.count("error_sound") == sounds+1 })
+		if !r.logged("voice: refused a wake of deleted meeting sess-1") || r.logged("ship") {
+			t.Errorf("the log holds %q, want the refused wake of sess-1, with no word of it", r.logsNow())
+		}
+	}
 	t.Run("a kept session with no exchange open", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		r.hear("RECENT-MARK the budget is due.", true)
@@ -204,10 +239,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 		eventually(t, "the input muted", c.muted)
 		del(r)
 		eventually(t, "the kept session to close at once", c.isClosed)
-		next := r.wake("and when does it ship?")
-		if seedHas(next.start.Seed, "SAVED-MARK") || seedHas(next.start.Seed, "RECENT-MARK") {
-			t.Errorf("the next seed %+v holds deleted words", next.start.Seed)
-		}
+		nextWake(t, r, "SAVED-MARK", "RECENT-MARK")
 	})
 	t.Run("a kept session in an exchange", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
@@ -235,10 +267,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 		eventually(t, "control: the row of what it said before the delete", saidRow("It is in review."))
 		never(t, "a Said of a session holding deleted words was recorded", 100*time.Millisecond, saidRow("Anything else?"))
 		never(t, "pending words survived the delete", 100*time.Millisecond, saidRow("PENDING-ERASE-MARK"))
-		next := r.wake("and when does it ship?")
-		if seedHas(next.start.Seed, "SAVED-MARK") {
-			t.Errorf("the next seed %+v holds deleted words", next.start.Seed)
-		}
+		nextWake(t, r, "SAVED-MARK")
 	})
 	t.Run("a session an exchange still pending", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
@@ -255,10 +284,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 		if a := c.answersNow(); len(a) != 1 || a[0].callID != "c1" || a[0].result.Status != tools.StatusRefused {
 			t.Errorf("answers %+v, want the pending call answered refused", a)
 		}
-		next := r.wake("and when does it ship?")
-		if seedHas(next.start.Seed, "SAVED-MARK") {
-			t.Errorf("the next seed %+v holds deleted words", next.start.Seed)
-		}
+		nextWake(t, r, "SAVED-MARK")
 	})
 	t.Run("a recorder session ends with a call pending, then is deleted", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
@@ -293,6 +319,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 		c.say(t, "It is in review.")
 		r.quiet()
 		eventually(t, "the session to close", c.isClosed)
+		r.clock.Advance(2 * time.Second) // as nextWake says it
 		next := r.wake("and when does it ship?")
 		if !seedHas(next.start.Seed, "SAVED-MARK") || !seedHas(next.start.Seed, "RECENT-MARK") {
 			t.Errorf("control: the next seed %+v lacks the markers, so the rows above prove nothing", next.start.Seed)
@@ -300,12 +327,35 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 	})
 }
 
+// linesSaidSoFar is a line delete of every line of the meeting said until
+// now: a word said later is in none of them.
+func linesSaidSoFar(r *loopRig) []meeting.Span {
+	return []meeting.Span{{To: r.clock.Now()}}
+}
+
 // TestASegmentDeleteDropsTheSavedConversation fails if a segment delete leaves
 // any of the deleted meeting's words in the saved conversation, the recent
-// text or a session that holds them.
+// text or a session that holds them. It also fails if a delete of lines
+// elsewhere in the meeting leaves the saved conversation or the recent text:
+// the notice drops both, whatever words they hold.
 func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 	runParallel(t)
-	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") })
+	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1", linesSaidSoFar(r)) }, false)
+	t.Run("a delete of lines elsewhere in the meeting", func(t *testing.T) {
+		r := newLoopRig(t, false, nil)
+		r.hear("RECENT-MARK the budget is due.", true)
+		c := r.wake("what is happening?")
+		c.setSaved(turn("user", "SAVED-MARK what is happening?"))
+		c.say(t, "It is in review.")
+		r.quiet()
+		eventually(t, "the session to close", c.isClosed)
+		r.l.SegmentsDeleted("sess-1", elsewhereSpans)
+		r.clock.Advance(2 * time.Second) // as deleteRows' control says the next wake
+		next := r.wake("and when does it ship?")
+		if seedHas(next.start.Seed, "SAVED-MARK") || seedHas(next.start.Seed, "RECENT-MARK") {
+			t.Errorf("the next seed %+v holds the saved conversation or the recent text of before the delete", next.start.Seed)
+		}
+	})
 	// A call still pending when a delete closes its session is refused,
 	// and its row says so.
 	for _, lc := range lifecycles {
@@ -317,7 +367,7 @@ func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 			r.tools.waitRun(t)
 			c.setPending(1)
 			c.say(t, "Let me check.")
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 			r.quietPastWork() // a kept session closes at its exchange's end
 			eventually(t, "the session to close", c.isClosed)
 			eventually(t, "the pending call's row to read refused", func() bool {
@@ -332,7 +382,7 @@ func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 // any of its words in the loop, or a later call of it runs or is recorded.
 func TestASessionDeleteDropsWhatTheLoopHoldsOfIt(t *testing.T) {
 	runParallel(t)
-	deleteRows(t, func(r *loopRig) { r.l.SessionsDeleted([]string{"sess-1"}) })
+	deleteRows(t, func(r *loopRig) { r.l.SessionsDeleted([]string{"sess-1"}) }, true)
 	t.Run("a later call of a deleted session's exchange", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		r.voice.lingers = true
@@ -364,7 +414,7 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 	t.Run("the exchange's span", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		tr := r.result("Wispr, what is happening?", true)
-		r.l.OnTranscript(tr)
+		r.l.Heard(r.place(tr))
 		c := r.waitOpen()
 		c.say(t, "It is in review.")
 		r.quiet()
@@ -511,7 +561,7 @@ func TestDeletesClearPendingSaid(t *testing.T) {
 			name string
 			run  func(*Loop)
 		}{
-			{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+			{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1", allSpans) }},
 			{"session", func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
 		} {
 			t.Run(lc.name+"/"+del.name, func(t *testing.T) {

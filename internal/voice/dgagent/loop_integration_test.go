@@ -20,6 +20,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -289,11 +290,17 @@ func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 				r.mu.Unlock()
 			}
 		},
-		Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) string { return "sess-1" }, Red: func() bool { return true },
+		Red: func() bool { return true },
 	})
 	t.Cleanup(r.loop.Close)
+	r.loop.Apply(meeting.Started{Session: "sess-1", Seq: 1, SettledAt: r.clock.Now()})
 	return r
+}
+
+// placedIn places a result's words, and a wake in it, in meeting id.
+func placedIn(id string) meeting.Placement {
+	o := meeting.Owner{Kind: meeting.Decided, Session: id}
+	return meeting.Placement{Meeting: o, Before: o, After: o}
 }
 func (r *integrationRig) spokenCount() int { r.mu.Lock(); defer r.mu.Unlock(); return r.spoken }
 func (r *integrationRig) startsCount() int { r.mu.Lock(); defer r.mu.Unlock(); return r.starts }
@@ -310,7 +317,8 @@ func (r *integrationRig) hear(text string) {
 	if len(tr.Words) > 0 {
 		tr.From, tr.FromExact = tr.Words[0].At, true
 	}
-	r.loop.OnTranscript(tr)
+	tr.Placement = placedIn("sess-1")
+	r.loop.Heard(tr)
 }
 func (r *integrationRig) wake(text string) *integrationConn {
 	r.t.Helper()

@@ -102,7 +102,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 			wake := r.result("Wispr, what happened?", true)
 			firstFrom := wake.Words[0].At
 			firstTo := wake.Words[len(wake.Words)-1].At.Add(150 * time.Millisecond)
-			r.l.OnTranscript(wake)
+			r.l.Heard(r.place(wake))
 			c := r.waitOpen()
 			c.setPending(1)
 			var model []modelFragment
@@ -197,7 +197,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 				nextWake := r.result("Wispr, another question", true)
 				nextFrom := nextWake.Words[0].At
 				nextTo := nextWake.Words[len(nextWake.Words)-1].At.Add(150 * time.Millisecond)
-				r.l.OnTranscript(nextWake)
+				r.l.Heard(r.place(nextWake))
 				eventually(t, "second exchange", r.exchangeOpen)
 				owner := uint64(900 + trial)
 				c.send(TalkEvent{Kind: SpeechStarted, Speech: owner})
@@ -250,7 +250,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 			}
 			if trial%3 == 1 {
 				rec.erase()
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", allSpans)
 				drainRecord(t, r)
 				check(true, true)
 				return
@@ -259,7 +259,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 				if err := rec.ClearHeld("sess-1"); err != nil {
 					t.Fatal(err)
 				}
-				r.l.SessionEnded("sess-1")
+				r.ended("sess-1")
 				drainRecord(t, r)
 				check(false, false)
 				return

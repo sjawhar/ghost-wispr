@@ -30,7 +30,7 @@ func r4BatchStore(t *testing.T, ids ...string) (*storage.SQLiteStore, string, st
 	t.Cleanup(func() { _ = store.Close() })
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	generations := make(map[string]int, len(ids))
-	claims := make(map[string]storage.SummaryClaim, len(ids))
+	claims := make([]storage.SummaryClaim, 0, len(ids))
 	for i, id := range ids {
 		if err := store.CreateSession(id, started.Add(time.Duration(i)*time.Minute)); err != nil {
 			t.Fatal(err)
@@ -46,11 +46,11 @@ func r4BatchStore(t *testing.T, ids ...string) (*storage.SQLiteStore, string, st
 			t.Fatal(err)
 		}
 		generations[id] = generation
-		attempt, err := store.StartBatchSummary(id)
+		claim, err := store.StartBatchSummary(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		claims[id] = storage.SummaryClaim{Generation: generation, Attempt: attempt}
+		claims = append(claims, claim)
 	}
 	batchName := "batches/r4"
 	if err := store.RecordSummaryBatch(batchName, "gemini", claims); err != nil {
@@ -119,10 +119,15 @@ func TestR4BatchStatesSurviveRestartBeforePoll(t *testing.T) {
 
 func TestR4BatchSubmitReadRefusesDeleteBetweenReadAndSubmit(t *testing.T) {
 	runParallel(t)
-	store, _, _, _ := r4BatchStore(t, "a")
-	sessions, generations, _, err := readBatchSummarySessions(store, []string{"a"})
-	if err != nil || len(sessions) != 1 || sessions[0].Transcript == "" {
-		t.Fatalf("batch input = sessions:%+v generations:%v err:%v", sessions, generations, err)
+	store, _, _, generations := r4BatchStore(t, "a")
+	// The job r4BatchStore recorded was cut off by a restart: its session's
+	// summary is pending again, and a new job starts it.
+	if _, err := store.RecoverInterruptedSummaries(); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := startBatchSummaries(store, []string{"a"})
+	if err != nil || len(batch.sessions) != 1 || batch.sessions[0].Transcript == "" || len(batch.claims) != 1 {
+		t.Fatalf("batch input = %+v err:%v", batch, err)
 	}
 	segments, err := store.GetSegments("a")
 	if err != nil {
@@ -131,10 +136,9 @@ func TestR4BatchSubmitReadRefusesDeleteBetweenReadAndSubmit(t *testing.T) {
 	if err := deleteRefinedAudioForTest(t, store, "a", segments[0].ID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 0, End: 1, SHA256Before: "before", SHA256After: "after"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartSummary("a"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpdateSummaryAtGeneration("a", "stale", sessions[0].Transcript, storage.SummaryCompleted, "default", "{}", "", generations["a"]); err == nil {
+	// Only the delete stands between the batch's read and its result: the
+	// result must be refused by the transcript generation it read.
+	if err := store.UpdateSummary(batch.claims[0], storage.SummaryReadAt(generations["a"]), storage.SummaryFields{Title: "stale", Summary: batch.sessions[0].Transcript, Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Fatal("batch submit retained a transcript after its generation changed")
 	}
 }
@@ -149,7 +153,7 @@ func TestR4StaleBatchResultIsNotBroadcast(t *testing.T) {
 	if err := deleteRefinedAudioForTest(t, store, "a", segments[0].ID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 0, End: 1, SHA256Before: "before", SHA256After: "after"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartSummary("a"); err != nil {
+	if _, err := store.StartSummary("a", nil); err != nil {
 		t.Fatal(err)
 	}
 	hub := &r4BatchHub{}

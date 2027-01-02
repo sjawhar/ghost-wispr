@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -124,7 +125,7 @@ func TestReviewStaleSnapshotClearsNewerDeletion(t *testing.T) {
 	if _, _, err := store.Canonicalize(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", "summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Standup", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	wire, syncer := newWireDrive(t)

@@ -17,7 +17,7 @@ func syncedSessionInFolder(t *testing.T, store *SQLiteStore, id string) {
 	if err := store.EndSession(id, started.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("end: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Standup", "A summary.", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, id, SummaryFields{Title: "Standup", Summary: "A summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	syncTo(t, store, id, SyncStateSynced, "folder-1", 0, "")

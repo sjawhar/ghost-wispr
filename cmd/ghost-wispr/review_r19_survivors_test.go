@@ -52,20 +52,25 @@ func survivorRemovedSourceMerge(t *testing.T) (store *storage.SQLiteStore, dir, 
 	return store, dir, sPath
 }
 
-// The merge hook's failure recorder, as run wires it, leaves a merged session
-// whose recordings could not be restored reading failed, so the page offers
-// Retry refinement.
+// The merge's attempt, whose restore failed, records the merged session's
+// refinement failed, so the page offers Retry refinement.
 func TestMergeHookRecordsAnUnrestorableRefinementAsFailed(t *testing.T) {
 	runParallel(t)
 	store, dir, _ := survivorRemovedSourceMerge(t)
 	source := &r11FolderDrive{files: map[string][]*drive.File{"folder-s": {}}}
 	refine := suiteTwoWordRefine(store)
-	retry := retryRunner(store, func() string { return dir }, func(ctx context.Context, s storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(store, func() string { return dir }, func(ctx context.Context, s storage.Session) (deletionRecordingSet, error) {
 		return restoreDeletionRecordings(ctx, store, &s, dir, source, "")
-	}, refine, newWarningsRegistry()).retryRefinement
+	}, refine, newWarningsRegistry())
 
-	onSessionMerged(context.Background(), store, refine, func(context.Context, string, time.Time) error { return nil }, retry,
-		newMergedRefinementFailureRecorder(store), "merged")
+	// The merge hook starts the merge's attempt first (mergedSessionHook);
+	// the restore's failure is that attempt's outcome, which its commit
+	// records (failRefinement).
+	ctx, err := runner.startRefinement(context.Background(), "merged")
+	if err != nil {
+		t.Fatalf("start the merge's attempt: %v", err)
+	}
+	onSessionMerged(ctx, store, refine, func(context.Context, string, time.Time) error { return nil }, runner.retryRefinement, "merged")
 	merged, err := store.GetSession("merged")
 	if err != nil {
 		t.Fatal(err)

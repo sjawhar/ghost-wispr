@@ -965,7 +965,7 @@ func TestLightCommandRejectsExtraArgument(t *testing.T) {
 func TestResumeDoesNotLightBeforeGateOpens(t *testing.T) {
 	runParallel(t)
 	settled := make(chan struct{})
-	capture := newCaptureGate(nil, func() { <-settled }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-settled }), nil)
 	device := &operationLightFake{}
 	mic := &openMicFake{}
 	hardware := &hardwareControl{
@@ -1027,7 +1027,7 @@ func (*redThenOffLight) Close() error                   { return nil }
 func TestResumeKeepsGateClosedWhenLightFailsDuringSettle(t *testing.T) {
 	runParallel(t)
 	settled := make(chan struct{})
-	capture := newCaptureGate(nil, func() { <-settled }, nil)
+	capture := newCaptureGate(nil, settleWith(func() { <-settled }), nil)
 	mic := &openMicFake{}
 	mic.open.Store(true)
 	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")

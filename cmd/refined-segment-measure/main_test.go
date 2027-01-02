@@ -367,7 +367,8 @@ func (p plantedStore) DeleteRefinedSegmentText(sessionID string, segmentID int64
 
 // republishWithout is a Delete text that removes the words drop picks, given
 // the ordinals of the segment asked for: it publishes the session's words at
-// revision again without them, as a new revision.
+// revision again without them, as a new revision, through a new refinement
+// attempt (a start, its claim, the publication under the claim).
 func republishWithout(drop func(ordinal, first, last int) bool) func(*storage.SQLiteStore, string, int64, int) error {
 	return func(store *storage.SQLiteStore, sessionID string, segmentID int64, revision int) error {
 		segments, err := store.StoredSegments(sessionID)
@@ -394,11 +395,15 @@ func republishWithout(drop func(ordinal, first, last int) bool) func(*storage.SQ
 		if err != nil {
 			return err
 		}
-		generation, claimed, err := store.ClaimRefinement(sessionID, session.AudioPath)
+		attempt, err := store.StartRefinement(sessionID, storage.OwesRefinement)
+		if err != nil {
+			return errors.Join(errors.New("planted deletion: start refinement"), err)
+		}
+		claim, claimed, err := store.ClaimRefinement(attempt, session.AudioPath)
 		if err != nil || !claimed {
 			return errors.Join(errors.New("planted deletion: claim refinement"), err)
 		}
-		_, err = store.PublishRefinementAtGeneration(sessionID, storage.RefinedTranscript(kept), session.RefinementModel, kept, storage.BuildRefinedSegments(kept), generation)
+		_, _, err = store.PublishRefinement(claim, storage.RefinedTranscript(kept), session.RefinementModel, kept, storage.BuildRefinedSegments(kept))
 		return err
 	}
 }

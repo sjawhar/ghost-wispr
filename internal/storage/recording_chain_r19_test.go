@@ -36,7 +36,7 @@ func TestRecordingChainEndsAtASelfNamedOwner(t *testing.T) {
 		{RecordingPath: "/audio/s.mp3", RecordingSHA256: "s", Ordinal: 0, Text: "first-s.", Start: 0, End: 1},
 		{RecordingPath: "/audio/s.mp3", RecordingSHA256: "s", Ordinal: 1, Text: "second-s.", Start: 20, End: 21, Speaker: 1},
 	}
-	if _, err := store.PublishRefinementAtGeneration("m", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "m", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatal(err)
 	}
 	segments, err := store.GetSegments("m")

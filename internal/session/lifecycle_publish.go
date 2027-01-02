@@ -23,17 +23,10 @@ func (m *Manager) publishSessionStarted(sessionID string) {
 // (envoy.Publisher.PublishPendingLifecycleEvents).
 const sessionEndedEvent = "session_ended"
 
-// publishSessionEnded runs the session-ended hook, as work StopBackground
-// waits for (Go): the voice's part of it writes the store. A session that
-// ends after the stop runs no hook. A test session's end (ArmTestSessions)
-// runs the hook, which is the unit's own, and sends Envoy nothing.
+// publishSessionEnded sends the session_ended lifecycle event. A test
+// session's end (ArmTestSessions) sends Envoy nothing. The meeting voice
+// hears of the end in its place in the stream (meeting.Ended), not here.
 func (m *Manager) publishSessionEnded(sessionID string, test bool) {
-	m.mu.Lock()
-	hook := m.sessionEnded
-	m.mu.Unlock()
-	if hook != nil {
-		m.Go(func(context.Context) { hook(sessionID) })
-	}
 	if test {
 		return
 	}
@@ -67,7 +60,6 @@ func (m *Manager) publishLifecycle(sessionID, eventType string, isStart bool, se
 	// while holding mu so that sequence cannot race with this Add; it is
 	// counted as background work (beginBackground) under the same lock.
 	m.lifecyclePublishes.Add(1)
-	m.backgroundWork.Add(1)
 	m.backgroundRunning++
 	m.mu.Unlock()
 
@@ -92,12 +84,7 @@ func (m *Manager) publishLifecycle(sessionID, eventType string, isStart bool, se
 // and leave that send unable to mark itself delivered.
 func (m *Manager) WaitForLifecyclePublishes(ctx context.Context) error {
 	m.mu.Lock()
-	stop := context.AfterFunc(ctx, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.endsDone.Broadcast()
-	})
-	defer stop()
+	defer m.wakeEndsAtDeadline(ctx)()
 	for m.endsRunning > 0 {
 		if err := ctx.Err(); err != nil {
 			m.mu.Unlock()

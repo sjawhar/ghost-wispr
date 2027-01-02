@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 type storeStub struct {
@@ -640,8 +641,8 @@ func TestAFailedSummaryIsSentAgainLater(t *testing.T) {
 	if err := store.EndSession("session-1", startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "Summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storagetest.StoreSummary(store, "session-1", storage.SummaryFields{Title: "Title", Summary: "Summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 
 	listener := newHubListener(t, http.StatusServiceUnavailable)
@@ -680,8 +681,8 @@ func TestASummaryVersionEnvoyHasIsNotSentAgain(t *testing.T) {
 	if err := store.EndSession("session-1", startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "Summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	if err := storagetest.StoreSummary(store, "session-1", storage.SummaryFields{Title: "Title", Summary: "Summary", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
+		t.Fatalf("store the summary: %v", err)
 	}
 	listener := newHubListener(t)
 	publisher := testPublisher(t, listener, store)
@@ -694,10 +695,7 @@ func TestASummaryVersionEnvoyHasIsNotSentAgain(t *testing.T) {
 		t.Fatalf("summary_ready publishes of one unchanged summary = %d, want 1", len(got))
 	}
 
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
-	}
-	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "A newer summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storagetest.StoreSummary(store, "session-1", storage.SummaryFields{Title: "Title", Summary: "A newer summary.", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatalf("store a newer summary: %v", err)
 	}
 	if err := publisher.PublishSummaryReady(context.Background(), "session-1"); err != nil {
@@ -727,14 +725,11 @@ func TestEmptySummaryIsNotPublished(t *testing.T) {
 	if err := store.EndSession("session-1", startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
-	}
 	_, generation, err := store.Canonicalize("session-1")
 	if err != nil {
 		t.Fatalf("Canonicalize: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("session-1", "", "", storage.SummaryCompleted, "", "{}", "", generation); err != nil {
+	if err := storagetest.StoreSummaryAt(store, "session-1", storage.SummaryFields{Title: "", Summary: "", Preset: "", SpeakerNames: "{}", Model: ""}, generation); err != nil {
 		t.Fatalf("complete empty summary: %v", err)
 	}
 
@@ -759,10 +754,7 @@ func TestEmptySummaryIsNotPublished(t *testing.T) {
 		t.Fatalf("envoy_publish_status after the skip = %q, %v; want %q", sess.EnvoyPublishStatus, err, storage.EnvoyPublishSkipped)
 	}
 
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
-	}
-	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "A real summary.", storage.SummaryCompleted, "default", "{}", "", generation); err != nil {
+	if err := storagetest.StoreSummaryAt(store, "session-1", storage.SummaryFields{Title: "Title", Summary: "A real summary.", Preset: "default", SpeakerNames: "{}", Model: ""}, generation); err != nil {
 		t.Fatalf("store a real summary: %v", err)
 	}
 	if ids, err = store.GetSessionsNeedingEnvoyPublish(); err != nil || len(ids) != 1 {

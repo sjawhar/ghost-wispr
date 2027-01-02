@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -153,11 +154,12 @@ func TestHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
 
 // TestTheExchangeTakesTheSessionThatStartedAfterItOpened fails if an exchange
 // that opened with no session is bound to any session but the start after it
-// opened, on any binding path: the session-started hook, a speech event, a
-// transcript, or its end. Here that start, A, settles and ends, and a later
-// one, B, becomes current, before anything binds the exchange. An exchange
-// that ends before any start settles names no session, and the log says its
-// session is unknown; never a later one.
+// opened, on any path: the start's fact, a speech event, a transcript, or its
+// end. Here that start, A, comes, A ends and a later one, B, becomes current;
+// the exchange takes A whenever it took its meeting, and nothing names a
+// meeting before A's start. An exchange that ends before any start and whose
+// words no meeting stores names no session, and the log says its session is
+// unknown; never a later one.
 func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 	runParallel(t)
 	open := func(t *testing.T) (*loopRig, *fakeTalk) {
@@ -170,46 +172,45 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 		})
 		return r, c
 	}
-	aThenB := func(r *loopRig) {
-		r.setSession("sess-a")
-		r.setSession("")
-		r.setSession("sess-b")
-	}
-	t.Run("B's hook comes first, then A's", func(t *testing.T) {
-		r, _ := open(t)
-		aThenB(r)
-		r.l.SessionStarted("sess-b", 3)
+	aThenB := func(t *testing.T, r *loopRig) {
+		t.Helper()
 		if lines := r.timingLines(); len(lines) != 0 {
-			t.Fatalf("B's hook wrote %+v; the exchange waits for A", lines)
+			t.Fatalf("before A's start the exchange wrote %+v; it waits for A", lines)
 		}
-		r.l.SessionStarted("sess-a", 2)
+		r.started("sess-a")
+		r.ended("sess-a")
+		r.started("sess-b")
+	}
+	t.Run("A's start, A's end and B's start while it is open", func(t *testing.T) {
+		r, _ := open(t)
+		aThenB(t, r)
 		r.allName(t, "sess-a")
 	})
-	t.Run("a speech event before A's hook", func(t *testing.T) {
+	t.Run("a speech event after them", func(t *testing.T) {
 		r, c := open(t)
-		aThenB(r)
+		aThenB(t, r)
 		c.say(t, "Yes?")
-		r.l.SessionStarted("sess-a", 2) // late: the exchange is bound already
 		r.allName(t, "sess-a")
 	})
-	t.Run("a transcript before A's hook", func(t *testing.T) {
+	t.Run("a transcript before them", func(t *testing.T) {
 		r, _ := open(t)
-		aThenB(r)
 		r.hear("Wispr, what is happening?", true)
+		aThenB(t, r)
 		r.allName(t, "sess-a")
 	})
-	t.Run("A's hook never comes", func(t *testing.T) {
-		r, _ := open(t)
-		aThenB(r)
-		r.clock.Advance(loopNoWordWait + 100*time.Millisecond)
-		eventually(t, "the exchange to end", func() bool { return !r.exchangeOpen() })
-		r.allName(t, "sess-a")
-	})
-	t.Run("no start settles before the end", func(t *testing.T) {
+	t.Run("it ends before A's start", func(t *testing.T) {
 		r, _ := open(t)
 		r.clock.Advance(loopNoWordWait + 100*time.Millisecond)
 		eventually(t, "the exchange to end", func() bool { return !r.exchangeOpen() })
-		r.setSession("sess-b") // after the end: not the exchange's
+		aThenB(t, r)
+		r.allName(t, "sess-a")
+	})
+	t.Run("no meeting stores its words", func(t *testing.T) {
+		r, _ := open(t)
+		r.clock.Advance(loopNoWordWait + 100*time.Millisecond)
+		eventually(t, "the exchange to end", func() bool { return !r.exchangeOpen() })
+		r.settled("", meeting.SettleDropped)
+		r.setSession("sess-b") // after the drop: not the exchange's
 		r.allName(t, "")
 		if logs := r.logsNow(); !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "its session is unknown") }) {
 			t.Errorf("the log holds %q, want a line that the exchange's session is unknown", logs)
@@ -218,9 +219,13 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 }
 
 // TestACallBeforeTheBindWaitsForIt fails if a call of an exchange with no
-// recording session yet runs before the session starts or under another, or
-// if, once the exchange ended unbound, it or a later call runs or is recorded
-// instead of being refused.
+// recording session yet runs before the session starts or under another; if
+// it is refused as its exchange ends, before a fact decides its meeting; or
+// if, once the fact says no meeting stores the exchange's words, it or a later
+// call runs or is recorded instead of being refused, or the journal does not
+// say that the exchange's timing lines name no session. It also fails if a
+// call that the voice withdrew while it waited runs once the session starts,
+// or has no row, cancelled, in that session.
 func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -250,6 +255,8 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			c.call(t, "c1", r.clock.Now())
 			c.barrier(t)
 			r.quietPastWork()
+			never(t, "the waiting call refused as its exchange ended, before its meeting was decided", 100*time.Millisecond, func() bool { return len(c.answersNow()) > 0 })
+			r.settled("", meeting.SettleDropped) // no meeting stores the exchange's words
 			eventually(t, "the waiting call refused", func() bool {
 				a := c.answersNow()
 				return len(a) == 1 && a[0].callID == "c1" && a[0].result.Status == tools.StatusRefused && strings.Contains(a[0].result.Output, refusedUnbound)
@@ -259,7 +266,7 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 				a := c.answersNow()
 				return len(a) == 2 && a[1].callID == "c2" && a[1].result.Status == tools.StatusRefused
 			})
-			r.startSession("sess-2") // too late: the exchange stays unbound
+			r.startSession("sess-2") // too late: no meeting stores the exchange
 			never(t, "a call of the unbound exchange ran", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 0 })
 			if rows := r.rec.all(); len(rows) != 0 {
 				t.Errorf("rows %+v were written for an exchange with no session", rows)
@@ -267,7 +274,36 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			if logs := r.logsNow(); !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, refusedUnbound) && strings.Contains(l, "2 calls") }) {
 				t.Errorf("the log holds %q, want a line with the count of refused calls", logs)
 			}
+			if !r.logged("voice: no recording session took the exchange; its ", " held timing lines name no session") {
+				t.Errorf("the log holds %q, want the line that says its timing lines name no session", r.logsNow())
+			}
 			c.endEvents()
+		})
+		t.Run(lc.name+", a call withdrawn while it waits", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.setSession("")
+			c := r.wake("what is happening?")
+			c.call(t, "c1", r.clock.Now())
+			c.call(t, "c2", r.clock.Now()) // control: a call still waiting runs
+			if !c.send(TalkEvent{Kind: Cancelled, CallID: "c1"}) {
+				t.Fatal("the loop did not take the withdrawal")
+			}
+			c.barrier(t)
+			r.startSession("sess-2")
+			if call := r.tools.waitRun(t); call.ID != "c2" {
+				t.Errorf("call %q ran, want c2 alone: the voice withdrew c1", call.ID)
+			}
+			never(t, "a second call ran", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 1 })
+			cancelled := func() (n int) {
+				for _, row := range r.rec.rows("call") {
+					if row.SessionID == "sess-2" && row.Status == string(tools.StatusCancelled) {
+						n++
+					}
+				}
+				return n
+			}
+			eventually(t, "the withdrawn call's row, cancelled, in sess-2", func() bool { return cancelled() == 1 })
+			never(t, "a second cancelled row", 100*time.Millisecond, func() bool { return cancelled() > 1 })
 		})
 	}
 }
@@ -338,7 +374,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		for i := range tr.Words {
 			tr.Words[i].At = tr.Words[i].At.Add(-1500 * time.Millisecond)
 		}
-		r.l.OnTranscript(tr)
+		r.l.Heard(r.place(tr))
 		c := r.waitOpen()
 		c.call(t, "c1", r.clock.Now())
 		call := r.tools.waitRun(t)
@@ -367,10 +403,10 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 	t.Run("results with no word timings", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		from := r.clock.Now().Add(-2 * time.Second)
-		r.l.OnTranscript(&Transcript{Text: "Wispr, what is happening?", IsFinal: true, GateOpen: true, At: r.clock.Now(), From: from})
+		r.l.Heard(r.place(&Transcript{Text: "Wispr, what is happening?", IsFinal: true, GateOpen: true, At: r.clock.Now(), From: from}))
 		c := r.waitOpen()
 		r.clock.Advance(time.Second)
-		r.l.OnTranscript(&Transcript{Text: "And the budget.", IsFinal: true, GateOpen: true, At: r.clock.Now()})
+		r.l.Heard(r.place(&Transcript{Text: "And the budget.", IsFinal: true, GateOpen: true, At: r.clock.Now()}))
 		c.call(t, "c1", r.clock.Now())
 		call := r.tools.waitRun(t)
 		if call.Heard != "Wispr, what is happening? And the budget." {
@@ -420,7 +456,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			for i := range tr.Words {
 				tr.Words[i].At = tr.Words[i].At.Add(shift)
 			}
-			r.l.OnTranscript(tr)
+			r.l.Heard(r.place(tr))
 			if !lc.keeps {
 				r.waitOpen()
 			}
@@ -435,7 +471,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")
 		c.barrier(t) // the loop reads its events: the kept session is open, not still opening
-		r.l.SegmentsDeleted("sess-1")
+		r.l.SegmentsDeleted("sess-1", allSpans)
 		c.call(t, "c1", r.clock.Now())
 		if call := r.tools.waitRun(t); call.Heard != "" {
 			t.Errorf("Heard is %q after a segment delete, want nothing", call.Heard)

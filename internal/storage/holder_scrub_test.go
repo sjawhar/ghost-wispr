@@ -12,11 +12,7 @@ func publishHolderScrubWords(t *testing.T, store *SQLiteStore, id string, words 
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_generation = deletion_generation, status = 'ended' WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(id, RefinedTranscript(words), "test", words, BuildRefinedSegments(words), generation)
+	revision, _, err := publishRefinementForTest(store, id, RefinedTranscript(words), "test", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +46,7 @@ func TestRefinedDeleteScrubsHolderWhoseOnlyRecordingWasDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration(firstID, "About Xraysecret", "The summary of Xraysecret.", SummaryCompleted, "default", "{}", "", generation); err != nil {
+	if err := storeSummaryAtForTest(store, firstID, SummaryFields{Title: "About Xraysecret", Summary: "The summary of Xraysecret.", Preset: "default", SpeakerNames: "{}", Model: ""}, generation); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MergeSessions("merged", []string{firstID, secondID}, started, started.Add(61*time.Minute)); err != nil {

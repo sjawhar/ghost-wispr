@@ -38,7 +38,6 @@ func TestMalformedModelArgumentsSurviveTheLiveRecord(t *testing.T) {
 	set := tools.New(&tools.Config{Store: store, Writer: &liveActWriter{writes: make(chan struct{}, 1)}})
 	r := newLiveRig(t, func(r *liveRig) {
 		r.session = session
-		r.starts[1] = session
 		r.rec = store
 		r.actTools = set
 	})
@@ -122,7 +121,6 @@ func TestMessageReplyUsesExactRecordedEventIdentity(t *testing.T) {
 	set := tools.New(&tools.Config{Store: store, Agents: recordIdentityAgents{}})
 	r := newLiveRig(t, func(r *liveRig) {
 		r.session = session
-		r.starts[1] = session
 		r.rec = store
 		r.actTools = set
 	})

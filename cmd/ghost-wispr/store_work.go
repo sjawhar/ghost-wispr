@@ -18,11 +18,10 @@ type storeWork struct {
 	deletion *segmentDeleteRunner
 	// summarizer returns the summarizer of the settings saved last, nil
 	// while summaries are off (summarizers.summarizer).
-	summarizer                    func() unitSummarizer
-	hub                           summaryBroadcaster
-	publishSummaryReady           func(sessionID string)
-	recordMergedRefinementFailure func(context.Context, string, error)
-	restoreFromDrive              func(ctx context.Context) (*gdrive.RestoreResult, error)
+	summarizer          func() unitSummarizer
+	hub                 summaryBroadcaster
+	publishSummaryReady func(sessionID string)
+	restoreFromDrive    func(ctx context.Context) (*gdrive.RestoreResult, error)
 	// cfgStore holds summarization.batch_jobs, read at each batch backfill.
 	cfgStore           interface{ Get() config.Config }
 	submitSummaryBatch func(ctx context.Context, sessionIDs []string) (batchName string, count int, err error)
@@ -49,7 +48,7 @@ func wireStoreWork(hooks *server.ControlHooks, w *storeWork) {
 		return retrySync(ctx, w.manager, w.drive.Get(), sessionID)
 	}
 	hooks.RefinementRecordingAvailable = w.deletion.checkRefinementRecording
-	hooks.RetryRefinement = w.deletion.retryRefinement
+	hooks.StartRetryRefinement = w.deletion.pressRetryRefinement
 	hooks.RepairSummaries = func(ctx context.Context) (repaired int, err error) {
 		err = w.manager.Run(ctx, func(ctx context.Context) error {
 			repaired, err = repairStructuredSummaries(ctx, w.store, w.publishSummaryReady)
@@ -58,7 +57,12 @@ func wireStoreWork(hooks *server.ControlHooks, w *storeWork) {
 		return repaired, err
 	}
 	hooks.Resummarize = resummarizeUntilStop(w.manager, w.store, w.summarizer, w.hub, w.publishSummaryReady)
-	hooks.OnSessionMerged = mergedSessionHook(w.manager, w.store, w.summarizer, w.hub, w.publishSummaryReady, w.deletion.retryRefinement, w.recordMergedRefinementFailure)
+	hooks.OnSessionMerged = mergedSessionHook(w.manager, w.store, w.summarizer, w.hub, w.publishSummaryReady, w.deletion.retryRefinement)
+	// The merge route's write leaves the merged session's refinement
+	// pending, and OnSessionMerged claims it only after that write commits:
+	// this says whether the write marks that refinement owed to the next
+	// start, so a stop in between leaves it an automatic retry.
+	hooks.RefinesRecordings = w.manager.RefinesRecordings
 	hooks.EndSession = w.manager.ForceEndSession
 	hooks.StartSession = w.manager.ManualStartSession
 	hooks.StopSession = w.manager.StopSession

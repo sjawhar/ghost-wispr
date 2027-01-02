@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -76,7 +77,7 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 				t.Fatalf("canonicalize: %v", err)
 			}
 			const speakers = `{"0":{"name":"Sam","confidence":"high"}}`
-			if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", 0); err != nil {
+			if err := storagetest.StoreSummary(store, id, storage.SummaryFields{Title: "Launch planning", Summary: "The last good summary.", Preset: "default", SpeakerNames: speakers, Model: ""}); err != nil {
 				t.Fatalf("summarize: %v", err)
 			}
 			if err := store.UpdateTitle(id, "Launch planning, renamed"); err != nil {
@@ -85,9 +86,9 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 			syncTo(t, store, id, storage.SyncStateSynced, "folder-1", 0, "")
 
 			hub := &recordingBroadcaster{}
-			published := false
+			published := 0
 			cause := errors.New("summarize: model unavailable (503)")
-			err = resummarize(context.Background(), store, failingSummarizer{err: cause}, hub, func(string) { published = true }, id, preset)
+			err = resummarize(context.Background(), store, failingSummarizer{err: cause}, hub, func(string) { published++ }, id, preset)
 			if !errors.Is(err, cause) {
 				t.Errorf("resummarize: %v, want %v", err, cause)
 			}
@@ -107,8 +108,11 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 			if sess.SyncState != storage.SyncStateSynced {
 				t.Errorf("sync state %q, want %q: its documents did not change", sess.SyncState, storage.SyncStateSynced)
 			}
-			if published {
-				t.Error("a failed summary was published")
+			// The failure hands the summary it keeps to the publisher once,
+			// which sends it only if Envoy does not have it (here it never
+			// had it): a failure makes no new summary to announce.
+			if published != 1 {
+				t.Errorf("the failure handed the kept summary to the publisher %d times, want once", published)
 			}
 			hub.mu.Lock()
 			defer hub.mu.Unlock()
@@ -118,4 +122,21 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requestSummary runs hook, the API's resummarize (resummarizeUntilStop), as
+// the summary routes do: the start now, and then the summary's work through
+// goStoreWork, or at once on this goroutine when goStoreWork is nil. It
+// returns the start's error.
+func requestSummary(ctx context.Context, hook func(context.Context, string, string) (func(context.Context), error), goStoreWork func(func(context.Context)), id, preset string) error {
+	summarize, err := hook(ctx, id, preset)
+	if err != nil {
+		return err
+	}
+	if goStoreWork == nil {
+		summarize(ctx)
+		return nil
+	}
+	goStoreWork(summarize)
+	return nil
 }

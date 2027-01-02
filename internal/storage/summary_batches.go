@@ -10,35 +10,38 @@ import (
 // of: this unit never submitted it.
 var ErrUnknownSummaryBatch = errors.New("this unit submitted no summary batch job of that name")
 
-// SummaryClaim is a summary batch job's claim of a session's summary: the
-// transcript generation its request read, and the summary attempt it
-// started (StartBatchSummary). The job's result or failure applies only
-// while both are still the session's (UpdateSummaryAtClaim,
-// FailSummaryAtClaim).
-type SummaryClaim struct {
-	Generation int
-	Attempt    int
-}
-
-// SummaryBatchSession is a batch job's claim of a session, and whether a
-// terminal poll of the job has handled it.
+// SummaryBatchSession is a batch job's claim of a session's summary, as its
+// start returned it (StartBatchSummary) and the job recorded it
+// (RecordSummaryBatch), and whether a terminal poll of the job has handled
+// it (State).
 type SummaryBatchSession struct {
-	SummaryClaim
+	Claim SummaryClaim
 	State string
 }
 
-// RecordSummaryBatch persists each claim of batch job batchName, and
-// provider, the provider that took the job, as the config names it: the job
-// is polled there whatever summarization.model names later.
-func (s *SQLiteStore) RecordSummaryBatch(batchName, provider string, claims map[string]SummaryClaim) error {
+// Read is the SummaryRead the job's result is stored with (UpdateSummary):
+// the transcript generation the claim's start bound the summary to, and no
+// transcript revision, since the job reads the text after its start and
+// keeps no revision: an empty result stays owed (owedEmptySummary).
+func (b SummaryBatchSession) Read() SummaryRead {
+	return SummaryReadAt(b.Claim.generation)
+}
+
+// RecordSummaryBatch persists each claim of batch job batchName, as its
+// start returned it (StartBatchSummary), and provider, the provider that
+// took the job, as the config names it: the job is polled there whatever
+// summarization.model names later, and its results are stored under those
+// claims (SummaryBatchSessions), also after a restart.
+func (s *SQLiteStore) RecordSummaryBatch(batchName, provider string, claims []SummaryClaim) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin record summary batch %s: %w", batchName, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	for sessionID, claim := range claims {
-		if _, err := tx.Exec(`INSERT INTO summary_batches(batch_name, session_id, generation, attempt, provider) VALUES(?, ?, ?, ?, ?)`, batchName, sessionID, claim.Generation, claim.Attempt, provider); err != nil {
-			return fmt.Errorf("record summary batch %s session %s: %w", batchName, sessionID, err)
+	for _, claim := range claims {
+		if _, err := tx.Exec(`INSERT INTO summary_batches(batch_name, session_id, generation, attempt, title, delivered, provider) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			batchName, claim.sessionID, claim.generation, claim.attempt, claim.title, claim.delivered, provider); err != nil {
+			return fmt.Errorf("record summary batch %s session %s: %w", batchName, claim.sessionID, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -62,10 +65,13 @@ func (s *SQLiteStore) SummaryBatchProvider(batchName string) (string, error) {
 	return provider, nil
 }
 
-// SummaryBatchSessions returns every claim of batch job batchName and its
-// processing state, including after an application restart.
+// SummaryBatchSessions returns every claim of batch job batchName, as
+// RecordSummaryBatch kept it, and its processing state, including after an
+// application restart. It is the one place, beside the starts, that makes a
+// SummaryClaim: the claim a start made and the job kept. A claim recorded
+// before attempts were kept has attempt 0, which every write refuses.
 func (s *SQLiteStore) SummaryBatchSessions(batchName string) (map[string]SummaryBatchSession, error) {
-	rows, err := s.db.Query(`SELECT session_id, generation, attempt, state FROM summary_batches WHERE batch_name = ?`, batchName)
+	rows, err := s.db.Query(`SELECT session_id, generation, attempt, title, delivered, state FROM summary_batches WHERE batch_name = ?`, batchName)
 	if err != nil {
 		return nil, fmt.Errorf("query summary batch %s sessions: %w", batchName, err)
 	}
@@ -73,12 +79,12 @@ func (s *SQLiteStore) SummaryBatchSessions(batchName string) (map[string]Summary
 
 	sessions := map[string]SummaryBatchSession{}
 	for rows.Next() {
-		var sessionID string
 		var session SummaryBatchSession
-		if err := rows.Scan(&sessionID, &session.Generation, &session.Attempt, &session.State); err != nil {
+		claim := &session.Claim
+		if err := rows.Scan(&claim.sessionID, &claim.generation, &claim.attempt, &claim.title, &claim.delivered, &session.State); err != nil {
 			return nil, fmt.Errorf("scan summary batch %s session: %w", batchName, err)
 		}
-		sessions[sessionID] = session
+		sessions[claim.sessionID] = session
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate summary batch %s sessions: %w", batchName, err)

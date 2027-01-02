@@ -28,10 +28,10 @@ func TestAStaleSummaryRunDoesNotFailTheNewerRun(t *testing.T) {
 			manager := NewManager(store, nil, summarizer, nil, nil, 0)
 
 			done := make(chan struct{})
-			go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
+			go func() { _ = manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
 			waitR3(t, summarizer.entered, "the summarizer did not start")
 			deleteR3Session(t, store, segmentID)
-			if _, err := store.StartSummary("r3"); err != nil {
+			if _, err := store.StartSummary("r3", nil); err != nil {
 				t.Fatalf("start the deletion's summary run: %v", err)
 			}
 			close(summarizer.release)

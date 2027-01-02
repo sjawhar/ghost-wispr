@@ -66,7 +66,6 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 			loop := voice.NewLoop(&voice.LoopConfig{
 				Recorder: store,
 				Waiting:  light,
-				Session:  func() string { return "meeting" },
 				Red: func() bool {
 					redChecks.Add(1)
 					return true
@@ -84,6 +83,7 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 				},
 			})
 			t.Cleanup(loop.Close)
+			oneMeeting("meeting").tell(loop)
 			message := &envoy.Message{EventID: "reply", SourceSession: "agent-7", Text: "Ready"}
 			wantErr := errCommittedReply
 			if tc.failReread {

@@ -11,6 +11,7 @@ import (
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 )
 
 type r9MergedCutFixture struct {
@@ -57,14 +58,7 @@ func newR9MergedCutFixture(t *testing.T) r9MergedCutFixture {
 		{RecordingPath: audioA, RecordingSHA256: aHash, RecordingOrdinal: 0, Ordinal: 0, Text: "delete A", Start: 1, End: 2},
 		{RecordingPath: audioC, RecordingSHA256: cBefore, RecordingOrdinal: 1, Ordinal: 0, Text: "deleted C", Start: 1, End: 2},
 	}
-	generation, err := store.DeletionGeneration("merged")
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision, err := store.PublishRefinementAtGeneration("merged", storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words), generation)
-	if err != nil {
-		t.Fatal(err)
-	}
+	revision, _ := storagetest.Refine(t, store, "merged", storage.RefinedTranscript(words), "test", words, storage.BuildRefinedSegments(words))
 	segments, err := store.GetSegments("merged")
 	if err != nil {
 		t.Fatal(err)

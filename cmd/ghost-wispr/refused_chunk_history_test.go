@@ -156,7 +156,7 @@ func refusedChunkThroughOutage(t *testing.T, outage, late time.Duration, records
 	if err := json.Unmarshal(finalResult("Recovered.", 0.01), &result); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.MessageKeptOn(next.stream, &result); err != nil {
+	if _, err := manager.MessageKeptOn(next.stream, &result, nil); err != nil {
 		t.Fatal(err)
 	}
 	id, _ := manager.ActiveSession()

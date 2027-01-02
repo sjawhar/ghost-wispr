@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -52,7 +53,7 @@ func TestDeletionFinalizesSurvivingPendingRow(t *testing.T) {
 					"sess-1", from.UTC().Format(layout), to.UTC().Format(layout)); err != nil {
 					t.Fatal(err)
 				}
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", allSpans)
 			}
 			c.endEvents()
 			select {
@@ -96,7 +97,7 @@ func TestDeletionDoesNotRecreateAnUnwrittenRun(t *testing.T) {
 	tk := r.l.ex.talk
 	r.l.mu.Unlock()
 	c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "f", Text: "Never written."})
-	r.l.SegmentsDeleted("sess-1")
+	r.l.SegmentsDeleted("sess-1", allSpans)
 	c.endEvents()
 	select {
 	case <-tk.eventsDone:
@@ -134,7 +135,7 @@ func TestHeldContextAfterOtherSessionDeletion(t *testing.T) {
 			r.l.mu.Unlock()
 			r.quiet()
 			if deleted {
-				r.l.SegmentsDeleted("sess-0")
+				r.l.SegmentsDeleted("sess-0", allSpans)
 			}
 			c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "held-fragment", Text: "A late answer."})
 			c.send(TalkEvent{Kind: Delivered, Speech: 12, Fragments: []string{"held-fragment"}, Outcome: OutcomeHeld})
@@ -195,11 +196,11 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _, c := lateAnswerRig(t, true, func(r *loopRig) {
 				if !tc.session {
-					r.session, r.starts = "", map[uint64]string{}
+					noSession(r)
 				}
 			})
 			if tc.deleted {
-				r.l.SegmentsDeleted("sess-0")
+				r.l.SegmentsDeleted("sess-0", allSpans)
 			}
 			keys := sayUndecided(t, c, 713, late)
 			from := len(c.contextsNow())
@@ -223,10 +224,10 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 // the answer's own loses a late answer that the voice has not decided. A line of
 // another recording session leaves its conversation alone: the voice goes on with
 // the answer, and once it decides that this waits, the next wake tells all of it,
-// what it said after the deletion too. A line of its own session ends the
-// conversation, and the answer waits in the record: the next wake tells it, and
-// with no wake it is still a held result when the meeting ends. The control
-// deletes nothing.
+// what it said after the deletion too. A line of its own session that the
+// conversation heard ends the conversation, and the answer waits in the record:
+// the next wake, said after that line, tells it, and with no wake it is still a
+// held result when the meeting ends. The control deletes nothing.
 func TestALateAnswerWaitsAfterADeletionElsewhere(t *testing.T) {
 	runParallel(t)
 	const late, after = "Kestrel lands Friday.", " Osprey lands Monday."
@@ -236,9 +237,12 @@ func TestALateAnswerWaitsAfterADeletionElsewhere(t *testing.T) {
 				r, rec, c := lateAnswerRig(t, keeps)
 				keys := sayUndecided(t, c, 713, late)
 				if deleted != "" {
-					r.l.SegmentsDeleted(deleted)
+					// The line runs up to the delete: a conversation of its
+					// session heard it.
+					r.l.SegmentsDeleted(deleted, []meeting.Span{{From: loopBase.Add(-time.Minute), To: r.clock.Now()}})
 				}
 				if deleted == "sess-1" {
+					r.clock.Advance(2 * time.Second) // the next wake is said after the line
 					drainRecord(t, r)
 					if waits := storage.HeldResultTexts(rec.rows("said")); !slices.Equal(waits, []string{late}) {
 						t.Fatalf("the held results after the deletion are %q, want %q", waits, late)
@@ -454,6 +458,13 @@ func (s *writeFailRecorder) SetVoiceDelivery(id int64, text, status string, held
 	if s.failDecisions.Add(-1) >= 0 {
 		s.failed.Add(1)
 		if s.eraseDecisions.Load() {
+			// As the store refuses it: a line delete erased the span.
+			items := s.all()
+			for i := range items {
+				if items[i].ID == id {
+					s.addErasure(items[i].SessionID, storage.ErasedSpan{From: from, To: to})
+				}
+			}
 			return false, storage.ErrVoiceItemErased
 		}
 		return false, errors.New("store unavailable")

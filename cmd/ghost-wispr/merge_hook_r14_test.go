@@ -3,32 +3,35 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 type mergedHookStore struct {
 	session storage.Session
 	err     error
-	claimed []string // the audio paths a refinement was claimed for
 }
 
 func (s *mergedHookStore) GetSession(string) (storage.Session, error) {
 	return s.session, s.err
 }
 
-func (s *mergedHookStore) ClaimRefinement(_, audioPath string) (int, bool, error) {
-	s.claimed = append(s.claimed, audioPath)
-	return 0, true, nil
+// mergeAttempt is the context the merge hook runs onSessionMerged with once
+// it has started the merge's attempt at session id's refinement
+// (mergedSessionHook): it carries that attempt's claim.
+func mergeAttempt(id string) context.Context {
+	return session.WithRefinementClaim(context.Background(), id, storage.RefinementClaim{})
 }
 
 func TestOnSessionMergedRefinesAudioAndSummarizesOnce(t *testing.T) {
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	var summaries int
 	onSessionMerged(
-		context.Background(),
+		mergeAttempt("merged"),
 		&mergedHookStore{session: storage.Session{ID: "merged", AudioPath: "/audio/a.mp3,/audio/b.mp3", StartedAt: started}},
 		func(_ context.Context, id, audioPath string, gotStarted time.Time) error {
 			if id != "merged" || audioPath != "/audio/a.mp3,/audio/b.mp3" || !gotStarted.Equal(started) {
@@ -43,7 +46,6 @@ func TestOnSessionMergedRefinesAudioAndSummarizesOnce(t *testing.T) {
 			return nil
 		},
 		func(context.Context, string) error { return nil },
-		func(context.Context, string, error) {},
 		"merged",
 	)
 	if summaries != 1 {
@@ -51,20 +53,32 @@ func TestOnSessionMergedRefinesAudioAndSummarizesOnce(t *testing.T) {
 	}
 }
 
+// TestOnSessionMergedSummarizesWithoutAudioOrAfterRefinementFailure: a
+// merge that started no attempt at the refinement (the merged session has
+// no recording, so the hook's start is refused as not owed) makes its
+// summary at once; one whose refinement ended in an error before any commit
+// makes it after; one whose attempt recorded its failure
+// (session.ErrRefinementFailed) makes none, since that commit made it.
 func TestOnSessionMergedSummarizesWithoutAudioOrAfterRefinementFailure(t *testing.T) {
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
 		name      string
 		audioPath string
 		refineErr error
+		summaries int
 	}{
-		{name: "without audio"},
-		{name: "refinement failure", audioPath: "/audio/a.mp3", refineErr: errors.New("batch unavailable")},
+		{name: "without audio", summaries: 1},
+		{name: "refinement failure before any commit", audioPath: "/audio/a.mp3", refineErr: errors.New("batch unavailable"), summaries: 1},
+		{name: "refinement failure the attempt recorded", audioPath: "/audio/a.mp3", refineErr: fmt.Errorf("refine session merged: %w: batch unavailable", session.ErrRefinementFailed)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			refined, summarized := 0, 0
+			ctx := context.Background()
+			if test.audioPath != "" {
+				ctx = mergeAttempt("merged")
+			}
 			onSessionMerged(
-				context.Background(),
+				ctx,
 				&mergedHookStore{session: storage.Session{ID: "merged", AudioPath: test.audioPath, StartedAt: started}},
 				func(context.Context, string, string, time.Time) error {
 					refined++
@@ -78,24 +92,28 @@ func TestOnSessionMergedSummarizesWithoutAudioOrAfterRefinementFailure(t *testin
 					return nil
 				},
 				func(context.Context, string) error { return nil },
-				func(context.Context, string, error) {},
 				"merged",
 			)
 			if test.audioPath == "" && refined != 0 {
 				t.Fatalf("refine calls = %d, want none without audio", refined)
 			}
-			if summarized != 1 {
-				t.Fatalf("summary calls = %d, want one", summarized)
+			if summarized != test.summaries {
+				t.Fatalf("summary calls = %d, want %d", summarized, test.summaries)
 			}
 		})
 	}
 }
 
+// TestOnSessionMergedRestoresRemovedAudioBeforeRefining: a merge that took a
+// recording removed from this unit restores it (retryRefinement) and does
+// not refine it first. A restore that fails is the merge attempt's outcome,
+// which its commit records with the summary (session.ErrRefinementFailed),
+// so the hook makes no second summary.
 func TestOnSessionMergedRestoresRemovedAudioBeforeRefining(t *testing.T) {
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
-	retried, failed, summarized := 0, 0, 0
+	retried, summarized := 0, 0
 	onSessionMerged(
-		context.Background(),
+		mergeAttempt("merged"),
 		&mergedHookStore{session: storage.Session{ID: "merged", AudioPath: "/audio/available.mp3", AudioRemovedAt: "2026-11-13T12:00:00Z", StartedAt: started}},
 		func(context.Context, string, string, time.Time) error {
 			t.Fatal("merge hook refined removed audio without restoring it")
@@ -113,17 +131,41 @@ func TestOnSessionMergedRestoresRemovedAudioBeforeRefining(t *testing.T) {
 				t.Fatalf("retry session = %q", id)
 			}
 			retried++
-			return errors.New("Drive restore failed")
-		},
-		func(_ context.Context, id string, err error) {
-			if id != "merged" || err == nil {
-				t.Fatalf("record failure = id:%q err:%v", id, err)
-			}
-			failed++
+			return fmt.Errorf("refine session merged: %w: Drive restore failed", session.ErrRefinementFailed)
 		},
 		"merged",
 	)
-	if retried != 1 || failed != 1 || summarized != 1 {
-		t.Fatalf("removed merge retry=%d failed=%d summarized=%d, want one each", retried, failed, summarized)
+	if retried != 1 || summarized != 0 {
+		t.Fatalf("removed merge retry=%d summarized=%d, want one retry and no second summary", retried, summarized)
+	}
+}
+
+// TestOnSessionMergedMakesNoSummaryWhenItsRefinementGaveWay fails if the
+// merge hook makes its fallback summary when the merged session's
+// refinement, run where its recording is, gave way to a newer attempt at it
+// (session.ErrRefinementSuperseded): the newer attempt's outcome stands,
+// and it makes the summary.
+func TestOnSessionMergedMakesNoSummaryWhenItsRefinementGaveWay(t *testing.T) {
+	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
+	refined, summaries := 0, 0
+	onSessionMerged(
+		mergeAttempt("merged"),
+		&mergedHookStore{session: storage.Session{ID: "merged", AudioPath: "/audio/a.mp3", StartedAt: started}},
+		func(context.Context, string, string, time.Time) error {
+			refined++
+			return fmt.Errorf("refine session merged: %w", session.ErrRefinementSuperseded)
+		},
+		func(context.Context, string, time.Time) error { summaries++; return nil },
+		func(context.Context, string) error {
+			t.Fatal("the merge restored a recording this unit still has")
+			return nil
+		},
+		"merged",
+	)
+	if refined != 1 {
+		t.Fatalf("control: the merge refined %d times; want once", refined)
+	}
+	if summaries != 0 {
+		t.Errorf("the merge, whose refinement gave way to a newer attempt, made %d fallback summary(ies); want none: the newer attempt summarizes", summaries)
 	}
 }

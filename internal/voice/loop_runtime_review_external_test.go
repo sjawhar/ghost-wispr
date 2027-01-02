@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
@@ -43,16 +44,16 @@ func TestClosingDuringOpenInstallsLocalAudioHold(t *testing.T) {
 			l := voice.NewLoop(&voice.LoopConfig{
 				Voice: func() (voice.Voice, error) { return delayed, nil }, Enabled: enabled.Load,
 				Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}),
-				Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
 			})
 			t.Cleanup(l.Close)
-			l.OnTranscript(&voice.Transcript{Text: "Wispr, what is happening?", IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now()})
+			l.Apply(meeting.Started{Session: "sess-1", Seq: 1, SettledAt: time.Now()})
+			l.Heard(&voice.Transcript{Text: "Wispr, what is happening?", IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now(), Placement: placedIn("sess-1")})
 			conn := server.Connection(t)
 			conn.Start(t)
 			opening := <-delayed.opening
 			switch action {
 			case "delete":
-				l.SegmentsDeleted("sess-1")
+				l.SegmentsDeleted("sess-1", []meeting.Span{{To: time.Now().Add(time.Hour)}})
 			case "consent":
 				l.GateClosed(1)
 			case "off":

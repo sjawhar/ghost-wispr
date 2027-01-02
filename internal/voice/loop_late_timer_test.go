@@ -74,13 +74,17 @@ func TestASettleTimerThatRunsLateKeepsNoDroppedWord(t *testing.T) {
 		{"a closing gate", (*loopRig).closeGate, false},
 		{"the mute button", func(r *loopRig) { r.l.Stop("Jabra button") }, false},
 		{"its session is deleted", func(r *loopRig) {
+			// Deleted before the start's fact: the fact decides the words
+			// to a deleted session, so they are dropped as it decides them.
+			// After the fact they would already be written, as it decides
+			// them, and the store's delete would erase them.
+			r.l.SessionsDeleted([]string{"sess-1"})
 			startSettles(r)
 			r.setSession("")
-			r.l.SessionsDeleted([]string{"sess-1"})
 		}, false},
 		{"a line of its session is deleted", func(r *loopRig) {
 			startSettles(r)
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 		}, true},
 		{"the shutdown", func(r *loopRig) { r.l.Close() }, false},
 		{"control: nothing drops it", nil, false},
@@ -243,9 +247,9 @@ func TestAnIdleCheckThatRunsLateLeavesAConversationInUse(t *testing.T) {
 }
 
 // The limit of an answer that waited for a start does nothing once a pause dropped
-// the answer: it logs no second line, and it does not look for the start of another
-// exchange, which that one's own events do. Those are all handled before the start
-// settles (synctest), or one of them could take it.
+// the answer: it logs no second line, and it gives no other exchange a session:
+// only a start's fact does, which the test sends once the limit ran. Those are
+// all handled before the limit runs (synctest).
 func TestAStartLimitThatRunsLateLeavesOtherExchanges(t *testing.T) {
 	runParallel(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -260,7 +264,6 @@ func TestAStartLimitThatRunsLateLeavesOtherExchanges(t *testing.T) {
 		wantLost(t, r, 1)
 		openAnother(t, r, true)
 		synctest.Wait()
-		startSettles(r)
 		bound := func() bool {
 			r.l.mu.Lock()
 			defer r.l.mu.Unlock()
@@ -274,6 +277,13 @@ func TestAStartLimitThatRunsLateLeavesOtherExchanges(t *testing.T) {
 		wantLost(t, r, 1)
 		if bound() {
 			t.Error("the late limit gave the open exchange its session")
+		}
+		startSettles(r)
+		r.l.mu.Lock()
+		took := r.l.ex != nil && r.l.ex.bound && r.l.ex.sessionID == "sess-1"
+		r.l.mu.Unlock()
+		if !took {
+			t.Error("control: the start's fact did not give the open exchange its session")
 		}
 	})
 }

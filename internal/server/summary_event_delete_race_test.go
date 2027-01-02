@@ -21,11 +21,11 @@ type deleteAfterSummaryCommit struct {
 	t *testing.T
 }
 
-func (s deleteAfterSummaryCommit) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error {
-	if err := s.SQLiteStore.UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model, read); err != nil {
+func (s deleteAfterSummaryCommit) UpdateSummary(claim storage.SummaryClaim, read storage.SummaryRead, f storage.SummaryFields) error { //nolint:gocritic // hugeParam: it overrides the store method, which takes the fields by value
+	if err := s.SQLiteStore.UpdateSummary(claim, read, f); err != nil {
 		return err
 	}
-	if _, err := s.DeleteSession(sessionID, s.t.TempDir()); err != nil {
+	if _, err := s.DeleteSession(claim.SessionID(), s.t.TempDir()); err != nil {
 		s.t.Fatalf("delete the session after its summary committed: %v", err)
 	}
 	return nil

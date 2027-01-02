@@ -62,27 +62,17 @@ func transcriptWithUntimedSegments(q querier, sessionID, refined string) (string
 	return strings.Join(parts, "\n\n"), nil
 }
 
-// PublishRefinementAtGeneration replaces live segments with a completed batch
-// refinement in one transaction. The generation fence rejects a result that
-// started before a deletion changed the session. model is the session's
-// refinement model, and the model of each word that names none.
-func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model string, words []RefinedWord, segments []RefinedSegment, generation int) (int, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, fmt.Errorf("begin publish refinement for session %s: %w", sessionID, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var deletionGeneration, refinementGeneration, revision int
-	var status, startedAt string
-	if err := tx.QueryRow(`SELECT deletion_generation, refinement_generation, refined_revision, status, started_at FROM sessions WHERE id = ?`, sessionID).Scan(&deletionGeneration, &refinementGeneration, &revision, &status, &startedAt); err != nil {
-		return 0, fmt.Errorf("read refinement generation for session %s: %w", sessionID, err)
-	}
-	if status == SessionMerged {
-		return 0, sql.ErrNoRows
-	}
-	if deletionGeneration != generation || refinementGeneration != generation {
-		return 0, sql.ErrNoRows
+// publishRefinedWords replaces session sessionID's live segments and
+// refined words in tx with a completed refinement's words and segments, at
+// the transcript revision after the session's, which it returns: the write
+// of the session's row that follows in tx publishes them (PublishRefinement),
+// or the transaction rolls them back. model is the model of each word that
+// names none.
+func publishRefinedWords(tx *sql.Tx, sessionID, model string, words []RefinedWord, segments []RefinedSegment) (int, error) {
+	var revision int
+	var startedAt string
+	if err := tx.QueryRow(`SELECT refined_revision, started_at FROM sessions WHERE id = ?`, sessionID).Scan(&revision, &startedAt); err != nil {
+		return 0, fmt.Errorf("read refined revision for session %s: %w", sessionID, err)
 	}
 	started, err := time.Parse(time.RFC3339Nano, startedAt)
 	if err != nil {
@@ -126,32 +116,6 @@ func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model
 		}
 	}
 
-	canonical, err := transcriptWithUntimedSegments(tx, sessionID, transcript)
-	if err != nil {
-		return 0, err
-	}
-	res, err := tx.Exec(`UPDATE sessions
-		SET refined_transcript = ?, refinement_status = ?, refinement_model = ?,
-			canonical_transcript = ?, transcript_source = ?, refined_revision = ?
-		WHERE id = ? AND deletion_generation = ? AND refinement_generation = ? AND status != ?`,
-		canonical, RefinementCompleted, model, canonical, TranscriptSourceRefined, nextRevision,
-		sessionID, generation, generation, SessionMerged)
-	if err != nil {
-		return 0, fmt.Errorf("publish refinement for session %s: %w", sessionID, err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("read refinement publication for session %s: %w", sessionID, err)
-	}
-	if rows == 0 {
-		return 0, sql.ErrNoRows
-	}
-	if _, err := tx.Exec(`INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')`); err != nil {
-		return 0, fmt.Errorf("rebuild search after refining session %s: %w", sessionID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit refinement for session %s: %w", sessionID, err)
-	}
 	return nextRevision, nil
 }
 

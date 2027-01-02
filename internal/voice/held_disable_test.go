@@ -299,7 +299,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 				t.Fatal("control: stored reply read did not block")
 			}
 			if mode == "end" {
-				r.l.SessionEnded("sess-1")
+				r.ended("sess-1")
 			} else {
 				rec.eraseReplies()
 				r.l.SessionsDeleted([]string{"sess-1"})

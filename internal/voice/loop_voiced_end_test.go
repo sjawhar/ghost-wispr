@@ -157,7 +157,7 @@ func TestTheEchoWindowCountsFromTheLastVoicedSample(t *testing.T) {
 					tr.Words[i].At = tr.Words[i].At.Add(shift)
 				}
 				tr.From = tr.Words[0].At
-				r.l.OnTranscript(tr)
+				r.l.Heard(r.place(tr))
 			}
 			// Room speech at t0 + 2.7 s keeps the exchange to t0 + 12.7 s; with
 			// none, its quiet counts from the voice's: t0 + 10 s (t0 + 12 s on

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -13,8 +14,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -53,18 +55,24 @@ func (s *sideCalls) hold() (release func()) {
 	})
 }
 
-func (s *sideCalls) SessionStarted(string, uint64) { s.note("SessionStarted") }
-func (s *sideCalls) SessionEnded(string)           { s.note("SessionEnded") }
-func (s *sideCalls) EnabledChanged()               { s.note("EnabledChanged") }
-func (s *sideCalls) SessionsDeleted([]string)      { s.note("SessionsDeleted") }
-func (s *sideCalls) SegmentsDeleted(string)        { s.note("SegmentsDeleted") }
-func (s *sideCalls) GateClosed(int)                { s.note("GateClosed") }
-func (s *sideCalls) Stop(string)                   { s.note("Stop") }
-func (s *sideCalls) Started()                      { s.note("Started") }
-func (s *sideCalls) RedCheckFailed()               { s.note("RedCheckFailed") }
-func (s *sideCalls) OnTranscript(*voice.Transcript) {
-	s.note("OnTranscript")
+// Apply records the fact's type, and runs a barrier in its place, as the
+// loop does.
+func (s *sideCalls) Apply(f any) {
+	s.note(fmt.Sprintf("Apply %T", f))
+	if b, ok := f.(meeting.Barrier); ok {
+		b.Run()
+	}
 }
+func (s *sideCalls) EnabledChanged()          { s.note("EnabledChanged") }
+func (s *sideCalls) SessionsDeleted([]string) { s.note("SessionsDeleted") }
+func (s *sideCalls) SegmentsDeleted(id string, spans []storage.ErasedSpan) {
+	s.note(fmt.Sprintf("SegmentsDeleted %s %v", id, spans))
+}
+func (s *sideCalls) GateClosed(int)          { s.note("GateClosed") }
+func (s *sideCalls) Stop(string)             { s.note("Stop") }
+func (s *sideCalls) Started()                { s.note("Started") }
+func (s *sideCalls) RedCheckFailed()         { s.note("RedCheckFailed") }
+func (s *sideCalls) Heard(*voice.Transcript) { s.note("Heard") }
 
 func (s *sideCalls) OnUtteranceEnd(int, bool, time.Time, monoclock.Stamp) {
 	s.note("OnUtteranceEnd")
@@ -92,11 +100,12 @@ func (s *sideCalls) WithFloor(ctx context.Context, start func()) error {
 }
 
 // TestTheVoiceLinkHandsEveryEventToTheVoice fails if a consent event (a gate
-// closing, a Jabra press, the voice turned off, shutdown), a session event (a
-// start, an end, a delete), the room's words, a sound or an Envoy message the
-// unit wires to the voice link does not reach the voice it holds, or if an
-// Envoy message to the link before the voice is set is not refused, which
-// makes Envoy deliver it again.
+// closing, a Jabra press, the voice turned off, shutdown), a fact of the
+// session manager's stream (a start, an end), a delete (of a session, or of
+// lines with the spans they erased), the room's words, a sound or an Envoy
+// message the unit wires to the voice link does not reach the voice it holds,
+// or if an Envoy message to the link before the voice is set is not refused,
+// which makes Envoy deliver it again.
 func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 	side := &sideCalls{}
 	var link voiceLink
@@ -104,14 +113,15 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 		t.Error("an Envoy message before the voice is set was taken; want it refused for a redelivery")
 	}
 	link.set(side)
+	erased := time.Date(2031, 3, 4, 5, 6, 7, 0, time.UTC)
 	link.GateClosed(1)
 	link.Stop("Jabra button")
 	link.EnabledChanged()
-	link.SessionStarted("s1", 1)
-	link.SessionEnded("s1")
+	link.Apply(meeting.Started{Session: "s1", Seq: 1})
+	link.Apply(meeting.Ended{Session: "s1"})
 	link.SessionsDeleted([]string{"s1"})
-	link.SegmentsDeleted("s1")
-	link.OnTranscript(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
+	link.SegmentsDeleted("s1", []storage.ErasedSpan{{From: erased, To: erased.Add(time.Second)}})
+	link.Heard(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
 	link.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
 	link.Started()
 	link.RedCheckFailed()
@@ -119,7 +129,9 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 		t.Errorf("an Envoy message to the set voice: %v", err)
 	}
 	link.Close()
-	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
+	want := []string{"GateClosed", "Stop", "EnabledChanged", "Apply meeting.Started", "Apply meeting.Ended", "SessionsDeleted",
+		fmt.Sprintf("SegmentsDeleted s1 %v", []storage.ErasedSpan{{From: erased, To: erased.Add(time.Second)}}),
+		"Heard", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
 	if got := side.got(); !slices.Equal(got, want) {
 		t.Errorf("the voice heard %v, want %v", got, want)
 	}
@@ -161,23 +173,34 @@ func (v loopVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	return nil, ctx.Err()
 }
 
-// roomResult is a final Deepgram result of text, its words timed.
+// roomResult is a final Deepgram result of text, its words timed, said in
+// the meeting of session "meeting" (oneMeeting).
 func roomResult(text string) *voice.Transcript {
-	tr := &voice.Transcript{Text: text, IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now()}
+	owner := meeting.Owner{Kind: meeting.Decided, Session: "meeting"}
+	tr := &voice.Transcript{
+		Text: text, IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now(),
+		Placement: meeting.Placement{Meeting: owner, Before: owner, After: owner},
+	}
 	for i, w := range strings.Fields(text) {
 		tr.Words = append(tr.Words, voice.Word{Text: w, Start: 0.2 * float64(i), End: 0.2*float64(i) + 0.15})
 	}
 	return tr
 }
 
-// oneMeeting is a recorder after its one start, which records the session with
-// that ID, or, as "", no session any more.
+// oneMeeting is a recorder's stream of meeting facts in which the session
+// with that ID records, or, as "", none does: a barrier in it runs at once,
+// as in a stream whose every fact has reached the voice.
 type oneMeeting string
 
-func (m oneMeeting) SettledSession() string        { return string(m) }
-func (m oneMeeting) SessionMark() (string, uint64) { return string(m), 1 }
-func (m oneMeeting) SessionOfStart(uint64) string  { return string(m) }
-func (oneMeeting) StartSettledAt(uint64) time.Time { return time.Time{} }
+func (oneMeeting) Barrier(run func()) { run() }
+
+// tell tells v the meeting started, as the manager's stream does; "" tells
+// nothing.
+func (m oneMeeting) tell(v interface{ Apply(f any) }) {
+	if m != "" {
+		v.Apply(meeting.Started{Session: string(m), Seq: 1, SettledAt: time.Now()})
+	}
+}
 
 // TestAWakeOpensTheVoiceStartVoiceBuilds fails if, with the voice as
 // startVoice builds it, a wake does not open the voice voice.engine names
@@ -200,14 +223,15 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)
+	oneMeeting("meeting").tell(&link)
 
-	link.OnTranscript(roomResult("We should check the release."))
+	link.Heard(roomResult("We should check the release."))
 	select {
 	case <-opened:
 		t.Fatal("control: a room result with no wake opened the voice")
 	case <-time.After(200 * time.Millisecond):
 	}
-	link.OnTranscript(roomResult("Wispr, what is happening with INFRA-1027?"))
+	link.Heard(roomResult("Wispr, what is happening with INFRA-1027?"))
 	var start *voice.Start
 	select {
 	case start = <-opened:
@@ -219,14 +243,19 @@ func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 	}
 }
 
-// TestTheLoopReadsTheManagersRecordingSessions fails if the loop's
-// configuration, as startVoice builds it from the session manager, lacks one of
-// its reads of the recording sessions. The loop runs without one and says
-// nothing: an answer said before a start is then lost (SessionOfStart), or a
-// start after its limit can still take it (StartSettledAt).
-func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
+// TestTheLoopsBarrierWaitsInTheManagersStream fails if the loop's
+// configuration, as startVoice builds it from the session manager, has no
+// Barrier, or one that runs before every fact the manager appended before it
+// reached the voice: here the start, with the session it settled on, its
+// sequence number 1 and the time it settled on the manager's clock, which
+// the loop reads for an answer said before a start (the session and the
+// sequence number) and for a start after an answer's limit (the time). The
+// loop runs without a Barrier and says nothing: the limit's timer then
+// decides before the starts settled before it reached the loop.
+func TestTheLoopsBarrierWaitsInTheManagersStream(t *testing.T) {
 	runParallel(t)
-	manager := session.NewManager(voiceStore(t), nil, nil, nil, session.NewDetector(time.Hour), 0)
+	heard := &factsHeard{}
+	manager := voiceThroughAManager(t, heard)
 	before := time.Now()
 	id, err := manager.ManualStartSession(t.Context(), "")
 	if err != nil {
@@ -234,25 +263,26 @@ func TestTheLoopReadsTheManagersRecordingSessions(t *testing.T) {
 	}
 	after := time.Now()
 	cfg := voiceLoopConfig(&voiceDeps{wakePhrases: []string{"Wispr"}}, manager)
-	if cfg.Session == nil {
-		t.Error("the loop cannot read the session that records")
-	} else if got := cfg.Session(); got != id {
-		t.Errorf("Session() = %q, want %q", got, id)
+	if cfg.Barrier == nil {
+		t.Fatal("the loop cannot wait in the manager's stream of meeting facts")
 	}
-	if cfg.SessionMark == nil {
-		t.Error("the loop cannot read the count of starts")
-	} else if got, starts := cfg.SessionMark(); got != id || starts != 1 {
-		t.Errorf("SessionMark() = (%q, %d), want (%q, 1)", got, starts, id)
+	ran := make(chan []any, 1)
+	cfg.Barrier(func() { ran <- heard.applied() })
+	var facts []any
+	select {
+	case facts = <-ran:
+	case <-time.After(testWait):
+		t.Fatal("the loop's barrier never ran")
 	}
-	if cfg.SessionOfStart == nil {
-		t.Error("the loop cannot read the session of a start")
-	} else if got := cfg.SessionOfStart(1); got != id {
-		t.Errorf("SessionOfStart(1) = %q, want %q", got, id)
+	if len(facts) != 1 {
+		t.Fatalf("when the barrier ran the voice had been told %+v, want the start alone", facts)
 	}
-	if cfg.StartSettledAt == nil {
-		t.Error("the loop cannot read when a start settled")
-	} else if at := cfg.StartSettledAt(1); at.Before(before) || at.After(after) {
-		t.Errorf("StartSettledAt(1) = %v, want a time from %v to %v", at, before, after)
+	started, ok := facts[0].(meeting.Started)
+	if !ok || started.Session != id || started.Seq != 1 {
+		t.Errorf("when the barrier ran the voice had been told %+v, want the start of %q, numbered 1", facts[0], id)
+	}
+	if started.SettledAt.Before(before) || started.SettledAt.After(after) {
+		t.Errorf("the start settled at %v, want a time from %v to %v", started.SettledAt, before, after)
 	}
 }
 

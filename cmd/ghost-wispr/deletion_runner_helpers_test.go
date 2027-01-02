@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -27,6 +29,49 @@ type directBackground struct{}
 func (directBackground) Go(f func(context.Context)) { go f(context.Background()) }
 
 func (directBackground) Run(ctx context.Context, f func(context.Context) error) error { return f(ctx) }
+
+// storeAttempts is a test runner's background when it has no session
+// manager: it admits work as directBackground does, and starts an attempt at
+// a session's refinement, and records its failure before the refinement, on
+// the runner's store, as the session manager does (session.Manager's
+// StartRefinement and FailRefinementAttempt). It has no summarizer: the
+// summary a recorded failure starts is put back to pending, for a backlog.
+type storeAttempts struct {
+	directBackground
+	runner *segmentDeleteRunner
+}
+
+func (b storeAttempts) StartRefinement(ctx context.Context, id string) (context.Context, error) {
+	if _, carried, err := session.RefinementClaimOf(ctx, id); err != nil || carried {
+		return ctx, err
+	}
+	claim, err := b.runner.store.StartRefinement(id, storage.RefinementOwed(b.runner.refines())...)
+	if err != nil {
+		return ctx, err
+	}
+	return session.WithRefinementClaim(ctx, id, claim), nil
+}
+
+func (b storeAttempts) FailRefinementAttempt(ctx context.Context, id string, _ time.Time, reason string, cause error) error {
+	claim, carried, err := session.RefinementClaimOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !carried {
+		return cause
+	}
+	summary, started, err := b.runner.store.FailRefinement(claim, reason)
+	switch {
+	case errors.Is(err, storage.ErrSuperseded):
+		return fmt.Errorf("refine session %s: %w", id, session.ErrRefinementSuperseded)
+	case err != nil:
+		return fmt.Errorf("refine session %s: %w: %w", id, session.ErrRefinementFailed, errors.Join(cause, err))
+	}
+	if started {
+		_, _ = b.runner.store.ReleaseSummary(summary)
+	}
+	return fmt.Errorf("refine session %s: %w: %s", id, session.ErrRefinementFailed, reason)
+}
 
 // withTestDefaults gives r, which has its store, a fake for each dependency
 // it leaves nil, and checks it as the app's runner is checked. The fakes
@@ -50,9 +95,20 @@ func withTestDefaults(r *segmentDeleteRunner) *segmentDeleteRunner {
 	if r.refine == nil {
 		r.refine = func(context.Context, string, string, time.Time) error { return nil }
 	}
+	if r.refines == nil {
+		// A test unit refines its recordings unless it says otherwise.
+		r.refines = func() bool { return true }
+	}
 	if r.summarize == nil {
 		r.summarize = func(context.Context, string, time.Time) error { return nil }
 	}
+	if r.summarizes == nil {
+		// A test unit has summaries on unless it says otherwise.
+		r.summarizes = func() bool { return true }
+	}
+	// Its start runs the summary backfill when summaries are on then, as
+	// main decides it.
+	r.backfillAtStart = r.summarizes()
 	if r.transcribeCut == nil {
 		r.transcribeCut = cleanCutTranscriber
 	}
@@ -63,7 +119,7 @@ func withTestDefaults(r *segmentDeleteRunner) *segmentDeleteRunner {
 		r.warnings = newWarningsRegistry()
 	}
 	if r.background == nil {
-		r.background = directBackground{}
+		r.background = storeAttempts{runner: r}
 	}
 	runner, err := newSegmentDeleteRunner(r)
 	if err != nil {

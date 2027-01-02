@@ -427,7 +427,7 @@ func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testin
 				t.Fatalf("control: row = %+v, want pending in sess-1", original)
 			}
 			rec.failUnknown(tc.failures)
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 			c.endEvents()
 			waitClosed(t, "the talk's event reader", tk.eventsDone)
 			line := nextSettled(t, lines)

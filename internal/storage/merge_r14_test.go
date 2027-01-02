@@ -36,7 +36,7 @@ func TestMergeRefinementKeepsAndDeletesAnUntimedSourceSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/audio/with-recording.mp3", RecordingSHA256: "recording", Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatal(err)
 	}
 	merged, err := store.GetSession("merged")
@@ -81,11 +81,8 @@ func TestMergeRefinementKeepsAndDeletesAnUntimedSourceSegment(t *testing.T) {
 	if err := store.DeleteRefinedSegmentText("merged", untimedID, 0); err != nil {
 		t.Fatalf("delete untimed text: %v", err)
 	}
-	generation, err := store.DeletionGeneration("merged")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), generation); err != nil {
+	// A refinement that starts after the deletion publishes.
+	if _, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatalf("publish after untimed deletion: %v", err)
 	}
 	segments, err = store.GetSegments("merged")
@@ -116,6 +113,21 @@ func TestMergeFencesSourcesAndKeepsTheirSegmentsHidden(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Writers a source's merge overtakes: a refinement attempt that claimed
+	// its transcription, one that started and has not claimed it, and a
+	// summary.
+	claimed, err := startAndClaimRefinementForTest(store, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unclaimed, err := store.StartRefinement("b", OwesRefinement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := store.StartSummary("a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.MergeSessions("merged", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -133,19 +145,24 @@ func TestMergeFencesSourcesAndKeepsTheirSegmentsHidden(t *testing.T) {
 	if generation != 1 {
 		t.Fatalf("merged source deletion generation = %d, want 1", generation)
 	}
-	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '/audio/a.mp3', refinement_generation = deletion_generation, summary_generation = deletion_generation WHERE id = 'a'`); err != nil {
+	// Each source names its recording and the fence numbers again, so only
+	// the merged status refuses the writes below.
+	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '/audio/' || id || '.mp3', refinement_generation = deletion_generation, summary_generation = deletion_generation WHERE id IN ('a', 'b')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimRefinement("a", "/audio/a.mp3"); err != nil || claimed {
-		t.Fatalf("claim refinement for merged source = claimed:%t err:%v, want refused", claimed, err)
+	if _, err := store.StartRefinement("a", OwesRefinement); !errors.Is(err, ErrRefinementNotOwed) && !errors.Is(err, ErrRefinementRunning) {
+		t.Fatalf("start refinement for merged source = %v, want refusal", err)
 	}
-	if _, err := store.StartSummary("a"); !errors.Is(err, sql.ErrNoRows) {
+	if _, ok, err := store.ClaimRefinement(unclaimed, "/audio/b.mp3"); ok || (err != nil && !errors.Is(err, ErrSuperseded)) {
+		t.Fatalf("claim refinement for merged source = claimed:%t err:%v, want refused", ok, err)
+	}
+	if _, err := store.StartSummary("a", nil); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("start summary for merged source = %v, want refusal", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("a", "stale", "stale", SummaryCompleted, "default", "{}", "test", generation); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.UpdateSummary(summary, SummaryReadAt(generation), SummaryFields{Title: "stale", Summary: "stale", Preset: "default", SpeakerNames: "{}", Model: "test"}); !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("publish summary for merged source = %v, want refusal", err)
 	}
-	if _, err := store.PublishRefinementAtGeneration("a", "", "test", nil, nil, generation); !errors.Is(err, sql.ErrNoRows) {
+	if _, _, err := store.PublishRefinement(claimed, "", "test", nil, nil); !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("publish refinement for merged source = %v, want refusal", err)
 	}
 	if _, err := store.DB().Exec(`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp) VALUES('a', 0, 'stale hidden text', 0, 1, ?)`, started.UTC().Format(time.RFC3339Nano)); err != nil {
@@ -223,15 +240,15 @@ func TestLateRefinementPublicationAfterRemergeIsRefused(t *testing.T) {
 	if err := store.MergeSessions("middle", []string{"b", "c"}, started.Add(time.Hour), started.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	generation, claimed, err := store.ClaimRefinement("middle", "/audio/b.mp3,/audio/c.mp3")
-	if err != nil || !claimed {
-		t.Fatalf("claim middle refinement = claimed:%t err:%v", claimed, err)
+	claim, err := startAndClaimRefinementForTest(store, "middle")
+	if err != nil {
+		t.Fatalf("claim middle refinement: %v", err)
 	}
 	if err := store.MergeSessions("top", []string{"a", "middle"}, started, started.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	words := []RefinedWord{{RecordingPath: "/audio/b.mp3", RecordingSHA256: "b", Ordinal: 0, Text: "late secret", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("middle", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), generation); !errors.Is(err, sql.ErrNoRows) {
+	if _, _, err := store.PublishRefinement(claim, RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("late refinement publication = %v, want refusal", err)
 	}
 }

@@ -49,8 +49,9 @@ type liveManager interface {
 // goes once a socket is connected and its buffered audio sent. Sessions start
 // only from live transcripts, so without this one failed dial left the unit
 // saving nothing until a restart. Each change of the client's state is
-// broadcast on hub. callback hands each result to the session manager and
-// the voice. The client is the manager's live stream (SetLiveStream) when the
+// broadcast on hub. callback hands each result to the session manager, whose
+// stream of meeting facts hands the voice what it kept, and each UtteranceEnd
+// to both. The client is the manager's live stream (SetLiveStream) when the
 // manager takes one, so a session's recording starts before the first words
 // Deepgram hears, even when it hears them late after a reconnect. The client
 // writes its log lines (a dial that failed, a reconnect) with logf: the unit

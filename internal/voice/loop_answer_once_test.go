@@ -46,7 +46,7 @@ func TestADeletionAnswersACallOnce(t *testing.T) {
 		session bool
 		run     func(*Loop)
 	}{
-		{"segments", refusedErased, false, func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+		{"segments", refusedErased, false, func(l *Loop) { l.SegmentsDeleted("sess-1", allSpans) }},
 		{"session", refusedDeleted, true, func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
 	} {
 		for _, lc := range []struct {
@@ -181,7 +181,7 @@ func TestAPauseEndsADeletionsRefusals(t *testing.T) {
 					r.quietPastWork() // the exchange ends, and the deletion closes the session at once
 					synctest.Wait()
 				}
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", allSpans)
 				synctest.Wait()
 				if asked, _ := answerStatuses(c); !slices.Equal(asked, []tools.Status{tools.StatusOK}) || c.isClosed() {
 					t.Fatalf("control: the close did not wait for the result under way: asked %v, closed %v", asked, c.isClosed())

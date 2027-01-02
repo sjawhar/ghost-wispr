@@ -121,11 +121,11 @@ func TestEverySummaryPathReadsTheSpeakers(t *testing.T) {
 			return model.last()
 		}},
 		{"summary batch job", func(t *testing.T, store *storage.SQLiteStore, summarizer *summary.Summarizer, _ *promptRecorder) string {
-			sessions, _, _, err := readBatchSummarySessions(store, []string{speakerSummaryID})
+			batch, err := startBatchSummaries(store, []string{speakerSummaryID})
 			if err != nil {
 				t.Fatal(err)
 			}
-			requests, err := summarizer.BuildBatchRequests(context.Background(), sessions)
+			requests, err := summarizer.BuildBatchRequests(context.Background(), batch.sessions)
 			if err != nil || len(requests) != 1 {
 				t.Fatalf("BuildBatchRequests = %d requests, %v; want 1", len(requests), err)
 			}

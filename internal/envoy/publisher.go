@@ -452,7 +452,7 @@ func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) e
 	if err != nil {
 		return fmt.Errorf("get session %s: %w", sessionID, err)
 	}
-	if !summaryCompleted(&sess) || sess.EnvoyPublishStatus == storage.EnvoyPublishPublished {
+	if !summarySendable(&sess) || sess.EnvoyPublishStatus == storage.EnvoyPublishPublished {
 		return nil
 	}
 	if strings.TrimSpace(sess.Summary) == "" {
@@ -565,10 +565,23 @@ func (p *Publisher) sendSession(ctx context.Context, eventType EventType, sess *
 // driveFolderURL is where Google Drive shows a folder, by its id.
 const driveFolderURL = "https://drive.google.com/drive/folders/"
 
-// summaryCompleted reports whether sess is an ended session whose summary
-// completed. Only one with summary text is announced to Envoy.
-func summaryCompleted(sess *storage.Session) bool {
-	return sess.Status == storage.SessionEnded && sess.SummaryStatus == storage.SummaryCompleted && sess.EndedAt != nil
+// summarySendable reports whether sess is an ended session whose summary
+// Envoy may be sent: a completed one, or a failed one that kept its text
+// (the page shows it; a start's repair rewrites a kept raw summary as its
+// readable form, storage's RepairStructuredSummary). Only one with summary
+// text is announced to Envoy; a running summary, or a failed one with no
+// text, is never sent.
+func summarySendable(sess *storage.Session) bool {
+	if sess.Status != storage.SessionEnded || sess.EndedAt == nil {
+		return false
+	}
+	switch sess.SummaryStatus {
+	case storage.SummaryCompleted:
+		return true
+	case storage.SummaryFailed:
+		return strings.TrimSpace(sess.Summary) != ""
+	}
+	return false
 }
 
 func sessionDuration(sess *storage.Session) int64 {

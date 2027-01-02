@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/logtest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/storage/storagetest"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -400,11 +401,7 @@ func publishRefinedRangeSession(t *testing.T, store *storage.SQLiteStore, id, re
 			Text: segment.Text, Speaker: segment.Speaker, Start: segment.StartTime, End: segment.EndTime,
 		})
 	}
-	generation, err := store.DeletionGeneration(id)
-	if err != nil {
-		t.Fatalf("read deletion generation: %v", err)
-	}
-	revision, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "test", words, refined, generation)
+	revision, _, err := storagetest.PublishRefinement(store, id, storage.RefinedTranscript(words), "test", words, refined)
 	if err != nil {
 		t.Fatalf("publish refinement: %v", err)
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -357,14 +358,12 @@ func TestReviewR4FailedWordsReachNextSeed(t *testing.T) {
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return v, nil },
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
-		Session:        func() string { return "r4-record" },
-		SessionMark:    func() (string, uint64) { return "r4-record", 1 },
-		SessionOfStart: func(uint64) string { return "r4-record" },
-		Red:            func() bool { return true },
+		Red: func() bool { return true },
 	})
 	t.Cleanup(loop.Close)
+	loop.Apply(meeting.Started{Session: "r4-record", Seq: 1, SettledAt: clock.Now()})
 	wake := func(words string) {
-		loop.OnTranscript(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now()})
+		loop.Heard(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now(), Placement: placedIn("r4-record")})
 	}
 	wake("Wispr, check the first reply")
 	conn := vendor.Connection(t)
@@ -504,4 +503,10 @@ func TestReviewR4ReleaseBeforeCancellationReturns(t *testing.T) {
 			}
 		})
 	}
+}
+
+// placedIn places a result's words, and a wake in it, in meeting id.
+func placedIn(id string) meeting.Placement {
+	o := meeting.Owner{Kind: meeting.Decided, Session: id}
+	return meeting.Placement{Meeting: o, Before: o, After: o}
 }

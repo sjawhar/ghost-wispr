@@ -9,7 +9,7 @@ type Detector struct {
 	timeout      time.Duration
 	mu           sync.Mutex
 	timer        *time.Timer
-	onSessionEnd func()
+	onSessionEnd func(session string)
 }
 
 func NewDetector(timeout time.Duration) *Detector {
@@ -19,7 +19,9 @@ func NewDetector(timeout time.Duration) *Detector {
 	return &Detector{timeout: timeout}
 }
 
-func (d *Detector) OnSessionEnd(callback func()) {
+// OnSessionEnd sets the callback a silence timer that runs out calls, with
+// the session it was armed for (OnUtteranceEnd).
+func (d *Detector) OnSessionEnd(callback func(session string)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onSessionEnd = callback
@@ -35,7 +37,9 @@ func (d *Detector) OnSpeech() {
 	}
 }
 
-func (d *Detector) OnUtteranceEnd() {
+// OnUtteranceEnd starts the silence timer for session, in place of any
+// timer running.
+func (d *Detector) OnUtteranceEnd(session string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -50,7 +54,7 @@ func (d *Detector) OnUtteranceEnd() {
 		d.mu.Unlock()
 
 		if callback != nil {
-			callback()
+			callback(session)
 		}
 	})
 }

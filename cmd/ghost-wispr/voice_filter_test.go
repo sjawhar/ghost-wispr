@@ -1,55 +1,26 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/session"
 )
 
-// resumeFilter is a session manager that keeps, of each result, only the words
-// at or after resumedAt on the stream, as session.Manager.MessageKeptOn does
-// after a pause: a late result from before the pause is dropped whole.
-type resumeFilter struct {
-	resumedAt float64
-	messages  int
+// countingManager is the session manager, counting the results it reads.
+type countingManager struct {
+	*session.Manager
+	messages atomic.Int32
 }
 
-func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
-	f.messages++
-	alt := mr.Channel.Alternatives[0]
-	var kept []api.Word
-	for _, w := range alt.Words {
-		if (w.Start+w.End)/2 >= f.resumedAt {
-			kept = append(kept, w)
-		}
-	}
-	switch len(kept) {
-	case 0:
-		return nil, nil
-	case len(alt.Words):
-		return mr, nil
-	}
-	trimmed := *mr
-	words := make([]string, len(kept))
-	for i, w := range kept {
-		words[i] = w.PunctuatedWord
-	}
-	alt.Words, alt.Transcript = kept, strings.Join(words, " ")
-	trimmed.Channel.Alternatives = []api.Alternative{alt}
-	return &trimmed, nil
+func (m *countingManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
+	m.messages.Add(1)
+	return m.Manager.MessageKeptOn(stream, mr, carry)
 }
-
-func (f *resumeFilter) Message(mr *api.MessageResponse) error {
-	_, err := f.MessageKeptOn(nil, mr)
-	return err
-}
-func (*resumeFilter) UtteranceEnd(*api.UtteranceEndResponse) error { return nil }
-func (*resumeFilter) ForceEndSession(context.Context) error        { return nil }
 
 func deepgramResult(t *testing.T, raw string) *api.MessageResponse {
 	t.Helper()
@@ -63,10 +34,15 @@ func deepgramResult(t *testing.T, raw string) *api.MessageResponse {
 // TestTheVoiceReadsOnlyWhatTheTranscriptKeeps fails if the voice reads a
 // result, or the words of one, that the session manager's transcript drops as
 // coming from before the latest pause: a late result from before a pause must
-// never wake the voice after the resume.
+// never wake the voice after the resume. The manager keeps, of each result,
+// only the words after the floor the resume raised (10 s into the live
+// stream), and drops a result from before it whole.
 func TestTheVoiceReadsOnlyWhatTheTranscriptKeeps(t *testing.T) {
-	manager := &resumeFilter{resumedAt: 10}
 	heard := &heardTranscripts{}
+	manager := &countingManager{Manager: voiceThroughAManager(t, heard)}
+	manager.SetLiveStream(steadyStream{captured: 10 * time.Second})
+	manager.PauseCapture()
+	manager.ResumeCapture()
 	cb := transcriptCallback{manager: manager, voice: heard, stamp: func() (int, bool) { return 1, true }}
 
 	late := deepgramResult(t, `{"is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"Wispr, what is happening?","words":[
@@ -85,11 +61,20 @@ func TestTheVoiceReadsOnlyWhatTheTranscriptKeeps(t *testing.T) {
 	if err := cb.Message(straddling); err != nil {
 		t.Fatal(err)
 	}
+	// Every fact appended before the barrier has reached the voice once it
+	// runs.
+	reached := make(chan struct{})
+	manager.Barrier(func() { close(reached) })
+	select {
+	case <-reached:
+	case <-time.After(testWait):
+		t.Fatal("the stream of meeting facts did not reach the barrier")
+	}
 
 	heard.mu.Lock()
 	defer heard.mu.Unlock()
-	if manager.messages != 2 {
-		t.Fatalf("the manager read %d results, want 2", manager.messages)
+	if n := manager.messages.Load(); n != 2 {
+		t.Fatalf("the manager read %d results, want 2", n)
 	}
 	if len(heard.got) != 1 {
 		t.Fatalf("the voice read %d results, want 1: the late result from before the pause must not reach it", len(heard.got))

@@ -48,6 +48,26 @@ type storeMock struct {
 	errorMessage            map[string]string
 	canonicalizeGeneration  map[string]int
 	summaryWriteGenerations []int
+	// sealWaitLog is, in order, each end that owes a refinement ("owed
+	// <id>"), each start of a refinement attempt ("start <id>") and each
+	// refinement claim ("claim <id>").
+	sealWaitLog []string
+
+	// The claims handed out (claims_mock_test.go): the minter row of each
+	// session and back, the newest refinement and summary start of each
+	// session, the generation each summary start and each refinement claim
+	// read, and each session's refinement_error.
+	mintRows               map[string]string
+	mintSessions           map[string]string
+	refinementClaims       map[string]storage.RefinementClaim
+	summaryClaims          map[string]storage.SummaryClaim
+	summaryClaimGeneration map[string]int
+	claimGeneration        map[string]int
+	refinementError        map[string]string
+	// startRefinementErr and startSummaryErr, when set, fail every
+	// StartRefinement and StartSummary.
+	startRefinementErr error
+	startSummaryErr    error
 
 	endSessionErr         error
 	endSessionCalls       int
@@ -76,10 +96,17 @@ func newStoreMock() *storeMock {
 		transcriptSource:       map[string]string{},
 		errorMessage:           map[string]string{},
 		canonicalizeGeneration: map[string]int{},
+		mintRows:               map[string]string{},
+		mintSessions:           map[string]string{},
+		refinementClaims:       map[string]storage.RefinementClaim{},
+		summaryClaims:          map[string]storage.SummaryClaim{},
+		summaryClaimGeneration: map[string]int{},
+		claimGeneration:        map[string]int{},
+		refinementError:        map[string]string{},
 	}
 }
 
-func (s *storeMock) CreateSession(id string, startedAt time.Time) error {
+func (s *storeMock) CreateSession(id string, startedAt time.Time, _ ...storage.CreateOption) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[id] = startedAt
@@ -90,8 +117,8 @@ func (s *storeMock) CreateSession(id string, startedAt time.Time) error {
 
 // CreateTestSession is CreateSession for a test session, as the store makes
 // one.
-func (s *storeMock) CreateTestSession(id string, startedAt time.Time) error {
-	if err := s.CreateSession(id, startedAt); err != nil {
+func (s *storeMock) CreateTestSession(id string, startedAt time.Time, opts ...storage.CreateOption) error {
+	if err := s.CreateSession(id, startedAt, opts...); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -99,6 +126,9 @@ func (s *storeMock) CreateTestSession(id string, startedAt time.Time) error {
 	s.test[id] = true
 	return nil
 }
+
+// RecordingStarted keeps nothing: these tests read no recovery.
+func (*storeMock) RecordingStarted(string) error { return nil }
 
 func (s *storeMock) TestSession(id string) (bool, error) {
 	s.mu.Lock()
@@ -109,7 +139,9 @@ func (s *storeMock) TestSession(id string) (bool, error) {
 // RecordSessionClose keeps nothing: these tests read no recovery.
 func (s *storeMock) RecordSessionClose(string, time.Time) error { return nil }
 
-func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string) error {
+// EndSession ends the session; with storage.OwesRefinement it logs the mark
+// the real store writes in the same statement ("owed <id>").
+func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string, opts ...storage.EndOption) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.endSessionCalls++
@@ -118,6 +150,9 @@ func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string) erro
 	}
 	s.status[id] = "ended"
 	s.audio[id] = audioPath
+	if slices.Contains(opts, storage.OwesRefinement) {
+		s.sealWaitLog = append(s.sealWaitLog, "owed "+id)
+	}
 	return nil
 }
 
@@ -132,7 +167,11 @@ func TestStoreMockSeparatesSessionAndSummaryStatus(t *testing.T) {
 	if err := store.EndSession("session", started.Add(time.Minute), "session.mp3", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("session", "title", "summary", storage.SummaryCompleted, "default", "{}", "model", 0); err != nil {
+	claim, err := store.StartSummary("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSummary(claim, storage.SummaryReadAt(0), storage.SummaryFields{Title: "title", Summary: "summary", Preset: "default", SpeakerNames: "{}", Model: "model"}); err != nil {
 		t.Fatal(err)
 	}
 	store.mu.Lock()
@@ -160,67 +199,28 @@ func (s *storeMock) GetSegments(sessionID string) ([]transcribe.Segment, error) 
 	return list, nil
 }
 
-func (s *storeMock) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, _, model string, generation int) error {
+// storeSummaryAt stores f as the session's completed summary only while
+// generation is the session's transcript generation, as the store does; the
+// caller (UpdateSummary) has checked the claim.
+func (s *storeMock) storeSummaryAt(sessionID string, f storage.SummaryFields, generation int) error { //nolint:gocritic // hugeParam: SummaryFields is the value the write stores, and callers pass a literal
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.summaryWriteGenerations = append(s.summaryWriteGenerations, generation)
 	if generation != s.canonicalizeGeneration[sessionID] {
 		return sql.ErrNoRows
 	}
-	s.title[sessionID] = title
-	s.summary[sessionID] = summary
-	s.summaryStatus[sessionID] = status
-	s.preset[sessionID] = preset
-	s.summaryModel[sessionID] = model
+	s.title[sessionID] = f.Title
+	s.summary[sessionID] = f.Summary
+	s.summaryStatus[sessionID] = storage.SummaryCompleted
+	s.preset[sessionID] = f.Preset
+	s.summaryModel[sessionID] = f.Model
 	return nil
 }
 
-// UpdateSummaryAtRead is UpdateSummaryAtGeneration at read's generation, as
-// the store does.
-func (s *storeMock) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error {
-	return s.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, read.Generation)
-}
-
-// StartSummary keeps the title and summary, as the store does, and returns
-// the summary attempt it started.
-func (s *storeMock) StartSummary(sessionID string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.summaryStatus[sessionID] = storage.SummaryRunning
-	if s.summaryAttempts == nil {
-		s.summaryAttempts = map[string]int{}
-	}
-	s.summaryAttempts[sessionID]++
-	return s.summaryAttempts[sessionID], nil
-}
-
-// StartEmptySummary marks the summary running, as the store does.
-func (s *storeMock) StartEmptySummary(sessionID string) (int, error) {
-	return s.StartSummary(sessionID)
-}
-
-// CompleteWithoutSummarizerAtGeneration completes the summary empty, as the
-// store does.
-func (s *storeMock) CompleteWithoutSummarizerAtGeneration(sessionID string, generation int) error {
-	return s.UpdateSummaryAtGeneration(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", generation)
-}
-
-// ReleaseSummary puts the summary back to pending while attempt is still its
-// own and running, as the store does.
-func (s *storeMock) ReleaseSummary(sessionID string, attempt int) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.summaryStatus[sessionID] != storage.SummaryRunning || s.summaryAttempts[sessionID] != attempt {
-		return false, nil
-	}
-	s.summaryStatus[sessionID] = storage.SummaryPending
-	return true, nil
-}
-
-// FailSummaryAtGeneration keeps the title and summary, and fails the summary
-// only while generation is the session's transcript generation, as the store
-// does.
-func (s *storeMock) FailSummaryAtGeneration(sessionID, errMsg string, generation int) (storage.Session, error) {
+// failSummaryAt keeps the title and summary, and fails the summary only
+// while generation is the session's transcript generation, as the store
+// does; the caller (FailSummary) has checked the claim.
+func (s *storeMock) failSummaryAt(sessionID, errMsg string, generation int) (storage.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if generation != s.canonicalizeGeneration[sessionID] {
@@ -261,49 +261,12 @@ func (s *storeMock) CountSegments(sessionID string) (int, error) {
 	return len(s.segments[sessionID]), nil
 }
 
-func (s *storeMock) UpdateRefinementAtGeneration(sessionID, transcript, status, model string, _ int) error {
+// sealWaits returns the log of the marks (owed by an end, or by
+// RefineSession) and the claims.
+func (s *storeMock) sealWaits() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refinementStatus[sessionID] = status
-	s.refinementModel[sessionID] = model
-	if transcript != "" {
-		s.refinedTranscript[sessionID] = transcript
-	}
-	return nil
-}
-
-func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model string, _ []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if generation != s.canonicalizeGeneration[sessionID] {
-		return 0, sql.ErrNoRows
-	}
-	s.refinementStatus[sessionID] = storage.RefinementCompleted
-	s.refinementModel[sessionID] = model
-	s.refinedTranscript[sessionID] = transcript
-	s.canonicalTranscript[sessionID] = transcript
-	s.transcriptSource[sessionID] = storage.TranscriptSourceRefined
-	s.segments[sessionID] = make([]transcribe.Segment, len(segments))
-	for i, segment := range segments {
-		s.segments[sessionID][i] = transcribe.Segment{
-			Speaker: segment.Speaker, Text: segment.Text, StartTime: segment.Start, EndTime: segment.End,
-			TranscriptRevision: 1, RecordingPath: segment.RecordingPath, RecordingSHA256: segment.RecordingSHA256,
-		}
-	}
-	return 1, nil
-}
-
-// ClaimRefinement claims the refinement only while the session still names
-// audioPath, as the real store does.
-func (s *storeMock) ClaimRefinement(sessionID, audioPath string) (int, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if audioPath == "" || s.audio[sessionID] != audioPath || s.test[sessionID] {
-		return 0, false, nil
-	}
-	s.refinementStatus[sessionID] = "running"
-	delete(s.refinedTranscript, sessionID)
-	return s.canonicalizeGeneration[sessionID], true, nil
+	return slices.Clone(s.sealWaitLog)
 }
 
 func (s *storeMock) GetRefinement(sessionID string) (string, string, error) {
@@ -1105,7 +1068,7 @@ func TestManager_SilenceEndOfAManualSessionRestoresTheTimeout(t *testing.T) {
 // Test helpers: start a session directly, and read the current one.
 func (m *Manager) ensureSessionStarted(now time.Time) error {
 	m.mu.Lock()
-	_, err := m.claimSessionLocked(now)
+	_, err := m.claimSessionLocked(now, sealedEpoch{})
 	return err
 }
 
@@ -1130,8 +1093,16 @@ func TestManager_StartSession_RecorderFailureRollsBack(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.endSessionCalls != 1 {
-		t.Fatalf("expected EndSession rollback to be called once, got %d", store.endSessionCalls)
+	if store.endSessionCalls != 0 {
+		t.Fatalf("the start whose recorder failed ended its session %d time(s); want it discarded, not ended", store.endSessionCalls)
+	}
+	for id, status := range store.status {
+		if status != storage.SessionDiscarded {
+			t.Fatalf("the start whose recorder failed left session %s %q; want it discarded", id, status)
+		}
+	}
+	if len(store.status) != 1 {
+		t.Fatalf("control: the start made %d session(s); want one", len(store.status))
 	}
 }
 
@@ -1308,7 +1279,7 @@ func TestManager_GenerateSummary_TriggersSyncWhenSummarizerMissing(t *testing.T)
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetSyncer(syncerMock{called: syncCalled})
 
-	manager.generateSummary(context.Background(), "session-no-summarizer", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session-no-summarizer", time.Time{})
 
 	select {
 	case got := <-syncCalled:
@@ -1341,7 +1312,7 @@ func TestManager_GenerateSummary_TriggersSyncAfterSummaryCompleted(t *testing.T)
 	manager := NewManager(store, nil, summarizerMock{called: summaryCalled}, nil, NewDetector(time.Hour), 0)
 	manager.SetSyncer(syncerMock{called: syncCalled})
 
-	manager.generateSummary(context.Background(), "session-with-summary", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session-with-summary", time.Time{})
 
 	select {
 	case <-summaryCalled:
@@ -1373,7 +1344,7 @@ func TestManager_GenerateSummary_TriggersPublisherAfterSummaryCompleted(t *testi
 	manager := NewManager(store, nil, summarizerMock{called: summaryCalled}, nil, NewDetector(time.Hour), 0)
 	manager.SetEventPublisher(publisherMock{called: publishCalled})
 
-	manager.generateSummary(context.Background(), "session-with-publish", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session-with-publish", time.Time{})
 
 	select {
 	case <-summaryCalled:
@@ -1539,6 +1510,71 @@ func TestWaitForLifecyclePublishesHonorsContext(t *testing.T) {
 	close(release)
 	if err := manager.WaitForLifecyclePublishes(context.Background()); err != nil {
 		t.Fatalf("WaitForLifecyclePublishes after release: %v", err)
+	}
+}
+
+// TestWaitForLifecyclePublishesHonorsContextWhileAnEndRuns fails if
+// WaitForLifecyclePublishes, waiting for a session end under way, returns no
+// sooner than that end: here the end waits for a flush whose store write is
+// held, and a shutdown must go on at its deadline. The control is the same
+// wait once the end returned.
+func TestWaitForLifecyclePublishesHonorsContextWhileAnEndRuns(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		name := "control: the end returned"
+		if running {
+			name = "the end is under way"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+			defer manager.detector.OnSpeech()
+			if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "Held")); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := holdFirstAppend(store)
+			defer release()
+			flushed := make(chan error, 1)
+			go func() { flushed <- manager.UtteranceEnd(nil) }()
+			waitClosed(t, entered, "the flush to store its word")
+			ended := make(chan error, 1)
+			go func() { ended <- manager.endCurrentSession(context.Background()) }()
+			if !waitForManager(manager, func() bool { return manager.endsRunning == 1 }) {
+				t.Fatal("control: the end is not under way")
+			}
+			if !running {
+				release()
+				if err := receive(t, ended, "the end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			waited := make(chan error, 1)
+			go func() { waited <- manager.WaitForLifecyclePublishes(ctx) }()
+			select {
+			case err := <-waited:
+				if running && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("WaitForLifecyclePublishes = %v, want its deadline while the end runs", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("WaitForLifecyclePublishes is still blocked 2 s past its deadline, while an end runs")
+			}
+			release()
+			if err := receive(t, flushed, "the flush"); err != nil {
+				t.Fatal(err)
+			}
+			if running {
+				if err := receive(t, ended, "the end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -1788,7 +1824,7 @@ func TestManager_GenerateSummary_StoresErrorOnFailure(t *testing.T) {
 	summarizer := failingSummarizerMock{err: errors.New("gemini json completion: 401 invalid API key")}
 	manager := NewManager(store, nil, summarizer, nil, NewDetector(time.Hour), 0)
 
-	manager.generateSummary(context.Background(), "sess-err", time.Now().UTC())
+	_ = manager.generateSummary(context.Background(), "sess-err", time.Now().UTC())
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -1811,7 +1847,7 @@ func TestManager_GenerateSummary_BroadcastsSyncConnectedOnSuccess(t *testing.T) 
 	manager := NewManager(store, nil, nil, hub, NewDetector(time.Hour), 0)
 	manager.SetSyncer(syncerMock{called: syncCalled})
 
-	manager.generateSummary(context.Background(), "session-sync-connected", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session-sync-connected", time.Time{})
 
 	select {
 	case <-syncCalled:
@@ -1946,8 +1982,8 @@ func TestManager_RefinementDoesNotStartOnAudioGCRemoved(t *testing.T) {
 	transcriber := &fileTranscriber{}
 	manager := NewManager(store, nil, nil, &hubMock{}, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
-	if err := manager.RefineSession(context.Background(), id, saved, started); err != nil {
-		t.Fatalf("RefineSession: %v", err)
+	if err := manager.RefineSession(context.Background(), id, saved, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the failure it recorded", err)
 	}
 
 	if n := transcriber.calls.Load(); n != 0 {
@@ -2471,7 +2507,7 @@ func TestManagerStoresProviderReportedSummaryModel(t *testing.T) {
 		t.Fatalf("AppendSegment: %v", err)
 	}
 	manager := NewManager(store, nil, providerReportingSummarizer{model: providerModel}, nil, NewDetector(time.Hour), 0)
-	manager.generateSummary(context.Background(), sessionID, time.Now().UTC())
+	_ = manager.generateSummary(context.Background(), sessionID, time.Now().UTC())
 
 	if got := store.summaryModel[sessionID]; got != providerModel {
 		t.Fatalf("stored summary model = %q, want provider value %q, not configured %q", got, providerModel, configuredModel)
@@ -2497,7 +2533,9 @@ func TestManagerStoresProviderReportedRefinementModel(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "refined transcript", model: providerModel})
-	manager.runBatchRefinement(context.Background(), sessionID, audioPath)
+	if err := manager.RefineSession(context.Background(), sessionID, audioPath, time.Time{}); err != nil {
+		t.Fatalf("RefineSession: %v", err)
+	}
 
 	if got := store.refinementModel[sessionID]; got != providerModel {
 		t.Fatalf("stored refinement model = %q, want provider value %q, not configured %q", got, providerModel, configuredModel)

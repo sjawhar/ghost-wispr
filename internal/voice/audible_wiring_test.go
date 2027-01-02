@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
@@ -42,14 +43,14 @@ func TestNewLoopHearsItsOutputsAudibleEvents(t *testing.T) {
 	}
 	lines := make(chan timingLine, 4)
 	loop := NewLoop(&LoopConfig{
-		Output:  out,
-		Session: func() string { return "meeting" },
+		Output: out,
 		Timing: func(event, sessionID string, at monoclock.Stamp, kv ...any) {
 			if event == "audible" {
 				lines <- timingLine{event: event, sessionID: sessionID, at: at, kv: kv}
 			}
 		},
 	})
+	loop.Apply(meeting.Started{Session: "meeting", Seq: 1, SettledAt: time.Now()})
 	mu.Lock()
 	got, fn := subscribed, hear
 	mu.Unlock()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -183,14 +184,12 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return v, nil },
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
-		Session:        func() string { return "r5-record" },
-		SessionMark:    func() (string, uint64) { return "r5-record", 1 },
-		SessionOfStart: func(uint64) string { return "r5-record" },
-		Red:            func() bool { return true },
+		Red: func() bool { return true },
 	})
 	t.Cleanup(loop.Close)
+	loop.Apply(meeting.Started{Session: "r5-record", Seq: 1, SettledAt: clock.Now()})
 	wake := func(words string) {
-		loop.OnTranscript(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now()})
+		loop.Heard(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now(), Placement: placedIn("r5-record")})
 	}
 	wake("Wispr, check the first reply")
 	conn := vendor.Connection(t)

@@ -14,11 +14,16 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
+
+// A broken claim of the manager's stream panics in the loop's tests: an
+// epoch decided twice, or an owner whose decision is no longer kept.
+func init() { ownerFaultPanics = true }
 
 // The loop's tests run against these fakes and a test clock: a fake Voice
 // whose conversations record what the loop asks of them, a fake function set,
@@ -844,6 +849,26 @@ type fakeLoopRecorder struct {
 	mu    sync.Mutex
 	items []storage.VoiceItem
 	next  int64
+	// erasures are the spans line deletes erased each session's words in, as
+	// the store keeps them (VoiceErasures).
+	erasures map[string][]storage.ErasedSpan
+}
+
+// VoiceErasures reads the fake's erasure rows of sessionID.
+func (r *fakeLoopRecorder) VoiceErasures(sessionID string) ([]storage.ErasedSpan, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.erasures[sessionID]), nil
+}
+
+// addErasure records that a line delete erased sessionID's words in span.
+func (r *fakeLoopRecorder) addErasure(sessionID string, span storage.ErasedSpan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.erasures == nil {
+		r.erasures = map[string][]storage.ErasedSpan{}
+	}
+	r.erasures[sessionID] = append(r.erasures[sessionID], span)
 }
 
 //nolint:gocritic // hugeParam: Recorder's contract passes the row by value.
@@ -1000,10 +1025,12 @@ type loopRig struct {
 	mu       sync.Mutex
 	enabled  bool
 	closings int
+	// session is the rig's model of the meeting recording now, "" between
+	// two: a result it makes is placed in it, or, with none, undecided in
+	// epoch, which the next start decides (started). seq counts the starts.
 	session  string
 	seq      uint64
-	starts   map[uint64]string
-	settled  map[uint64]time.Time // when each of starts settled, on clock; none for one before the test
+	epoch    uint64
 	start    float64
 	lines    []timingLine
 	notes    []string
@@ -1020,8 +1047,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	t.Helper()
 	r := &loopRig{
 		t: t, clock: fakeclock.New(t, loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
-		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
-		settled: map[uint64]time.Time{},
+		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, epoch: 1,
 	}
 	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
@@ -1039,15 +1065,8 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 		Tap:      r.tap,
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
-		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
-		SessionMark: func() (string, uint64) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			return r.session, r.seq
-		},
-		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
-		StartSettledAt: func(seq uint64) time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.settled[seq] },
-		Timing:         r.timing,
+		Barrier:  func(run func()) { r.l.Apply(meeting.Barrier{Run: run}) },
+		Timing:   r.timing,
 		Notify: func(kind, sessionID string) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -1060,6 +1079,9 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	}
 	r.l = newLoop(cfg, loopOptions{after: r.clock.AfterFunc, logf: r.logf, onAudible: r.onAudible, syncJournal: r.syncJournal})
 	t.Cleanup(r.l.Close)
+	if r.session != "" { // the meeting recording as the test begins
+		r.l.Apply(meeting.Started{Session: r.session, Seq: r.seq, SettledAt: r.clock.Now()})
+	}
 	return r
 }
 
@@ -1228,34 +1250,128 @@ func (r *loopRig) voiceSpeeches() []audio.SpeechEvent {
 	return out
 }
 
-// setSession ends the current recorder session when id is "", or else
-// settles a new start, id, without the session-started hook.
+// setSession starts id as the meeting recording, or, with "", has none
+// record from now on, as while a start is under way: the rig places the
+// results it makes then undecided, in the epoch the next start decides. It
+// tells the loop no end: that is endSession's.
 func (r *loopRig) setSession(id string) {
+	if id != "" {
+		r.started(id)
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.session = id
-	if id != "" {
-		r.seq++
-		r.starts[r.seq], r.settled[r.seq] = id, r.clock.Now()
-	}
+	r.session = ""
 }
 
-// startSession settles a new start, id, and runs the session-started hook.
-func (r *loopRig) startSession(id string) {
-	r.setSession(id)
-	r.mu.Lock()
-	seq := r.seq
-	r.mu.Unlock()
-	r.l.SessionStarted(id, seq)
-}
+// startSession starts id as the meeting recording (started).
+func (r *loopRig) startSession(id string) { r.started(id) }
 
-// endSession ends the current recorder session and runs its hook.
+// endSession ends the meeting recording now, and tells the loop (ended).
 func (r *loopRig) endSession() {
 	r.mu.Lock()
 	id := r.session
-	r.session = ""
 	r.mu.Unlock()
-	r.l.SessionEnded(id)
+	r.ended(id)
+}
+
+// started has id start recording: the loop gets its Started fact, which
+// decides epochs, or, with none given, the rig's open epoch, whose words go to
+// id; the next results of the room are id's.
+func (r *loopRig) started(id string, epochs ...uint64) {
+	r.mu.Lock()
+	r.session = id
+	r.seq++
+	if len(epochs) == 0 {
+		epochs = []uint64{r.epoch}
+		r.epoch++
+	}
+	f := meeting.Started{Session: id, Seq: r.seq, SettledAt: r.clock.Now(), Epochs: epochs}
+	r.mu.Unlock()
+	r.l.Apply(f)
+}
+
+// settled decides the rig's open epoch for id (none with ""), why, as a failed
+// end, a pause or a drop does, and opens the next epoch.
+func (r *loopRig) settled(id string, why meeting.Why) {
+	r.mu.Lock()
+	f := meeting.Settled{Session: id, Epoch: r.epoch, Why: why}
+	r.epoch++
+	r.mu.Unlock()
+	r.l.Apply(f)
+}
+
+// ended tells the loop that id is no longer the meeting recording.
+func (r *loopRig) ended(id string) {
+	r.mu.Lock()
+	if r.session == id {
+		r.session = ""
+	}
+	r.mu.Unlock()
+	r.l.Apply(meeting.Ended{Session: id})
+}
+
+// closed tells the loop that no word can go to id any more.
+func (r *loopRig) closed(id string) { r.l.Apply(meeting.Closed{Session: id}) }
+
+// deleted tells the loop that the end of id discarded it.
+func (r *loopRig) deleted(id string) { r.l.Apply(meeting.Deleted{Session: id}) }
+
+// lost tells the loop that the words of id captured in spans were not stored.
+func (r *loopRig) lost(id string, spans ...meeting.Span) {
+	r.l.Apply(meeting.Lost{Session: id, Spans: spans})
+}
+
+// placement is where the rig's model puts a result's words now: in the meeting
+// recording, or undecided in the open epoch.
+func (r *loopRig) placement() meeting.Placement {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o := meeting.Owner{Kind: meeting.Decided, Session: r.session}
+	if r.session == "" {
+		o = meeting.Owner{Kind: meeting.Undecided, Epoch: r.epoch}
+	}
+	return meeting.Placement{Meeting: o, Before: o, After: o}
+}
+
+// heard delivers tr placed at p.
+func (r *loopRig) heard(tr *Transcript, p *meeting.Placement) {
+	tr.Placement = *p
+	r.l.Heard(tr)
+}
+
+// allSpan is a span that holds every word of the test, and allSpans a line
+// delete of all of a meeting's words. elsewhereSpans is a line deleted
+// elsewhere in the meeting: it holds none of the test's words.
+var (
+	allSpan        = meeting.Span{To: loopBase.Add(24 * time.Hour)}
+	allSpans       = []meeting.Span{allSpan}
+	elsewhereSpans = []meeting.Span{{From: loopBase.Add(-50 * time.Minute), To: loopBase.Add(-49 * time.Minute)}}
+)
+
+// recording is the meeting the rig's model has recording now, "" for none.
+func (r *loopRig) recording() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.session
+}
+
+// place has tr placed where the rig's model puts a result's words as it
+// arrives (placement).
+func (r *loopRig) place(tr *Transcript) *Transcript {
+	tr.Placement = r.placement()
+	return tr
+}
+
+// startHook tells the loop that id started, unless the rig already did
+// (started): a start's fact comes once, as the manager settles it.
+func (r *loopRig) startHook(id string) {
+	r.mu.Lock()
+	told := r.session == id
+	r.mu.Unlock()
+	if !told {
+		r.started(id)
+	}
 }
 
 func (r *loopRig) setEnabled(on bool) {
@@ -1285,7 +1401,7 @@ func (r *loopRig) result(text string, final bool) *Transcript {
 	r.mu.Unlock()
 	now := r.clock.Now()
 	fields := strings.Fields(text)
-	tr := &Transcript{Text: text, IsFinal: final, SpeechFinal: final, Closings: closings, GateOpen: true, At: now, Mono: monoclock.Now().Mono}
+	tr := &Transcript{Text: text, IsFinal: final, SpeechFinal: final, Closings: closings, GateOpen: true, At: now, Mono: monoclock.Now().Mono, Placement: r.placement()}
 	for i, w := range fields {
 		at := now.Add(-time.Duration(len(fields)-i) * 200 * time.Millisecond)
 		ws := start + 0.2*float64(i)
@@ -1299,7 +1415,7 @@ func (r *loopRig) result(text string, final bool) *Transcript {
 
 // hear delivers a result of text.
 func (r *loopRig) hear(text string, final bool) {
-	r.l.OnTranscript(r.result(text, final))
+	r.l.Heard(r.result(text, final))
 }
 
 // waitOpen returns the next conversation the voice opened.

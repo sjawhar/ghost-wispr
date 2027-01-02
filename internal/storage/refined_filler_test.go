@@ -25,7 +25,7 @@ func TestDeleteRefinedBatchOnlyFiller(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "h", Ordinal: 1, Text: "Um,", Start: 2, End: 2.2},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "h", Ordinal: 2, Text: "After.", Start: 3, End: 4},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestDeleteRefinedRepeatedFillerKeepsOtherOccurrence(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "h", Ordinal: 0, Text: "Um,", Start: 0, End: 0.2},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "h", Ordinal: 1, Text: "Um,", Start: 1, End: 1.2},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}

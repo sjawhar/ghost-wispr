@@ -32,7 +32,7 @@ func TestDeleteRefinedSegmentTextRemovesTextEverywhere(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-everywhere", "recording.mp3", "recording-sha")
-	if err := store.UpdateSummaryAtGeneration("text-everywhere", "private deletion token title", "summary names private deletion token", SummaryCompleted, "default", `{"1":{"name":"private deletion token","confidence":"mentioned"}}`, "", 0); err != nil {
+	if err := storeSummaryForTest(store, "text-everywhere", SummaryFields{Title: "private deletion token title", Summary: "summary names private deletion token", Preset: "default", SpeakerNames: `{"1":{"name":"private deletion token","confidence":"mentioned"}}`, Model: ""}); err != nil {
 		t.Fatalf("set summary: %v", err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET envoy_publish_status = ?, sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder' WHERE id = ?`,
@@ -291,7 +291,7 @@ func mergedSessionWithSecretAfter(t *testing.T, store *SQLiteStore, beforeMerge 
 			t.Fatal(err)
 		}
 	}
-	if err := store.UpdateSummaryAtGeneration("source-a", "About "+mergedSourceSecret, "The summary of "+mergedSourceSecret+".", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "source-a", SummaryFields{Title: "About " + mergedSourceSecret, Summary: "The summary of " + mergedSourceSecret + ".", Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET refined_transcript = ?, refinement_status = ? WHERE id = 'source-a'`, "alpha stays. The "+mergedSourceSecret+" words.", RefinementCompleted); err != nil {
@@ -317,7 +317,7 @@ func mergedSessionWithSecretAfter(t *testing.T, store *SQLiteStore, beforeMerge 
 		{RecordingPath: "recording-source-a.mp3", RecordingSHA256: "a-sha", FirstWordOrdinal: 1, LastWordOrdinal: 1, Text: words[1].Text, Start: 2, End: 4},
 		{RecordingPath: "recording-source-b.mp3", RecordingSHA256: "b-sha", RecordingOrdinal: 1, FirstWordOrdinal: 0, LastWordOrdinal: 0, Text: words[2].Text, Start: 0, End: 2},
 	}
-	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "nova-3", words, segments, 0)
+	revision, _, err := publishRefinementForTest(store, "merged", RefinedTranscript(words), "nova-3", words, segments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,16 +342,27 @@ func TestDeleteRefinedSegmentTextFencesStaleRefinementAndSummary(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-fence", "recording.mp3", "recording-sha")
-	if _, err := store.StartSummary("text-fence"); err != nil {
+	// Started before the deletion; a running refinement would refuse it.
+	// Never claimed, so its publish is refused by refinement_status =
+	// 'running', not by the deletion's generation: the generation fence of a
+	// claimed attempt is TestAnAttemptRunningAtAnUntimedDeletionWritesNothing's.
+	staleRefinement, err := store.StartRefinement("text-fence", OwesRefinement)
+	if err != nil {
 		t.Fatal(err)
 	}
+	staleSummary, err := store.StartSummary("text-fence", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRead := readForTest(t, store, "text-fence")
 	if err := store.DeleteRefinedSegmentText("text-fence", segments[1].ID, revision); err != nil {
 		t.Fatalf("DeleteRefinedSegmentText: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("text-fence", "stale private deletion token", RefinementCompleted, "", 0); err == nil {
+	staleWords := []RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "recording-sha", Text: "stale private deletion token", End: 1}}
+	if _, _, err := store.PublishRefinement(staleRefinement, "stale private deletion token", "", staleWords, nil); err == nil {
 		t.Error("a refinement started before Delete text stored its transcript")
 	}
-	if err := store.UpdateSummaryAtGeneration("text-fence", "stale", "stale private deletion token", SummaryCompleted, "default", "{}", "", 0); err == nil {
+	if err := store.UpdateSummary(staleSummary, staleRead, SummaryFields{Title: "stale", Summary: "stale private deletion token", Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Error("a summary started before Delete text stored its summary")
 	}
 	session := storeSession(t, store, "text-fence")
@@ -431,21 +442,27 @@ func TestASpliceMovesTheTextDeletionSpansAfterIt(t *testing.T) {
 func TestDeleteTextFencesMergedSourcesToo(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
-	claimedAt, claimed, err := 0, false, error(nil)
+	var refinement RefinementClaim
+	var summary SummaryClaim
+	var refinementErr, summaryErr error
 	target := mergedSessionWithSecretAfter(t, store, func() {
-		claimedAt, claimed, err = store.ClaimRefinement("source-a", "recording-source-a.mp3")
+		refinement, refinementErr = startAndClaimRefinementForTest(store, "source-a")
+		summary, summaryErr = store.StartSummary("source-a", nil)
 	})
-	if err != nil || !claimed {
-		t.Fatalf("claim the source's refinement before the merge = %v, %v", claimed, err)
+	if refinementErr != nil {
+		t.Fatalf("claim the source's refinement before the merge: %v", refinementErr)
+	}
+	if summaryErr != nil {
+		t.Fatalf("start the source's summary before the merge: %v", summaryErr)
 	}
 	if err := store.DeleteRefinedSegmentText("merged", target.id, target.revision); err != nil {
 		t.Fatalf("DeleteRefinedSegmentText: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("source-a", "stale "+mergedSourceSecret, RefinementCompleted, "", claimedAt); err == nil {
-		t.Error("a refinement of a merged source started before Delete text stored its transcript")
+	if _, _, err := store.PublishRefinement(refinement, "stale "+mergedSourceSecret, "", nil, nil); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("a refinement of a merged source started before Delete text stored its transcript: %v, want ErrSuperseded", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("source-a", "stale", "stale "+mergedSourceSecret, SummaryCompleted, "default", "{}", "", 0); err == nil {
-		t.Error("a summary of a merged source started before Delete text stored its summary")
+	if err := store.UpdateSummary(summary, SummaryReadAt(0), SummaryFields{Title: "stale", Summary: "stale " + mergedSourceSecret, Preset: "default", SpeakerNames: "{}"}); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("a summary of a merged source started before Delete text stored its summary: %v, want ErrSuperseded", err)
 	}
 	if source := storeSession(t, store, "source-a"); strings.Contains(source.RefinedTranscript+source.Summary, mergedSourceSecret) {
 		t.Errorf("stale words returned to the merged source: refined %q summary %q", source.RefinedTranscript, source.Summary)

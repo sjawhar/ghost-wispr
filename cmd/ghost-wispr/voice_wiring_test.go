@@ -13,6 +13,7 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -48,14 +49,18 @@ func TestEveryGateClosingTellsTheVoice(t *testing.T) {
 	}
 }
 
+// heardTranscripts is a voice that keeps each result it hears, through the
+// session manager's stream of meeting facts, and each UtteranceEnd, which
+// the transcript callback hands it directly.
 type heardTranscripts struct {
+	closingsHeard
 	mu     sync.Mutex
 	got    []voice.Transcript
 	ends   []bool
 	endAts []time.Time
 }
 
-func (h *heardTranscripts) OnTranscript(t *voice.Transcript) {
+func (h *heardTranscripts) Heard(t *voice.Transcript) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.got = append(h.got, *t)
@@ -68,22 +73,29 @@ func (h *heardTranscripts) OnUtteranceEnd(closings int, open bool, _ time.Time, 
 	h.endAts = append(h.endAts, at.Wall)
 }
 
-// slowManager is a session manager whose work on each result and each
-// UtteranceEnd takes d, as the start of a recording session on the Pi's
+// results is how many results h heard.
+func (h *heardTranscripts) results() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.got)
+}
+
+// slowManager is the session manager with its work on each result and each
+// UtteranceEnd taking d longer, as the start of a recording session on slow
 // storage can.
 type slowManager struct {
-	session.LifecycleManager
+	*session.Manager
 	d time.Duration
 }
 
-func (m slowManager) Message(*api.MessageResponse) error {
+func (m slowManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
 	time.Sleep(m.d)
-	return nil
+	return m.Manager.MessageKeptOn(stream, mr, carry)
 }
 
-func (m slowManager) UtteranceEnd(*api.UtteranceEndResponse) error {
+func (m slowManager) UtteranceEnd(ur *api.UtteranceEndResponse) error {
 	time.Sleep(m.d)
-	return nil
+	return m.Manager.UtteranceEnd(ur)
 }
 
 // TestTheVoiceHearsEachSignalWhenItsCallbackBegins fails if a Deepgram result
@@ -92,12 +104,13 @@ func (m slowManager) UtteranceEnd(*api.UtteranceEndResponse) error {
 // of a recording session that work starts the session; the stamp is taken
 // before it, so it is callback-entry time, not the time Deepgram's transport
 // delivered the signal (TestASlowCallbackDelaysTheNextStamp shows a slow
-// earlier callback delays it).
+// earlier callback delays it). The result reaches the voice through the
+// manager's stream of meeting facts, after that work.
 func TestTheVoiceHearsEachSignalWhenItsCallbackBegins(t *testing.T) {
 	runParallel(t)
 	const work = 200 * time.Millisecond
 	heard := &heardTranscripts{}
-	cb := transcriptCallback{manager: slowManager{d: work}, voice: heard}
+	cb := transcriptCallback{manager: slowManager{Manager: voiceThroughAManager(t, heard), d: work}, voice: heard}
 	mr := deepgramResult(t, `{"is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"Wispr, hello.","words":[
 		{"word":"wispr","punctuated_word":"Wispr,","start":1.0,"end":1.3},
 		{"word":"hello","punctuated_word":"hello.","start":1.4,"end":1.8}]}]}}`)
@@ -109,6 +122,7 @@ func TestTheVoiceHearsEachSignalWhenItsCallbackBegins(t *testing.T) {
 	if err := cb.UtteranceEnd(&api.UtteranceEndResponse{}); err != nil {
 		t.Fatal(err)
 	}
+	waitUntil(t, "the result at the voice", func() bool { return heard.results() > 0 })
 	heard.mu.Lock()
 	defer heard.mu.Unlock()
 	if len(heard.got) != 1 || len(heard.endAts) != 1 {
@@ -132,7 +146,7 @@ func TestASlowCallbackDelaysTheNextStamp(t *testing.T) {
 	runParallel(t)
 	const work = 200 * time.Millisecond
 	heard := &heardTranscripts{}
-	cb := transcriptCallback{manager: slowManager{d: work}, voice: heard}
+	cb := transcriptCallback{manager: slowManager{Manager: voiceThroughAManager(t, heard), d: work}, voice: heard}
 	first := deepgramResult(t, `{"is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"First.","words":[
 		{"word":"first","punctuated_word":"First.","start":0.0,"end":0.4}]}]}}`)
 	second := deepgramResult(t, `{"is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"Second.","words":[
@@ -146,6 +160,7 @@ func TestASlowCallbackDelaysTheNextStamp(t *testing.T) {
 	if err := cb.Message(second); err != nil {
 		t.Fatal(err)
 	}
+	waitUntil(t, "both results at the voice", func() bool { return heard.results() >= 2 })
 	heard.mu.Lock()
 	defer heard.mu.Unlock()
 	if len(heard.got) != 2 {
@@ -157,14 +172,22 @@ func TestASlowCallbackDelaysTheNextStamp(t *testing.T) {
 }
 
 // TestTheVoiceHearsEveryTranscriptWithTheGateStamp fails if a Deepgram result
-// reaches the session manager but not the voice, or reaches it without its
-// words, its final and endpoint flags, its Finalize flag, or the gate's stamp
-// at its arrival.
+// the session manager keeps does not reach the voice, through its stream of
+// meeting facts, or reaches it without its words, its final and endpoint
+// flags, its Finalize flag, the gate's stamp at its arrival, or where the
+// manager placed its words; or if a result the manager took with no carry of
+// the voice's, which never reached the transcript callback, reaches it.
 func TestTheVoiceHearsEveryTranscriptWithTheGateStamp(t *testing.T) {
 	capture := newCaptureGate(nil, nil, nil)
 	heard := &heardTranscripts{}
-	cb := transcriptCallback{voice: heard, stamp: capture.voiceStamp}
+	manager := voiceThroughAManager(t, heard)
+	cb := transcriptCallback{manager: manager, voice: heard, stamp: capture.voiceStamp}
 
+	if err := manager.Message(deepgramResult(t, `{"is_final":true,"channel":{"alternatives":[{"transcript":"Left out.","words":[
+		{"word":"left","punctuated_word":"Left","start":0.2,"end":0.4},
+		{"word":"out","punctuated_word":"out.","start":0.4,"end":0.7}]}]}}`)); err != nil {
+		t.Fatal(err)
+	}
 	var mr api.MessageResponse
 	if err := json.Unmarshal([]byte(`{"is_final":true,"speech_final":true,"from_finalize":true,"channel":{"alternatives":[{"transcript":"Wispr, hello.","words":[
 		{"word":"wispr","punctuated_word":"Wispr,","start":1.0,"end":1.3,"speaker":2},
@@ -178,14 +201,18 @@ func TestTheVoiceHearsEveryTranscriptWithTheGateStamp(t *testing.T) {
 	if err := cb.UtteranceEnd(&api.UtteranceEndResponse{}); err != nil {
 		t.Fatal(err)
 	}
+	waitUntil(t, "the result at the voice", func() bool { return heard.results() > 0 })
 	heard.mu.Lock()
 	defer heard.mu.Unlock()
 	if len(heard.got) != 1 {
-		t.Fatalf("the voice heard %d results, want 1", len(heard.got))
+		t.Fatalf("the voice heard %d results, want 1: the callback's", len(heard.got))
 	}
 	got := heard.got[0]
 	if got.Text != "Wispr, hello." || !got.IsFinal || !got.SpeechFinal || !got.FromFinalize || got.Closings != 1 || got.GateOpen {
 		t.Errorf("heard %+v; want the text, final, speech final, from finalize, closings 1, gate closed", got)
+	}
+	if k := got.Placement.Meeting.Kind; k != meeting.Decided && k != meeting.Undecided {
+		t.Errorf("heard the result placed %+v, want where the manager placed its words", got.Placement)
 	}
 	want := []voice.Word{{Text: "Wispr,", Speaker: 2, Start: 1.0, End: 1.3}, {Text: "hello.", Speaker: 2, Start: 1.4, End: 1.8}}
 	if !slices.Equal(got.Words, want) {
@@ -316,12 +343,12 @@ func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Output:  out,
-				Tap:     tap,
-				Red:     func() bool { return !capture.isClosed() },
-				Session: func() string { return "meeting-1" },
+				Output: out,
+				Tap:    tap,
+				Red:    func() bool { return !capture.isClosed() },
 			})
 			t.Cleanup(loop.Close)
+			oneMeeting("meeting-1").tell(loop)
 			link := &voiceLink{}
 			link.set(loop)
 			wireVoiceToCapture(capture, link)
@@ -394,12 +421,12 @@ func TestVoiceTapDropsAFrameAdmittedBeforeALightCheckClosed(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
 			loop := voice.NewLoop(&voice.LoopConfig{
-				Output:  out,
-				Tap:     tap,
-				Red:     func() bool { return !capture.isClosed() },
-				Session: func() string { return "meeting-1" },
+				Output: out,
+				Tap:    tap,
+				Red:    func() bool { return !capture.isClosed() },
 			})
 			t.Cleanup(loop.Close)
+			oneMeeting("meeting-1").tell(loop)
 			link := &voiceLink{}
 			link.set(loop)
 			wireVoiceToCapture(capture, link)

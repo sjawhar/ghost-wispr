@@ -12,12 +12,14 @@ import (
 	"sync"
 	"time"
 
+	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 	"github.com/google/uuid"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/erase"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -137,26 +139,24 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	// (wallClock), and captures it as the unit does, so both run at its pace.
 	tap := voice.NewTap()
 	r.loop = voice.NewLoop(&voice.LoopConfig{
-		Voice:          func() (voice.Voice, error) { return logged, nil },
-		Enabled:        func() bool { return true },
-		Tools:          loggedTools{Tools: functions, log: rc.log},
-		Recorder:       store,
-		Tap:            tap,
-		Output:         r.output,
-		Detector:       transcript.New(cfg.Voice.WakePhrases),
-		Session:        r.sessions.settled,
-		SessionMark:    r.sessions.mark,
-		SessionOfStart: r.sessions.ofStart,
-		StartSettledAt: r.sessions.settledAt,
-		Red:            r.sessions.recording,
-		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
-		Notice:         dryNotice(rc.log),
+		Voice:    func() (voice.Voice, error) { return logged, nil },
+		Enabled:  func() bool { return true },
+		Tools:    loggedTools{Tools: functions, log: rc.log},
+		Recorder: store,
+		Tap:      tap,
+		Output:   r.output,
+		Detector: transcript.New(cfg.Voice.WakePhrases),
+		Red:      r.sessions.recording,
+		Timing:   replayTiming(voiceTiming(rc.logger), rc.log),
+		Notice:   dryNotice(rc.log),
 		// The loop's lines go to the replay's redacted output.
 		Logf: rc.logf,
 	})
-	r.sessions.started, r.sessions.ended = r.loop.SessionStarted, r.loop.SessionEnded
+	// The sessions hand the loop each start and end, and each result the
+	// transcript takes, in their order, as the session manager's stream does.
+	r.sessions.tell(r.loop)
 	r.room = audio.NewOutput(audio.OutputConfig{Device: rc.card, Open: r.loopback.Playback})
-	keeper := &transcriptKeeper{store: store, log: rc.log, session: r.sessions.settled, logf: rc.logf}
+	keeper := &transcriptKeeper{store: store, log: rc.log, sessions: &r.sessions, logf: rc.logf}
 	if r.capture, err = startReplayCapture(ctx, rc.store, gate, r.loopback, rc.card, tap, keeper, r.loop, projects, rc.scratch, rc.logf, rc.live); err != nil {
 		return nil, err
 	}
@@ -303,7 +303,7 @@ func (w roomWriter) Write(p []byte) (int, error) {
 // active while it plays, its start told to the loop before its audio plays,
 // its replies delivered at their times, and its end, once its audio has
 // played to the plan's end, told to the loop, as the session manager's
-// hooks do. It returns how long the room's audio played.
+// stream tells them. It returns how long the room's audio played.
 func (r *replayRig) play(ctx context.Context, clock replayClock, session *replaySession, plan *replayPlan, room *roomAudio, from time.Duration, replies []corpusReply) (time.Duration, error) {
 	plan.start = clock.Now()
 	started := session.startedAt
@@ -425,48 +425,88 @@ func (r *replayRecord) heardIn(session string, n int) string {
 	return strings.Join(parts, " / ")
 }
 
-// replaySessions are the recorder sessions a replay plays, as the session
-// manager reports them to the loop.
+// replaySessions are the recorder sessions a replay plays, told to the loop
+// as the session manager's stream of meeting facts tells it: each start and
+// end (Apply), and each result the replay's transcript takes, placed in the
+// session that plays then (heard), in the order they happen.
 type replaySessions struct {
+	// order holds each hand-off to the loop in the order the sessions and
+	// the results come; the loop may read the sessions (recording) while it
+	// takes one, so mu is never held across it.
+	order   sync.Mutex
 	mu      sync.Mutex
 	current string
 	// last is the session that plays, or that played last: the voice's
 	// work after a session's end belongs to it.
-	last    string
-	starts  uint64
-	ids     map[uint64]string
-	at      map[uint64]time.Time // when each of starts settled
-	started func(sessionID string, seq uint64)
-	ended   func(sessionID string)
+	last   string
+	starts uint64
+	loop   meetingVoice
 }
 
-// begin makes id the session that records, and tells the loop it started.
+// meetingVoice is the loop as the session manager's stream reaches it.
+type meetingVoice interface {
+	Heard(t *voice.Transcript)
+	Apply(f any)
+}
+
+// tell makes loop the voice the sessions and results are told to.
+func (s *replaySessions) tell(loop meetingVoice) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loop = loop
+}
+
+// begin makes id the session that records, and tells the loop it started,
+// on the wall clock the loop reads.
 func (s *replaySessions) begin(id string) {
+	s.order.Lock()
+	defer s.order.Unlock()
 	s.mu.Lock()
 	s.current, s.last = id, id
 	s.starts++
-	if s.ids == nil {
-		s.ids, s.at = map[uint64]string{}, map[uint64]time.Time{}
-	}
-	s.ids[s.starts], s.at[s.starts] = id, time.Now()
-	seq := s.starts
-	started := s.started
+	started := meeting.Started{Session: id, Seq: s.starts, SettledAt: time.Now()}
+	loop := s.loop
 	s.mu.Unlock()
-	if started != nil {
-		started(id, seq)
+	if loop != nil {
+		loop.Apply(started)
 	}
 }
 
-// end ends id's meeting, then saves its end (save), then tells the loop, in
-// that order, as the session manager does.
+// end ends id's meeting, then saves its end (save), then tells the loop it
+// ended and that no word goes to it any more, in that order, as the session
+// manager does.
 func (s *replaySessions) end(id string, save func()) {
+	s.order.Lock()
+	defer s.order.Unlock()
 	s.mu.Lock()
 	s.current = ""
-	ended := s.ended
+	loop := s.loop
 	s.mu.Unlock()
 	save()
-	if ended != nil {
-		ended(id)
+	if loop != nil {
+		loop.Apply(meeting.Ended{Session: id})
+		loop.Apply(meeting.Closed{Session: id})
+	}
+}
+
+// heard takes a result of the live transcription: keep keeps it in the
+// session that plays ("" between sessions, where no session keeps it), and
+// the loop hears it with every word placed there, with the carry the
+// transcript callback gave it. Between sessions no meeting stores its words,
+// and the loop keeps none of them.
+func (s *replaySessions) heard(mr *api.MessageResponse, carry any, keep func(id string)) {
+	s.order.Lock()
+	defer s.order.Unlock()
+	s.mu.Lock()
+	id, loop := s.current, s.loop
+	s.mu.Unlock()
+	keep(id)
+	if loop == nil {
+		return
+	}
+	owner := meeting.Owner{Kind: meeting.Decided, Session: id}
+	if t := heardTranscript(mr, &meeting.Placement{Meeting: owner, Before: owner, After: owner}, carry); t != nil {
+		loop.Heard(t)
 	}
 }
 
@@ -482,24 +522,6 @@ func (s *replaySessions) settled() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current
-}
-
-func (s *replaySessions) mark() (string, uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.current, s.starts
-}
-
-func (s *replaySessions) ofStart(seq uint64) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ids[seq]
-}
-
-func (s *replaySessions) settledAt(seq uint64) time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.at[seq]
 }
 
 func (s *replaySessions) recording() bool { return s.settled() != "" }

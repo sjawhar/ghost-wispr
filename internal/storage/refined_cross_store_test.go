@@ -28,11 +28,11 @@ func TestDeleteRefinedSegmentClearsEveryTextStore(t *testing.T) {
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 1, Text: secret + ".", Start: 2, End: 3},
 		{RecordingPath: "recording.mp3", RecordingSHA256: "hash", Ordinal: 2, Text: "After.", Start: 4, End: 5},
 	}
-	revision, err := store.PublishRefinementAtGeneration("s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words), 0)
+	revision, _, err := publishRefinementForTest(store, "s", RefinedTranscript(words), "nova-3", words, BuildRefinedSegments(words))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("s", secret, secret, SummaryCompleted, "default", "{}", "", 0); err != nil {
+	if err := storeSummaryForTest(store, "s", SummaryFields{Title: secret, Summary: secret, Preset: "default", SpeakerNames: "{}", Model: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.StoreEmbedding("s", 0, []float32{1}, "hash", "model"); err != nil {

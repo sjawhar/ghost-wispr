@@ -37,7 +37,7 @@ func TestR19NestedBareProvenanceKeyReachesLeafSource(t *testing.T) {
 		{RecordingPath: "/tmp/s.mp3", RecordingSHA256: "s", Ordinal: 0, Text: "first-s", Start: 0, End: 1},
 		{RecordingPath: "/tmp/s.mp3", RecordingSHA256: "s", Ordinal: 1, Text: "second-s", Start: 2, End: 3},
 	}
-	if _, err := store.PublishRefinementAtGeneration("m2", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+	if _, _, err := publishRefinementForTest(store, "m2", RefinedTranscript(words), "test", words, BuildRefinedSegments(words)); err != nil {
 		t.Fatal(err)
 	}
 	segments, err := store.GetSegments("m2")

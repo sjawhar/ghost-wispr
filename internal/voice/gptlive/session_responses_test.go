@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/audio/audiotest"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -386,10 +387,12 @@ func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
 	}))
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice: func() (voice.Voice, error) { return v, nil }, Output: f.output,
-		Detector: transcript.New([]string{"Wispr"}), Session: func() string { return "s1" },
+		Detector: transcript.New([]string{"Wispr"}),
 	})
 	t.Cleanup(loop.Close)
-	loop.OnTranscript(&voice.Transcript{Text: "Wispr, what changed?", IsFinal: true, GateOpen: true, At: time.Now()})
+	loop.Apply(meeting.Started{Session: "s1", Seq: 1, SettledAt: time.Now()})
+	s1 := meeting.Owner{Kind: meeting.Decided, Session: "s1"}
+	loop.Heard(&voice.Transcript{Text: "Wispr, what changed?", IsFinal: true, GateOpen: true, At: time.Now(), Placement: meeting.Placement{Meeting: s1, Before: s1, After: s1}})
 	conn := f.server.Connection(t)
 	conn.Start(t)
 	select {

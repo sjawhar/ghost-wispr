@@ -39,8 +39,8 @@ type placingManager struct {
 	words chan placedWord
 }
 
-func (m *placingManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
-	kept, err := m.Manager.MessageKeptOn(stream, mr)
+func (m *placingManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse, carry any) (*api.MessageResponse, error) {
+	kept, err := m.Manager.MessageKeptOn(stream, mr, carry)
 	if stream == nil {
 		stream = m.rc
 	}

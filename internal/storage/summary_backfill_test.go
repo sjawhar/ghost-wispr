@@ -36,28 +36,30 @@ func backfillStates(t *testing.T) *SQLiteStore {
 			t.Fatal(err)
 		}
 	}
-	for _, id := range []string{"b-running", "c-failed", "d-completed", "f-short"} {
-		if _, err := store.StartSummary(id); err != nil {
+	claims := map[string]SummaryClaim{}
+	for _, id := range []string{"b-running", "c-failed", "d-completed", "e-empty", "f-short"} {
+		claim, err := store.StartSummary(id, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
+		claims[id] = claim
 	}
-	if _, err := store.StartEmptySummary("e-empty"); err != nil {
+	if _, err := store.FailSummary(claims["c-failed"], "summarization failed: model unavailable (503)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.FailSummaryAtGeneration("c-failed", "summarization failed: model unavailable (503)", 0); err != nil {
+	if err := store.UpdateSummary(claims["d-completed"], SummaryReadAt(0), SummaryFields{Title: "Talk", Summary: "They talked.", Preset: "default", SpeakerNames: "{}", Model: "gemini-x"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("d-completed", "Talk", "They talked.", SummaryCompleted, "default", "{}", "gemini-x", 0); err != nil {
+	// No summarizer: an empty completion that read no revision.
+	if err := store.UpdateSummary(claims["e-empty"], SummaryReadAt(0), SummaryFields{SpeakerNames: "{}"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteWithoutSummarizerAtGeneration("e-empty", 0); err != nil {
-		t.Fatal(err)
-	}
+	// A summarizer's title alone, for the revision it read.
 	_, _, read, err := store.CanonicalizeForSummaryAt("f-short")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtRead("f-short", "We talked", "", SummaryCompleted, "default", "{}", "", read); err != nil {
+	if err := store.UpdateSummary(claims["f-short"], read, SummaryFields{Title: "We talked", Preset: "default", SpeakerNames: "{}"}); err != nil {
 		t.Fatal(err)
 	}
 	return store
@@ -158,14 +160,15 @@ func TestAnEmptySummaryFromBeforeSummarizedRevisionsWereKeptIsTakenOnce(t *testi
 	}
 	summarizeEmpty := func() {
 		t.Helper()
-		if _, err := store.StartBackfillSummary("short"); err != nil {
+		claim, err := store.StartBackfillSummary("short")
+		if err != nil {
 			t.Fatal(err)
 		}
 		_, _, read, err := store.CanonicalizeForSummaryAt("short")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.UpdateSummaryAtRead("short", "We talked", "", SummaryCompleted, "default", "{}", "", read); err != nil {
+		if err := store.UpdateSummary(claim, read, SummaryFields{Title: "We talked", Preset: "default", SpeakerNames: "{}"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -191,9 +194,9 @@ func TestAnEmptySummaryFromBeforeSummarizedRevisionsWereKeptIsTakenOnce(t *testi
 
 // TestAnEmptyTranscriptCompletedWhileSummariesWereOffIsFinishedOnce fails if
 // the summary of a session with no words, completed while summaries were off,
-// cannot be completed by a summarizer's empty run (StartEmptySummaryAtGeneration
-// refuses it), so every backlog lists it again, or if it is still listed
-// once that run completed it.
+// cannot be completed by a summarizer's empty run (a backlog's start,
+// StartBackfillSummary, refuses it), so every backlog lists it again, or if
+// it is still listed once that run completed it.
 func TestAnEmptyTranscriptCompletedWhileSummariesWereOffIsFinishedOnce(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -204,29 +207,33 @@ func TestAnEmptyTranscriptCompletedWhileSummariesWereOffIsFinishedOnce(t *testin
 	if err := store.EndSession("silent", at.Add(time.Minute), "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartEmptySummary("silent"); err != nil {
+	// Summaries off: the start, and an empty completion that read no
+	// revision.
+	claim, err := store.StartSummary("silent", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteWithoutSummarizerAtGeneration("silent", 0); err != nil {
+	if err := store.UpdateSummary(claim, SummaryReadAt(0), SummaryFields{SpeakerNames: "{}"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.GetSessionsForBackfill(); err != nil || !slices.Equal(got, []string{"silent"}) {
 		t.Fatalf("the backlog with the summary completed while summaries were off = %v, %v; want [silent]", got, err)
 	}
-	if _, err := store.StartEmptySummaryAtGeneration("silent", 0); err != nil {
+	claim, err = store.StartBackfillSummary("silent")
+	if err != nil {
 		t.Fatalf("a summarizer's empty run of it: %v; want it started", err)
 	}
 	_, _, read, err := store.CanonicalizeForSummaryAt("silent")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtRead("silent", "", "", SummaryCompleted, "", "{}", "", read); err != nil {
+	if err := store.UpdateSummary(claim, read, SummaryFields{SpeakerNames: "{}"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.GetSessionsForBackfill(); err != nil || len(got) != 0 {
 		t.Fatalf("the backlog once a summarizer completed it = %v, %v; want none", got, err)
 	}
-	if _, err := store.StartEmptySummaryAtGeneration("silent", 0); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.StartBackfillSummary("silent"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("a second empty run of it: %v; want %v, the completion it has kept", err, sql.ErrNoRows)
 	}
 }
