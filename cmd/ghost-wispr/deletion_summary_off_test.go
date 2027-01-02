@@ -129,6 +129,7 @@ func summaryMade(t *testing.T, store *storage.SQLiteStore, id string, wait time.
 // that refines, the recovery refines the session again, and the
 // refinement's commit makes the summary.
 func TestADeletionsSummaryIsMadeAfterARestartOnAUnitThatRefinesNothing(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	noBatch := func(t *testing.T, store *storage.SQLiteStore, summarizer session.Summarizer) *session.Manager {
 		t.Helper()
@@ -276,6 +277,7 @@ func (s *sessionSummaries) SummarizeReported(_ context.Context, sessionID, _ str
 // recovery, whatever the backfill does. The start's passes run here in the
 // order main starts them, the backfill first.
 func TestTheStartsDeletionRecoveryAloneMakesADeletionsOwedSummary(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	type start struct {
 		store      *storage.SQLiteStore
@@ -401,6 +403,7 @@ func TestTheStartsDeletionRecoveryAloneMakesADeletionsOwedSummary(t *testing.T) 
 // recovery runs here with a refinement and a summary that only note the
 // session they are called for.
 func TestTheStartsBackfillAndTheDeletionRecoveryAgreeOnTheirSessions(t *testing.T) {
+	runParallel(t)
 	const (
 		owedSummary         = "20261120080125" // spliced, summary pending: the recovery's
 		pendingSplice       = "20261120080126" // splice pending, summary pending: the recovery's
@@ -574,6 +577,7 @@ func (s *heldFirstSummarizer) SummarizeReported(context.Context, string, string)
 // summary. The control: the recovery after the backfill ended refines
 // nothing.
 func TestTheDeletionRecoveryLeavesASummaryTheStartsBackfillRuns(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	begin := func(t *testing.T, summarizer session.Summarizer) (*storage.SQLiteStore, *transcriptions, *segmentDeleteRunner) {
 		t.Helper()
@@ -703,6 +707,7 @@ func recoveredAfterTheBackfill(t *testing.T, store *storage.SQLiteStore, dir, id
 // open splice. The controls: a cut the recovery finishes, or finds finished,
 // makes the summary through its refinement's route.
 func TestTheStartsDeletionRecoveryMakesTheSummaryOfACutItCannotFinish(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	exec := func(t *testing.T, store *storage.SQLiteStore, q string, args ...any) {
 		t.Helper()
@@ -777,6 +782,7 @@ func TestTheStartsDeletionRecoveryMakesTheSummaryOfACutItCannotFinish(t *testing
 // is pending, which the recovery owns and the backfill does not list, is
 // summarized once, by the recovery.
 func TestTheDeletionRecoveryLeavesTheSummaryOfACutItDoesNotOwnToTheBackfill(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	pendingSplice := func(t *testing.T, store *storage.SQLiteStore, _ string) {
 		t.Helper()
@@ -874,6 +880,7 @@ func TestTheDeletionRecoveryLeavesTheSummaryOfACutItDoesNotOwnToTheBackfill(t *t
 // The control: with summaries off a failed summary is left as it is, as for
 // a session the recovery owns.
 func TestWithSummariesOffTheDeletionRecoveryMakesThePendingSummaryOfACutItDoesNotOwn(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	lostCut := func(t *testing.T, _ *storage.SQLiteStore, dir string) {
 		t.Helper()
@@ -995,6 +1002,7 @@ func TestWithSummariesOffTheDeletionRecoveryMakesThePendingSummaryOfACutItDoesNo
 // The control: with summaries off the start runs no backfill, and the
 // recovery leaves a failed summary failed.
 func TestTheStartsDeletionRecoveryMakesEverySummaryTheBackfillLeavesToIt(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	for _, tc := range []struct {
 		name, set string
@@ -1061,6 +1069,7 @@ func TestTheStartsDeletionRecoveryMakesEverySummaryTheBackfillLeavesToIt(t *test
 // start makes none. The control: with summaries off the recovery leaves the
 // empty summary as it is.
 func TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	for _, on := range []bool{true, false} {
 		t.Run(map[bool]string{true: "summaries on", false: "control: summaries off"}[on], func(t *testing.T) {
@@ -1156,6 +1165,7 @@ func TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails(t *testin
 // control: the failure recorded, the first start makes the summary, and the
 // next none (TestTheDeletionRecoveryMakesAnOwedEmptySummaryWhenItsRestoreFails).
 func TestARefusedFailureWriteLeavesTheOwedSummaryToTheNextStartsRetry(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	for _, refused := range []bool{true, false} {
 		t.Run(map[bool]string{true: "the failure's write refused", false: "control: the failure recorded"}[refused], func(t *testing.T) {

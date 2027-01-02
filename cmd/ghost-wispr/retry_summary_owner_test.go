@@ -456,6 +456,7 @@ func (s phaseFailing) SummarizeReported(ctx context.Context, sessionID, transcri
 // and this start calls the summarizer once. The order is fixed: the retry
 // ends first, then the other passes read.
 func TestAPassReadsTheStartsOwnersNotARowARetryChanged(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	store, dir := deletionOwingItsSummary(t, id)
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementRunning, id); err != nil {
@@ -532,6 +533,7 @@ func TestAPassReadsTheStartsOwnersNotARowARetryChanged(t *testing.T) {
 // backfill makes it, once. The recovery runs before the backfill reaches
 // the session, as the two run beside each other.
 func TestTheDeletionRecoveryReadsWhetherTheStartRanTheBackfillNotTheSettingNow(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	for _, onAtStart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "summaries turned on after a start that ran no backfill", true: "summaries turned off after a start that ran it"}[onAtStart], func(t *testing.T) {
@@ -902,6 +904,7 @@ func TestAPressAsTheStartsRetryStartsItsSummaryMakesTheOneSummary(t *testing.T) 
 // it: the retry refines it, and the retry's commit makes the summary, once.
 // The order is fixed: the recovery runs first, then the retry.
 func TestTheDeletionRecoveryLeavesASessionTheStartsRetryOwnsToIt(t *testing.T) {
+	runParallel(t)
 	const id = "20261120080125"
 	store, dir := deletionOwingItsSummary(t, id)
 	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementRunning, id); err != nil {
