@@ -25,7 +25,7 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v2/people":
 			// Dispatch lists people sorted by email; name is null until a sign-in supplies one.
-			_, _ = w.Write([]byte(`{"items":[{"email":"finch@example.test","name":"Avery Finch"},{"email":"morgan@example.test","name":null},{"email":"stone@example.test","name":"Avery Stone"}],"total":3,"limit":200,"offset":0}`))
+			_, _ = w.Write([]byte(`{"items":[{"email":"finch@example.test","name":"Avery Finch"},{"email":"morgan@example.test","name":null},{"email":"stone@example.test","name":"Avery Stone"}],"total":3,"next":null}`))
 		case "POST /api/v2/asks":
 			var body struct {
 				AskedOf string `json:"asked_of"`
@@ -87,7 +87,7 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 		t.Run(response, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Path == "/api/v2/people" {
-					_, _ = w.Write([]byte(`{"items":[{"email":"shah@example.test","name":null}],"total":1,"limit":200,"offset":0}`))
+					_, _ = w.Write([]byte(`{"items":[{"email":"shah@example.test","name":null}],"total":1,"next":null}`))
 					return
 				}
 				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/asks" {

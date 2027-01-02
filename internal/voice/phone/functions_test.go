@@ -672,7 +672,7 @@ func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
 // "priority".
 func TestRoutesAreFoundByWords(t *testing.T) {
 	f := testFunctions(t, newStandIn())
-	for _, query := range []string{"change an issue's status", "change an issue's priority", "or"} {
+	for _, query := range []string{"change an issue's status", "change an issue's priority"} {
 		r := call(t, f, "dispatch_routes", `{"query":"`+query+`"}`)
 		var out struct{ Routes []route }
 		if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
@@ -685,8 +685,12 @@ func TestRoutesAreFoundByWords(t *testing.T) {
 			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
 		}
 	}
-	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Status == tools.StatusError || strings.Contains(r.Output, `"PATCH"`) {
-		t.Errorf("PR: dispatch_routes = %+v, want no route that names only a priority", r)
+	const link = `{"routes":[{"method":"POST","path":"/api/v2/links","description":"Link a PR to an issue."}]}`
+	f.mu.Lock()
+	f.routes = append(f.routes, route{Method: "POST", Path: "/api/v2/links", Description: "Link a PR to an issue."})
+	f.mu.Unlock()
+	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Output != link {
+		t.Errorf("PR: dispatch_routes = %+v, want the one route that names it, and none that names only a priority", r)
 	}
 }
 

@@ -27,9 +27,9 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/v2/people":
-					people := `{"items":[{"email":"sami@example.test","name":null},{"email":"samuel@example.test","name":null},{"email":"orbit@example.test","name":"Sam Orbit"}],"total":3,"limit":200,"offset":0}`
+					people := `{"items":[{"email":"sami@example.test","name":null},{"email":"samuel@example.test","name":null},{"email":"orbit@example.test","name":"Sam Orbit"}],"total":3,"next":null}`
 					if tc.name == "exact email ignoring case" {
-						people = `{"items":[{"email":"sami@example.test","name":null},{"email":"sami@example.test.invalid","name":"Other"}],"total":2,"limit":200,"offset":0}`
+						people = `{"items":[{"email":"sami@example.test","name":null},{"email":"sami@example.test.invalid","name":"Other"}],"total":2,"next":null}`
 					}
 					_, _ = w.Write([]byte(people))
 				case "POST /api/v2/asks":

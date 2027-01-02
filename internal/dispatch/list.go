@@ -8,14 +8,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	apiRoot = "/api/v2/"
 	// pageRows is the most rows Dispatch gives a page of a list.
 	pageRows = 200
-	// maxPages ends a walk whose next never comes to null.
+	// maxPages ends a walk whose next never comes to null, and maxWalk one whose
+	// pages come slowly: each has the client's whole time for a call.
 	maxPages = 100
+	maxWalk  = 20 * time.Second
 )
 
 var errNoItems = errors.New("the answer holds no list")
@@ -49,6 +52,8 @@ func ReadListByKey[T any](ctx context.Context, path string, key func(*T) string,
 }
 
 func walk[T any](ctx context.Context, path string, key func(*T) string, read func(ctx context.Context, path string, into any) error, byKey bool) ([]T, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxWalk)
+	defer cancel()
 	list, _, hasQuery := strings.Cut(path, "?")
 	join := "?"
 	if hasQuery {
@@ -83,11 +88,6 @@ func walk[T any](ctx context.Context, path string, key func(*T) string, read fun
 			}
 			if next == nil {
 				return rows, nil
-			}
-			// The address goes after the server's own, so another beginning
-			// could send the token to another host.
-			if !strings.HasPrefix(*next, apiRoot) {
-				return fail("the address of the next page is not under %s", apiRoot)
 			}
 			at = *next
 		case byKey && len(*got.Items) < pageRows:

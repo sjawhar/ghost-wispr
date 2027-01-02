@@ -90,8 +90,8 @@ func sendWrite[T any](ctx context.Context, f *Functions, key string, deletes boo
 		why = "Dispatch gave no clear answer, so it may or may not have been made: read it back to find out. " + err.Error()
 	case errors.As(err, &h) && h.Route == actRoute && slices.Contains(movedOn, h.Code):
 		why = "Not done: the ask changed since you read it. Call read_ask, tell the caller what it says now, and do what they say then."
-	case h != nil && len(h.Body) > len(h.Message)+100:
-		why += " The whole answer: " + h.Body
+	case h != nil && h.More != "":
+		why += " The answer also holds: " + h.More
 	}
 	return value, &tools.WriteError{Status: status, Message: why}
 }
@@ -259,9 +259,10 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	route := path.Clean(request.Path)
-	// The path goes after Dispatch's own address, so one that begins with a
-	// host or a scheme could send the token to another host.
-	if !strings.HasPrefix(args.Path, "/api/") || route != "/api/v2" && !strings.HasPrefix(route, "/api/v2/") {
+	served := func(route string) bool { return route == "/api/v2" || strings.HasPrefix(route, "/api/v2/") }
+	// The path is sent as it is written, and read by Dispatch with each %2f and
+	// %2e in its place.
+	if !strings.HasPrefix(args.Path, "/api/") || !served(route) || !served(path.Clean(request.EscapedPath())) {
 		return refused("The path must begin with /api/v2/. Find the route with dispatch_routes, or use file_issue to file an issue.")
 	}
 	if method == http.MethodPost && route == "/api/v2/issues" {

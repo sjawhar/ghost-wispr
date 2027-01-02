@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -97,30 +98,22 @@ type Thread struct {
 	Replies []Reply `json:"replies"`
 }
 
-// AskAnswer is the answer an ask holds.
-type AskAnswer struct {
-	Selected []string `json:"selected"`
-	Text     *string  `json:"text"`
-	At       *string  `json:"at"`
-}
-
 // Ask is an ask as the Inbox and the ask read give it.
 type Ask struct {
-	ID        string     `json:"id"`
-	IssueKey  string     `json:"issue_key"`
-	Kind      string     `json:"kind"`
-	Question  string     `json:"question"`
-	Options   []Option   `json:"options"`
-	EditedAt  *string    `json:"edited_at"`
-	WaitingOn string     `json:"waiting_on"`
-	Urgency   string     `json:"urgency,omitempty"`
-	State     string     `json:"state,omitempty"`
-	CreatedAt string     `json:"created_at,omitempty"`
-	Issue     *IssueRef  `json:"issue,omitempty"`
-	Author    *Author    `json:"author,omitempty"`
-	Approval  *Approval  `json:"approval,omitempty"`
-	Thread    *Thread    `json:"thread,omitempty"`
-	Answer    *AskAnswer `json:"answer,omitempty"`
+	ID        string    `json:"id"`
+	IssueKey  string    `json:"issue_key"`
+	Kind      string    `json:"kind"`
+	Question  string    `json:"question"`
+	Options   []Option  `json:"options"`
+	EditedAt  *string   `json:"edited_at"`
+	WaitingOn string    `json:"waiting_on"`
+	Urgency   string    `json:"urgency,omitempty"`
+	State     string    `json:"state,omitempty"`
+	CreatedAt string    `json:"created_at,omitempty"`
+	Issue     *IssueRef `json:"issue,omitempty"`
+	Author    *Author   `json:"author,omitempty"`
+	Approval  *Approval `json:"approval,omitempty"`
+	Thread    *Thread   `json:"thread,omitempty"`
 }
 
 // Title is the title of the ask's issue, else its key.
@@ -258,9 +251,10 @@ type HTTPError struct {
 	Status        int
 	Code          string
 	Message       string
-	// Body is the answer, cut to 1500 characters: a refusal can say what to
-	// do next, such as the issues a new one would repeat.
-	Body string
+	// More is what the answer holds beyond Code and Message, as JSON, cut to
+	// 1500 characters: a refusal can say what to do next, such as the issues a
+	// new one would repeat.
+	More string
 }
 
 func (e *HTTPError) Error() string {
@@ -284,6 +278,11 @@ func StatusOf(err error) int {
 }
 
 func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out any) error {
+	// The path goes right behind the server's own address, so one that begins
+	// with a name could send the token to another host.
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("%w: %s %s: the path does not begin with /", errNotSent, method, route)
+	}
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
@@ -334,10 +333,14 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	return nil
 }
 
+// maxMessage is the most of a refusal's message that an error tells.
+const maxMessage = 300
+
 // answerError reads a refusal's code and message, as Dispatch and GitHub
-// shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}).
+// shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}),
+// and what else it holds.
 func answerError(method, route string, status int, data []byte) error {
-	e := &HTTPError{Method: method, Route: route, Status: status, Body: cut(string(beyondProblem(data)), 1500)}
+	e := &HTTPError{Method: method, Route: route, Status: status}
 	var flat struct {
 		Code    string          `json:"code"`
 		Error   json.RawMessage `json:"error"`
@@ -352,42 +355,46 @@ func answerError(method, route string, status int, data []byte) error {
 		}
 		switch {
 		case json.Unmarshal(flat.Error, &text) == nil:
-			if e.Message == "" {
-				e.Message = text
-			}
+			e.Message = cmp.Or(e.Message, text)
 		case json.Unmarshal(flat.Error, &nested) == nil:
-			if e.Code == "" {
-				e.Code = nested.Code
-			}
-			if e.Message == "" {
-				e.Message = nested.Message
-			}
+			e.Code, e.Message = cmp.Or(e.Code, nested.Code), cmp.Or(e.Message, nested.Message)
 		}
 	}
-	if len(e.Message) > 300 {
-		e.Message = e.Message[:300]
+	e.More = cut(beyond(data, e.Message), 1500)
+	if len(e.Message) > maxMessage {
+		e.Message = e.Message[:maxMessage]
 	}
 	return e
 }
 
-// beyondProblem is a refusal of Dispatch without the members that repeat its
-// status and its error, so that what is left over says more than they do.
-func beyondProblem(data []byte) []byte {
-	var problem map[string]json.RawMessage
-	if json.Unmarshal(data, &problem) != nil || problem["detail"] == nil {
-		return data
+// beyond is the refusal data without its code, the members that hold message
+// again, and those that Dispatch gives every refusal as a problem document;
+// empty where no member is left. A message too long for an error stays in it.
+func beyond(data []byte, message string) string {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil {
+		return string(bytes.TrimSpace(data))
 	}
-	for _, repeated := range []string{"type", "title", "status"} {
-		delete(problem, repeated)
+	repeated := []string{"code"}
+	if members["detail"] != nil {
+		repeated = append(repeated, "type", "title", "status")
 	}
-	if bytes.Equal(problem["detail"], problem["error"]) {
-		delete(problem, "detail")
+	if bytes.Equal(members["detail"], members["error"]) {
+		repeated = append(repeated, "detail")
 	}
-	rest, err := json.Marshal(problem)
+	maps.DeleteFunc(members, func(name string, value json.RawMessage) bool {
+		var text string
+		return slices.Contains(repeated, name) ||
+			len(message) <= maxMessage && json.Unmarshal(value, &text) == nil && text == message
+	})
+	if len(members) == 0 {
+		return ""
+	}
+	rest, err := json.Marshal(members)
 	if err != nil {
-		return data
+		return string(data)
 	}
-	return rest
+	return string(rest)
 }
 
 // reader reads Dispatch's pages for route, its errors naming route alone.
@@ -430,6 +437,9 @@ func (d *Dispatch) Inbox(ctx context.Context) ([]Ask, error) {
 		}
 		if err := e.Ask.whole(); err != nil {
 			return nil, fmt.Errorf("GET inbox: %w", err)
+		}
+		if e.Ask.WaitingOn == "" {
+			return nil, errors.New("GET inbox: an ask does not say whose turn it is")
 		}
 		if e.Ask.WaitingOn == "human" {
 			asks = append(asks, e.Ask)

@@ -263,7 +263,7 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	if err != nil {
 		return errors.New("dispatch: cannot encode write")
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.base.JoinPath(path).String(), bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(context.WithValue(ctx, routeKey{}, "write"), method, c.base.JoinPath(path).String(), bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("dispatch: build write: %w", withoutURL(err))
 	}

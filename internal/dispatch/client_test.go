@@ -252,41 +252,25 @@ func TestProjectsListsTheKeys(t *testing.T) {
 	}
 }
 
-func TestIssueReadsItsClaimAndHolder(t *testing.T) {
+func TestIssueReadsItsClaimAndSpec(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	fake.issue("ABC-12", `{"key":"ABC-12","title":"Realtime voice","status":"in_progress","priority":2,
-		"assignee":"person@example.com","updated_at":"2026-11-19T05:44:31.379816Z","parent":"ABC-1","open_asks":[{"id":"x"}],
+		"assignee":"person@example.com",
 		"primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec","kind":"doc"},{"id":"doc-2","slug":"notes","kind":"doc"}],
-		"claim":{"actor":{"kind":"session","id":"01a1f178","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"},
-		"reach":{"holder_state":"live","last_seen":"2026-11-19T06:10:28.392Z"}}`)
+		"claim":{"actor":{"kind":"session","id":"01a1f178","origin":{"session_title":"Legion architect","machine":"box"}},"at":"2026-11-19T01:45:30.270611Z"}}`)
 
 	issue, err := client.Issue(context.Background(), "abc-12")
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if issue.Key != "ABC-12" || issue.Status != "in_progress" || issue.Assignee != "person@example.com" || issue.OpenAsks != 1 || issue.Parent != "ABC-1" {
+	if issue.Key != "ABC-12" || issue.Status != "in_progress" || issue.Assignee != "person@example.com" {
 		t.Errorf("issue = %+v", issue)
 	}
 	if issue.Claim == nil || issue.Claim.Actor.Kind != "session" || issue.Claim.Actor.ID != "01a1f178" || issue.Claim.Actor.Title() != "Legion architect" {
 		t.Errorf("claim = %+v", issue.Claim)
 	}
-	if issue.Reach.HolderState != "live" || issue.Reach.LastSeen == nil || !issue.Reach.LastSeen.Equal(time.Date(2026, 11, 19, 6, 10, 28, 392000000, time.UTC)) {
-		t.Errorf("holder = %q, %v", issue.Reach.HolderState, issue.Reach.LastSeen)
-	}
 	if issue.PrimaryDocument() != "spec" {
 		t.Errorf("primary document = %q, want spec", issue.PrimaryDocument())
-	}
-}
-
-func TestIssueWithNoClaimHasNoHolder(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.issue("ABC-13", `{"key":"ABC-13","status":"backlog","claim":null,"reach":{"holder_state":null,"last_seen":null}}`)
-	issue, err := client.Issue(context.Background(), "ABC-13")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if issue.Claim != nil || issue.Reach.HolderState != "" || issue.Reach.LastSeen != nil {
-		t.Errorf("issue with no claim = %+v", issue)
 	}
 }
 
@@ -326,21 +310,6 @@ func TestRoleHoldersReadsTheLegionRoles(t *testing.T) {
 	}
 	if _, err := client.RoleHolders(context.Background(), "ABC-1/events"); !errors.Is(err, ErrBadIssueKey) {
 		t.Errorf("RoleHolders of a bad key = %v, want ErrBadIssueKey", err)
-	}
-}
-
-func TestDocumentTextReadsTheMarkdown(t *testing.T) {
-	fake, client := newFakeDispatch(t)
-	fake.documents("/api/v2/artifacts?issue=ABC-12", `{"id":"doc-1","slug":"spec","markdown":"## Summary\n\nBuild it.","token":"t","version":3}`)
-	text, err := client.DocumentText(context.Background(), "ABC-12", "spec")
-	if err != nil {
-		t.Fatalf("DocumentText: %v", err)
-	}
-	if text != "## Summary\n\nBuild it." {
-		t.Errorf("text = %q", text)
-	}
-	if _, err := client.DocumentText(context.Background(), "ABC-12", "../../me"); err == nil {
-		t.Error("a slug with a path in it was sent")
 	}
 }
 

@@ -26,7 +26,7 @@ func TestDuplicateAskCallCannotWriteAfterCancellation(t *testing.T) {
 			entered <- struct{}{}
 			select {
 			case <-release:
-				_, _ = w.Write([]byte(`{"items":[{"email":"sam@example.test","name":null}],"total":1,"limit":200,"offset":0}`))
+				_, _ = w.Write([]byte(`{"items":[{"email":"sam@example.test","name":null}],"total":1,"next":null}`))
 			case <-r.Context().Done():
 			}
 		case "POST /api/v2/asks":

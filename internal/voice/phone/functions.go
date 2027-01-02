@@ -154,9 +154,9 @@ func (f *Functions) register() {
 		add("decline_ask", "Decline a question ask as Sami, at once: it closes with no answer, and the asking agent decides alone.",
 			schema(ask+`,"note":{"type":"string"}`, `"ask"`), true, f.declineAsk)
 		add("agent_replies", "Read the replies agents sent to the messages from this voice.", schema(``, ``), false, f.agentReplies)
-		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does. Two you need not look up: PATCH /api/v2/issues/{key} changes an issue's status, priority or assignee, with "+phoneActor+" in the body, and GET /api/v2/agents/{session_id}/messages reads an agent's conversations.",
+		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does. Two you need not look up: PATCH /api/v2/issues/{key} changes an issue's status, priority or assignee, with "+phoneActor+" in the body, and GET /api/v2/comments?agent={session_id}&reply_to=none&include=replies&sort=-last_activity_at reads an agent's conversations.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
-		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first. A list answers a page of items and their total: read the rest with offset.",
+		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first. A list answers a page of items and their total: read on at the address in next, or with offset where there is no next.",
 			schema(`"method":{"type":"string","description":"GET, POST, PUT, PATCH or DELETE"},"path":{"type":"string","description":"The path with its query, beginning with /api/v2/"},"body":{"type":"string","description":"The JSON body, if the route takes one"}`, `"method","path"`), true, f.dispatchAPI)
 	}
 	if f.cfg.GitHub != nil {

@@ -506,7 +506,7 @@ func startReplayDispatch(t *testing.T) string {
 		case "/api/v2/issues/ABC-12/runs", "/api/v2/issues/DEF-34/runs", "/api/v2/issues/ABC-1863/runs":
 			_, _ = fmt.Fprint(w, `{"holders":[]}`)
 		case "/api/v2/search":
-			_, _ = fmt.Fprint(w, `{"items":[],"total":0,"limit":50,"offset":0}`)
+			_, _ = fmt.Fprint(w, `{"items":[],"total":0,"next":null}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = fmt.Fprint(w, `{"error":"not found","code":"not_found"}`)

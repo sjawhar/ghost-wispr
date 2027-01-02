@@ -700,7 +700,7 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[{"email":"ben@example.com","name":null}],"total":1,"limit":200,"offset":0}`))
+		_, _ = w.Write([]byte(`{"items":[{"email":"ben@example.com","name":null}],"total":1,"next":null}`))
 	}))
 	defer people.Close()
 	records, err := dispatch.NewClient(people.URL, "token", people.Client())

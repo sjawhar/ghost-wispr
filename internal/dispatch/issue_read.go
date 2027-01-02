@@ -78,6 +78,13 @@ type issueAnswer struct {
 		URL string `json:"url"`
 	} `json:"external_links"`
 	CommentCount int `json:"comment_count"`
+	Reach        struct {
+		// HolderState is Dispatch's judgment of the session that holds the claim,
+		// named as Envoy names a session's state: live, unresponsive, or gone when
+		// the session is in no list the listener gave Dispatch; or unknown when it
+		// gave no list. It is empty for no claim and for a person's.
+		HolderState string `json:"holder_state"`
+	} `json:"reach"`
 }
 
 // comment is what a read takes of a row of GET /api/v2/comments. AskID names
@@ -107,7 +114,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 		issueErr, commentsErr, specErr error
 	)
 	reads.Go(func() {
-		if issueErr = c.issue(ctx, key, &issue, "open_asks", "children", "comment_count", "pull_request", "reach"); issueErr != nil {
+		if issueErr = c.issueWith(ctx, key, &issue, "open_asks", "children", "comment_count", "pull_request", "reach"); issueErr != nil {
 			cancel()
 		}
 	})
@@ -137,7 +144,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 
 	digest := &IssueDigest{
 		Assignee:     bound(issue.Assignee, nameBytes),
-		Holder:       holder(&issue.Issue),
+		Holder:       holder(&issue),
 		SubIssues:    subIssues(&issue),
 		PullRequests: pullRequests(&issue),
 		OpenAsks:     openAsks(key, &issue),
@@ -168,7 +175,7 @@ var errIssueTooLarge = errors.New("dispatch: the read of the issue does not fit 
 
 // holder is the issue's claim holder: a session's title with Dispatch's
 // judgment of it, or a person's email.
-func holder(issue *Issue) string {
+func holder(issue *issueAnswer) string {
 	if issue.Claim == nil {
 		return ""
 	}

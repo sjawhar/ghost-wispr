@@ -108,7 +108,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet {
 		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/people": {"limit", "page_token"}, "/agents": {"limit", "after"}, "/answers": {"ask"}}[path]
-		if strings.HasPrefix(path, "/asks/") {
+		if strings.HasPrefix(path, "/asks/") || strings.HasPrefix(path, "/comments/") {
 			declared = []string{"include"}
 		}
 		for key := range r.URL.Query() {
@@ -341,9 +341,9 @@ func (s *standIn) decide(body map[string]any) (act standInAct, status int, code 
 	if text != "" {
 		act.Text = &text
 	}
-	a.State, a.Answer = "answered", &AskAnswer{Selected: act.Selected, Text: act.Text}
+	a.State = "answered"
 	if outcome == "declined" {
-		a.State, a.Answer = "resolved", nil
+		a.State = "resolved"
 	}
 	s.acts = append(s.acts, act)
 	return act, 0, ""
