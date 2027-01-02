@@ -1414,6 +1414,17 @@ cd web && npm test
 cd web && npm run dev
 ```
 
+CI (`.github/workflows/ci.yml`) runs every job on each commit of main. On a pull request:
+
+- A draft runs only the short jobs (Web, the trace reader, and the Slice 3 driver where the next
+  point selects it). On a draft the Go job has another name and does not run, so the draft's head
+  has no `Go` result and cannot merge. Mark the pull request ready (`gh pr ready <n>`) to run Go and
+  the deploy tests (where the next point selects them) on its head, or test the draft's head with
+  the Heavy workflow above. A workflow that marks it ready with its own `GITHUB_TOKEN` starts no
+  run; then push a new commit. A re-run of a draft's run is still a draft's run.
+- The deploy scripts' tests run only when the pull request changes a file they can read; the
+  comment on the `changes` job lists those files.
+
 ## License
 
 MIT
