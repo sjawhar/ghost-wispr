@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -33,7 +35,9 @@ type answerCall struct {
 
 // nobodyHeardRig is the voice as startVoice builds it, with the unit's store,
 // Dispatch client and agent sender as main wires them, while nothing records.
-// Its Dispatch answers each request with status.
+// Its Dispatch answers each request with status and, as Dispatch's server
+// does, keeps only the first reply to an attempt: "A repeated reply returns
+// the first stored reply" (the reply routes' own text, read 2027-01-02).
 type nobodyHeardRig struct {
 	link   voiceLink
 	store  *storage.SQLiteStore
@@ -45,6 +49,7 @@ type nobodyHeardRig struct {
 	status  int
 	meeting string
 	calls   []answerCall
+	stored  map[string]answerCall // the replies Dispatch keeps, by route and attempt
 }
 
 func newNobodyHeardRig(t *testing.T, status int) *nobodyHeardRig {
@@ -58,6 +63,21 @@ func newNobodyHeardRig(t *testing.T, status int) *nobodyHeardRig {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.calls = append(r.calls, call)
+		if r.status < 200 || r.status > 299 {
+			w.WriteHeader(r.status)
+			_, _ = io.WriteString(w, `{"error":{"code":"REFUSED"}}`)
+			return
+		}
+		attempt := fmt.Sprint(call.route, " attempt ", call.body["attempt"])
+		if _, repeat := r.stored[attempt]; repeat {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"reply-1","duplicate":true}`)
+			return
+		}
+		if r.stored == nil {
+			r.stored = map[string]answerCall{}
+		}
+		r.stored[attempt] = call
 		w.WriteHeader(r.status)
 		_, _ = io.WriteString(w, `{"id":"reply-1"}`)
 	}))
@@ -106,49 +126,116 @@ func (r *nobodyHeardRig) dispatchCalls() []answerCall {
 	return append([]answerCall(nil), r.calls...)
 }
 
+// storedReplies are the replies Dispatch keeps.
+func (r *nobodyHeardRig) storedReplies() []answerCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	replies := make([]answerCall, 0, len(r.stored))
+	for _, reply := range r.stored {
+		replies = append(replies, reply)
+	}
+	return replies
+}
+
 // fromDispatch is a message as the Envoy session gives the voice a delivery
 // of Dispatch's: it names no sender session, whoever wrote it.
 func fromDispatch(to envoy.DispatchDelivery) *envoy.Message {
 	return &envoy.Message{EventID: "event-1", Text: "Wispr, are you there?", Dispatch: &to}
 }
 
-// TestAMessageFromDispatchThatNobodyHeardIsAnsweredThere fails if, with
+// TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere fails if, with
 // nothing recording, the unit does not answer a message Dispatch delivered on
 // that delivery's own reply route, as its own Envoy session, saying that
-// nobody heard it; or answers it more than once, or over Envoy too.
-func TestAMessageFromDispatchThatNobodyHeardIsAnsweredThere(t *testing.T) {
+// nobody heard it; if one delivery sent twice leaves Dispatch two replies; if
+// the voice takes the message when Dispatch could not take the answer (a
+// 503), so that Envoy never delivers it again; if it leaves a message whose
+// answer Dispatch refused (a 409, for a message its writer deleted) to come
+// again, or ends it without a log line; or if it calls Dispatch at all for a
+// message a recording meeting holds, or for an event the voice only follows
+// (INFRA-9984).
+func TestAPersonWhoseDispatchMessageNobodyHeardIsAnsweredThere(t *testing.T) {
 	runParallel(t)
 	actor := map[string]any{"kind": "session", "id": "unit-session"}
+	direct := envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1}
+	messageRoute := "POST /api/v1/messages/" + nobodyHeardMessage + "/reply"
 	for _, tc := range []struct {
-		name  string
-		to    envoy.DispatchDelivery
-		route string
-		body  map[string]any // beside the words
+		name       string
+		status     int
+		message    *envoy.Message
+		records    bool // a meeting records
+		sends      int  // how often Envoy delivers the message
+		comesAgain bool // Deliver fails, so Envoy delivers it again
+		route      string
+		body       map[string]any // the answer beside its words; nil: no call
+		stored     int            // the replies Dispatch keeps
+		logged     bool           // a log line names the message
 	}{
-		{"a direct message", envoy.DispatchDelivery{ID: nobodyHeardMessage, Attempt: 1},
-			"POST /api/v1/messages/" + nobodyHeardMessage + "/reply", map[string]any{"attempt": 1.0, "actor": actor}},
-		{"a comment that mentions the voice", envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "session:unit-session"},
-			"POST /api/v1/comments/" + nobodyHeardComment + "/reply", map[string]any{"attempt": 2.0, "actor": actor, "target": "session:unit-session"}},
+		{name: "a direct message", status: http.StatusCreated, message: fromDispatch(direct), sends: 1,
+			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, stored: 1},
+		{name: "a comment that mentions the voice", status: http.StatusCreated, sends: 1,
+			message: fromDispatch(envoy.DispatchDelivery{Comment: true, ID: nobodyHeardComment, Attempt: 2, Target: "session:unit-session"}),
+			route:   "POST /api/v1/comments/" + nobodyHeardComment + "/reply",
+			body:    map[string]any{"attempt": 2.0, "actor": actor, "target": "session:unit-session"}, stored: 1},
+		{name: "the same delivery sent twice", status: http.StatusCreated, message: fromDispatch(direct), sends: 2,
+			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, stored: 1},
+		{name: "Dispatch answers 503", status: http.StatusServiceUnavailable, message: fromDispatch(direct), sends: 1,
+			comesAgain: true, route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}},
+		{name: "Dispatch refuses with 409", status: http.StatusConflict, message: fromDispatch(direct), sends: 1,
+			route: messageRoute, body: map[string]any{"attempt": 1.0, "actor": actor}, logged: true},
+		{name: "control: a meeting records", status: http.StatusCreated, message: fromDispatch(direct), records: true, sends: 1},
+		{name: "control: an event the voice only follows", status: http.StatusCreated, sends: 1,
+			message: &envoy.Message{EventID: "event-1", SourceSession: "agent-7", Text: "An agent wrote on the issue.", Followed: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newNobodyHeardRig(t, http.StatusCreated)
-			if err := r.link.Deliver(context.Background(), fromDispatch(tc.to)); err != nil {
-				t.Fatal(err)
+			r := newNobodyHeardRig(t, tc.status)
+			if tc.records {
+				r.record(t, "20270102090000")
+			}
+			for range tc.sends {
+				err := r.link.Deliver(context.Background(), tc.message)
+				if comesAgain := err != nil; comesAgain != tc.comesAgain {
+					t.Fatalf("Deliver: %v; want the message to come again %v", err, tc.comesAgain)
+				}
 			}
 			calls := r.dispatchCalls()
-			if len(calls) != 1 || calls[0].route != tc.route {
-				t.Fatalf("calls %+v, want one %s", calls, tc.route)
+			if tc.body == nil {
+				if len(calls) != 0 {
+					t.Fatalf("calls %+v, want none", calls)
+				}
+			} else {
+				if len(calls) != tc.sends {
+					t.Fatalf("calls %+v, want %d to %s", calls, tc.sends, tc.route)
+				}
+				for _, call := range calls {
+					if call.route != tc.route {
+						t.Errorf("a call went to %s, want %s", call.route, tc.route)
+					}
+					words, _ := call.body["body"].(string)
+					if !strings.Contains(words, "nobody heard this message") {
+						t.Errorf("the answer says %q", words)
+					}
+					beside := maps.Clone(call.body)
+					delete(beside, "body")
+					if !reflect.DeepEqual(beside, tc.body) {
+						t.Errorf("the answer carries %v beside its words, want %v", beside, tc.body)
+					}
+				}
 			}
-			words, _ := calls[0].body["body"].(string)
-			if !strings.Contains(words, "nobody heard this message") {
-				t.Errorf("the answer says %q", words)
+			if stored := r.storedReplies(); len(stored) != tc.stored {
+				t.Errorf("Dispatch keeps %d replies (%+v), want %d", len(stored), stored, tc.stored)
 			}
-			delete(calls[0].body, "body")
-			if !reflect.DeepEqual(calls[0].body, tc.body) {
-				t.Errorf("the answer carries %v beside its words, want %v", calls[0].body, tc.body)
+			if logged := strings.Contains(r.logs.String(), nobodyHeardMessage); logged != tc.logged {
+				t.Errorf("log %q; want a line that names the message %v", r.logs.String(), tc.logged)
 			}
 			if sent := r.envoy.sends(); len(sent) != 0 {
 				t.Errorf("Envoy sends %+v, want none", sent)
+			}
+			item, found, err := r.store.VoiceReplyByEvent(tc.message.EventID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.records != (found && item.Held && item.SessionID == "20270102090000") || (!tc.records && found) {
+				t.Errorf("stored %+v, %v; want it held for the meeting only when one records (%v)", item, found, tc.records)
 			}
 		})
 	}
@@ -251,5 +338,35 @@ func TestAUnitWithNoDispatchClientTakesTheMessageAndSaysSo(t *testing.T) {
 	}
 	if !strings.Contains(r.logs.String(), nobodyHeardMessage) {
 		t.Fatalf("log %q names no message", r.logs.String())
+	}
+}
+
+// TestAMeetingsEndOwesNobodyForAnEventTheUnitOnlyFollows fails if a Dispatch
+// event the unit only follows, held during a meeting and never asked for, is
+// owed a notice when the meeting ends: the agent that caused it sent the voice
+// nothing, although Dispatch names it as the event's source session. The same
+// agent's own message, held beside it, is owed one (#347's notice queue).
+func TestAMeetingsEndOwesNobodyForAnEventTheUnitOnlyFollows(t *testing.T) {
+	runParallel(t)
+	const meeting = "20270102090000"
+	r := newNobodyHeardRig(t, http.StatusCreated)
+	r.record(t, meeting)
+	for _, m := range []*envoy.Message{
+		{EventID: "followed", SourceSession: "agent-7", Text: "An agent wrote on the issue.", Followed: true},
+		{EventID: "sent", SourceSession: "agent-7", Text: "The build is green."},
+	} {
+		if err := r.link.Deliver(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		if item, found, err := r.store.VoiceReplyByEvent(m.EventID); err != nil || !found || !item.Held {
+			t.Fatalf("%s: stored %+v, %v (%v), want it held for the meeting", m.EventID, item, found, err)
+		}
+	}
+	if err := r.store.EndSession(meeting, time.Now().UTC(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	owed, err := r.store.PendingUnheardNotices()
+	if err != nil || len(owed) != 1 || owed[0].EventID != "sent" || owed[0].Target != "agent-7" {
+		t.Fatalf("the meeting's end owes %+v (%v), want only the message the agent sent", owed, err)
 	}
 }
