@@ -2348,6 +2348,32 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    The exchange step does not take `--go-ahead`; the `late-answer` and `ask-agent` steps check held
    results.
 
+   Every step that restarts the unit on the loopback (all but `states`, and `write-acts`, which makes
+   its own test span) resumes capture as a test span (`POST /api/resume?test_session=true`, which
+   only a process on the Pi may send), so each session it opens is a test session: the unit never
+   summarizes it, uploads it to Drive or announces it on Envoy. The voice and its tools are the same
+   in a test session, and no step reads a summary. One difference remains: an ordinary session's end
+   also encodes its recording to MP3 and starts its refinement and summary, and a test session's end
+   does not. So `playback-cancel` and `pause-closes-vendors`, which time what follows a pause, run
+   that encode on the Pi themselves from each pause until the window they time ends, one after
+   another (`ffmpeg -f s16le -ar 48000 -ac 1`, or `lame`, on as many samples as the capture span
+   holds, at the highest rate the unit records at, so each is at least the unit's own); they refuse to run without `ffmpeg` or `lame`, and an encode
+   that fails is `UNKNOWN`. Before it changes anything, the step refuses a build without test sessions
+   (`GET /api/openapi.json` lists no `test_session` on `POST /api/resume`). A session of one of the
+   step's voice exchanges that is no test session fails the step once the voice first speaks, before
+   any pause of the step ends it, and a session of an earlier run of the unit fails it before the
+   next restart. Once the unit runs on the loopback, it hears only the step's clips. On every exit,
+   Ctrl-C included, the step pauses capture and deletes each session its exchanges ran in or `/ws`
+   named, and each test session the unit lists that it did not list when it first ran on the
+   loopback. It then reads each session again and lists them again. It fails for a session that is
+   no test session, for one with a Drive folder (the API's `DELETE` does not remove the folder, so
+   the line names it: remove it in Drive by hand), and for one that remains. An ordinary session
+   that only the listing shows it fails for and leaves: a person's merge or Drive restore on the
+   page makes one, and the `DELETE` of a merged session deletes the sessions merged into it too. A
+   session that started before the restart, such as a meeting a person opened on the Jabra while
+   the step asked about the rig, it leaves. If its pause fails, it tries each delete once, and names
+   each session that still records.
+
    The other record checks each run one step:
 
    ```bash
@@ -2390,8 +2416,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    line, a second wake came after the clip, the journal dropped lines, or the line's count is above
    1 and not above the rows of words. The voice can give one answer as several speeches, each a held
    result of its own, and the record does not say which speech a row is of. It resumes capture as
-   test spans, so its sessions never leave the unit, and its exit deletes them; it refuses a build
-   without test sessions before it changes anything.
+   test spans and deletes its sessions at its exit, as the exchange step does (above).
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
@@ -2410,8 +2435,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Replace the recipient and project with a real person and a scratch project. Each write runs at
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
-4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
-   byte for byte and the saved capture state it read, starts the service and checks it reads paused.
+4. Whatever the result, and on Ctrl-C, it pauses capture, deletes the sessions of the run (each
+   step that runs on the loopback, as in point 3, and `states`), stops the service,
+   writes `.env` back byte for byte and the saved capture state it read, starts the service and
+   checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
    the API alone, and checks that `.env` and the unit's process are as it found them.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
@@ -2590,7 +2617,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      and asks the person whether the Jabra's ring shows Muted. In listening it checks that the
      service holds no socket to Deepgram or OpenAI, by the certificate each port-443 peer serves,
      and that its sockets to the Envoy hub send at most 2048 bytes while `--speech` plays for
-     `--hub-seconds`. It also reads `LimitCORE=0` and `MemorySwapMax=0` from the unit.
+     `--hub-seconds`. It also reads `LimitCORE=0` and `MemorySwapMax=0` from the unit. Its resumes
+     are plain, since they are what it checks, and a plain resume ends a test span. Its run opens
+     no session when it runs as it should: the unit starts one only at words, and the loopback is
+     quiet while it records. Its exit still deletes each session `/ws` named, as a false wake in
+     listening opens one, and fails for it as point 3 says; with `--unit` it deletes none, and
+     fails naming each.
    - `--step listener-cpu --speech speech.wav` reads the whole process's CPU time from
      `/proc/<MainPID>/stat` for `--cpu-seconds` (600 by default) in listening and again in closed,
      each quiet and with `--speech` played in, and passes when the listener's share of one core is
@@ -2947,10 +2979,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     `UNKNOWN` for the keyterms-on stream, the comparison's `UNKNOWN` for the keyterms-off stream.
 11. `--step follow-up --question question.wav --follow-up follow-up.wav` times GPT-Live's first
     audio and the 10 s window of its exchange, after which words with no name open nothing. It runs
-    on the loopback with the speaker recorded, as the exchange step does, and restores the unit as
-    in point 4. Make both clips with any text-to-speech engine: the question starts with the name
-    and lasts at least 2 s, so that the chime ends before it does ("Wispr, what is the capital of
-    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine NAME`
+    on the loopback with the speaker recorded, in test spans, as the exchange step does (point 3),
+    and restores the unit as in point 4. Once a voice's rounds end, the session of each of its
+    exchanges must be a test session, or the step fails before the next voice runs. Make both clips
+    with any text-to-speech engine: the question starts with the name and lasts at least 2 s, so
+    that the chime ends before it does ("Wispr, what is the capital of France?"); the follow-up
+    holds no name ("And what is the capital of Italy?"). `--engine NAME`
     names the voice, `gptlive` (the default) or `dgagent`; give it once for each voice to run, as in
     `--engine gptlive --engine dgagent`, and the step runs them in that order: a voice the
     build refuses reads `UNKNOWN`, and the step goes on to the next. Each voice runs four rounds,
