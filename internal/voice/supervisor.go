@@ -2887,12 +2887,21 @@ func (l *Loop) checkSoonLocked(tk *talk) {
 
 // checkTalk closes tk, out of its exchange, once its work is done: a kept
 // session muted loopIdleClose with nothing pending or playing, a session an
-// exchange with nothing pending, or at its cap whatever is.
+// exchange with nothing pending, or at its cap whatever is. One still opening
+// is checked again as its Open returns, unless its meeting ended: it has said
+// nothing yet, and it closes now, which ends its Open.
 func (l *Loop) checkTalk(tk *talk) {
 	l.mu.Lock()
 	conv := tk.conv
-	if l.closed || tk.closing || tk.inExchange || conv == nil {
+	if l.closed || tk.closing || tk.inExchange {
 		l.mu.Unlock()
+		return
+	}
+	if conv == nil {
+		if tk.ended {
+			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
+		}
+		l.unlock()
 		return
 	}
 	l.mu.Unlock()

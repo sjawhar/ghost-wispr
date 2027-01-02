@@ -370,6 +370,54 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 	}
 }
 
+// TestAMeetingsEndEndsItsVoiceStillOpening fails if the end of a meeting leaves
+// its voice's session still opening, in its exchange or after that exchange
+// ended: the session has said nothing yet, and its Open would run on past the
+// meeting. The control: while the meeting records on, the open runs on.
+func TestAMeetingsEndEndsItsVoiceStillOpening(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, exchangeEnded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/its exchange ended first %v", lc.name, exchangeEnded), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					gate := make(chan struct{})
+					r.voice.openGate = gate
+					t.Cleanup(sync.OnceFunc(func() { close(gate) }))
+					r.hear("Wispr, what is happening?", true)
+					eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
+					if exchangeEnded {
+						r.quietPastWork()
+						synctest.Wait()
+						if r.exchangeOpen() {
+							t.Fatal("control: the exchange is still open")
+						}
+					}
+					select {
+					case <-r.voice.openEnded:
+						t.Fatal("control: the open ended while its meeting records on")
+					case <-time.After(200 * time.Millisecond):
+					}
+					at := time.Now()
+					r.ended("sess-1")
+					select {
+					case e := <-r.voice.openEnded:
+						if e.err == nil {
+							t.Fatal("the open ran to its end after the meeting's end")
+						}
+						if d := e.at.Sub(at); d > 500*time.Millisecond {
+							t.Errorf("the open ended %v after the meeting's end, more than 500 ms", d)
+						}
+					case <-time.After(testWait):
+						t.Fatal("the voice's open outlived its meeting's end")
+					}
+					r.noOpen("a session opened after the meeting's end", 100*time.Millisecond)
+				})
+			})
+		}
+	}
+}
+
 // TestAConsentEventWhileTheSeedWaitsOpensNoSession fails if a consent event
 // that comes while a new session waits for a closing one to save its turns
 // takes more than 500 ms, on a testing/synctest bubble's clock (bubbleRig),
