@@ -318,19 +318,33 @@ func (d *segmentDeleteRunner) summarizeOwedAfterDeletion(ctx context.Context, se
 // summary's one maker at the start, by summarizeOwedAfterDeletion's rule:
 // a pending summary whatever the summaries setting, and while summaries are
 // on one the backfill makes. It makes none for a session no longer ended
-// (merged or discarded since) or a test session; none while another
-// attempt's refinement is pending or running, unless the retry's wait for
-// the sealed lines ended: that attempt's commit makes it; and none after a
-// failure (refinementAttemptFailed) that left the summary other than
-// completed: the failure's write started that summary (storage's
-// FailRefinement), which its commit made.
+// (merged or discarded since) or a test session. It makes none, whatever
+// the end, while another attempt's start holds the session and has not
+// claimed its transcription (storage's RefinementStartHolds): a person's
+// Retry pressed before the retry reached the session, say, whose
+// refinement stays failed until it claims, so the retry's own start is
+// refused (retryNotClaimed). That attempt's commit makes the summary. The
+// retry's own attempt writes no such mark: its mark is attempted, which
+// stays after its wait for the sealed lines ended, and this then makes the
+// summary. It makes none while another attempt's refinement is pending or
+// running, unless the retry's wait for the sealed lines ended: that
+// attempt's commit makes it; and none after a failure
+// (refinementAttemptFailed) that left the summary other than completed:
+// the failure's write started that summary (storage's FailRefinement),
+// which its commit made.
 func (d *segmentDeleteRunner) summarizeOwedAfterRetry(ctx context.Context, sessionID string, end retryEnd) error {
 	session, err := d.store.GetSession(sessionID)
 	if err != nil {
 		return fmt.Errorf("get session %s to summarize it: %w", sessionID, err)
 	}
+	startHolds, err := d.store.RefinementStartHolds(sessionID)
+	if err != nil {
+		return fmt.Errorf("read whether another attempt holds session %s to summarize it: %w", sessionID, err)
+	}
 	switch {
 	case session.Status != storage.SessionEnded || session.TestSession:
+		return nil
+	case startHolds:
 		return nil
 	case end != retryWaitEnded && (session.RefinementStatus == storage.RefinementPending || session.RefinementStatus == storage.RefinementRunning):
 		return nil

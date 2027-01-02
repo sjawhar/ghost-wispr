@@ -450,6 +450,26 @@ func (s *SQLiteStore) RefinementHeld(claim RefinementClaim) (bool, error) {
 	return true, nil
 }
 
+// RefinementStartHolds reports whether a start other than the start's
+// automatic retry holds session id's refinement and has not yet claimed its
+// transcription: its mark is seal_wait or restoring. A person's Retry, a
+// merge or a deletion recovery writes such a mark when it starts its
+// attempt (StartRefinement, RestoreAudioForRefinement), and so does a write
+// that makes the refinement pending and owes it (OwesRefinement,
+// MergeSessions, RecordKeptRecording). The refinement keeps its status
+// (failed, say) until the attempt claims it. That attempt's commit makes
+// the session's summary. The automatic retry's own mark (attempted) is not
+// such a start's.
+func (s *SQLiteStore) RefinementStartHolds(id string) (bool, error) {
+	var holds bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND refinement_resume IN (?, ?))`,
+		id, refinementResumeSealWait, refinementResumeRestoring).Scan(&holds)
+	if err != nil {
+		return false, fmt.Errorf("read whether an attempt's start holds the refinement of session %s: %w", id, err)
+	}
+	return holds, nil
+}
+
 // ClaimRefinement marks claim's refinement running, dropping any earlier
 // refined transcript and its model, while claim still holds the
 // refinement, the refinement is not running already (a claim claims once),

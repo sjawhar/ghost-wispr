@@ -677,3 +677,133 @@ func TestTheStartsRetryMakesNoSummaryAnotherMakerOwns(t *testing.T) {
 		})
 	}
 }
+
+// TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary fails if
+// the start's automatic retry makes the summary of a session whose
+// refinement another attempt's start holds (storage's RefinementStartHolds).
+// A stop cut off the session's refinement, and the start owes it one
+// automatic retry. A person presses Retry refinement before that retry
+// reaches the session: the press's start marks the session (seal_wait), and
+// the refinement stays failed until the press claims it, so the retry's own
+// start is refused. The press's commit makes the summary; the retry makes
+// none, and the start calls the summarizer once. The order is fixed: the
+// press starts, the retry ends, then the press refines.
+func TestAPersonsRetryBeforeTheStartsRetryReachesItMakesTheOneSummary(t *testing.T) {
+	runParallel(t)
+	const id = "20261120080132"
+	dir := t.TempDir()
+	store := openResumeStore(t, filepath.Join(t.TempDir(), "retry-person-first.db"))
+	cutOffRefinement(t, store, id, endedWithALine(t, store, dir, id, time.Date(2026, 11, 20, 8, 1, 32, 0, time.UTC)))
+	recovery := recoverAtStart(store) // the stop cut the refinement off
+	if _, err := store.RecoverInterruptedSummaries(); err != nil {
+		t.Fatal(err)
+	}
+	if !store.StartRetryOwns(id) {
+		t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", store.StartRetries())
+	}
+	summaries := &sessionSummaries{}
+	manager := session.NewManager(store, nil, summaries, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	manager.SetBatchTranscriber(&transcriptions{})
+	runner := deletionRunnerOf(t, store, manager, dir)
+
+	// The press starts its attempt, as a person's Retry does first
+	// (retryRefinement, startRefinement), and refines after the retry.
+	press, err := runner.startRefinement(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pressed, err := store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pressed.RefinementStatus != storage.RefinementFailed || resumeOf(t, store, id) != "seal_wait" {
+		t.Fatalf("UNKNOWN: after the press's start the refinement is %q and the mark %q; the case needs failed and seal_wait", pressed.RefinementStatus, resumeOf(t, store, id))
+	}
+	recovery.retryRefused = runner.automaticRetryRefused
+	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+	summaries.setPhase("retry")
+	recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+	recovery.retries.Wait()
+	summaries.setPhase("press")
+	if err := runner.retryRefinement(press, id); err != nil {
+		t.Fatal(err)
+	}
+	joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := manager.StopBackground(joinCtx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryCalls, pressCalls := summaries.count("retry", id), summaries.count("press", id)
+	t.Logf("refinement %q, mark %q; summary %q; summarizer calls: retry %d, press %d", got.RefinementStatus, resumeOf(t, store, id), got.SummaryStatus, retryCalls, pressCalls)
+	if got.RefinementStatus != storage.RefinementCompleted {
+		t.Fatalf("UNKNOWN: the press left the refinement %q; the case needs it completed", got.RefinementStatus)
+	}
+	if retryCalls != 0 || pressCalls != 1 || summaries.total(id) != 1 {
+		t.Errorf("FAULT: the start called the summarizer %d times in the retry and %d in the press; want the press's one", retryCalls, pressCalls)
+	}
+}
+
+// TestTheDeletionRecoveryLeavesASessionTheStartsRetryOwnsToIt fails if the
+// start's deletion recovery lists, among the deletions it refines
+// (storage's DeletionsToRefine), a session the start's automatic retry owns
+// (StartRetryOwns). The session had a segment deletion, and a stop cut off
+// its refinement, so its row is one the recovery owns (its summary is
+// pending) but for the retry. The recovery neither refines nor summarizes
+// it: the retry refines it, and the retry's commit makes the summary, once.
+// The order is fixed: the recovery runs first, then the retry.
+func TestTheDeletionRecoveryLeavesASessionTheStartsRetryOwnsToIt(t *testing.T) {
+	const id = "20261120080125"
+	store, dir := deletionOwingItsSummary(t, id)
+	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = ?`, storage.RefinementRunning, id); err != nil {
+		t.Fatal(err)
+	}
+	recovery := recoverAtStart(store) // the stop cut the refinement off
+	if _, err := store.RecoverInterruptedSummaries(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.StartRetryOwns(id) || before.RefinementStatus != storage.RefinementFailed || before.SummaryStatus != storage.SummaryPending {
+		t.Fatalf("UNKNOWN: the retry owns it %t; refinement %q, summary %q; the case needs the retry's, failed and pending", store.StartRetryOwns(id), before.RefinementStatus, before.SummaryStatus)
+	}
+	refine, err := store.DeletionsToRefine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaries := &sessionSummaries{}
+	manager := session.NewManager(store, nil, summaries, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	manager.SetBatchTranscriber(&transcriptions{})
+	runner := deletionRunnerOf(t, store, manager, dir)
+	summaries.setPhase("recovery")
+	runner.recoverAtStart(context.Background(), nil, newWarningsRegistry())
+	recovery.retryRefused = runner.automaticRetryRefused
+	recovery.summarizeOwed = runner.summarizeOwedAfterRetry
+	summaries.setPhase("retry")
+	recovery.retry(context.Background(), newWarningsRegistry(), runner.retryRefinement)
+	recovery.retries.Wait()
+	joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := manager.StopBackground(joinCtx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryCalls, retryCalls := summaries.count("recovery", id), summaries.count("retry", id)
+	t.Logf("the recovery refines %v; refinement %q, summary %q; summarizer calls: recovery %d, retry %d", refine, got.RefinementStatus, got.SummaryStatus, recoveryCalls, retryCalls)
+	if slices.Contains(refine, id) {
+		t.Errorf("FAULT: the deletion recovery lists %v to refine, with the session the start's retry owns", refine)
+	}
+	if got.RefinementStatus != storage.RefinementCompleted || got.SummaryStatus != storage.SummaryCompleted || recoveryCalls != 0 || retryCalls != 1 || summaries.total(id) != 1 {
+		t.Errorf("FAULT: refinement %q, summary %q after %d summarizer calls in the recovery and %d in the retry; want both completed by the retry's one", got.RefinementStatus, got.SummaryStatus, recoveryCalls, retryCalls)
+	}
+}
