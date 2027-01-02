@@ -90,10 +90,11 @@ func withClaimOf(ctx, from context.Context, sessionID string) context.Context {
 // decision D2), or its wait for the session's sealed lines ended, and the
 // refinement stays owed (session.ErrRefinementWaitEnded). None records a
 // failure, sets or clears a warning, or makes a fallback summary: the
-// running or newer attempt's commit makes the summary. A start refused
-// because a deletion's cut of the recording is pending gives way too
-// (storage.ErrSplicePending): the deletion refines the session after its
-// cut, and that attempt's commit makes the summary.
+// running or newer attempt's commit makes the summary. A start or claim
+// refused because a deletion's cut of the recording is pending gives way
+// too (storage.ErrSplicePending; a refused claim's mark goes with the
+// refusal): the text the deletion left stands, and the deletion makes the
+// summary.
 func refinementGaveWay(err error) bool {
 	return errors.Is(err, session.ErrRefinementSuperseded) || errors.Is(err, session.ErrRefinementWaitEnded) ||
 		errors.Is(err, storage.ErrRefinementRunning) || errors.Is(err, storage.ErrSplicePending)

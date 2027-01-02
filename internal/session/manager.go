@@ -1137,10 +1137,11 @@ func (m *Manager) attemptRefinement(ctx context.Context, sessionID, audioPath, o
 		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement holds it, or a segment deletion changed its text", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
 		return attemptResult{outcome: refinementSuperseded}
 	case errors.Is(err, storage.ErrSplicePending):
-		// The recording still holds words a deletion took out: the
-		// deletion refines the session after its cut, and that attempt's
-		// commit makes the summary. This one gives way to it.
-		m.batchLogger.Info("batch refinement not started: a deletion's cut of the recording is not finished, and the deletion refines the session after it", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
+		// The recording still holds words a deletion took out: this
+		// attempt gives way, and the store cleared its mark with the
+		// refusal. The text the deletion left stands, and the deletion
+		// makes the summary.
+		m.batchLogger.Info("batch refinement dropped: a deletion's cut of the recording is not finished; the text the deletion left stands, and the deletion makes the summary", "operation", operation, "session_id", sessionID, "audio_path", audioPath)
 		return attemptResult{outcome: refinementSuperseded, err: err}
 	case err != nil:
 		return attemptResult{outcome: refinementFailed, reason: "its refinement could not be started: " + err.Error(), err: fmt.Errorf("mark refinement running: %w", err)}
