@@ -1991,8 +1991,14 @@ on_exit() {
   # agent-join and seal-retry delete the meetings they recorded while the unit that recorded them
   # still runs, so that a restart cuts short no sync the cleanup waits on for a Drive folder;
   # restore then puts the .env back and leaves the unit paused.
-  if [[ $join_started == true ]] && ! join_cleanup; then
-    status=1
+  if [[ $join_started == true ]]; then
+    if ! join_cleanup; then
+      status=1
+      [[ $step != seal-retry || ! -e $seal_marker ]] \
+        || note "$step: cleanup: $seal_marker still names the test agents whose meetings are not all deleted; the next run of this step deletes them"
+    elif [[ $step == seal-retry ]] && ! seal_unmark; then
+      status=1
+    fi
   fi
   if [[ $changed == true ]] && ! restore; then
     status=1
@@ -7558,6 +7564,17 @@ readonly seal_retry_failed_line='retry refinement failed'
 readonly seal_completed_line='batch refinement completed'
 # The test agent's Envoy session id, which the hold names.
 seal_agent=
+# The run marker, beside the unit's database: what each run of this step whose exit has not
+# cleaned up yet made, one a line: "agent ID", its test agent, before its first meeting, and
+# "session ID STARTED_AT", each recorder session it recorded, as soon as it knows the id. Its exit
+# removes the file once its cleanup deleted every meeting it knew of. A run killed before that
+# leaves it, whatever it was doing, and the next run deletes those sessions alone, each only while
+# it is still that session, and ends those agents' joins (seal_precondition). It never chooses a
+# meeting from the roster: a killed run's agent may wait with a join, which binds to the next
+# meeting the unit records, and that can be someone's.
+seal_marker=
+declare -A seal_marked_sessions=()
+seal_marked_agents=()
 # The journal is read from the second before the step began, across the unit's restarts
 # (seal_read_journal).
 seal_since=
@@ -7568,12 +7585,17 @@ seal_summary_count=0 seal_summary_owed=none
 # seal_db DB ACTION [AGENT]: on the unit's database DB, through Python's sqlite3 (the Pi has no
 # sqlite3 command), print: for table, 1 when DB has a joined_agents table and 0 when it has none;
 # for count, how many triggers named as the hold it holds; for on, that count after the hold for
-# AGENT is put in; for off, that count after the hold is dropped; for left, the recorder sessions
-# that the agent the hold names joined (joined_agents), in the order of its joins, one a line: the
-# meetings of the run that put the hold in. It fails, saying why on stderr, when DB cannot be read
-# or written, AGENT holds a character the hold's quoted id cannot take, or the hold names no agent.
+# AGENT is put in; for off, that count after the hold is dropped; for leave, how many open joins
+# of AGENT in the roster (joined_agents) it ended, as the agent's LEAVE ends one; for retries, each
+# session whose automatic refinement retry the unit's start owes and can still take, or took and has
+# not ended (refinement_resume pending or attempted, as ClaimRefinementResume reads them), one a
+# line: its id, then "owed" or "under way". The API reads such a refinement as failed, and a stop
+# exhausts a retry under way, which a person's Retry alone runs again. It fails, saying why on
+# stderr, when DB cannot be read or written, or AGENT holds a character the hold's quoted id cannot
+# take.
 seal_db() {
   python3 - "$1" "$2" "${3:-}" "$seal_hold_file" "$seal_hold_name" <<'EOF'
+import datetime
 import re
 import sqlite3
 import sys
@@ -7583,22 +7605,29 @@ connection = sqlite3.connect(db, timeout=10, isolation_level=None)
 if action == "table":
     print(connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'joined_agents'").fetchone()[0])
     sys.exit(0)
+if action in ("on", "leave") and not re.fullmatch(r"[A-Za-z0-9._:-]+", agent):
+    sys.exit("the test agent's id %r holds a character other than letters, digits, '.', '_', ':' and '-'" % agent)
 if action == "on":
-    if not re.fullmatch(r"[A-Za-z0-9._:-]+", agent):
-        sys.exit("the test agent's id %r holds a character other than letters, digits, '.', '_', ':' and '-'" % agent)
     with open(hold_file) as f:
         connection.executescript(f.read().replace("@AGENT@", agent))
 elif action == "off":
     connection.execute('DROP TRIGGER IF EXISTS "%s"' % name)
-elif action == "left":
-    row = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()
-    found = re.search(r"OLD\.agent = '([A-Za-z0-9._:-]+)'", row[0] if row else "")
-    if not found:
-        sys.exit("the hold %s names no test agent" % name)
-    for (session_id,) in connection.execute(
-            "SELECT session_id FROM joined_agents WHERE agent = ? AND session_id != '' GROUP BY session_id ORDER BY min(id)",
-            (found.group(1),)):
-        print(session_id)
+elif action == "retries":
+    for session_id, resume in connection.execute(
+            "SELECT id, refinement_resume FROM sessions WHERE test_session = 0 AND status != 'merged'"
+            " AND (refinement_resume = 'attempted' OR (refinement_resume = 'pending'"
+            " AND refinement_status IN ('failed', 'no_audio') AND deletion_generation = refinement_resume_generation))"
+            " ORDER BY id"):
+        print(session_id, "owed" if resume == "pending" else "under way")
+    sys.exit(0)
+elif action == "leave":
+    # What the agent's own LEAVE writes (SQLiteStore.LeaveJoinedAgent): the time, the reason "leave
+    # message", and no flight. A join ended so binds to no later meeting (BindJoinedAgent).
+    at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    ended = connection.execute(
+        "UPDATE joined_agents SET left_at = ?, leave_reason = 'leave message', flight = 0, flight_since_ms = 0,"
+        " flight_to_ms = 0, flight_lines = 0, flight_ended = 0 WHERE agent = ? AND left_at IS NULL", (at, agent)).rowcount
+    print(ended)
     sys.exit(0)
 print(connection.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).fetchone()[0])
 EOF
@@ -7769,6 +7798,10 @@ seal_meeting() {
   fi
   speak_now
   wait_meeting
+  # The run marker names the meeting as soon as the step knows its id: a later run deletes it if this
+  # one is killed, and only while it is still this session (seal_precondition).
+  printf 'session %s %s\n' "$meeting_id" "$(api_get "/api/sessions/$meeting_id" | jq -r '.session.started_at // "-"' 2>/dev/null)" >>"$seal_marker" \
+    || fail "$step: $1: cannot write $seal_marker, which names the step's meetings for a later run, if this one is killed"
   send_agent S JOIN
   wait_listed S "$meeting_id"
   speak_now
@@ -7799,72 +7832,145 @@ seal_pause() {
   wait_paused "$1: the pause"
 }
 
+# seal_session_started SESSION: the started_at of recorder session SESSION (GET
+# /api/sessions/SESSION), when it is no test session; "gone" when it answers 404, the session
+# deleted; nothing when it cannot be read.
+seal_session_started() {
+  local code
+  code=$(curl --silent --max-time 10 --output "$work_dir/seal-session.json" --write-out '%{http_code}' "$api/api/sessions/$1")
+  case $code in
+    404) printf 'gone\n' ;;
+    200) jq -r '.session | select(.test_session != true) | .started_at // empty' "$work_dir/seal-session.json" 2>/dev/null ;;
+  esac
+}
+
 # seal_precondition: before the step's first change, and after join_precondition: the hold beside
 # the driver, under its name; a database with a roster of joined agents, whose join end a hold can
-# refuse; a journal the step can read; and no hold an earlier run left. A run killed before its exit
-# leaves its hold in the unit's database, where it would refuse that agent's join end in every later
-# meeting, so the step drops it here, with the unit stopped, starts the unit again, and says so.
+# refuse; a journal the step can read; what an earlier run killed before its exit cleaned up left
+# (its run marker, seal_marker); and no hold an earlier run left.
+#
+# The marker's sessions are that run's meetings: each one the unit still holds, started when that
+# run read it and no test session, this run's cleanup deletes with its own, on the unit and on Drive
+# (join_cleanup); any other it leaves. The marker's agents only have their open joins ended, so
+# that none binds to a later meeting. A hold that run left would refuse that agent's join end in
+# every later meeting: the step drops it at once, as the exit does (seal_cleanup), and says so.
+# It restarts nothing here: the step's restart onto the loopback, after the wait on the unit's other
+# meetings (seal_others_settled), is the start that recovers a meeting the hold kept waiting.
 seal_precondition() {
-  local holds table before left left_ids=()
+  local holds table kind id started found agent count names=
   if [[ ! -r $seal_hold_file ]] || ! grep -qx "CREATE TRIGGER $seal_hold_name" "$seal_hold_file"; then
     refuse "cannot read $seal_hold_file beside the driver, or it creates no trigger named $seal_hold_name"
   fi
   table=$(seal_db "$database" table 2>"$work_dir/seal-db.err") || refuse "cannot read $database: $(seal_db_says)"
   [[ $table == 1 ]] \
     || unknown "$step: $database has no joined_agents table: this release has no roster of joined agents, so no test agent's join can hold a meeting's refinement"
+  seal_marker="${database%/*}/accept-voice-seal-retry.run"
+  if [[ -e $seal_marker ]]; then
+    while read -r kind id started; do
+      case $kind in
+        agent) [[ $id =~ ^[A-Za-z0-9._:-]+$ ]] && seal_marked_agents+=("$id") ;;
+        session) [[ -n $id ]] && seal_marked_sessions[$id]=${started:--} ;;
+      esac
+    done <"$seal_marker" || refuse "cannot read $seal_marker"
+    join_started=true
+    for id in "${!seal_marked_sessions[@]}"; do
+      names+=" $id"
+    done
+    note "$step: $seal_marker: an earlier run of this step was killed before its exit cleaned up; it recorded the recorder sessions${names:- (none)}, and its test agents are ${seal_marked_agents[*]:-none}"
+  fi
+  holds=$(seal_db "$database" count 2>"$work_dir/seal-db.err") || refuse "cannot read $database: $(seal_db_says)"
+  if ((holds > 0)); then
+    seal_hold_placed=true
+    holds=$(seal_db "$database" off 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot drop the hold $seal_hold_name an earlier run left in $database: $(seal_db_says)"
+    [[ $holds == 0 ]] || unknown "$step: $database still holds $holds triggers named $seal_hold_name after the drop"
+    seal_hold_placed=false
+    pass "$step: dropped the hold $seal_hold_name, which an earlier run of this step left when it was killed before its exit dropped it; $database holds none"
+  else
+    note "$step: $database holds no hold ($seal_hold_name) that an earlier run left"
+  fi
+  for agent in "${seal_marked_agents[@]}"; do
+    count=$(seal_db "$database" leave "$agent" 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot end the open joins of test agent $agent of the earlier run in $database: $(seal_db_says)"
+    note "$step: ended $count open joins of test agent $agent of the earlier run, so that none binds to a later meeting"
+  done
+  for id in "${!seal_marked_sessions[@]}"; do
+    found=$(seal_session_started "$id")
+    if [[ $found == gone ]]; then
+      note "$step: recorder session $id, which the earlier run recorded, is deleted already"
+    elif [[ -n $found && $found == "${seal_marked_sessions[$id]}" ]]; then
+      join_sessions+=("$id")
+      note "$step: recorder session $id is the one the earlier run recorded (started $found): this run deletes it, on the unit and on Drive"
+    else
+      note "$step: recorder session $id is not the one the earlier run recorded (it reads started ${found:-nothing readable}, a test session or not, where the run read ${seal_marked_sessions[$id]}): the step leaves it"
+    fi
+  done
   wall_s
   seal_since=$((wall_now - 1))
   seal_read_journal
-  holds=$(seal_db "$database" count 2>"$work_dir/seal-db.err") || refuse "cannot read $database: $(seal_db_says)"
-  if ((holds == 0)); then
-    note "$step: $database holds no hold ($seal_hold_name) that an earlier run left"
-    return 0
-  fi
-  note "$step: $database holds the hold $seal_hold_name, which an earlier run of this step left when it was killed before its exit dropped it; the step stops $unit, drops it, and starts $unit again"
-  seal_hold_placed=true
-  # That run's meetings are the step's too: the roster names each one its test agent joined, and
-  # this run's cleanup deletes them, on the unit and on Drive, with its own (join_cleanup).
-  left=$(seal_db "$database" left 2>"$work_dir/seal-db.err") \
-    || unknown "$step: cannot read which meetings the test agent of the earlier run's hold joined in $database: $(seal_db_says)"
-  if [[ -n $left ]]; then
-    mapfile -t left_ids <<<"$left"
-    join_sessions+=("${left_ids[@]}")
-    join_started=true
-    note "$step: the earlier run left the recorder sessions ${left_ids[*]}, which its test agent joined; this run deletes each, on the unit and on Drive"
-  else
-    note "$step: the roster names no recorder session that the earlier run's test agent joined"
-  fi
-  seal_readings ''
-  before=$seal_summary_count
-  seal_restart 'the hold an earlier run left'
-  # The start's recovery line comes before the step counts the lines its own restarts make.
-  seal_wait_recovery 'the hold an earlier run left' "$before" ''
 }
 
-# seal_others_settled: wait, for at most refine_seconds, until no session the unit lists for the
-# day (sessions_listed) has a refinement pending or running: the step's restarts would cut such a
-# refinement off, and its meeting may have spent its automatic retry already. It prints how long it
-# waited and the ids it waited for, never a word; still pending or running then is UNKNOWN, before
-# the step's first change.
+# seal_unmark: at the exit of seal-retry, once its cleanup deleted every meeting it knew of, its own
+# and an earlier killed run's: remove the run marker, and print that. It returns 1 if it cannot.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+seal_unmark() {
+  [[ -n $seal_marker && -e $seal_marker ]] || return 0
+  if rm -f -- "$seal_marker"; then
+    pass "$step: cleanup: removed $seal_marker: no test agent of this step has a meeting left"
+  else
+    printf 'FAIL: %s: cleanup: cannot remove %s; remove it by hand\n' "$step" "$seal_marker"
+    return 1
+  fi
+}
+
+# seal_others_settled: wait, for at most refine_seconds, until no meeting the unit lists for the
+# day (the step's first day and today) has a refinement its end began pending or running: an
+# ordinary session that ended. The step's restarts would cut such a refinement off, and its meeting
+# may have spent its automatic retry already. A discarded meeting, a test session and one merged
+# into another never refine, and their refinement_status stays pending, so the step waits for none
+# of them. An automatic retry the unit's start owes, or took and has not ended, reads failed through
+# the API, and a stop would exhaust it: the step reads those from the database (seal_db retries) and
+# waits for them too. A session being recorded is someone using the unit: UNKNOWN, and the step
+# starts nothing. Still pending or running after refine_seconds is UNKNOWN. It prints how long it waited
+# and the ids it waited for, never a word. Every session it lists is one the step did not record
+# (known_session), so that the exit's cleanup, which deletes each ordinary session it does not
+# know, leaves a meeting someone recorded during the wait.
 seal_others_settled() {
-  local deadline=$(($(now_ms) + refine_seconds * 1000)) started busy listing day today waited=
+  local deadline=$(($(now_ms) + refine_seconds * 1000)) started busy active listing day today waited='' id retries was
   started=$(now_ms)
   while :; do
-    busy=
+    busy='' active=''
     wall_s
     today=$(date -u -d "@$wall_now" +%F)
     while IFS= read -r day; do
       listing=$(api_get "/api/sessions?date=$day&include_discarded=true") \
         || unknown "$step: cannot list the unit's sessions (GET /api/sessions?date=$day) to read their refinements"
-      busy+=$(jq -er 'if type == "array" then [.[] | select(.refinement_status == "pending" or .refinement_status == "running")
-        | " \(.id) (\(.refinement_status))"] | join("") else error("not a list") end' <<<"$listing" 2>/dev/null) \
+      jq -e 'type == "array"' >/dev/null 2>&1 <<<"$listing" \
         || unknown "$step: cannot read the refinements of the unit's sessions (GET /api/sessions?date=$day)"
+      while IFS= read -r id; do
+        known_session[$id]=1
+      done < <(jq -r '.[] | .id | strings' <<<"$listing")
+      active+=$(jq -r '[.[] | select(.status == "active") | " \(.id)"] | join("")' <<<"$listing")
+      busy+=$(jq -r '[.[] | select(.status == "ended" and .test_session != true
+        and (.refinement_status == "pending" or .refinement_status == "running")) | " \(.id) (\(.refinement_status))"] | join("")' <<<"$listing")
     done < <(printf '%s\n' "$echo_day" "$today" | sort -u)
+    retries=$(seal_db "$database" retries 2>"$work_dir/seal-db.err") \
+      || unknown "$step: cannot read from $database which automatic refinement retries the unit owes: $(seal_db_says)"
+    while read -r id was; do
+      [[ -n $id ]] && busy+=" $id (retry $was)"
+    done <<<"$retries"
+    for id in "${!seal_marked_sessions[@]}"; do
+      for was in pending running 'retry owed' 'retry under way'; do
+        busy=${busy// $id ($was)/}
+      done
+    done
+    [[ -z $active ]] \
+      || unknown "$step: recorder sessions$active are being recorded: someone uses the unit, so the step starts nothing"
     if [[ -z $busy ]]; then
       if [[ -n $waited ]]; then
         pass "$step: the refinements of the unit's other meetings ($waited) ended after $(($(now_ms) - started)) ms; none is pending or running"
       else
-        pass "$step: no session the unit lists has a refinement pending or running"
+        pass "$step: no meeting the unit lists has a refinement pending or running"
       fi
       return 0
     fi
@@ -7939,6 +8045,10 @@ step_seal_retry() {
   [[ $seal_agent =~ ^[A-Za-z0-9._:-]+$ ]] \
     || unknown "$step: the test agent's Envoy session id holds a character other than letters, digits, '.', '_', ':' and '-', so the step does not put it in the hold"
   note "$step: the hold refuses the end of the join of test agent $seal_agent, and of no other agent"
+  # The run marker names the agent before its first meeting: a run killed from here on leaves it,
+  # and the next run ends the agent's open joins.
+  printf 'agent %s\n' "$seal_agent" >>"$seal_marker" \
+    || fail "$step: cannot write $seal_marker, which names the step's test agent and meetings for a later run, if this one is killed"
   join_started=true
 
   # The control of the runs: an ordinary end, the agent joined and nothing held, is no retry.
