@@ -230,6 +230,120 @@ func TestTheRefinementAndTheSummaryReadTheLastTakesWords(t *testing.T) {
 	}
 }
 
+// TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind fails
+// if the end starts its refinement or its summary while words of its session
+// still wait in the queue of words to store. A take whose caller's deadline
+// passes while the words ahead of it are stored leaves its words to the flush
+// ahead of it (storeTakenLocked), and the end goes on. Here the word "Late",
+// captured before the recording closed, is finalized as the hub announces
+// the end; then the next session starts, its flush of "Next" holds the
+// store, and the end's context ends, so the last take leaves Late behind
+// Next. Once the end has returned, Next's store goes on. With a refinement,
+// which transcribes "Base Late", the session must hold Late once; with none,
+// the summary must read Late.
+func TestTheRefinementAndTheSummaryWaitForTheWordsTheLastTakeLeftBehind(t *testing.T) {
+	for _, refine := range []bool{true, false} {
+		t.Run(map[bool]string{true: "with a refinement", false: "with no refinement"}[refine], func(t *testing.T) {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					recording := filepath.Join(t.TempDir(), "session.mp3")
+					if err := os.WriteFile(recording, []byte("audio"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					summarizer := &heldSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+					close(summarizer.release)
+					store := &nextHeldStore{storeMock: newStoreMock(), entered: make(chan struct{}), release: make(chan struct{})}
+					hub := &hubMock{}
+					manager := NewManager(store, &closingRecorder{recorderMock: &recorderMock{recordingPath: recording}}, summarizer, hub, NewDetector(time.Hour), 1)
+					defer manager.detector.OnSpeech()
+					if refine {
+						manager.SetBatchTranscriber(batchTranscriberMock{transcript: "Base Late", model: "nova-3"})
+					}
+					manager.SetLiveStream(tenSecondStream{})
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := manager.MessageKept(spokenBy(t, 0, time.Second, "Base")); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					flushed := make(chan error, 1)
+					var once sync.Once
+					hub.endedHook = func(string) {
+						once.Do(func() {
+							if _, err := manager.MessageKept(spokenBy(t, 0, 5*time.Second, "Late")); err != nil {
+								t.Error(err)
+							}
+							if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
+								t.Error(err)
+							}
+							go func() {
+								_, err := manager.MessageKept(timedResult(t, true, true, 12*time.Second, "Next"))
+								flushed <- err
+							}()
+							<-store.entered
+							cancel()
+						})
+					}
+					if err := manager.ForceEndSession(ctx); err != nil {
+						t.Fatalf("the end = %v", err)
+					}
+					synctest.Wait()
+					close(store.release)
+					if err := <-flushed; err != nil {
+						t.Fatalf("the flush of Next = %v", err)
+					}
+					synctest.Wait()
+					if err := manager.StopBackground(context.Background()); err != nil {
+						t.Error(err)
+					}
+					store.mu.Lock()
+					lates, refined := 0, 0
+					var texts []string
+					for _, segment := range store.segments[id] {
+						texts = append(texts, segment.Text)
+						lates += strings.Count(segment.Text, "Late")
+						if segment.TranscriptRevision > 0 {
+							refined++
+						}
+					}
+					store.mu.Unlock()
+					if refine && refined == 0 {
+						t.Fatalf("the session holds %q, and no refined segment: the refinement did not replace its words", texts)
+					}
+					if lates != 1 {
+						t.Errorf("the session holds %q, with Late %d times, want once: the refinement started while the last take's words waited behind the next session's flush", texts, lates)
+					}
+					summarizer.mu.Lock()
+					read := strings.Join(summarizer.read, " | ")
+					summarizer.mu.Unlock()
+					if !strings.Contains(read, "Late") {
+						t.Errorf("the summary read %q, want Late in it: it read the session while the last take's words waited behind the next session's flush", read)
+					}
+				})
+			})
+		})
+	}
+}
+
+// nextHeldStore is storeMock whose store of a segment holding "Next" closes
+// entered and waits until release closes.
+type nextHeldStore struct {
+	*storeMock
+	entered, release chan struct{}
+}
+
+//nolint:gocritic // Test double matches the production Store contract.
+func (s *nextHeldStore) AppendSegment(id string, segment transcribe.Segment) error {
+	if strings.Contains(segment.Text, "Next") {
+		close(s.entered)
+		<-s.release
+	}
+	return s.storeMock.AppendSegment(id, segment)
+}
+
 // endStepStore is storeMock that runs afterCount once, after the first
 // CountSegments, and afterDiscard once, after the first DiscardSession.
 type endStepStore struct {
@@ -322,7 +436,10 @@ func (s *heldSummarizer) Summarize(_ context.Context, _, transcript string) (str
 // line, and no session holds the word: a forced end that came once the
 // start had settled, and a stop during the start with a word to flush,
 // "Base", whose flush waits for the start before the end begins
-// (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged).
+// (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged). A word
+// captured before a resume that comes once the end has returned is under
+// the resume's floor, which main drops it by: it gets neither line, and no
+// session holds it.
 func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -332,15 +449,19 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 		during   bool // the end comes while the start writes its row
 		buffered bool // a word waits in the buffer for the end to flush
 		moved    bool // the word goes to the next session, not lost
+		resume   bool // capture pauses and resumes once the end has returned
 	}{
-		{"control: the start settled before the end, the word during the summary", "empty summary", 0, false, false, false, false},
-		{"the word during the discard of a short session", "discard", 3, false, true, false, true},
-		{"the word during the refinement's claim", "claim", 0, false, true, false, true},
-		{"the word during the summary", "empty summary", 0, false, true, false, true},
-		{"the word once the end has returned", "returned", 0, false, true, false, true},
-		{"a stop during the start, the word during the summary", "empty summary", 0, true, true, false, true},
-		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true},
-		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false},
+		{"control: the start settled before the end, the word during the summary", "empty summary", 0, false, false, false, false, false},
+		{"the word during the discard of a short session", "discard", 3, false, true, false, true, false},
+		{"the word during the refinement's claim", "claim", 0, false, true, false, true, false},
+		{"the word during the summary", "empty summary", 0, false, true, false, true, false},
+		{"the word once the end has returned", "returned", 0, false, true, false, true, false},
+		{"a stop during the start, the word during the summary", "empty summary", 0, true, true, false, true, false},
+		{"a stop during the start, the word once the stop has returned", "returned", 0, true, true, false, true, false},
+		{"control: a stop during the start with a word to flush, the word during the summary", "summary", 0, true, true, true, false, false},
+		{"a resume once the end has returned, the word under its floor", "returned", 0, false, true, false, false, true},
+		{"a stop during the start, a resume once it has returned, the word under its floor", "returned", 0, true, true, false, false, true},
+		{"the start settled before the end, a resume once it has returned, the word under its floor", "returned", 0, false, false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			within(t, time.Minute, func() {
@@ -400,6 +521,10 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 						}
 						synctest.Wait()
 						entered = nil
+						if tc.resume {
+							manager.PauseCapture()
+							manager.ResumeCapture()
+						}
 					}
 					if entered != nil {
 						// An end that never reaches its hold fails the run,
@@ -440,6 +565,12 @@ func TestAWordAfterTheSealOfAnEndThatCameDuringItsStartGoesToTheNextSession(t *t
 					lost := "words captured before a session's recording closed were finalized after its end took its last words; they are lost"
 					moved := "words captured before a session's recording closed came after its seal, and its end came while its start was under way; they go to the next session"
 					logged := logs.text()
+					if tc.resume {
+						if len(next) != 0 || strings.Contains(logged, lost) || strings.Contains(logged, moved) {
+							t.Errorf("sessions other than the ended one %v, log %q; want none, and neither line: the word was captured before the resume, whose floor drops it with no line, as on main", next, logged)
+						}
+						return
+					}
 					if !tc.moved {
 						if len(next) != 0 || strings.Count(logged, lost) != 1 || strings.Contains(logged, moved) {
 							t.Errorf("control: sessions other than the ended one %v, log %q; want none, and the loss line once: the end began once the start had settled, so a word after its last take is lost", next, logged)
