@@ -177,10 +177,12 @@ type ControlHooks struct {
 	// ResumeTestSession is Resume for a test span (POST /api/resume with
 	// test_session=true, from a process on the unit only): every session of
 	// the capture it opens is a test session, whose words never leave the
-	// unit, until a resume that is not a test resume. It returns as Resume
+	// unit, until a resume that is not a test resume. callDelay is the span's
+	// call delay (test_call_delay; 0 for none): the meeting voice answers each
+	// function call of its sessions that much late. It returns as Resume
 	// does; session's ErrCaptureNotPaused means it changed nothing because
 	// capture is not paused.
-	ResumeTestSession func() error
+	ResumeTestSession func(callDelay time.Duration) error
 	IsPaused          func() bool
 	IsCapturing       func() bool
 	CaptureState      func() string

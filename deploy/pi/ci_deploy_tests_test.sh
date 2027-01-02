@@ -8,7 +8,10 @@
 #   - the scripts TESTS names run in their order, after the runtime directory is made;
 #   - a script that fails fails the job, and the scripts after it do not run;
 #   - the job's voice parts (voice_part, accept_voice_test.sh's GW_TEST_PART) run every case of the
-#     voice acceptance test once between them: each part some, none twice, none left out.
+#     voice acceptance test once between them: each part some, none twice, none left out;
+#   - the voice acceptance test keeps its files in a directory under TMPDIR, removed at its exit,
+#     so that it writes nothing to /dev/shm, which others on a machine share; and where it cannot
+#     make that directory (a TMPDIR that does not exist), it stops at once and names TMPDIR.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -116,5 +119,28 @@ missing=$(comm -23 <(sort "$work/all-cases") <(sort "$work/part-cases") | paste 
 extra=$(comm -13 <(sort "$work/all-cases") <(sort "$work/part-cases") | paste -sd ' ' -)
 [[ -z $extra ]] || fail "cases a voice part runs that the whole test does not: $extra"
 
-printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job, the %d voice parts run each of the %d voice cases once\n' \
+name='voice scratch'
+# The test names its directory on stderr: it must be a directory of its own under the TMPDIR it
+# ran with, and gone once it exits. A test that made it elsewhere, such as /dev/shm, fails here.
+mkdir -p "$work/tmpdir"
+TMPDIR=$work/tmpdir GW_TEST_LIST=1 GW_TEST_ONLY=cancel bash "$repo_root/deploy/pi/accept_voice_test.sh" \
+  >/dev/null 2>"$work/scratch.err" || fail "accept_voice_test.sh cannot list its cases with TMPDIR set: $(paste -sd ' ' "$work/scratch.err")"
+scratch=$(sed -n 's/^voice acceptance test: its files are in //p' "$work/scratch.err")
+[[ -n $scratch ]] || fail "accept_voice_test.sh names no directory of its files: $(paste -sd ' ' "$work/scratch.err")"
+[[ $scratch == "$work/tmpdir/"?* ]] \
+  || fail "accept_voice_test.sh kept its files in $scratch, not under its TMPDIR $work/tmpdir"
+[[ ! -e $scratch ]] || fail "accept_voice_test.sh left its directory $scratch after its exit"
+
+name='voice scratch, no directory'
+# A TMPDIR that does not exist: mktemp fails, and the test must stop there, naming it, and list no
+# case. A test that went on would name no directory, and a later check would stop it with a message
+# that does not say why.
+if TMPDIR=$work/no-such-dir GW_TEST_LIST=1 GW_TEST_ONLY=cancel bash "$repo_root/deploy/pi/accept_voice_test.sh" \
+  >"$work/no-dir.out" 2>"$work/no-dir.err"; then
+  fail "accept_voice_test.sh went on with a TMPDIR that does not exist: $(paste -sd ' ' "$work/no-dir.out")"
+fi
+[[ $(<"$work/no-dir.out") == "voice acceptance test: cannot make its directory under $work/no-such-dir" ]] \
+  || fail "accept_voice_test.sh did not stop at once naming its TMPDIR $work/no-such-dir: $(paste -sd ' ' "$work/no-dir.out" "$work/no-dir.err")"
+
+printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job, the %d voice parts run each of the %d voice cases once, and the voice test keeps its files under TMPDIR and stops where it cannot make them there\n' \
   "${#parts[@]}" "$(wc -l <"$work/all-cases")"

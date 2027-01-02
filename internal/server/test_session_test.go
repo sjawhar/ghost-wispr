@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -12,10 +14,12 @@ import (
 )
 
 // resumeRig is the unit's API with its resumes counted: plain ones (Resume)
-// and test spans (ResumeTestSession), which answers testErr.
+// and test spans (ResumeTestSession), which answers testErr, with the call
+// delay of each test span in delays.
 type resumeRig struct {
 	handler        http.Handler
 	plain, testing int
+	delays         []time.Duration
 	testErr        error
 }
 
@@ -32,8 +36,9 @@ func newResumeRig(t *testing.T) *resumeRig {
 			rig.plain++
 			return nil
 		},
-		ResumeTestSession: func() error {
+		ResumeTestSession: func(callDelay time.Duration) error {
 			rig.testing++
+			rig.delays = append(rig.delays, callDelay)
 			return rig.testErr
 		},
 	}, "", nil)
@@ -114,5 +119,56 @@ func TestATestSpanRefusalsSayWhy(t *testing.T) {
 	rig.testErr = fmt.Errorf("the resume did not open capture")
 	if got := rig.resume("/api/resume?test_session=true", loopbackConn, ""); got != http.StatusInternalServerError {
 		t.Errorf("test span the unit did not open = %d, want 500", got)
+	}
+}
+
+// TestATestSpansCallDelayIsTakenOnlyWithATestSpan fails unless
+// test_call_delay, a whole number of seconds from 1 to 600, reaches
+// ResumeTestSession as that delay, a test span that names none gets 0, and
+// every other value, or the delay on a resume that is no test span, is
+// refused 400 with no resume at all: no resume a person makes may hold the
+// voice's calls. It breaks if the route drops the delay, reads it in another
+// unit, takes it on a plain resume, or checks its bound after a conversion
+// that wraps a huge number into the range.
+func TestATestSpansCallDelayIsTakenOnlyWithATestSpan(t *testing.T) {
+	for _, c := range []struct {
+		target string
+		want   time.Duration
+	}{
+		{"/api/resume?test_session=true", 0},
+		{"/api/resume?test_session=true&test_call_delay=1", time.Second},
+		{"/api/resume?test_session=true&test_call_delay=120", 120 * time.Second},
+		{"/api/resume?test_call_delay=600&test_session=true", 600 * time.Second},
+	} {
+		rig := newResumeRig(t)
+		if got := rig.resume(c.target, loopbackConn, ""); got != http.StatusNoContent {
+			t.Errorf("POST %s = %d, want 204", c.target, got)
+		}
+		if !slices.Equal(rig.delays, []time.Duration{c.want}) || rig.plain != 0 {
+			t.Errorf("POST %s: test spans with delays %v and %d plain resumes, want one test span with %v", c.target, rig.delays, rig.plain, c.want)
+		}
+	}
+	for _, target := range []string{
+		"/api/resume?test_call_delay=120",
+		"/api/resume?test_session=true&test_call_delay=0",
+		"/api/resume?test_session=true&test_call_delay=601",
+		"/api/resume?test_session=true&test_call_delay=-5",
+		"/api/resume?test_session=true&test_call_delay=1.5",
+		"/api/resume?test_session=true&test_call_delay=2m",
+		"/api/resume?test_session=true&test_call_delay=",
+		"/api/resume?test_session=true&test_call_delay=%2B120",
+		"/api/resume?test_session=true&test_call_delay=36028797018964088",
+		"/api/resume?test_session=true&test_call_delay=36028797018963968",
+		"/api/resume?test_session=true&test_call_delay=18446744073709551736",
+		"/api/resume?test_session=true&test_call_delay=30&test_call_delay=30",
+		"/api/resume?test_session=false&test_call_delay=30",
+	} {
+		rig := newResumeRig(t)
+		if got := rig.resume(target, loopbackConn, ""); got != http.StatusBadRequest {
+			t.Errorf("POST %s = %d, want 400", target, got)
+		}
+		if rig.testing+rig.plain != 0 {
+			t.Errorf("POST %s: %d test and %d plain resumes ran, want none", target, rig.testing, rig.plain)
+		}
 	}
 }

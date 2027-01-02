@@ -47,10 +47,13 @@ func newTestSessionRig(t *testing.T) *testSessionRig {
 // testResume is the persistent controls' test resume as the manager sees it:
 // the gate closes (PauseCapture), the resume arms the span, and the gate's
 // opening takes the arm (ResumeCapture).
-func testResume(t *testing.T, m *Manager) {
+func testResume(t *testing.T, m *Manager) { testResumeWithDelay(t, m, 0) }
+
+// testResumeWithDelay is testResume for a span armed with callDelay.
+func testResumeWithDelay(t *testing.T, m *Manager, callDelay time.Duration) {
 	t.Helper()
 	m.PauseCapture()
-	if err := m.ArmTestSessions(); err != nil {
+	if err := m.ArmTestSessions(callDelay); err != nil {
 		t.Fatalf("arm test sessions while paused: %v", err)
 	}
 	m.ResumeCapture()
@@ -221,7 +224,7 @@ func TestATestSessionsRecordingStartsAsATestRecording(t *testing.T) {
 // opens, so that a person's meeting would be a test session.
 func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.T) {
 	rig := newTestSessionRig(t)
-	if err := rig.manager.ArmTestSessions(); !errors.Is(err, ErrCaptureNotPaused) {
+	if err := rig.manager.ArmTestSessions(0); !errors.Is(err, ErrCaptureNotPaused) {
 		t.Fatalf("ArmTestSessions while capture records = %v, want ErrCaptureNotPaused", err)
 	}
 	if id, test := rig.record(t); test {
@@ -248,7 +251,7 @@ func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.
 	// A test resume whose opening never came (the light refused it), then a
 	// person's resume.
 	rig.manager.PauseCapture()
-	if err := rig.manager.ArmTestSessions(); err != nil {
+	if err := rig.manager.ArmTestSessions(0); err != nil {
 		t.Fatalf("ArmTestSessions: %v", err)
 	}
 	rig.manager.EndTestSessions()
@@ -256,4 +259,81 @@ func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.
 	if id, test := rig.record(t); test {
 		t.Fatalf("session %s of a person's resume after an untaken arm is a test session", id)
 	}
+}
+
+// TestATestSpansCallDelayReachesOnlyItsOwnTestSessions fails if a call delay
+// that a test span was armed with (ArmTestSessions) is given for any session
+// but a current test session of that span: an ordinary session after it, a
+// session another id names, a session that ended, a session of a test span
+// armed with none, or the session of a person's resume after an arm no
+// opening took. A delay there would hold every answer of a meeting's voice.
+// Its control is the span's own sessions, which must get the delay, a hold's
+// release included. It breaks if TestCallDelay reads the span and not the
+// session, if ResumeCapture does not carry the arm's delay into the span, or
+// if EndTestSessions or an ordinary session's start leaves it set.
+func TestATestSpansCallDelayReachesOnlyItsOwnTestSessions(t *testing.T) {
+	const delay = 90 * time.Second
+	rig := newTestSessionRig(t)
+	m := rig.manager
+	// start starts a session in the capture under way and returns its id,
+	// and end ends it.
+	start := func() string {
+		t.Helper()
+		if err := m.ensureSessionStarted(time.Now().UTC()); err != nil {
+			t.Fatalf("start a session: %v", err)
+		}
+		return m.currentSession()
+	}
+	end := func() {
+		t.Helper()
+		if err := m.endCurrentSession(context.Background()); err != nil {
+			t.Fatalf("end the session: %v", err)
+		}
+	}
+	want := func(what, id string, d time.Duration) {
+		t.Helper()
+		if got := m.TestCallDelay(id); got != d {
+			t.Errorf("%s: TestCallDelay(%q) = %v, want %v", what, id, got, d)
+		}
+	}
+
+	meeting := start()
+	want("a meeting before any test span", meeting, 0)
+	end()
+
+	testResumeWithDelay(t, m, delay)
+	test := start()
+	want("a session of the test span", test, delay)
+	want("another session's id", meeting, 0)
+	want("no session", "", 0)
+	end()
+	want("the test session once it ended", test, 0)
+	// A hold for the light or the call's link: the same span, the same delay.
+	m.PauseCapture()
+	m.ResumeCapture()
+	held := start()
+	want("a session of the span after a hold's release", held, delay)
+	end()
+
+	ordinaryResume(m)
+	after := start()
+	want("a meeting after the test span", after, 0)
+	end()
+
+	testResume(t, m)
+	plain := start()
+	want("a session of a test span armed with no delay", plain, 0)
+	end()
+
+	// A test resume whose opening never came (the light refused it), then a
+	// person's resume.
+	m.PauseCapture()
+	if err := m.ArmTestSessions(delay); err != nil {
+		t.Fatalf("ArmTestSessions: %v", err)
+	}
+	m.EndTestSessions()
+	m.ResumeCapture()
+	person := start()
+	want("a person's session after an untaken arm", person, 0)
+	end()
 }

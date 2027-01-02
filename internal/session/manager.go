@@ -66,10 +66,16 @@ type Manager struct {
 	// Test sessions (ArmTestSessions): testArmed while an arm waits for the
 	// ResumeCapture that takes it; testCapture from that resume to
 	// EndTestSessions, the span whose sessions are test sessions; and
-	// currentTest, whether the current session is one. All under mu.
-	testArmed   bool
-	testCapture bool
-	currentTest bool
+	// currentTest, whether the current session is one. A span's call delay
+	// goes the same way: armedCallDelay with the arm, spanCallDelay the
+	// span's, and currentCallDelay the current session's while it is a test
+	// session (TestCallDelay). All under mu.
+	testArmed        bool
+	testCapture      bool
+	currentTest      bool
+	armedCallDelay   time.Duration
+	spanCallDelay    time.Duration
+	currentCallDelay time.Duration
 
 	// background is the context of the work StopBackground cancels, with
 	// stopping.ErrStopped, and waits for, so the store closes under none of
@@ -542,8 +548,7 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	sessionID := m.newSessionIDLocked(now)
 	startedAt := m.recordingStart(now.UTC())
 	m.moveSessionLocked(sessionID)
-	test := m.testCapture
-	m.currentTest = test
+	test := m.startIsTestLocked()
 	m.currentStartedAt = startedAt
 	m.sessionStarts++
 	m.mu.Unlock()
@@ -1228,11 +1233,13 @@ func (m *Manager) ActiveSession() (string, time.Time) {
 }
 
 // moveSessionLocked makes id ("" for none) the current session. With none
-// current, none is a test session (currentTest). m.mu is held.
+// current, none is a test session (currentTest), and none has a call delay.
+// m.mu is held.
 func (m *Manager) moveSessionLocked(id string) {
 	m.currentSessionID = id
 	if id == "" {
 		m.currentTest = false
+		m.currentCallDelay = 0
 	}
 }
 
@@ -1463,8 +1470,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 
 	sessionID := m.newSessionIDLocked(now)
 	m.moveSessionLocked(sessionID)
-	test := m.testCapture
-	m.currentTest = test
+	test := m.startIsTestLocked()
 	startedAt := m.recordingStart(now)
 	m.currentStartedAt = startedAt
 	m.manualSession = true
@@ -1593,8 +1599,9 @@ func (m *Manager) PauseCapture() {
 // capture under way stay as they are. The span lasts through every closing
 // and opening of the gate after it, holds included, until EndTestSessions,
 // which every resume that does not ask for a test span runs first: a span
-// never reaches a capture a person opened.
-func (m *Manager) ArmTestSessions() error {
+// never reaches a capture a person opened. callDelay is the span's call
+// delay, which TestCallDelay gives for each of its sessions; 0 is none.
+func (m *Manager) ArmTestSessions(callDelay time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.capturePaused {
@@ -1602,6 +1609,8 @@ func (m *Manager) ArmTestSessions() error {
 	}
 	m.testArmed = true
 	m.testCapture = false
+	m.armedCallDelay = max(callDelay, 0)
+	m.spanCallDelay = 0
 	return nil
 }
 
@@ -1613,6 +1622,35 @@ func (m *Manager) EndTestSessions() {
 	defer m.mu.Unlock()
 	m.testArmed = false
 	m.testCapture = false
+	m.armedCallDelay = 0
+	m.spanCallDelay = 0
+}
+
+// TestCallDelay is how long the meeting voice holds the result of each
+// function call of session sessionID before it answers the call: the call
+// delay its test span was armed with (ArmTestSessions), while sessionID is
+// the current session and a test session; 0 for any other session, an
+// ordinary one above all. An acceptance step sets it so that an answer
+// comes after its exchange ended, which no voice does on its own in time.
+func (m *Manager) TestCallDelay(sessionID string) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sessionID == "" || sessionID != m.currentSessionID || !m.currentTest {
+		return 0
+	}
+	return m.currentCallDelay
+}
+
+// startIsTestLocked makes the session that starts now a test session if the
+// capture is a test span (ArmTestSessions), with the span's call delay, and
+// reports whether it is one. m.mu is held.
+func (m *Manager) startIsTestLocked() bool {
+	m.currentTest = m.testCapture
+	m.currentCallDelay = 0
+	if m.currentTest {
+		m.currentCallDelay = m.spanCallDelay
+	}
+	return m.currentTest
 }
 
 // WaitForSessionStarts waits until no session start is under way, so a session
@@ -1695,6 +1733,8 @@ func (m *Manager) ResumeCapture() {
 	if m.testArmed {
 		m.testCapture = true
 		m.testArmed = false
+		m.spanCallDelay = m.armedCallDelay
+		m.armedCallDelay = 0
 	}
 }
 

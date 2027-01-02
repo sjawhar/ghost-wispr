@@ -257,6 +257,10 @@ type recordingSessions interface {
 	SessionMark() (sessionID string, starts uint64)
 	SessionOfStart(seq uint64) string
 	StartSettledAt(seq uint64) time.Time
+	// TestCallDelay is how late the voice answers each function call of a
+	// session: its test span's call delay, and 0 for an ordinary session
+	// (delayTestCalls).
+	TestCallDelay(sessionID string) time.Duration
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -284,7 +288,7 @@ func voiceLoopConfig(deps *voiceDeps, recordings recordingSessions) *voice.LoopC
 	return &voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
-		Tools:          deps.functions,
+		Tools:          delayTestCalls(deps.functions, recordings.TestCallDelay),
 		Recorder:       deps.recorder,
 		Tap:            deps.tap,
 		Output:         deps.output,
