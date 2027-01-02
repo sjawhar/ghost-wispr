@@ -858,3 +858,75 @@ func TestARefinementCommitsOnce(t *testing.T) {
 		})
 	}
 }
+
+// TestAClaimACutRefusesLeavesNothingHeld fails if an attempt that still
+// holds its session's refinement, whose claim a deletion's pending cut
+// refuses (ErrSplicePending), keeps its own mark (seal_wait, or restoring):
+// nothing would run or clear it, so GC would keep the recording, the
+// backfill would skip the session, and once the cut is done the next start
+// would fail the completed refinement and owe it a retry. A mark that is
+// not the refused attempt's own stays: the automatic retry's (attempted),
+// which its end clears, and a newer start's. Control: with no cut pending,
+// the claim takes the refinement.
+func TestAClaimACutRefusesLeavesNothingHeld(t *testing.T) {
+	runParallel(t)
+	const row = `refinement_status || '|' || refinement_resume`
+	for _, c := range []struct {
+		name         string
+		mark         string // the row's mark before the claim; "" keeps the start's, seal_wait
+		newer, noCut bool
+		wantErr      error
+		want, atNext string // the row after the claim, and after the cut and the next start's recovery ("": not read)
+	}{
+		{name: "the attempt's own mark, seal_wait", wantErr: ErrSplicePending, want: "completed|", atNext: "completed|"},
+		{name: "the attempt's own mark, restoring", mark: "restoring", wantErr: ErrSplicePending, want: "completed|", atNext: "completed|"},
+		{name: "the automatic retry's own mark stays for its end", mark: "attempted", wantErr: ErrSplicePending, want: "completed|attempted"},
+		{name: "a newer start's mark stays", newer: true, wantErr: ErrSuperseded, want: "completed|seal_wait"},
+		{name: "control: no cut pending", noCut: true, want: "running|"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			const id = "cut"
+			_, _ = segmentTestSession(t, store, id)
+			revision, segments := publishRefinedSegmentTestSession(t, store, id, "recording.mp3", "before")
+			claim, err := store.StartRefinement(id, OwesRefinement)
+			if err != nil {
+				t.Fatalf("UNKNOWN: the attempt's start: %v", err)
+			}
+			if c.newer {
+				if _, err := store.StartRefinement(id, OwesRefinement); err != nil {
+					t.Fatalf("UNKNOWN: the newer start: %v", err)
+				}
+			}
+			span := DeletedSpan{SessionID: id, AudioPath: "recording.mp3", Start: 2, End: 4, SHA256Before: "before", SHA256After: "after"}
+			if !c.noCut {
+				if err := store.DeleteRefinedSegmentAudio(id, segments[1].ID, revision, &span); err != nil {
+					t.Fatalf("UNKNOWN: the deletion: %v", err)
+				}
+				if pending, err := store.HasPendingSplice(id); err != nil || !pending {
+					t.Fatalf("UNKNOWN: after the deletion the cut is pending %t (%v); the case needs it pending", pending, err)
+				}
+			}
+			if c.mark != "" {
+				setRowForTest(t, store, id, `refinement_resume = ?`, c.mark)
+			}
+			_, claimed, err := store.ClaimRefinement(claim, "recording.mp3")
+			got := rowForTest(t, store, id, row)
+			if !errors.Is(err, c.wantErr) || claimed != (c.wantErr == nil) || got != c.want {
+				t.Errorf("FAULT: the claim = %v (claimed %t), the row %q; want %v, the row %q", err, claimed, got, c.wantErr, c.want)
+			}
+			if c.atNext == "" {
+				return
+			}
+			if err := store.MarkSpliceComplete(&span); err != nil {
+				t.Fatalf("UNKNOWN: the cut's end: %v", err)
+			}
+			if err := store.RecoverStaleRefinements(); err != nil {
+				t.Fatal(err)
+			}
+			if got := rowForTest(t, store, id, row); got != c.atNext {
+				t.Errorf("FAULT: at the next start the row is %q; want %q, the completed refinement owing nothing", got, c.atNext)
+			}
+		})
+	}
+}
