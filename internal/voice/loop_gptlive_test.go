@@ -17,6 +17,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -504,15 +505,17 @@ type liveRig struct {
 	// was set; connection sets a new one, so its wait sees no earlier
 	// Open's error.
 	openFailed chan error
-	session    string
-	seq        uint64
-	starts     map[uint64]string
-	start      float64
-	closings   int
-	lines      []string
-	told       []string // each wake_told line: its session and its fields
-	speeches   []audio.SpeechEvent
-	fences     int
+	// session is the rig's model of the meeting recording, "" between two;
+	// epoch is the open epoch of the room's words with none (liveRig.placement).
+	session  string
+	seq      uint64
+	epoch    uint64
+	start    float64
+	closings int
+	lines    []string
+	told     []string // each wake_told line: its session and its fields
+	speeches []audio.SpeechEvent
+	fences   int
 }
 
 // newLiveRig is the rig; change, if set, changes it before the loop starts.
@@ -521,7 +524,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	r := &liveRig{
 		t: t, clock: fakeclock.New(t, time.Now()), tap: voice.NewTap(),
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
-		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
+		opened: make(chan *observed, 4), session: "sess-1", seq: 1, epoch: 1,
 	}
 	r.token = func(context.Context) (string, error) { return "access-token", nil }
 	if change != nil {
@@ -563,13 +566,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		Tap:      r.tap,
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
-		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
-		SessionMark: func() (string, uint64) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			return r.session, r.seq
-		},
-		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
+		Barrier:  func(run func()) { r.l.Apply(meeting.Barrier{Run: run}) },
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -580,6 +577,9 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		},
 	}, r.clock)
 	t.Cleanup(r.l.Close)
+	if r.session != "" {
+		r.l.Apply(meeting.Started{Session: r.session, Seq: r.seq, SettledAt: r.clock.Now()})
+	}
 	return r
 }
 
@@ -603,10 +603,29 @@ func (r *liveRig) result(text string, final bool) *voice.Transcript {
 	if len(tr.Words) > 0 {
 		tr.From, tr.FromExact = tr.Words[0].At, true
 	}
+	tr.Placement = r.placement()
 	return tr
 }
 
-func (r *liveRig) hear(text string) { r.l.OnTranscript(r.result(text, true)) }
+// placedIn places a result's words, and a wake in it, in meeting id.
+func placedIn(id string) meeting.Placement {
+	o := meeting.Owner{Kind: meeting.Decided, Session: id}
+	return meeting.Placement{Meeting: o, Before: o, After: o}
+}
+
+// placement is where the rig's model puts a result's words now: in the meeting
+// recording, or undecided in the open epoch, which the next start decides.
+func (r *liveRig) placement() meeting.Placement {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o := meeting.Owner{Kind: meeting.Decided, Session: r.session}
+	if r.session == "" {
+		o = meeting.Owner{Kind: meeting.Undecided, Epoch: r.epoch}
+	}
+	return meeting.Placement{Meeting: o, Before: o, After: o}
+}
+
+func (r *liveRig) hear(text string) { r.l.Heard(r.result(text, true)) }
 
 // setVoice sets another voice than the one set, as a change of the settings
 // does: the next wake opens it.
@@ -690,17 +709,18 @@ func (r *liveRig) endSession() {
 	id := r.session
 	r.session = ""
 	r.mu.Unlock()
-	r.l.SessionEnded(id)
+	r.l.Apply(meeting.Ended{Session: id})
 }
 
+// startSession has id start recording: its fact decides the open epoch.
 func (r *liveRig) startSession(id string) {
 	r.mu.Lock()
 	r.session = id
 	r.seq++
-	r.starts[r.seq] = id
-	seq := r.seq
+	f := meeting.Started{Session: id, Seq: r.seq, SettledAt: r.clock.Now(), Epochs: []uint64{r.epoch}}
+	r.epoch++
 	r.mu.Unlock()
-	r.l.SessionStarted(id, seq)
+	r.l.Apply(f)
 }
 
 // voiceStarts is how many speeches of the voice input the speaker began.

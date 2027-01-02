@@ -80,7 +80,7 @@ func TestASettleTimerThatRunsLateKeepsNoDroppedWord(t *testing.T) {
 		}, false},
 		{"a line of its session is deleted", func(r *loopRig) {
 			startSettles(r)
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 		}, true},
 		{"the shutdown", func(r *loopRig) { r.l.Close() }, false},
 		{"control: nothing drops it", nil, false},

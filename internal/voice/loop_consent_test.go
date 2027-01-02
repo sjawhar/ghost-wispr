@@ -285,7 +285,7 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 		t.Run(lc.name+", the wake's interim, then its bare final", func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			interim := r.result("Wispr,", false)
-			r.l.OnTranscript(interim)
+			r.l.Heard(r.place(interim))
 			c := r.waitOpen()
 			r.clock.Advance(time.Second)
 			// The same call, final: its words keep the interim's capture times,
@@ -295,7 +295,7 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 				final.Words[i].At = interim.Words[i].At
 			}
 			final.From = interim.From
-			r.l.OnTranscript(final)
+			r.l.Heard(r.place(final))
 			r.clock.Advance(loopNoWordWait - time.Second + 100*time.Millisecond)
 			eventually(t, "the exchange to end 4 s after the wake with no word", func() bool { return !r.exchangeOpen() })
 			eventually(t, "Mute(true)", c.muted)
@@ -340,7 +340,7 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 		}
 	}
 	for _, lc := range lifecycles {
-		rows = append(rows, row{"segment delete, " + lc.name, lc.keeps, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") }})
+		rows = append(rows, row{"segment delete, " + lc.name, lc.keeps, func(r *loopRig) { r.l.SegmentsDeleted("sess-1", allSpans) }})
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
@@ -473,7 +473,7 @@ func assertNoWake(t *testing.T, change func(r *loopRig, tr *Transcript)) {
 			r := newLoopRig(t, lc.keeps, nil)
 			tr := r.result("Wispr, what is happening?", true)
 			change(r, tr)
-			r.l.OnTranscript(tr)
+			r.l.Heard(r.place(tr))
 			r.noOpen("the result opened an exchange", 100*time.Millisecond)
 			if n := r.count("wake_heard") + r.count("wake_chime_queued"); n > 0 || r.exchangeOpen() {
 				t.Errorf("the result woke the voice: timing lines %v", r.timingEvents())

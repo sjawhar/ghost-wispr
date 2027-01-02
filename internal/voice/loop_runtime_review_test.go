@@ -63,7 +63,7 @@ func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
 		{"cancelled", "cancelled", func(_ *loopRig, c *fakeTalk) {
 			c.send(TalkEvent{Kind: Cancelled, CallID: "accepted"})
 		}},
-		{"deleted", "refused", func(r *loopRig, _ *fakeTalk) { r.l.SegmentsDeleted("sess-1") }},
+		{"deleted", "refused", func(r *loopRig, _ *fakeTalk) { r.l.SegmentsDeleted("sess-1", allSpans) }},
 		{"consent", "refused", func(r *loopRig, _ *fakeTalk) { r.closeGate() }},
 		{"off", "dropped", func(r *loopRig, _ *fakeTalk) { r.setEnabled(false) }},
 	} {
@@ -125,7 +125,7 @@ func TestDeletionCloseRefusesQueuedFunctionAnswers(t *testing.T) {
 				rows := r.rec.rows("call")
 				return len(rows) == 1 && rows[0].Status == "ok"
 			})
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 			if !immediate {
 				r.quietPastWork()
 			}
@@ -146,7 +146,7 @@ func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) 
 		output string
 		run    func(*Loop)
 	}{
-		{"segments", `{"error":"words of its meeting were deleted"}`, func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+		{"segments", `{"error":"words of its meeting were deleted"}`, func(l *Loop) { l.SegmentsDeleted("sess-1", allSpans) }},
 		{"session", `{"error":"its meeting was deleted"}`, func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
 	} {
 		for _, started := range []bool{false, true} {
@@ -201,7 +201,7 @@ func TestDeferredDeletionBeforeImmediateCloseSendsNoAnswers(t *testing.T) {
 		name string
 		run  func(*Loop)
 	}{
-		{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+		{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1", allSpans) }},
 		{"session", func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
 	} {
 		for _, event := range []struct {

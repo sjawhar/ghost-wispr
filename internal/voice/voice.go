@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -62,6 +63,9 @@ type Transcript struct {
 	// the clock's history is timed by the oldest audio it holds, the latest
 	// it can be, and is not exact (Sol's twenty-ninth review of #191).
 	FromExact bool
+	// Placement is which meeting owns its words and whose exchange a wake in
+	// it opens or joins, as the session manager took them (Loop.Heard).
+	Placement meeting.Placement
 }
 
 // Word is one word of a Transcript, with Deepgram's speaker label and its
@@ -311,4 +315,8 @@ type Recorder interface {
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)
 	VoiceReplyByEvent(string) (storage.VoiceItem, bool, error)
+	// VoiceErasures is every span the line deletes of a session erased its
+	// record's words in, as the store keeps them: the loop reads them when
+	// the store refuses a row as erased, before the delete's own notice.
+	VoiceErasures(sessionID string) ([]storage.ErasedSpan, error)
 }

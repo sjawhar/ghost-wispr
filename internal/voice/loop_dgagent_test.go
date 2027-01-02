@@ -14,6 +14,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -309,17 +310,15 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		r.speeches = append(r.speeches, e)
 	}))
 	r.l = voice.NewLoopOn(&voice.LoopConfig{
-		Voice:          func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
-		Recorder:       r.rec,
-		Waiting:        r.waiting,
-		Tools:          r.functions,
-		Tap:            r.tap,
-		Output:         r.out,
-		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
-		Red:            func() bool { return true },
-		Session:        func() string { return "sess-1" },
-		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) string { return "sess-1" },
+		Voice:    func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
+		Recorder: r.rec,
+		Waiting:  r.waiting,
+		Tools:    r.functions,
+		Tap:      r.tap,
+		Output:   r.out,
+		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
+		Red:      func() bool { return true },
+		Barrier:  func(run func()) { r.l.Apply(meeting.Barrier{Run: run}) },
 		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -330,6 +329,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		},
 	}, r.clock)
 	t.Cleanup(r.l.Close)
+	r.l.Apply(meeting.Started{Session: "sess-1", Seq: 1, SettledAt: r.clock.Now()})
 	return r
 }
 
@@ -351,7 +351,8 @@ func (r *dgRig) hear(text string) {
 	if len(tr.Words) > 0 {
 		tr.From, tr.FromExact = tr.Words[0].At, true
 	}
-	r.l.OnTranscript(tr)
+	tr.Placement = placedIn("sess-1")
+	r.l.Heard(tr)
 }
 
 // wake says "Wispr, question" and returns the session it opens.

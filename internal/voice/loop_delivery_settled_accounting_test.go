@@ -115,6 +115,17 @@ func newSQLiteSettledRig(t *testing.T, rec *gatedSQLiteRecorder) (*loopRig, <-ch
 	return r, lines
 }
 
+// storeErasures is the spans line deletes erased sess-1's words in, as db
+// keeps them: what a line delete's notice carries.
+func storeErasures(t *testing.T, db *storage.SQLiteStore) []storage.ErasedSpan {
+	t.Helper()
+	spans, err := db.VoiceErasures("sess-1")
+	if err != nil || len(spans) == 0 {
+		t.Fatalf("control: the store's erased spans are %+v (%v), want the delete's", spans, err)
+	}
+	return spans
+}
+
 // eraseHeardIn erases sess-1's words heard from from to to, as a segment
 // deletion's transaction does (storage.eraseQuestionsHeardIn): it records the
 // erased span and deletes the heard and said rows in it, so a later insert in
@@ -169,7 +180,7 @@ func TestAnErasedDeliveryInsertIsNotLost(t *testing.T) {
 				waitClosed(t, "the "+kind+" row's insert", rec.insertEntered)
 				if erased {
 					eraseHeardIn(t, rec.SQLiteStore, from, to)
-					r.l.SegmentsDeleted("sess-1")
+					r.l.SegmentsDeleted("sess-1", storeErasures(t, rec.SQLiteStore))
 				}
 				select {
 				case line := <-lines:

@@ -11,13 +11,12 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
-	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // The late answer of these tests was said in an exchange that ended before its
-// recorder session started. The exchange takes that session once it starts, if
-// words said in it still wait. In some of them a wake opens the next exchange
-// first, which waits for the same start.
+// recorder session started. The start's fact gives the exchange that session,
+// with every word of it. In some of them a wake opens the next exchange first,
+// which waits for the same start.
 
 const unboundAnswer = "A held answer before the start hook."
 
@@ -28,10 +27,10 @@ func unboundRig(t *testing.T) (*loopRig, *heldRecorder, *fakeTalk) {
 }
 
 // noSession has no recorder session start before r's first exchange.
-func noSession(r *loopRig) { r.session, r.seq, r.starts = "", 0, map[uint64]string{} }
+func noSession(r *loopRig) { r.session, r.seq = "", 0 }
 
-// startSettles is the manager settling the start that r's exchanges wait for,
-// before the loop is told of it (SessionStarted).
+// startSettles is the start of the session that r's exchanges wait for: the
+// loop is told of it (Started), and r's later words are of that session.
 func startSettles(r *loopRig) { r.setSession("sess-1") }
 
 // movedPiece says where the fragment key of c is now: whether it belongs to the
@@ -122,11 +121,10 @@ func TestAHeldPieceMovedBeforeItsStartOutlivesADeletion(t *testing.T) {
 			if moved, bound, row := movedPiece(t, r, c, keys[1]); !moved || bound || row != nil {
 				t.Fatalf("control: the piece moved %v, its exchange has its session %v, it has a row %v; want it moved, with neither", moved, bound, row != nil)
 			}
-			startSettles(r)
 			if deleted {
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", elsewhereSpans) // before the loop is told of the start
 			}
-			r.l.SessionStarted("sess-1", 1)
+			startSettles(r)
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 2602})
 			c.setPending(0)
 			r.quietPastWork()
@@ -167,11 +165,10 @@ func TestAHeldFragmentInAnExchangeWithNoStartYetOutlivesADeletion(t *testing.T) 
 			if moved, bound, _ := movedPiece(t, r, c, f.key); !moved || bound {
 				t.Fatalf("control: the piece moved %v, its exchange has its session %v; want it moved to one without", moved, bound)
 			}
-			startSettles(r)
 			if deleted {
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", elsewhereSpans) // before the loop is told of the start
 			}
-			r.l.SessionStarted("sess-1", 1)
+			startSettles(r)
 			c.setPending(0)
 			r.quietPastWork()
 			drainRecord(t, r)
@@ -192,7 +189,7 @@ func TestALateAnswerOfNoSessionIsStoredOnceItMovesToOne(t *testing.T) {
 			goAhead(t, r, c, true).is(t, nil, false)
 			start := func() {
 				startSettles(r)
-				r.l.SessionStarted("sess-1", 1)
+				r.startHook("sess-1")
 			}
 			if settled {
 				start()
@@ -218,7 +215,7 @@ func TestALateAnswerOfNoSessionIsStoredOnceItMovesToOne(t *testing.T) {
 // at once, a deletion, a wake or the end of the conversation.
 func TestALateAnswerWaitsForASessionThatStartsAfterItsExchange(t *testing.T) {
 	runParallel(t)
-	hook := func(r *loopRig) { r.l.SessionStarted("sess-1", 1) }
+	hook := func(r *loopRig) { r.startHook("sess-1") }
 	for _, first := range []struct {
 		name string
 		do   func(t *testing.T, r *loopRig, rec *heldRecorder, c *fakeTalk)
@@ -233,12 +230,12 @@ func TestALateAnswerWaitsForASessionThatStartsAfterItsExchange(t *testing.T) {
 		}, true},
 		{"a wake", func(*testing.T, *loopRig, *heldRecorder, *fakeTalk) {}, true},
 		{"a deletion", func(_ *testing.T, r *loopRig, _ *heldRecorder, _ *fakeTalk) {
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", elsewhereSpans)
 			hook(r)
 		}, false},
 		{"a deletion after the hook", func(_ *testing.T, r *loopRig, _ *heldRecorder, _ *fakeTalk) {
 			hook(r)
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", elsewhereSpans)
 		}, false},
 		{"the conversation's end", func(t *testing.T, r *loopRig, _ *heldRecorder, c *fakeTalk) {
 			c.endEvents()
@@ -287,7 +284,7 @@ func TestALateAnswerAfterTheStartIsRecordedAsItSettles(t *testing.T) {
 		t.Run(fmt.Sprintf("its conversation ends first %v", ends), func(t *testing.T) {
 			r, rec, c := sayBeforeTheSession(t)
 			startSettles(r)
-			r.l.SessionStarted("sess-1", 1)
+			r.startHook("sess-1")
 			keys := sayUndecided(t, c, 2801, "It ships on Friday.")
 			if ends {
 				c.endEvents()
@@ -312,7 +309,7 @@ func TestWordsUndecidedAtTheStartWaitWithTheLateOnes(t *testing.T) {
 	r, rec, c := sayBeforeTheSession(t, "The bridge", " is up.")
 	late := sayUndecided(t, c, 2802, "It ships", " on Friday.")
 	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
+	r.startHook("sess-1")
 	keys := []string{"undecided-2801-0", "undecided-2801-1"}
 	decide(t, r, c, OutcomeHeld, append(keys, late...)...)
 	if rows := rec.rows("said"); slices.ContainsFunc(rows, func(row storage.VoiceItem) bool { return !row.Held }) {
@@ -349,18 +346,18 @@ func TestAWakeBeforeTheSessionLeavesTheMiddleToTheNext(t *testing.T) {
 	keys := sayUndecided(t, c, 2901, unboundAnswer)
 	goAhead(t, r, c, true).is(t, nil, false)
 	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
+	r.startHook("sess-1")
 	decide(t, r, c, OutcomeHeld, keys...)
 	c.setPending(0)
 	r.quietPastWork()
 	goAhead(t, r, c, true).is(t, []string{unboundAnswer}, true)
 }
 
-// A call that waits for its exchange's session does not start as a deletion
-// gives the exchange that session. It starts once, when the loop is told of the
-// start, and what else the exchange held is written. Any event of the voice or
-// line of the exchange starts it too, so the test runs in a testing/synctest
-// bubble: when the deletion comes, none is on its way.
+// A call that waits for its exchange's session does not start as a line of that
+// session is deleted before the loop is told of the start. It starts once, when
+// the loop is told of the start, and what else the exchange held is written. Any
+// event of the voice or line of the exchange starts it too, so the test runs in
+// a testing/synctest bubble: when the deletion comes, none is on its way.
 func TestACallThatWaitsStartsOnceAfterADeletion(t *testing.T) {
 	runParallel(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -370,13 +367,12 @@ func TestACallThatWaitsStartsOnceAfterADeletion(t *testing.T) {
 		c.call(t, "c1", time.Time{}) // refused as a duplicate, in a row that waits too
 		synctest.Wait()
 		before := len(r.timingLines())
-		startSettles(r)
-		r.l.SegmentsDeleted("sess-1")
+		r.l.SegmentsDeleted("sess-1", elsewhereSpans)
 		synctest.Wait()
 		if runs := r.tools.runsNow(); len(runs) != 0 {
 			t.Fatalf("the deletion started the calls %+v", runs)
 		}
-		r.l.SessionStarted("sess-1", 1)
+		r.startHook("sess-1")
 		synctest.Wait()
 		if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].SessionID != "sess-1" {
 			t.Errorf("the calls %+v ran, want one, of sess-1", runs)
@@ -394,40 +390,42 @@ func TestACallThatWaitsStartsOnceAfterADeletion(t *testing.T) {
 	})
 }
 
-// An answer that waits gives its ended exchange the session, and not the calls
-// of that exchange: they stay refused, as they were at its end.
-func TestACallOfAnExchangeThatEndedWithNoSessionStaysRefused(t *testing.T) {
+// An answer that waits and the calls of its ended exchange share one fate: the
+// start's fact gives both its session, and a call of that exchange that comes
+// after the fact runs there, in that exchange. (Calls of an exchange whose words
+// no meeting stores are refused: TestACallBeforeTheBindWaitsForIt.)
+func TestACallOfAnExchangeThatEndedBeforeItsSessionStartedRunsInIt(t *testing.T) {
 	runParallel(t)
 	r, rec, c := unboundRig(t)
 	sayUndecided(t, c, 3001, unboundAnswer)
 	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
 	c.call(t, "c1", time.Time{})
-	eventually(t, "the call refused", func() bool {
-		a := c.answersNow()
-		return len(a) == 1 && a[0].callID == "c1" && a[0].result.Status == tools.StatusRefused && strings.Contains(a[0].result.Output, refusedUnbound)
-	})
+	if call := r.tools.waitRun(t); call.SessionID != "sess-1" || call.Exchange != 1 {
+		t.Errorf("the call ran as session %q exchange %d, want sess-1 exchange 1", call.SessionID, call.Exchange)
+	}
 	drainRecord(t, r)
-	if runs, rows := r.tools.runsNow(), rec.rows("said"); len(runs) != 0 || len(rows) != 1 {
-		t.Errorf("the calls %+v ran and the record holds the answer in %+v; want none, and one row", runs, rows)
+	if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Exchange != 1 {
+		t.Errorf("the record holds the answer in %+v; want one row, in exchange 1 of sess-1", rows)
 	}
 }
 
-// An ended exchange that has no words that wait takes no session: the next wake
-// opens a new conversation, whose exchange is the first of the session.
-func TestAnEndedExchangeWithNothingThatWaitsTakesNoSession(t *testing.T) {
+// An ended exchange that has no words that wait is of the meeting that its
+// epoch's fact decides, as its words are: the next wake of that meeting joins
+// its kept conversation, and that wake's exchange is the meeting's next.
+func TestAnEndedExchangeWithNothingThatWaitsTakesItsEpochsMeeting(t *testing.T) {
 	runParallel(t)
 	r, rec, c := unboundRig(t)
 	c.setPending(0)
 	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
-	next := r.wake("what is happening?")
-	next.say(t, "It is in review.")
+	r.hear("Wispr, what is happening?", true)
+	c.say(t, "It is in review.")
 	r.quiet()
 	drainRecord(t, r)
-	eventually(t, "the first conversation closed", c.isClosed)
-	if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Exchange != 1 {
-		t.Errorf("the record holds %+v, want the answer in exchange 1 of sess-1", rows)
+	if c.isClosed() {
+		t.Error("the kept conversation closed, though the wake is of its meeting")
+	}
+	if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Exchange != 2 {
+		t.Errorf("the record holds %+v, want the answer in exchange 2 of sess-1", rows)
 	}
 }
 
@@ -487,7 +485,7 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 						t.Fatalf("control: the record holds %+v before any session", rows)
 					}
 					startSettles(r)
-					r.l.SessionStarted("sess-1", 1)
+					r.startHook("sess-1")
 				}
 				if after && !tc.gone {
 					decide(t, r, c, OutcomeHeld, keys...)
@@ -547,7 +545,7 @@ func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 			r.talkOf(t, c).ops.push(func() { <-gate }) // the close waits for the voice's queue
 			starts := func() {
 				startSettles(r)
-				r.l.SessionStarted("sess-1", 1)
+				r.startHook("sess-1")
 			}
 			if tc.open {
 				starts()

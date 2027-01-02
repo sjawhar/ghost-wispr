@@ -247,7 +247,7 @@ func TestOldSessionEndDoesNotExtinguishNewSessionResult(t *testing.T) {
 	if err := r.l.Deliver(context.Background(), message()); err != nil {
 		t.Fatal(err)
 	}
-	r.l.SessionEnded("sess-1")
+	r.ended("sess-1")
 	if !light.lit() {
 		t.Fatal("old session end extinguished the new session's result")
 	}
@@ -1023,7 +1023,7 @@ func TestSegmentDeletionDoesNotDuplicateRetainedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(c.contextsNow())
-	r.l.SegmentsDeleted("sess-1")
+	r.l.SegmentsDeleted("sess-1", allSpans)
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}

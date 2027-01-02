@@ -68,7 +68,7 @@ func TestSessionEndOrDeleteCancelsQueuedHeldSound(t *testing.T) {
 				t.Fatal("control: held reply did not light")
 			}
 			if mode == "end" {
-				r.l.SessionEnded("sess-1")
+				r.ended("sess-1")
 			} else {
 				rec.eraseReplies()
 				r.l.SessionsDeleted([]string{"sess-1"})

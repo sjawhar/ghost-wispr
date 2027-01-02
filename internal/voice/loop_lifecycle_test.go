@@ -305,7 +305,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 // text or a session that holds them.
 func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 	runParallel(t)
-	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") })
+	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1", allSpans) })
 	// A call still pending when a delete closes its session is refused,
 	// and its row says so.
 	for _, lc := range lifecycles {
@@ -317,7 +317,7 @@ func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 			r.tools.waitRun(t)
 			c.setPending(1)
 			c.say(t, "Let me check.")
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", allSpans)
 			r.quietPastWork() // a kept session closes at its exchange's end
 			eventually(t, "the session to close", c.isClosed)
 			eventually(t, "the pending call's row to read refused", func() bool {
@@ -364,7 +364,7 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 	t.Run("the exchange's span", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		tr := r.result("Wispr, what is happening?", true)
-		r.l.OnTranscript(tr)
+		r.l.Heard(r.place(tr))
 		c := r.waitOpen()
 		c.say(t, "It is in review.")
 		r.quiet()
@@ -511,7 +511,7 @@ func TestDeletesClearPendingSaid(t *testing.T) {
 			name string
 			run  func(*Loop)
 		}{
-			{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+			{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1", allSpans) }},
 			{"session", func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
 		} {
 			t.Run(lc.name+"/"+del.name, func(t *testing.T) {

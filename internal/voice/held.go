@@ -100,7 +100,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		}
 	}
 
-	sessionID := l.sessionNow()
+	l.mu.Lock()
+	sessionID := l.current
+	l.mu.Unlock()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
 		return l.notice(ctx, message, "No meeting is recording on the office recorder, so nobody heard this message")
@@ -189,10 +191,17 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		return l.retryHeldContext(ctx, &existing)
 	}
 	unlock()
-	if item.Held && l.sessionNow() == item.SessionID {
+	if item.Held && l.currentIs(item.SessionID) {
 		return l.deliverContext(ctx, item.SessionID, item.Text)
 	}
 	return nil
+}
+
+// currentIs reports whether sessionID is the meeting recording now.
+func (l *Loop) currentIs(sessionID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.current == sessionID
 }
 
 // hasReply reports whether the record holds a reply to message.
@@ -210,7 +219,7 @@ func hasReply(rec Recorder, message *storage.VoiceItem) (bool, error) {
 }
 
 func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) error {
-	if item.Held && item.SessionID == l.sessionNow() {
+	if item.Held && l.currentIs(item.SessionID) {
 		return l.deliverContext(ctx, item.SessionID, item.Text)
 	}
 	return nil
@@ -256,7 +265,7 @@ func (l *Loop) deliverContext(ctx context.Context, sessionID, text string) error
 	defer cancel()
 	target.ops.push(func() {
 		l.mu.Lock()
-		invalid := target.closing || target.ended || target.noRows || l.sessionNow() != sessionID
+		invalid := target.closing || target.ended || target.noRows || l.current != sessionID
 		l.mu.Unlock()
 		if invalid {
 			result <- errors.New("voice: meeting changed before held context was delivered")
@@ -292,7 +301,7 @@ func (l *Loop) announceReply(item *storage.VoiceItem) error {
 	l.mu.Lock()
 	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
 	if !alreadyScheduled {
-		if !item.Held || item.AnnouncedAt != nil || l.closed || l.sessionNow() != item.SessionID || l.offLocked() || l.cfg.Red == nil || !l.cfg.Red() {
+		if !item.Held || item.AnnouncedAt != nil || l.closed || l.current != item.SessionID || l.offLocked() || l.cfg.Red == nil || !l.cfg.Red() {
 			l.unlock()
 			return nil
 		}
@@ -357,7 +366,7 @@ func (l *Loop) announceHeld(sessionID string) {
 }
 
 func (l *Loop) announceHeldLocked(sessionID string) {
-	if l.closed || l.sessionNow() != sessionID || l.offLocked() {
+	if l.closed || l.current != sessionID || l.offLocked() {
 		return
 	}
 	l.signalHeldLocked(sessionID, l.cfg.Red != nil && l.cfg.Red())

@@ -254,6 +254,7 @@ func TestADeletedLateAnswerWhoseInsertFailedStaysAbsent(t *testing.T) {
 		}, false},
 		{"its meeting is deleted", func(_ *testing.T, r *loopRig, _ *downStore) {
 			r.l.SessionsDeleted([]string{"sess-1"})
+			r.startSession("sess-2") // a deleted meeting takes no wake
 		}, false},
 	} {
 		for _, gone := range []bool{false, true} {
@@ -318,7 +319,7 @@ func TestADeletedLineKeepsBothPartsOfAnAnswer(t *testing.T) {
 				}
 			}
 			eraseHeardIn(t, store.SQLiteStore, loopBase.Add(-50*time.Minute), loopBase.Add(-49*time.Minute))
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", storeErasures(t, store.SQLiteStore))
 			drainRecord(t, r)
 			store.down.Store(false)
 			openAnother(t, r, true).is(t, []string{strings.TrimSpace(waits)}, false)
@@ -337,8 +338,10 @@ func TestADeletedLineKeepsBothPartsOfAnAnswer(t *testing.T) {
 // the meeting of a late answer whose row could not be stored does to it what it
 // does not do to one that has its row, which is each case's control: an answer
 // decided to wait waits on, also when no write of the decision came before the
-// deletion; one that is still undecided waits on as one does that its conversation
-// left undecided; and one that was heard with the deleted line is gone.
+// deletion; one that is still undecided waits on, undecided while its
+// conversation goes on (a line deleted elsewhere closes no conversation), and as
+// one does that its conversation left undecided once it ends; and one that was
+// heard with the deleted line is gone.
 func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 	runParallel(t)
 	const answer = "A late answer."
@@ -350,22 +353,23 @@ func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 		before func(t *testing.T, r *loopRig, c *fakeTalk, keys []string)
 		told   []string
 		rows   []string
+		open   bool // its conversation goes on after a line deleted elsewhere, and decides the answer as it ends
 	}{
 		{"decided to wait", func(t *testing.T, r *loopRig, c *fakeTalk, keys []string) {
 			decide(t, r, c, OutcomeHeld, keys...)
-		}, []string{answer}, row(storage.VoiceDeliveryHeld, true)},
+		}, []string{answer}, row(storage.VoiceDeliveryHeld, true), false},
 		{"decided to wait just before", func(t *testing.T, _ *loopRig, c *fakeTalk, keys []string) {
 			if !c.send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: OutcomeHeld}) {
 				t.Fatal("the loop did not take the decision")
 			}
-		}, []string{answer}, row(storage.VoiceDeliveryHeld, true)},
+		}, []string{answer}, row(storage.VoiceDeliveryHeld, true), false},
 		{"left undecided by its conversation", func(t *testing.T, r *loopRig, c *fakeTalk, keys []string) {
 			tk := r.talkOf(t, c)
 			endUndecided(c, keys...)
 			waitFor(t, tk.gone, "the end of the conversation")
 			drainRecord(t, r)
-		}, []string{answer}, row(storage.VoiceDeliveryUnknown, true)},
-		{"still undecided", func(*testing.T, *loopRig, *fakeTalk, []string) {}, []string{answer}, row(storage.VoiceDeliveryUnknown, true)},
+		}, []string{answer}, row(storage.VoiceDeliveryUnknown, true), false},
+		{"still undecided", func(*testing.T, *loopRig, *fakeTalk, []string) {}, []string{answer}, row(storage.VoiceDeliveryUnknown, true), true},
 	} {
 		for _, stored := range []bool{true, false} {
 			for _, heardWith := range []bool{false, true} {
@@ -375,23 +379,38 @@ func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 						storeNow(t, r, store)
 					}
 					tc.before(t, r, c, keys)
+					var tk *talk
+					if tc.open {
+						tk = r.talkOf(t, c)
+					}
 					if rows := store.saidRows(t); len(rows) != 0 != stored {
 						t.Fatalf("control: the record holds %q before the deletion", rows)
 					}
 					from, to := loopBase.Add(-50*time.Minute), loopBase.Add(-49*time.Minute)
 					told, want := tc.told, tc.rows
 					if heardWith {
-						from, to = loopBase.Add(-time.Minute), loopBase.Add(time.Minute)
+						// The deleted line runs up to the delete: the next wake is
+						// said after it.
+						from, to = loopBase.Add(-time.Minute), r.clock.Now()
 						told, want = nil, nil
 					}
 					eraseHeardIn(t, store.SQLiteStore, from, to)
-					r.l.SegmentsDeleted("sess-1")
+					r.l.SegmentsDeleted("sess-1", storeErasures(t, store.SQLiteStore))
+					r.clock.Advance(2 * time.Second) // past the erased span's slack
 					drainRecord(t, r)
 					store.down.Store(false)
 					if next := openAnother(t, r, true); !slices.Equal(next.results, told) {
 						t.Fatalf("the wake told the voice the results %q, want %q", next.results, told)
 					}
 					drainRecord(t, r)
+					if tc.open && !heardWith {
+						if rows, pending := store.saidRows(t), row(storage.VoiceDeliveryPending, true); !slices.Equal(rows, pending) {
+							t.Fatalf("the record's said rows are %q while the conversation goes on, want %q", rows, pending)
+						}
+						endUndecided(c, keys...)
+						waitFor(t, tk.gone, "the end of the conversation")
+						drainRecord(t, r)
+					}
 					if rows := store.saidRows(t); !slices.Equal(rows, want) {
 						t.Fatalf("the record's said rows are %q, want %q", rows, want)
 					}

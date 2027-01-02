@@ -5,8 +5,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/meeting"
 )
 
 // The conversation of these tests' late answer is gone before the start of its
@@ -49,7 +52,7 @@ func goneRig(t *testing.T, keeps, decided bool, how func(*loopRig, *fakeTalk)) (
 	r, rec, c := waitingRig(t, keeps, decided)
 	how(r, c)
 	eventually(t, "the conversation gone", r.noTalks)
-	if rows := rec.all(); len(rows) != 0 && r.l.sessionNow() == "" {
+	if rows := rec.all(); len(rows) != 0 && r.recording() == "" {
 		t.Fatalf("control: the record holds %+v before any session", rows)
 	}
 	return r, rec, c
@@ -79,17 +82,16 @@ func TestALateAnswerOutlivesAConversationGoneBeforeTheStart(t *testing.T) {
 		first func(*loopRig) // before the conversation goes
 		then  func(*loopRig)
 	}{
-		{"control: it comes first", func(r *loopRig) { r.setSession("sess-1") }, func(r *loopRig) { r.l.SessionStarted("sess-1", 1) }},
+		{"control: it comes first", func(r *loopRig) { r.setSession("sess-1") }, func(r *loopRig) { r.startHook("sess-1") }},
 		{"the hook", nil, func(r *loopRig) { r.startSession("sess-1") }},
 		{"a wake before the hook", nil, func(r *loopRig) { r.setSession("sess-1") }},
 		{"a deletion before the hook", nil, func(r *loopRig) {
+			r.l.SegmentsDeleted("sess-1", elsewhereSpans) // before the loop is told of the start
 			r.setSession("sess-1")
-			r.l.SegmentsDeleted("sess-1")
-			r.l.SessionStarted("sess-1", 1)
 		}},
 		{"a deletion after the hook", nil, func(r *loopRig) {
 			r.startSession("sess-1")
-			r.l.SegmentsDeleted("sess-1")
+			r.l.SegmentsDeleted("sess-1", elsewhereSpans)
 		}},
 	} {
 		for _, how := range goes {
@@ -175,47 +177,33 @@ func twoWaiting(t *testing.T, r *loopRig, c *fakeTalk, second string) {
 	decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3302, second)...)
 }
 
-// The answers of two exchanges wait for one start. It settles while the loop asks
-// for it: no answer is lost, and the next wake tells both in their order. The
-// control: it settled before.
+// The answers of two exchanges wait for one start. Its fact comes while the loop
+// takes another notice, a line delete of an earlier meeting: no answer is lost,
+// and the next wake tells both in their order. The control: it came before.
 func TestAStartThatSettlesAsTheLoopLooksLosesNoAnswer(t *testing.T) {
 	runParallel(t)
 	const second = "Friday suits everybody."
 	for _, during := range []bool{false, true} {
-		t.Run(fmt.Sprintf("while the loop asks %v", during), func(t *testing.T) {
-			// Under the loop's lock: its looks since the conversation is gone.
-			gone, looks := false, 0
-			r, rec, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, r *loopRig, _ *heldRecorder) {
-				noSession(r)
-				look := cfg.SessionOfStart
-				cfg.SessionOfStart = func(seq uint64) string {
-					id := look(seq)
-					if gone {
-						if looks++; looks == 1 && during {
-							startSettles(r)
-						}
-					}
-					return id
-				}
-			})
+		t.Run(fmt.Sprintf("while the loop takes another notice %v", during), func(t *testing.T) {
+			r, rec, c := lateAnswerRig(t, true, noSession)
 			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
 			twoWaiting(t, r, c, second)
 			c.endEvents()
 			eventually(t, "the conversation gone", r.noTalks)
-			r.l.mu.Lock()
-			gone = true
-			r.l.mu.Unlock()
+			drainRecord(t, r)
+			if held := heldTexts(rec); len(held) != 0 {
+				t.Fatalf("control: before the start the record holds %q, want both answers waiting", held)
+			}
 			if !during {
 				startSettles(r)
 			}
-			r.l.SegmentsDeleted("sess-0") // a line of an earlier meeting: the loop asks
-			r.l.mu.Lock()
-			asked := looks
-			r.l.mu.Unlock()
-			if asked == 0 {
-				t.Fatal("control: the loop did not ask for the start")
+			var facts sync.WaitGroup
+			if during {
+				facts.Go(func() { startSettles(r) })
 			}
-			r.l.SessionStarted("sess-1", 1)
+			r.l.SegmentsDeleted("sess-0", allSpans) // a line of an earlier meeting
+			facts.Wait()
+			r.startHook("sess-1")
 			openAnother(t, r, true).is(t, []string{unboundAnswer, second}, false)
 			drainRecord(t, r)
 			if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer, second}) {
@@ -229,7 +217,8 @@ func TestAStartThatSettlesAsTheLoopLooksLosesNoAnswer(t *testing.T) {
 // The answers of one conversation's two exchanges wait for different starts. The
 // later start takes its own answer only, and the other waits on until its limit:
 // the log then says that it was dropped. No wake makes such a conversation today,
-// so the test sets what the second exchange waits for.
+// so the test sets the first exchange to wait for a start the loop is never told
+// of.
 func TestALaterStartLeavesTheAnswerOfAnotherWaiting(t *testing.T) {
 	runParallel(t)
 	const second = "Friday suits everybody."
@@ -237,13 +226,10 @@ func TestALaterStartLeavesTheAnswerOfAnotherWaiting(t *testing.T) {
 	twoWaiting(t, r, c, second)
 	tk := r.talkOf(t, c)
 	r.l.mu.Lock()
-	tk.exchanges[1].openSeq = 1
+	tk.exchanges[0].meeting = meeting.Owner{Kind: meeting.Undecided, Epoch: 1 << 40} // an epoch no start here decides
 	r.l.mu.Unlock()
 	c.endEvents()
 	eventually(t, "the conversation gone", r.noTalks)
-	r.mu.Lock()
-	r.seq = 1 // the first start, whose session the loop cannot name
-	r.mu.Unlock()
 	r.startSession("sess-2")
 	drainRecord(t, r)
 	if held := heldTexts(rec); !slices.Equal(held, []string{second}) {
@@ -322,9 +308,10 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 					r.clock.Advance(loopIdleClose + tc.at)
 					r.setSession("sess-1")
 					r.clock.Advance(tc.hook)
-					r.l.SessionStarted("sess-1", 1)
+					r.startHook("sess-1")
 					if tc.del {
 						r.l.SessionsDeleted([]string{"sess-1"})
+						r.startSession("sess-2") // a deleted meeting takes no wake
 					}
 					var want []string
 					lost := 1
@@ -346,18 +333,20 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 }
 
 // A start that settles exactly at the limit is too late, whichever comes first: the
-// start, the limit's timer, or the timer's look for a start, which the start follows.
+// start, the limit's timer, or the timer's barrier in the manager's stream, whose
+// start's fact comes before it.
 func TestAStartAtTheLimitIsLateInEveryOrder(t *testing.T) {
 	runParallel(t)
 	for _, order := range []string{"the start first", "the timer first", "the start after the timer's look"} {
 		t.Run(order, func(t *testing.T) {
-			looked := func() {} // under the loop's lock, after each look for a start
+			var barriers atomic.Int32
+			looked := func() {} // as the barrier is sent, before it reaches the loop
 			r, rec, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, r *loopRig, _ *heldRecorder) {
 				noSession(r)
-				look := cfg.SessionOfStart
-				cfg.SessionOfStart = func(seq uint64) string {
-					defer func() { looked() }()
-					return look(seq)
+				cfg.Barrier = func(run func()) {
+					barriers.Add(1)
+					looked()
+					r.l.Apply(meeting.Barrier{Run: run})
 				}
 			})
 			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
@@ -373,17 +362,12 @@ func TestAStartAtTheLimitIsLateInEveryOrder(t *testing.T) {
 				timer()
 				r.startSession("sess-1")
 			default:
-				r.l.mu.Lock()
 				looked = sync.OnceFunc(func() { startSettles(r) })
-				r.l.mu.Unlock()
 				timer()
-				r.l.mu.Lock()
-				looked = func() {}
-				r.l.mu.Unlock()
-				if r.l.sessionNow() == "" {
+				if barriers.Load() == 0 {
 					t.Fatal("control: the timer did not look for a start")
 				}
-				r.l.SessionStarted("sess-1", 1)
+				r.startHook("sess-1")
 			}
 			openAnother(t, r, true).is(t, nil, false)
 			drainRecord(t, r)
@@ -489,7 +473,7 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 						tc.do(r)
 						r.startSession("sess-1")
 						if cv.deletes {
-							r.l.SegmentsDeleted("sess-1")
+							r.l.SegmentsDeleted("sess-1", elsewhereSpans)
 						}
 						close(closes)
 						eventually(t, "the conversation gone", r.noTalks)
@@ -528,7 +512,7 @@ func TestAPauseJustAfterTheStartLeavesTheAnswerInItsRecord(t *testing.T) {
 			}
 			r.setSession("sess-1")
 			r.closeGate()
-			r.l.SessionStarted("sess-1", 1)
+			r.startHook("sess-1")
 			r.endSession()
 			eventually(t, "the conversation gone", r.noTalks)
 			drainRecord(t, r)
@@ -553,7 +537,7 @@ func TestNoAnswerSoundFollowsAStop(t *testing.T) {
 	}{
 		{"a closing gate", (*loopRig).closeGate, 0},
 		{"the mute button", func(r *loopRig) { r.l.Stop("Jabra button") }, 0},
-		{"control: no stop", func(r *loopRig) { r.l.SessionStarted("sess-1", 1) }, 1},
+		{"control: no stop", func(r *loopRig) { r.startHook("sess-1") }, 1},
 	} {
 		for _, gone := range []bool{false, true} {
 			for _, told := range []bool{false, true} {
@@ -566,7 +550,7 @@ func TestNoAnswerSoundFollowsAStop(t *testing.T) {
 					release := holdQueue(r)
 					r.setSession("sess-1")
 					if told {
-						r.l.SessionStarted("sess-1", 1)
+						r.startHook("sess-1")
 					}
 					tc.do(r)
 					release()
@@ -608,12 +592,10 @@ func TestAnAnswerOfADeletedStartIsDropped(t *testing.T) {
 				defer r.l.mu.Unlock()
 				return tk.closing && tk.isGone != closes
 			})
-			r.setSession("sess-1")
-			r.setSession("")
-			r.l.SessionsDeleted([]string{"sess-1"})
+			r.l.SessionsDeleted([]string{"sess-1"}) // before the loop is told of the start
 			close(gate)
 			eventually(t, "the conversation gone", r.noTalks)
-			r.l.SessionStarted("sess-1", 1)
+			r.startHook("sess-1")
 			drainRecord(t, r)
 			if rows := rec.all(); len(rows) != 0 {
 				t.Errorf("the record holds %+v of the deleted session", rows)

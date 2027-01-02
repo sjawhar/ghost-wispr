@@ -74,7 +74,7 @@ func TestConsentInterruptsDeletionRefusalDrain(t *testing.T) {
 					c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
 					r.tools.waitRun(t)
 				}
-				r.l.SegmentsDeleted("sess-1")
+				r.l.SegmentsDeleted("sess-1", allSpans)
 				if !immediate {
 					r.quietPastWork()
 				}
@@ -131,7 +131,7 @@ func TestConsentClosesWhileRefusalIgnoresCancellation(t *testing.T) {
 			c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
 			r.tools.waitRun(t)
 		}
-		r.l.SegmentsDeleted("sess-1")
+		r.l.SegmentsDeleted("sess-1", allSpans)
 		c.waitAnswering(t)
 		at := time.Now()
 		r.closeGate()

@@ -56,6 +56,9 @@ func (r *liveHeldRecord) SetVoiceDelivery(id int64, text, status string, held bo
 	}
 	return false, nil
 }
+
+// VoiceErasures reads the record's erasure rows: it keeps none.
+func (*liveHeldRecord) VoiceErasures(string) ([]storage.ErasedSpan, error) { return nil, nil }
 func (r *liveHeldRecord) VoiceItems(session string) ([]storage.VoiceItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
