@@ -274,6 +274,16 @@ pi_run() {
   timeout 120 tailscale --socket="$socket" ssh "$pi_login" "$1" </dev/null
 }
 
+# pi_bash SCRIPT ARGS...: the command that runs the bash script SCRIPT on the Pi with ARGS, each one
+# plain word.
+pi_bash() {
+  local encoded
+  encoded=$(printf '%s' "$1" | base64 -w0)
+  shift
+  # shellcheck disable=SC2016 # The Pi's shell expands the command substitution.
+  printf 'bash -c "$(printf %%s %s | base64 -d)" _ %s' "$encoded" "$*"
+}
+
 # pi_get PATH: GET the unit's PATH on the Pi; sets http_code (000 when nothing answered) and
 # http_body.
 http_code='' http_body=''
@@ -305,11 +315,23 @@ pi_now() {
   fi
 }
 
+# The Pi's side of a journal read: the unit's lines since @SECONDS that hold "segments read", so the
+# rest of the unit's log does not cross the network. It fails when journalctl fails; grep finding
+# nothing is no failure.
+read -r -d '' journal_script <<'EOF'
+set -u
+sudo -n journalctl "_SYSTEMD_USER_UNIT=$1" -o cat --no-pager --since "@$2" | grep -F '"segments read"'
+codes=("${PIPESTATUS[@]}")
+((codes[0] == 0)) || exit "${codes[0]}"
+((codes[1] <= 1)) || exit "${codes[1]}"
+EOF
+readonly journal_script
+
 # journal_reads SINCE: each segments read the unit's journal holds since SINCE (Unix seconds), as
 # "READER<TAB>SESSION"; UNKNOWN when the journal cannot be read.
 journal_reads() {
   local out
-  out=$(pi_run "sudo -n journalctl _SYSTEMD_USER_UNIT=$unit -o cat --no-pager --since @$1" 2>"$work/journal.err") \
+  out=$(pi_run "$(pi_bash "$journal_script" "$unit" "$1")" 2>"$work/journal.err") \
     || unknown "cannot read the journal of $unit on the Pi (sudo -n journalctl): $(tail -n 1 "$work/journal.err")"
   jq -Rr 'fromjson? | select(type == "object" and .message == "segments read")
     | [(.reader // "" | tostring), (.session_id // "" | tostring)] | @tsv' <<<"$out"
@@ -438,9 +460,9 @@ readonly probe_script
 probe_pid='' probe_in='' probe_out='' probe_session='' probe_joined=false
 # start_probe: the test Envoy session, on the Pi, until the driver closes its input.
 start_probe() {
-  local encoded wait_s=$((window * 4 + 600))
-  encoded=$(printf '%s' "$probe_script" | base64 -w0)
-  coproc PROBE { tailscale --socket="$socket" ssh "$pi_login" "bash -c \"\$(printf %s $encoded | base64 -d)\" _ $wait_s" 2>"$work/probe.err"; }
+  local command
+  command=$(pi_bash "$probe_script" $((window * 4 + 600)))
+  coproc PROBE { tailscale --socket="$socket" ssh "$pi_login" "$command" 2>"$work/probe.err"; }
   # shellcheck disable=SC2153 # coproc sets PROBE_PID.
   probe_pid=$PROBE_PID
   probe_out=${PROBE[0]}

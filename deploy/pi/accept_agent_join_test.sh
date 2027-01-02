@@ -749,6 +749,8 @@ python3 "$FAKE" read | jq -e '[.joins[] | select(.title == "Ghost Wispr test age
 # session flag on the Pi, so no word of the meeting left the Pi.
 no_line 'xyzzy'
 ! grep -q xyzzy "$TEST_LOG/wire" || fail 'a word of the meeting left the Pi'
+# The unit's log lines other than the segments reads stay on the Pi.
+! grep -q 'pointer round' "$TEST_LOG/wire" || fail "the unit's whole journal left the Pi"
 
 # An agent session that advertises aside and not steer gets aside.
 setup aside-only
