@@ -290,7 +290,7 @@ func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 			}
 		},
 		Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
-		SessionOfStart: func(uint64) (string, bool) { return "sess-1", false }, Red: func() bool { return true },
+		SessionOfStart: func(uint64) string { return "sess-1" }, Red: func() bool { return true },
 	})
 	t.Cleanup(r.loop.Close)
 	return r
@@ -482,9 +482,10 @@ func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
 // held result, with or without a sentence after the call's response in the
 // exchange, while the reply the room heard is recorded heard. A first reply
 // that stops with no AgentAudioDone never confirms (decision 8), and the
-// late words, which may be its own late words, are unknown: never heard and
-// never held (Sol's re-review at 48bd222a: the late words joined that
-// sentence's row, recorded heard).
+// late words, which may be its own late words, stay undecided until the
+// session's close: they are then unknown, never heard (Sol's re-review at
+// 48bd222a: the late words joined that sentence's row, recorded heard), and wait
+// as a held result, as whatever a close leaves undecided does.
 func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 	for _, c := range []struct {
 		name           string
@@ -532,8 +533,8 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 					late := r.saidRow("The bridge is ready.")
 					return late != nil && late.Status == storage.VoiceDeliveryUnknown
 				})
-				if late := r.saidRow("The bridge is ready."); late.Held {
-					t.Fatalf("the late words are a held result: %+v", late)
+				if late := r.saidRow("The bridge is ready."); !late.Held {
+					t.Fatalf("the late words that the close left undecided do not wait: %+v", late)
 				}
 				if first := r.saidRow("Let me check."); first == nil || first.Status == "" {
 					t.Fatalf("the reply with no AgentAudioDone is recorded %+v, want it not confirmed heard", first)

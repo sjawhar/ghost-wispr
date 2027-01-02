@@ -214,9 +214,9 @@ func newHeldDispatchRig(t *testing.T, d *replyingDispatch, options rigOptions) *
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &r.link, recorder: r.store,
 		functions: r.unit.functions, enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: r.sessionNow, red: func() bool { return true }, notify: func(string, string) {},
+		red: func() bool { return true }, notify: func(string, string) {},
 		notice: r.unit.agents.notice, answer: r.unit.answer, notices: r.unit.notices,
-	}); err != nil {
+	}, newMeetingNow(r.sessionNow)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.link.Close)

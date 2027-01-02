@@ -27,6 +27,46 @@ const (
 	nobodyHeardComment = "0f5c0f0e-6c4f-4a1e-9f0f-6a0d4a2b3c4d"
 )
 
+// meetingNow is the recorder's sessions as a rig sees them: the meeting that
+// records now, read at each call ("" for none). Each change of the meeting is
+// a new start, as the session manager counts them, and a start keeps its
+// meeting.
+type meetingNow struct {
+	now    func() string
+	mu     sync.Mutex
+	last   string
+	starts uint64
+	of     map[uint64]string
+}
+
+func newMeetingNow(now func() string) *meetingNow {
+	return &meetingNow{now: now, of: map[uint64]string{}}
+}
+
+func (m *meetingNow) SettledSession() string { return m.now() }
+
+func (m *meetingNow) SessionMark() (string, uint64) {
+	id := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id != m.last {
+		m.last = id
+		if id != "" {
+			m.starts++
+			m.of[m.starts] = id
+		}
+	}
+	return id, m.starts
+}
+
+func (m *meetingNow) SessionOfStart(seq uint64) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.of[seq]
+}
+
+func (*meetingNow) StartSettledAt(uint64) time.Time { return time.Time{} }
+
 // answerCall is one request the fake Dispatch got.
 type answerCall struct {
 	route string
@@ -111,11 +151,10 @@ func (r *nobodyHeardRig) start(t *testing.T, records *dispatch.Client) {
 		output: output, tap: voice.NewTap(), link: &r.link, recorder: r.store,
 		functions: voiceFunctions(records, r.store, nil, nil, agents),
 		enabled:   func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.meeting },
-		red:     func() bool { return true }, notify: func(string, string) {},
+		red: func() bool { return true }, notify: func(string, string) {},
 		notice: agents.notice,
 		answer: dispatchAnswer(records, slog.New(slog.NewTextHandler(&r.logs, nil))),
-	}); err != nil {
+	}, newMeetingNow(func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.meeting })); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.link.Close)

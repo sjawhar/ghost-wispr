@@ -62,15 +62,6 @@ type Transcript struct {
 	// the clock's history is timed by the oldest audio it holds, the latest
 	// it can be, and is not exact (Sol's twenty-ninth review of #191).
 	FromExact bool
-	// Filed: the session manager said which recorder session the result's
-	// words are filed in, FiledIn, as it kept them
-	// (session.Manager.MessageKeptOn). With FiledIn "", the words wait for a
-	// session: that of the first filing event after the count FiledAfter
-	// (LoopConfig.SessionOfFiling). The loop keeps the room's recent words
-	// under that session; without it, under the session current then.
-	Filed      bool
-	FiledIn    string
-	FiledAfter uint64
 }
 
 // Word is one word of a Transcript, with Deepgram's speaker label and its
@@ -200,9 +191,13 @@ type Voice interface {
 type Start struct {
 	SessionID string
 	Seed      Seed
-	Functions []tools.Function
-	Audio     <-chan audio.Frame
-	Out       *audio.Output
+	// Unfinished says that the voice may have been in the middle of the last of
+	// its own answers in Seed.Held: the wake that opens this session, or the
+	// close of the session that said it, came first.
+	Unfinished bool
+	Functions  []tools.Function
+	Audio      <-chan audio.Frame
+	Out        *audio.Output
 }
 
 // Seed is the saved context of a conversation.
@@ -231,6 +226,19 @@ type Conversation interface {
 	Close() error
 }
 
+// ProgramNote begins each message the program, not the person, gives the
+// conversation of a voice on a call (Prompter), so that the voice's
+// instructions can tell it from the person's words.
+const ProgramNote = "Program note: "
+
+// Prompter is a Conversation that the program can have act and speak with
+// no word from the room: on a phone call, when an agent's reply comes.
+type Prompter interface {
+	// Prompt gives the voice ProgramNote and text as a turn to answer now.
+	// It is not given back as Heard.
+	Prompt(ctx context.Context, text string) error
+}
+
 // TalkEventKind identifies one event emitted by a Conversation.
 type TalkEventKind int
 
@@ -251,6 +259,11 @@ const (
 	// Speech the speech that resumed, Fragment the answer's last text
 	// fragment. A count of these, not a fault: GPT-Live reports it.
 	MidAnswerGap
+	// UserSpeechStarted says that the person began to speak, before the
+	// Heard of the turn. At is when the voice's engine reported it, on the
+	// program's clock. It comes after the Delivered of each fragment that
+	// had played to its end when the person began. GPT-Live has none.
+	UserSpeechStarted
 )
 
 // Outcome describes the final disposition of a speech fragment.
@@ -272,12 +285,18 @@ type TalkEvent struct {
 	Fragment  string
 	Fragments []string
 	Outcome   Outcome
+	AtClose   bool // a Delivered is unknown because the session's close came before its decision
 	Call      tools.Call
 	HandedAt  time.Time
 	CallID    string
 	Err       error
 	Gap       time.Duration // a MidAnswerGap's quiet, on the voice's stream
 	At        time.Time
+	// Continues is, on a Said, the speech whose reply this one continues,
+	// or 0 for none: a call's answer began it while that reply was under
+	// way (dgagent's speech.cont), and the Output joins its audio to the
+	// speech playing, so it may have no SpeechStarted of its own.
+	Continues uint64
 }
 
 // Recorder persists the meeting voice record.
@@ -287,12 +306,12 @@ type Recorder interface {
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 	SetVoiceDelivery(int64, string, string, bool, int, uint64, time.Time, time.Time) (bool, error)
-	// SplitSaidRow shortens a said row and stores the rest of its words
-	// as rows of their own, in one write: between two writes those words
-	// are in no row, and a meeting's end that reads the record then
-	// counts none for a message the voice said. It meets an erasure in
-	// that same write (storage.SQLiteStore.SplitSaidRow).
-	SplitSaidRow(storage.SaidRowChange, []storage.VoiceItem) (storage.SplitSaidRowResult, error)
+	// HeldReplies and SetHeldSaid read the held messages of a session and
+	// set the said mark of each to whether the voice said it: the end's
+	// write queues a notice for each held message still unmarked
+	// (storage.SQLiteStore.EndSession).
+	HeldReplies(string) ([]storage.HeldReply, error)
+	SetHeldSaid(string, []int64) error
 	ClearHeld(string) error
 	ClearHeldResult([]int64) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)

@@ -3,6 +3,7 @@ package voice_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -410,8 +411,8 @@ func TestAMessageThatCameWhileGPTLiveTalkedAndThatItSaidGetsNoNotice(t *testing.
 // TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice pins a known
 // limit of the end's rule: GPT-Live wrote the message's words, but the
 // meeting ended before any of their sound reached the speaker, and the agent
-// gets no notice, though nobody heard the message. The record holds the
-// words (said, not confirmed), which is all the end's write reads.
+// gets no notice, though nobody heard the message. The voice's words not
+// decided yet count as said (voice.Loop.BeforeSessionEnd).
 func TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice(t *testing.T) {
 	for _, end := range meetingEnds {
 		t.Run(end.name, func(t *testing.T) {
@@ -438,44 +439,43 @@ func TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice(t *testing.T) {
 				t.Fatalf("control: the speaker played %d loud samples after the words, want none", loud-before)
 			}
 			if len(owed) != 0 {
-				t.Errorf("the store owes %d notices %+v, want none: the record holds the message's words", len(owed), owed)
-			}
-			said := false
-			for _, row := range record {
-				said = said || strings.HasPrefix(row, "said: The bridge is ready./")
-			}
-			if !said {
-				t.Errorf("the record holds %q, want the message's words as said", record)
+				t.Errorf("the store owes %d notices %+v, want none: the voice wrote the message's words", len(owed), owed)
 			}
 		})
 	}
 }
 
-// saidRows are the ids and words of the said rows of session sessionID.
-func saidRows(t *testing.T, store *storage.SQLiteStore, sessionID string) (ids []int64, words []string) {
+// saidMarks are the said marks of the held messages of session sessionID,
+// by the agent each came from.
+func saidMarks(t *testing.T, store *storage.SQLiteStore, sessionID string) map[string]bool {
 	t.Helper()
+	replies, err := store.HeldReplies(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	items, err := store.VoiceItems(sessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range items {
-		if items[i].Kind == "said" {
-			ids, words = append(ids, items[i].ID), append(words, items[i].Text+"/"+items[i].Status)
+	marks := make(map[string]bool)
+	for _, reply := range replies {
+		for i := range items {
+			if items[i].ID == reply.ID {
+				marks[items[i].Target] = reply.Said
+			}
 		}
 	}
-	return ids, words
+	return marks
 }
 
 // TestAFailedEndsRetryQueuesTheNoticesTheEndWould fails if a meeting's end
-// that fails after the loop wrote the said words of its open exchange
+// that fails after the loop set the said marks of its held messages
 // (BeforeSessionEnd), and is then retried by the session manager, changes
-// which agents are told that nobody heard their message, or writes the said
-// words twice. The meeting ends with the capture gate open, the end in which
-// that write comes first. agent-1's message, which the voice said to its
+// which agents are told that nobody heard their message. The meeting ends
+// with the capture gate open. agent-1's message, which the voice said to its
 // last sound, gets no notice; agent-2's, which the voice never said, gets
 // one. The store refuses the first end's clearing write, as a full disk
-// would; the retry runs the hook again, and the record must hold the same
-// said rows.
+// would; the retry runs the hook again.
 func TestAFailedEndsRetryQueuesTheNoticesTheEndWould(t *testing.T) {
 	voice.RunParallel(t)
 	s := newSaidAtTheEnd(t)
@@ -503,34 +503,30 @@ func TestAFailedEndsRetryQueuesTheNoticesTheEndWould(t *testing.T) {
 	if _, err := s.store.DB().Exec(`DROP TRIGGER refuse_held_clear`); err != nil {
 		t.Fatal(err)
 	}
-	firstIDs, firstWords := saidRows(t, s.store, s.id)
+	marks := saidMarks(t, s.store, s.id)
 	owed, err := s.store.PendingUnheardNotices()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("after the failed end the record holds said rows %q; the store owes %+v", firstWords, owed)
+	t.Logf("after the failed end the held messages are marked %v; the store owes %+v", marks, owed)
 	if len(owed) != 0 {
 		t.Errorf("the failed end queued %+v, want nothing: its write did not commit", owed)
 	}
-	if !slices.ContainsFunc(firstWords, func(w string) bool { return strings.HasPrefix(w, " The bridge is ready./") }) {
-		t.Fatalf("control: the failed end's hook left said rows %q, want agent-1's message's words", firstWords)
+	if want := map[string]bool{"agent-1": true, "agent-2": false}; !maps.Equal(marks, want) {
+		t.Fatalf("control: the failed end's hook left the marks %v, want %v", marks, want)
 	}
 
 	if err := s.manager.ForceEndSession(context.Background()); err != nil {
 		t.Fatalf("the retry of the end: %v", err)
 	}
-	ids, words := saidRows(t, s.store, s.id)
 	owed, err = s.store.PendingUnheardNotices()
 	if err != nil {
 		t.Fatal(err)
 	}
 	reads := s.atEnd.reads(t)
-	t.Logf("after the retry the record holds said rows %q; the store owes %+v; agent-1's message held %v as each end began its write", words, owed, reads)
+	t.Logf("after the retry the store owes %+v; agent-1's message held %v as each end began its write", owed, reads)
 	if !slices.Equal(reads, []bool{true, true}) {
 		t.Errorf("agent-1's message was held %v as each end began its write, want held at both: each must reach the end's rule", reads)
-	}
-	if !slices.Equal(ids, firstIDs) {
-		t.Errorf("the retry left said rows %v %q, want the failed end's %v %q", ids, words, firstIDs, firstWords)
 	}
 	if len(owed) != 1 || owed[0].Target != "agent-2" || owed[0].EventID != "evt-2" {
 		t.Errorf("the retried end queued %+v, want only agent-2's notice for evt-2", owed)
