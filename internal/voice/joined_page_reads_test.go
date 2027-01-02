@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -165,9 +166,10 @@ func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
 	}
 	for deadline := time.Now().Add(testWait); rig.roster.listedWaiters() < readers; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
+			waiting := rig.roster.listedWaiters()
 			close(release)
 			pages.Wait()
-			t.Fatalf("while the read of agent-1 was out, %d of %d page reads waited for it; the others did not wait for its answer", rig.roster.listedWaiters(), readers)
+			t.Fatalf("while the read of agent-1 was out, %d of %d page reads waited for it; the others did not wait for its answer", waiting, readers)
 		}
 	}
 	close(release)
@@ -278,13 +280,18 @@ func (r *JoinedAgents) listedWaiters() int {
 }
 
 // TestAStopWhileAPageReadIsOutEndsTheReadAndTheWait fails if the roster's
-// stop (shutdown) waits for a page read's registry read that Envoy holds, if
-// the page read still waits for that read after the stop, or if a page read
-// after the stop asks Envoy again: the read runs under the roster's lifetime,
-// which the stop ends, and a roster that stopped starts no read.
+// stop (shutdown) does not end a page read's registry read that Envoy holds,
+// if the page read still waits for that read after the stop, or if a page
+// read after the stop asks Envoy again: the read runs under the roster's
+// lifetime, which the stop ends, and a roster that stopped starts no read.
+// The read must end cancelled by the stop: a read under any other context
+// ends only when its own registryReadWait runs out, which the test's wait of
+// testWait would let pass, so the test reads how the read ended.
 func TestAStopWhileAPageReadIsOutEndsTheReadAndTheWait(t *testing.T) {
 	runParallel(t)
 	rig := newPageRig(t)
+	registry := &endedRegistry{joinEnvoy: rig.envoy}
+	rig.useEnvoy(registry)
 	before := pageReadCounts(rig)
 	started, release := rig.envoy.holdNextLookupOf("agent-1")
 	defer close(release)
@@ -313,13 +320,44 @@ func TestAStopWhileAPageReadIsOutEndsTheReadAndTheWait(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("the page read still waits for the registry read the stop ended")
 	}
+	if ends := registry.endsOf("agent-1"); len(ends) != 1 || !errors.Is(ends[0], context.Canceled) {
+		t.Errorf("the held registry read of agent-1 ended with %v, want one read ended by the stop (context.Canceled)", ends)
+	}
 	if n := pageReads(rig, before)["agent-1"]; n != 1 {
 		t.Fatalf("control: the page read before the stop asked Envoy about agent-1 %d times, want 1", n)
 	}
+	// Past the limit a roster that did not stop would read agent-1 again, so
+	// the page read below tests the stop, not the limit.
+	rig.clock.Advance(listedReadEvery)
 	if _, err := rig.roster.Listed(t.Context(), "sess-1"); err != nil {
 		t.Fatalf("a page read after the stop: %v", err)
 	}
 	if n := pageReads(rig, before)["agent-1"]; n != 1 {
 		t.Errorf("a page read after the stop asked Envoy about agent-1 again: %d reads, want 1", n)
 	}
+}
+
+// endedRegistry is Envoy's registry that keeps how each read of an agent
+// ended: nil for an answer, else the error.
+type endedRegistry struct {
+	*joinEnvoy
+	mu   sync.Mutex
+	ends map[string][]error
+}
+
+func (e *endedRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	info, err := e.joinEnvoy.Lookup(ctx, id)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ends == nil {
+		e.ends = map[string][]error{}
+	}
+	e.ends[id] = append(e.ends[id], err)
+	return info, err
+}
+
+func (e *endedRegistry) endsOf(id string) []error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.ends[id])
 }
