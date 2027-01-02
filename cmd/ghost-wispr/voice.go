@@ -15,8 +15,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -317,7 +318,35 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 }
 
 type voiceFunctionOptions struct {
-	projectKeys func() []string
+	projectKeys  func() []string
+	namesProject func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
+}
+
+// projectReviewEffort is the reasoning effort of the model that reviews a
+// filing's project: at low it lets more guesses through, and refuses more
+// filings whose project the room named.
+const projectReviewEffort = "medium"
+
+// projectReview reviews the project of each issue a voice files, whichever
+// voice runs, by the settings saved last: it asks voice.backend_model on
+// GPT-Live's provider.
+func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+		cfg := store.Get()
+		model := strings.TrimSpace(cfg.Voice.BackendModel)
+		if model == "" {
+			return "", errors.New("set voice.backend_model to the model that reviews a filing's project")
+		}
+		p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+		if err != nil {
+			return "", err
+		}
+		client, err := llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
+		if err != nil {
+			return "", err
+		}
+		return tools.ReviewProject(ctx, client, q)
+	}
 }
 
 // voiceFunctions builds the loop's functions over the unit's dependencies.
@@ -325,7 +354,7 @@ type voiceFunctionOptions struct {
 func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize}
 	if len(options) != 0 {
-		c.ProjectKeys = options[0].projectKeys
+		c.ProjectKeys, c.NamesProject = options[0].projectKeys, options[0].namesProject
 	}
 	if agents != nil {
 		c.Agents = agents
@@ -509,18 +538,11 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
-	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
-		deleteSegment := *hook
-		if deleteSegment == nil {
-			continue
-		}
-		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
-			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
-			return err
-		}
-	}
+// wireVoiceSegmentDeletion forgets words in each affected recording when a
+// segment erasure commits, before any follow-on summary or audio work.
+func wireVoiceSegmentDeletion(store *storage.SQLiteStore, link *voiceLink, broadcast func(string, string)) {
+	store.SetVoiceRecordErased(func(sessionID string) {
+		link.SegmentsDeleted(sessionID)
+		broadcast("voice_record_erased", sessionID)
+	})
 }

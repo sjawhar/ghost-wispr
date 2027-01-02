@@ -710,6 +710,9 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	set := tools.New(&tools.Config{
 		Store: store, Writer: recordArgumentWriter{}, Records: records,
 		Summarize: func(context.Context, string, string) (string, error) { return "notes", nil },
+		NamesProject: func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+			return tools.ProjectNamed, nil
+		},
 	})
 	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
 		SessionID: recordSession, Exchange: 9, At: recordStart, Kind: "write",
@@ -867,8 +870,10 @@ func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 	store := voiceRecordStore(t, "")
 	const secret = "supplied-value-9c3e"
 	set := tools.New(&tools.Config{Store: store, Writer: recordArgumentWriter{}})
+	// file_issue is refused for its missing project: a title alone, with no
+	// description, files the issue.
 	bad := set.Run(context.Background(), tools.Call{ID: "bad", Name: "file_issue",
-		Args:      json.RawMessage(`{"project":"INFRA","title":"` + secret + `","body":""}`),
+		Args:      json.RawMessage(`{"project":"","title":"` + secret + `","body":"a description"}`),
 		SessionID: recordSession, Exchange: 50, At: recordStart})
 	if bad.Status != tools.StatusRefused {
 		t.Fatalf("validation control: %+v", bad)

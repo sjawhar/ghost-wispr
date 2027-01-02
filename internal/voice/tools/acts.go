@@ -25,6 +25,11 @@ type Act struct {
 	RowID                                  int64
 	Project, Title, Parent, Requester      string
 	At                                     time.Time
+	comment                                CommentTarget
+	waits                                  string
+	on                                     string
+	what                                   string
+	reserved                               bool
 	// sent says its request to Dispatch or Envoy went out: stopped after
 	// that, whether it was made is not known.
 	sent bool
@@ -35,6 +40,8 @@ type actArgs struct {
 	Title     string `json:"title"`
 	Parent    string `json:"parent"`
 	Issue     string `json:"issue"`
+	Ask       string `json:"ask"`
+	ReplyTo   string `json:"reply_to"`
 	Body      string `json:"body"`
 	Person    string `json:"person"`
 	Question  string `json:"question"`
@@ -49,46 +56,84 @@ const WriteControlGuidance = "Ask only for missing or ambiguous required informa
 // WriteGuidance tells the backend how to start a requested write.
 const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
 
+// IssueGuidance says what a request to file an issue needs. Every model that
+// can ask the room for more is told it: the one that speaks, and the one that
+// calls file_issue, in its prompt and in the function's description. It has the
+// model call file_issue for every word that is like a project's key, and leaves
+// to the unit's review of the project (Config.NamesProject) whether that word
+// says where the issue goes: a model that has to judge both guesses at times,
+// and sometimes ends its turn without a word.
+const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description. A word " +
+	"of the room's that is like a project's key, or a longer, shorter or plural form of it, gives the project: 'file an " +
+	"issue in gardening: the gate sticks', 'open a garden ticket, the title is gate sticks', 'garden bug, the gate sticks' " +
+	"and 'put gate sticks on the garden board' are all for GARDEN. Call file_issue with that key also when the word may " +
+	"mean something else: file_issue checks it, files nothing while it is unclear, and says what to ask the room. When no " +
+	"word is like a key, ask which project, and never choose one yourself."
+
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
+		file := "File an unassigned issue in a project. " + IssueGuidance + " Put what the room said about the issue in body, in the room's own words rather than your summary of them, and leave body out when the room said nothing more. Supply requester only when the room identified the person who asked."
+		const filing = `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"}`
+		fileProperties := filing + `,"requester":{"type":"string"}`
+		comment, required := "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue","body"`
+		properties := `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`
+		_, person := cfg.Writer.(ThreadWriter)
+		if person {
+			comment, required = "Write a comment on an issue, under an ask without answering it, or as a reply to a comment.", `"body"`
+			properties = `"issue":{"type":"string"},"ask":{"type":"string","description":"The ask's ref or id"},"reply_to":{"type":"string","description":"A comment's id"},"body":{"type":"string"}`
+			file = "File an issue in the project the caller named as soon as you have the project and title. Use body for any details the caller gave and parent for an optional parent issue. Ask only for missing or ambiguous required information. If filing is refused or fails, tell the caller why."
+			fileProperties = filing
+		}
+		_, inRoom := cfg.Writer.(roomWriter)
 		definitions := []struct{ name, description, properties, required string }{
-			{"file_issue", "File an unassigned issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
-			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
+			{"file_issue", file, fileProperties, `"project","title"`},
+			{"comment", comment, properties, required},
 			{"ask_person", "Open an ask for a person on an issue. Give the person's name as said in the room, or their email. If the match is missing or ambiguous, ask the room to clarify. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The person's name as said in the room, or their email"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
 			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
 		}
 		for _, d := range definitions {
-			d := d
-			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: s.runAct}
+			if !inRoom && (d.name == "ask_person" || d.name == "put_notes") {
+				continue
+			}
+			description := d.description
+			if !person || d.name != "file_issue" {
+				description += " " + WriteGuidance
+			}
+			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: description, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: s.runAct}
 		}
 	}
 	if cfg.Writer != nil || cfg.Agents != nil {
-		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: s.runAct}
+		description, required := "Take back an act from this recorder session.", `"act"`
+		if cfg.UndoLastWrite {
+			description, required = "Take back the last write, or the one named by act. Undo takes back a comment, an agent message or a filed issue. To change an answer, call answer_ask again.", ""
+		}
+		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":[` + required + `],"additionalProperties":false}`), Writes: true}, run: s.runAct}
 	}
 }
 
-// resolveAskPerson reads the directory before a write is admitted.
-func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
+// resolveAskPerson reads the directory before a write is admitted, and sets the
+// person c asks.
+func (s *Set) resolveAskPerson(ctx context.Context, c *Call) Result {
 	var args actArgs
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
-		return "", refusedResult("A recorder session and valid arguments are required.")
+		return refusedResult("A recorder session and valid arguments are required.")
 	}
 	person := strings.TrimSpace(args.Person)
 	if strings.TrimSpace(args.Issue) == "" || strings.TrimSpace(args.Question) == "" || person == "" {
-		return "", refusedResult("An issue, person and question are required.")
+		return refusedResult("An issue, person and question are required.")
 	}
 	if strings.Contains(person, "@") {
 		address, err := mail.ParseAddress(person)
 		if err != nil || address.Address != person {
-			return "", refusedResult("Give the person's name or email.")
+			return refusedResult("Give the person's name or email.")
 		}
 	}
 	if s.actConfig.Records == nil {
-		return "", errorResult(errors.New("the people directory is unavailable"))
+		return errorResult(errors.New("the people directory is unavailable"))
 	}
 	matches, err := s.actConfig.Records.People(ctx, person)
 	if err != nil {
-		return "", resultFromError("the Dispatch people request", err)
+		return resultFromError("the Dispatch people request", err)
 	}
 	if strings.Contains(person, "@") {
 		exact := matches[:0]
@@ -113,13 +158,14 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 		}{message, matches})
 		result.Status = StatusRefused
 		result.reason = message
-		return "", result
+		return result
 	}
 	address, err := mail.ParseAddress(matches[0].Email)
 	if err != nil || address.Address != matches[0].Email || !strings.Contains(matches[0].Email, "@") {
-		return "", errorResult(errors.New("the matched person has no valid email"))
+		return errorResult(errors.New("the matched person has no valid email"))
 	}
-	return matches[0].Email, Result{Status: StatusOK}
+	c.resolvedPerson = matches[0].Email
+	return Result{Status: StatusOK}
 }
 
 // admitAct checks the write or undo c asks for and records it, held while
@@ -127,34 +173,30 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 // held.
 func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok bool) {
 	var args actArgs
-	if decodeArgs(c, &args) != nil || c.SessionID == "" {
+	emptyUndo := c.rowID != 0 && c.Name == "undo" && len(c.Args) == 0
+	if c.SessionID == "" || !emptyUndo && decodeArgs(c, &args) != nil {
 		return Act{}, refusedResult("A recorder session and valid arguments are required."), false
 	}
 	a = Act{ID: c.act, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
+	a.reserved = c.rowID != 0
 	if a.At.IsZero() {
 		a.At = s.clock()
 	}
 	switch a.Kind {
 	case "file_issue":
-		if a.Project == "" || a.Title == "" || a.Body == "" {
-			return Act{}, refusedResult("A project key, title and body are required."), false
+		if a.Project == "" || a.Title == "" {
+			return Act{}, refusedResult("A project key and a title are required."), false
 		}
-		var keys []string
-		if s.actConfig.ProjectKeys != nil {
-			keys = s.actConfig.ProjectKeys()
-		}
-		project := a.Project
-		if len(keys) == 0 {
-			project = args.Project
-		}
-		key, found := projectKey(project, keys)
+		key, _, found := s.projectOf(args.Project)
 		if !found {
 			return Act{}, refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean."), false
 		}
 		a.Project, a.Target = key, key
 	case "comment":
-		a.Target = strings.TrimSpace(args.Issue)
-		if a.Target == "" || a.Body == "" {
+		a.comment = CommentTarget{Issue: strings.TrimSpace(args.Issue), Ask: strings.TrimSpace(args.Ask), ReplyTo: strings.TrimSpace(args.ReplyTo)}
+		a.Target = a.comment.Issue
+		_, threads := s.actConfig.Writer.(ThreadWriter)
+		if a.Body == "" || (a.Target == "" && (!threads || a.comment.Ask == "")) {
 			return Act{}, refusedResult("An issue and body are required."), false
 		}
 	case "ask_person":
@@ -170,13 +212,16 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 			return Act{}, errorResult(errors.New("the meeting summarizer is unavailable")), false
 		}
 	case "undo":
-		a.Target = strings.TrimSpace(args.Act)
-		if _, err := s.undoTarget(a.SessionID, a.Target, s.liveActsLocked(a.SessionID, a.ID)); err != nil {
-			var refused *undoRefusal
-			if errors.As(err, &refused) {
-				return Act{}, refused.result(), false
+		if c.undoRefused != nil {
+			return Act{}, *c.undoRefused, false
+		}
+		a.Target = c.undoClaim
+		if a.Target == "" {
+			row, err := s.undoTarget(a.SessionID, strings.TrimSpace(args.Act), s.liveActsLocked(a.SessionID, a.ID), a.ID)
+			if err != nil {
+				return Act{}, undoRefused(err), false
 			}
-			return Act{}, refusedResult(err.Error()), false
+			a.Target = row.Act
 		}
 	}
 	if s.actConfig.Store == nil {
@@ -187,15 +232,11 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 	}
 	text := ""
 	if a.Kind != "put_notes" && a.Kind != "undo" {
-		text = actText(&a, a.Body)
+		text = s.actText(&a, a.Body)
 	}
-	arguments := string(c.Args)
-	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text, Arguments: &arguments})
+	id, err := s.heldActRow(c, a.Target, text)
 	if err != nil {
 		return Act{}, errorResult(err), false
-	}
-	if !inserted {
-		return Act{}, errorResult(errors.New("the held write was not recorded")), false
 	}
 	a.RowID = id
 	return a, Result{}, true
@@ -215,6 +256,13 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	created, err := dispatch.Created{}, ctx.Err()
 	if err == nil {
 		created, err = s.executeAct(ctx, a)
+	}
+	c.created, c.unanswered = created, a.sent && created.Link == "" && unanswered(ctx, err)
+	var reported *WriteError
+	if errors.As(err, &reported) {
+		c.unanswered = reported.Status == StatusUnknown
+		s.setActRow(a, string(reported.Status), created.Link, "Dispatch "+string(reported.Status))
+		return writeErrorResult(reported)
 	}
 	if err != nil && ctx.Err() != nil && created.Link == "" {
 		if a.sent {
@@ -247,7 +295,11 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		s.setActRow(a, string(StatusError), created.Link, result.reason)
 		return result
 	}
-	s.setActRow(a, string(StatusOK), created.Link, "")
+	note := ""
+	if a.waits != "" {
+		note = waitingPrefix + a.waits
+	}
+	s.setActRow(a, string(StatusOK), created.Link, note)
 	key := created.Key
 	if key == "" {
 		key = a.Target
@@ -256,12 +308,31 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	if a.Kind == "ask_person" {
 		waitsOn = a.For
 	}
+	if c.rowID != 0 {
+		out := map[string]any{"done": true, "act": a.ID}
+		switch a.Kind {
+		case "file_issue":
+			out["issue"], out["title"], out["link"] = key, a.Title, created.Link
+		case "comment":
+			out["issue"], out["commented_on"] = key, a.on
+		case "undo":
+			out["took_back"], out["on"] = a.what, a.on
+		}
+		if a.waits != "" {
+			out["not_delivered_yet"] = a.waits
+		}
+		return jsonResult(out)
+	}
 	return jsonResult(struct {
 		Act     string `json:"act"`
 		Key     string `json:"key"`
 		Link    string `json:"link,omitempty"`
 		WaitsOn string `json:"waits_on,omitempty"`
 	}{a.ID, key, created.Link, waitsOn})
+}
+
+func writeErrorResult(err *WriteError) Result {
+	return Result{Status: err.Status, Output: jsonResult(map[string]any{"done": false, "error": err.Message}).Output}
 }
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
@@ -341,8 +412,16 @@ func (r *undoRefusal) result() Result {
 	return result
 }
 
+func undoRefused(err error) Result {
+	var refused *undoRefusal
+	if errors.As(err, &refused) {
+		return refused.result()
+	}
+	return refusedResult(err.Error())
+}
+
 // undoCandidate is an act undo can take back: its kind is the function that
-// made it, and its excerpt the start of what it wrote or sent.
+// made it, and its excerpt the start of what it wrote or sent (undoText).
 type undoCandidate struct {
 	Act     string `json:"act"`
 	Kind    string `json:"kind"`
@@ -353,7 +432,7 @@ type undoCandidate struct {
 // undoTarget returns the row of act id that undo takes back. For an act undo
 // cannot take back, the error is an *undoRefusal. live holds the session's
 // acts other than the undo that asks.
-func (s *Set) undoTarget(session, id string, live liveActs) (storage.VoiceItem, error) {
+func (s *Set) undoTarget(session, id string, live liveActs, self string) (storage.VoiceItem, error) {
 	if s.actConfig.Store == nil {
 		return storage.VoiceItem{}, errors.New("the voice record is unavailable; nothing was undone")
 	}
@@ -361,12 +440,24 @@ func (s *Set) undoTarget(session, id string, live liveActs) (storage.VoiceItem, 
 	if err != nil {
 		return storage.VoiceItem{}, err
 	}
-	// undone holds, by the act it took back, each undo the record shows done.
-	undone := make(map[string]string)
-	for i := range rows {
-		row := &rows[i]
-		if _, found := undone[row.Target]; row.SessionID == session && row.Kind == "write" && row.Name == "undo" && row.Status == string(StatusOK) && !found {
-			undone[row.Target] = row.Act
+	undone := recordedUndos(rows, session)
+	if s.actConfig.UndoLastWrite {
+		pendingUndos(rows, &live, session, self)
+	}
+	if id == "" && s.actConfig.UndoLastWrite {
+		for i := len(rows) - 1; i >= 0; i-- {
+			row := &rows[i]
+			if row.SessionID != session || row.Act == "" || row.Name == "undo" || (row.Kind != "write" && row.Kind != "message") {
+				continue
+			}
+			act := row.Act
+			if row.Name == "file_issue" && row.Status == string(StatusRefused) && row.Link != "" {
+				act = row.Target // a later call found the first filing
+			}
+			if undone[act] == "" && live.undoing[act] == "" && live.undone[act] == "" {
+				id = act
+				break
+			}
 		}
 	}
 	reason := "No act was named."
@@ -386,10 +477,21 @@ func (s *Set) undoTarget(session, id string, live liveActs) (storage.VoiceItem, 
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := &rows[i]
 		if row.SessionID == session && row.Act != "" && s.undoBlock(row, undone, live) == "" {
-			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(row.Text)})
+			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(undoText(row))})
 		}
 	}
 	return storage.VoiceItem{}, &undoRefusal{reason: reason, undoable: undoable}
+}
+
+func recordedUndos(rows []storage.VoiceItem, session string) map[string]string {
+	undone := make(map[string]string)
+	for i := range rows {
+		row := &rows[i]
+		if row.SessionID == session && row.Kind == "write" && row.Name == "undo" && row.Status == string(StatusOK) {
+			undone[row.Target] = row.Act
+		}
+	}
+	return undone
 }
 
 // undoBlock says why undo cannot take back row's act, or is empty when it
@@ -405,7 +507,10 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 	switch row.Status {
 	case string(StatusOK):
 	case string(StatusHeld):
-		if live.running[row.Act] {
+		if live.running[row.Act] || s.actConfig.UndoLastWrite {
+			if s.actConfig.UndoLastWrite {
+				return act + " is still being made. Call undo again once its result came."
+			}
 			return act + " is not finished yet."
 		}
 		return act + " has no recorded outcome, so undo cannot take it back."
@@ -419,8 +524,14 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 		if row.Name != "undo" && row.Target != "" {
 			check = " Check " + row.Target + " in Dispatch."
 		}
+		if s.actConfig.UndoLastWrite {
+			return act + " stopped after its request was sent, so it is not known whether it was " + done + ", and undo cannot take it back." + check
+		}
 		return act + " stopped after its request was sent, so Wispr cannot tell whether it was " + done + ", and undo cannot take it back." + check
 	case string(StatusRefused):
+		if s.actConfig.UndoLastWrite {
+			return act + " was refused, so it was not done and there is nothing to take back."
+		}
 		return act + " was refused, so nothing was " + done + "."
 	default:
 		if row.Link != "" {
@@ -444,6 +555,8 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 		return act + " has no Envoy event in the record, so undo cannot withdraw it."
 	case row.Kind == "message":
 		return ""
+	case row.Name == "answer_ask":
+		return "Undo does not take back an answer. To change the answer to a question, call answer_ask again."
 	case row.Kind != "write" || (row.Name != "file_issue" && row.Name != "comment" && row.Name != "put_notes" && row.Name != "ask_person"):
 		return "Undo does not take back act " + row.Act + ": it is of kind " + row.Name + "."
 	case s.actConfig.Writer == nil:
@@ -452,6 +565,34 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 		return act + " has no Dispatch link in the record, so undo cannot take it back."
 	}
 	return ""
+}
+
+// undoText is what undo names an act by: the act's written text, except where the room said
+// nothing the act could be told apart by. Acts that one person asks for in a meeting end in the same
+// line, so two whose text is that line and the unit's own additions read alike, and the room cannot
+// pick one. The excerpt then comes from what the room did name: the title for a filing, the issue for
+// notes. That cause is shared; the two arms differ only in where the room's words would have been,
+// which is why they test for it differently.
+//   - file_issue carries the room's words in the call's body, so the body is the test. The text is
+//     not: a filing whose parent Dispatch refused keeps a paragraph the unit wrote itself, and the
+//     room would not know an issue by it, nor two such filings under one parent from each other.
+//   - put_notes has no such argument: its words are the summary, which reaches the text alone,
+//     above the unit's line. A summary that came back empty leaves a text with no paragraph above
+//     it, and nothing rewrites that text later.
+func undoText(row *storage.VoiceItem) string {
+	switch row.Name {
+	case "file_issue":
+		var args actArgs
+		if row.Arguments != nil && json.Unmarshal([]byte(*row.Arguments), &args) == nil &&
+			strings.TrimSpace(args.Body) == "" && strings.TrimSpace(args.Title) != "" {
+			return args.Title
+		}
+	case "put_notes":
+		if !strings.Contains(row.Text, "\n\n") && row.Target != "" {
+			return row.Target
+		}
+	}
+	return row.Text
 }
 
 // undoExcerpt is the start of text's first paragraph, which holds what an act
@@ -481,11 +622,28 @@ func attribution(a *Act) string {
 	return "written by Ghost Wispr at the request of " + name + ", in the meeting of " + date.Format("2006-01-02")
 }
 
-func actText(a *Act, body string) string {
+// paragraphs joins the parts that hold text, a blank line between them.
+func paragraphs(parts ...string) string {
+	kept := parts[:0]
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+// actText is what an act writes: what the room said, then the request line
+// under it. With nothing said, as in an issue filed on a title alone, the
+// request line is the whole text.
+func (s *Set) actText(a *Act, body string) string {
+	if _, person := s.actConfig.Writer.(ThreadWriter); person {
+		return paragraphs(body, s.actConfig.Signature)
+	}
 	if a.Kind == "ask_person" {
 		body = a.For + ": " + body
 	}
-	return body + "\n\n" + attribution(a)
+	return paragraphs(body, attribution(a))
 }
 
 // executeAct makes admitted write a. Each error a call to another service
@@ -498,7 +656,11 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	}
 	body := a.Body
 	if a.Kind == "put_notes" {
-		segments, err := cfg.Store.SegmentsBetween(a.SessionID, time.Time{}, s.clock())
+		store, ok := cfg.Store.(meetingStore)
+		if !ok {
+			return dispatch.Created{}, errors.New("the meeting transcript is unavailable")
+		}
+		segments, err := store.SegmentsBetween(a.SessionID, time.Time{}, s.clock())
 		if err != nil {
 			return dispatch.Created{}, err
 		}
@@ -507,8 +669,25 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			return dispatch.Created{}, remote("the meeting summarizer", err)
 		}
 	}
-	body = actText(a, body)
-	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
+	body = s.actText(a, body)
+	var threads ThreadWriter
+	if a.Kind == "comment" {
+		threads, _ = cfg.Writer.(ThreadWriter)
+		if threads != nil {
+			if err := threads.ResolveComment(ctx, &a.comment); err != nil {
+				return dispatch.Created{}, err
+			}
+			a.on = a.comment.Title
+		}
+	}
+	update := storage.VoiceItemUpdate{Text: body}
+	if threads != nil && a.reserved {
+		update.Target = a.on
+	}
+	if err := cfg.Store.SetVoiceItem(a.RowID, &update); err != nil {
+		return dispatch.Created{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return dispatch.Created{}, err
 	}
 	a.sent = true
@@ -517,7 +696,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
 		created, err := cfg.Writer.CreateIssue(ctx, n)
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
-			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
+			n.Body = s.actText(a, paragraphs(a.Body, "Requested parent: "+n.Parent))
 			n.Parent = ""
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
@@ -526,10 +705,13 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		}
 		return created, remote("the Dispatch write", err)
 	case "comment", "put_notes":
+		if threads != nil {
+			return threads.CommentThread(ctx, &a.comment, body)
+		}
 		created, err := cfg.Writer.Comment(ctx, a.Target, body)
 		return created, remote("the Dispatch write", err)
 	case "ask_person":
-		created, err := cfg.Writer.OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body, AskedOf: a.For})
+		created, err := cfg.Writer.(roomWriter).OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body, AskedOf: a.For})
 		return created, remote("the Dispatch write", err)
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
@@ -540,22 +722,39 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	s.mu.Lock()
 	live := s.liveActsLocked(a.SessionID, a.ID)
 	s.mu.Unlock()
-	row, err := s.undoTarget(a.SessionID, a.Target, live)
+	row, err := s.undoTarget(a.SessionID, a.Target, live, a.ID)
 	if err != nil {
 		return dispatch.Created{}, err
 	}
+	a.on, a.what = row.Target, undoText(&row)
+	if a.reserved && s.actConfig.Signature != "" {
+		a.what = strings.TrimSuffix(a.what, "\n\n"+s.actConfig.Signature)
+	}
 	if row.Kind == "message" {
+		if person, ok := s.actConfig.Agents.(PersonAgents); ok {
+			a.on = person.Title(row.Target)
+		}
 		text := "Withdrawn: ignore my message " + row.EventID
+		room, inRoom := s.actConfig.Agents.(RoomAgents)
+		if !inRoom {
+			text = paragraphs("Ignore my last message: I took it back.", s.actConfig.Signature)
+		}
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: text}); err != nil {
 			return dispatch.Created{}, err
 		}
 		a.sent = true
-		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
-			_, err = s.actConfig.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
-			err = remote("the Envoy publish", err)
+		if inRoom {
+			if role, isRole := strings.CutPrefix(row.Target, "role:"); isRole {
+				_, err = room.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+				err = remote("the Envoy publish", err)
+			} else {
+				_, err = room.Send(ctx, &envoy.SendRequest{Target: row.Target, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+				err = remote("the Envoy send", err)
+			}
 		} else {
-			_, err = s.actConfig.Agents.Send(ctx, &envoy.SendRequest{Target: row.Target, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
-			err = remote("the Envoy send", err)
+			key := uuid.NewSHA1(uuid.NameSpaceURL, []byte("dispatch://message/"+row.EventID+"/voice-withdrawal")).String()
+			sent, sendErr := s.actConfig.Agents.Send(ctx, &envoy.SendRequest{Target: row.Target, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: key, InReplyTo: row.EventID})
+			a.waits, err = deliveryWait(sent.State), sendErr
 		}
 		if err == nil {
 			s.markUndone(a.SessionID, row.Act, a.ID)
@@ -570,6 +769,9 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	switch row.Name {
 	case "file_issue":
 		reason := "filed in error by Wispr, undone in the room"
+		if s.actConfig.Signature != "" {
+			reason = paragraphs("Filed by mistake and taken back.", s.actConfig.Signature)
+		}
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
@@ -579,6 +781,11 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		if len(parts) != 3 || parts[1] != "comment" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the comment link has no id")
 		}
+		if a.reserved {
+			if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: "took back: " + a.what}); err != nil {
+				return dispatch.Created{}, err
+			}
+		}
 		a.sent = true
 		err = remote("the Dispatch write", s.actConfig.Writer.DeleteComment(ctx, parts[2]))
 	case "ask_person":
@@ -586,7 +793,11 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 			return dispatch.Created{}, errors.New("the ask link has no id")
 		}
 		a.sent = true
-		err = remote("the Dispatch write", s.actConfig.Writer.RetractAsk(ctx, parts[2]))
+		writer, ok := s.actConfig.Writer.(roomWriter)
+		if !ok {
+			return dispatch.Created{}, errors.New("retracting an ask is unavailable")
+		}
+		err = remote("the Dispatch write", writer.RetractAsk(ctx, parts[2]))
 	default:
 		return dispatch.Created{}, fmt.Errorf("cannot undo %s", row.Name)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -50,16 +51,40 @@ func TestDeleteRefinedTextUsesStoredWordOccurrence(t *testing.T) {
 	if len(segments) != 2 {
 		t.Fatalf("control: got %d segments, want two repeated occurrences", len(segments))
 	}
+	var voiceHooks voiceLink
+	v := &forgetting{}
+	voiceHooks.set(v)
 	summarized := false
 	runner := testDeleteRunner(t, &segmentDeleteRunner{store: store, summarize: func(context.Context, string, time.Time) error {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if len(v.segments) != 1 || v.segments[0] != "s1" {
+			t.Errorf("voice notified of %v before summarizing, want [s1]", v.segments)
+		}
 		summarized = true
 		return nil
 	}})
-	if err := runner.DeleteRefinedText(context.Background(), "s1", segments[0].ID, revision); err != nil {
+	var broadcastSession string
+	wireVoiceSegmentDeletion(store, &voiceHooks, func(kind, sessionID string) {
+		if kind != "voice_record_erased" {
+			t.Errorf("broadcast %q, want voice_record_erased", kind)
+		}
+		broadcastSession = sessionID
+	})
+	if err := runner.DeleteRefinedText(t.Context(), "s1", -1, revision); !errors.Is(err, storage.ErrSegmentNotFound) {
+		t.Fatalf("refused deletion returned %v, want segment not found", err)
+	}
+	if len(v.segments) != 0 || broadcastSession != "" {
+		t.Fatal("a refused deletion notified the voice or the browser")
+	}
+	if err := runner.DeleteRefinedText(t.Context(), "s1", segments[0].ID, revision); err != nil {
 		t.Fatalf("DeleteRefinedText: %v", err)
 	}
 	if !summarized {
 		t.Fatal("DeleteRefinedText did not regenerate the summary")
+	}
+	if broadcastSession != "s1" {
+		t.Errorf("broadcast named session %q, want s1", broadcastSession)
 	}
 	if gotHash, err := fileSHA256(recording); err != nil || gotHash != hash {
 		t.Fatalf("DeleteRefinedText changed recording hash to %q (%v), want %q", gotHash, err, hash)

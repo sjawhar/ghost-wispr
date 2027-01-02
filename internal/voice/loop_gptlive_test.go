@@ -448,8 +448,9 @@ func (f *liveTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	return tools.Result{Output: `{"status":"in review"}`, Status: tools.StatusOK}
 }
 
-func (*liveTools) Sending() bool { return false }
-func (*liveTools) Cancel(string) {}
+func (*liveTools) Sending() bool        { return false }
+func (*liveTools) Cancel(string)        {}
+func (*liveTools) ForgetSession(string) {}
 
 func (f *liveTools) waitRun(t *testing.T) tools.Call {
 	t.Helper()
