@@ -1386,6 +1386,10 @@ go test ./...
 # GHOST_WISPR_TEST_TMP_ON_DISK=1 they stay in GOTMPDIR, else TMPDIR, else /tmp
 GHOST_WISPR_TEST_TMP_ON_DISK=1 go test ./...
 
+# The voice acceptance test keeps its fake Pi's files in a directory of its own under TMPDIR, else
+# /tmp, never in /dev/shm; where that disk is too slow for its timed fakes, point TMPDIR at a tmpfs
+bash deploy/pi/accept_voice_test.sh
+
 # The build with the paused listener, as CI and the release build it: fetch sherpa-onnx's static
 # libraries and its model (checked against pinned sha256s), then build and test with -tags kws
 deploy/sherpa/fetch.sh

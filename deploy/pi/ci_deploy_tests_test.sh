@@ -10,7 +10,8 @@
 #   - the job's voice parts (voice_part, accept_voice_test.sh's GW_TEST_PART) run every case of the
 #     voice acceptance test once between them: each part some, none twice, none left out;
 #   - the voice acceptance test keeps its files in a directory under TMPDIR, removed at its exit,
-#     so that it writes nothing to /dev/shm, which others on a machine share.
+#     so that it writes nothing to /dev/shm, which others on a machine share; and where it cannot
+#     make that directory (a TMPDIR that does not exist), it stops at once and names TMPDIR.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -130,5 +131,15 @@ scratch=$(sed -n 's/^voice acceptance test: its files are in //p' "$work/scratch
   || fail "accept_voice_test.sh kept its files in $scratch, not under its TMPDIR $work/tmpdir"
 [[ ! -e $scratch ]] || fail "accept_voice_test.sh left its directory $scratch after its exit"
 
-printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job, the %d voice parts run each of the %d voice cases once, and the voice test keeps its files under TMPDIR\n' \
+name='voice scratch, no directory'
+# A TMPDIR that does not exist: mktemp fails, and the test must stop there, naming it, and list no
+# case. A test that went on would make its files with no directory before them, in /bin and /.
+if TMPDIR=$work/no-such-dir GW_TEST_LIST=1 GW_TEST_ONLY=cancel bash "$repo_root/deploy/pi/accept_voice_test.sh" \
+  >"$work/no-dir.out" 2>"$work/no-dir.err"; then
+  fail "accept_voice_test.sh went on with a TMPDIR that does not exist: $(paste -sd ' ' "$work/no-dir.out")"
+fi
+[[ $(<"$work/no-dir.out") == "voice acceptance test: cannot make its directory under $work/no-such-dir" ]] \
+  || fail "accept_voice_test.sh did not stop at once naming its TMPDIR $work/no-such-dir: $(paste -sd ' ' "$work/no-dir.out" "$work/no-dir.err")"
+
+printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job, the %d voice parts run each of the %d voice cases once, and the voice test keeps its files under TMPDIR and stops where it cannot make them there\n' \
   "${#parts[@]}" "$(wc -l <"$work/all-cases")"
