@@ -563,7 +563,7 @@ func TestEarlierWordsDoNotTellAReply(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.untold) != 1 {
-		t.Errorf("%d replies wait for the next call, want the one Sami did not hear", len(f.untold))
+		t.Errorf("%d replies wait for the next call, want the one the owner did not hear", len(f.untold))
 	}
 }
 
@@ -586,7 +586,7 @@ func TestAReplyTheOwnerDidNotHearIsSaidAgain(t *testing.T) {
 	next.speak(1, "The watch is stopped.")
 	time.Sleep(3 * quietWait)
 	if n := next.prompted(reply); n != 1 {
-		t.Errorf("control: the voice was asked %d times to say a reply that Sami heard, want 1", n)
+		t.Errorf("control: the voice was asked %d times to say a reply that the owner heard, want 1", n)
 	}
 }
 
