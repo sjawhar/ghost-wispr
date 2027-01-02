@@ -51,17 +51,35 @@ func (r *apiReader) Events(ctx context.Context, from, to time.Time) ([]Event, er
 	if err != nil {
 		return nil, fmt.Errorf("list the bot user's events: %w", err)
 	}
-	return evs, nil
+	return r.testersEvents(ctx, evs)
 }
 
-// callEvent gives item as an Event when it is a call's event: timed (an
-// all-day event has no call time), organized by a member (Filter), inviting
-// the bot user, and holding a Google Meet link.
+// testersEvents keeps the events whose organizer is a tester. A check that
+// gets no answer fails the read, so no event counts whose organizer the group
+// did not answer for.
+func (r *apiReader) testersEvents(ctx context.Context, evs []Event) ([]Event, error) {
+	kept := evs[:0]
+	for i := range evs {
+		tester, err := r.filter.Testers.IsTester(ctx, evs[i].Organizer)
+		if err != nil {
+			return nil, &TesterCheckError{Event: evs[i].ID, Err: err}
+		}
+		if tester {
+			kept = append(kept, evs[i])
+		}
+	}
+	return kept, nil
+}
+
+// callEvent gives item as an Event when it may be a call's event: timed (an
+// all-day event has no call time), organized by a user of a member domain,
+// inviting the bot user, and holding a Google Meet link. Events then asks
+// whether its organizer is a tester.
 func (r *apiReader) callEvent(item *calendarapi.Event) (Event, bool, error) {
 	if item.Start == nil || item.Start.DateTime == "" || item.End == nil || item.End.DateTime == "" {
 		return Event{}, false, nil
 	}
-	if item.Organizer == nil || !r.filter.organizerCounts(item.Organizer.Email) || !r.filter.invitesBot(item.Attendees) {
+	if item.Organizer == nil || !r.filter.inOrgDomains(item.Organizer.Email) || !r.filter.invitesBot(item.Attendees) {
 		return Event{}, false, nil
 	}
 	meet := meetLink(item.ConferenceData)
@@ -93,20 +111,16 @@ func (r *apiReader) callEvent(item *calendarapi.Event) (Event, bool, error) {
 	}, true, nil
 }
 
-// organizerCounts reports whether an event organized by email is a call's:
-// its domain, the part after the last "@", is one of OrgDomains, and email is
-// in Testers while that list is not empty. Domains and emails compare without
-// case, as mail does; a subdomain of a member domain is not a member domain.
-func (f Filter) organizerCounts(email string) bool {
+// inOrgDomains reports whether email's domain, the part after the last "@",
+// is one of OrgDomains. Domains compare without case, as mail does; a
+// subdomain of a member domain is not a member domain.
+func (f Filter) inOrgDomains(email string) bool {
 	at := strings.LastIndex(email, "@")
 	if at < 0 || at == len(email)-1 {
 		return false
 	}
 	domain := email[at+1:]
-	if !slices.ContainsFunc(f.OrgDomains, func(d string) bool { return strings.EqualFold(d, domain) }) {
-		return false
-	}
-	return len(f.Testers) == 0 || slices.ContainsFunc(f.Testers, func(t string) bool { return strings.EqualFold(t, email) })
+	return slices.ContainsFunc(f.OrgDomains, func(d string) bool { return strings.EqualFold(d, domain) })
 }
 
 // invitesBot reports whether the attendees name the bot user.

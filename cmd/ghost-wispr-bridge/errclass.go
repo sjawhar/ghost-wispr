@@ -17,17 +17,21 @@ import (
 // errorClass names err for a log line by a bounded class, never by its text:
 // an error's text can repeat what a request or an answer held, such as a
 // malformed time, a JSON value or Google's error message (C9, R7). It gives
-// status=<code> when err carries an HTTP status, from Attendee or a Google
-// API; status=<code> reason=auth for a refused credential, the delegated
-// sign-in's or a token endpoint's; and otherwise status=none with a reason:
-// timeout, canceled, network, malformed (a JSON or time value that did not
-// parse) or other. A refused credential is read before the network check:
+// status=<code> when err carries an HTTP status, from Attendee, the broker or
+// a Google API; status=<code> reason=auth for a refused credential, the
+// delegated sign-in's or a token endpoint's; and otherwise status=none with a
+// reason: timeout, canceled, network, malformed (a JSON or time value that did
+// not parse) or other. A refused credential is read before the network check:
 // net/http wraps it, as any transport failure, in a *url.Error, which is a
 // net.Error.
 func errorClass(err error) string {
 	var attendee *attendeeStatusError
 	if errors.As(err, &attendee) {
 		return "status=" + strconv.Itoa(attendee.Status)
+	}
+	var broker *brokerStatusError
+	if errors.As(err, &broker) {
+		return "status=" + strconv.Itoa(broker.Status)
 	}
 	var google *googleapi.Error
 	if errors.As(err, &google) {

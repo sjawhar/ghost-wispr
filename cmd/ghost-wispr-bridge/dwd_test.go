@@ -23,21 +23,24 @@ import (
 )
 
 // dwdAccount is the instance's own service account, as the fake metadata
-// server names it, and dwdBotUser the bot user the calendar signs in as.
+// server names it, dwdBotUser the bot user the calendar signs in as, and
+// dwdIDToken the ID token the fake metadata server mints.
 const (
 	dwdAccount = "watcher@example-project.iam.gserviceaccount.com"
 	dwdBotUser = "ghost-wispr@meet.example.org"
+	dwdIDToken = "watcher-id-token"
 )
 
-// dwdGoogle answers, in process, the three Google endpoints the delegated
-// sign-in reaches: the metadata server, the IAM Credentials API's signJwt,
-// and the OAuth token endpoint; it keeps what each was asked. A test may
-// make signJwt or the token exchange refuse with a status, or signJwt
+// dwdGoogle answers, in process, the Google endpoints the delegated sign-in
+// and the tester check reach: the metadata server, the IAM Credentials API's
+// signJwt, and the OAuth token endpoint; it keeps what each was asked. A test
+// may make signJwt or the token exchange refuse with a status, or signJwt
 // unreachable.
 type dwdGoogle struct {
 	mu       sync.Mutex
 	metadata []*http.Request
-	signJWT  []string // the path of each signJwt request
+	identity []url.Values // the query of each ID token request
+	signJWT  []string     // the path of each signJwt request
 	claims   []map[string]any
 	exchange []url.Values
 
@@ -64,6 +67,12 @@ func (g *dwdGoogle) RoundTrip(r *http.Request) (*http.Response, error) {
 			return answer(http.StatusForbidden, "missing Metadata-Flavor")
 		}
 		return answer(http.StatusOK, dwdAccount)
+	case r.URL.Host == "169.254.169.254" && r.URL.Path == "/computeMetadata/v1/instance/service-accounts/default/identity":
+		g.identity = append(g.identity, r.URL.Query())
+		if r.Header.Get("Metadata-Flavor") != "Google" {
+			return answer(http.StatusForbidden, "missing Metadata-Flavor")
+		}
+		return answer(http.StatusOK, dwdIDToken)
 	case r.URL.Host == "iamcredentials.googleapis.com" && strings.HasSuffix(r.URL.Path, ":signJwt"):
 		g.signJWT = append(g.signJWT, r.URL.Path)
 		if g.signJWTDown {

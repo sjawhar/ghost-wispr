@@ -33,6 +33,7 @@ func TestAnErrorIsLoggedByItsClassAlone(t *testing.T) {
 	}{
 		{"Attendee's status", fmt.Errorf("read %s: %w", errclassSentinel, &attendeeStatusError{Method: "GET", Path: "/bots/" + errclassSentinel, Status: 503}), "status=503"},
 		{"Google's status", fmt.Errorf("list: %w", &googleapi.Error{Code: 403, Message: errclassSentinel, Body: errclassSentinel}), "status=403"},
+		{"the broker's status", fmt.Errorf("event %s: check its organizer: %w", errclassSentinel, &brokerStatusError{Status: 503}), "status=503"},
 		{"a deadline", fmt.Errorf("%s: %w", errclassSentinel, context.DeadlineExceeded), "status=none reason=timeout"},
 		{"a network timeout", &url.Error{Op: "Get", URL: "http://x/" + errclassSentinel, Err: &net.OpError{Op: "dial", Err: errclassTimeout{}}}, "status=none reason=timeout"},
 		{"a cancel", fmt.Errorf("%s: %w", errclassSentinel, context.Canceled), "status=none reason=canceled"},

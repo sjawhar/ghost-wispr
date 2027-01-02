@@ -38,7 +38,8 @@ func (p Pending) Owes() bool { return p.Busy || p.ChatCheckFailed }
 
 // Reader reads the bot user's calendar. Events returns only a call's events
 // (Filter applied), each occurrence of a recurring event its own Event,
-// ordered by Start.
+// ordered by Start; a read whose tester check gets no answer fails with a
+// TesterCheckError.
 type Reader interface {
 	Events(ctx context.Context, from, to time.Time) ([]Event, error)
 	MarkDone(ctx context.Context, id string) error
@@ -49,9 +50,29 @@ type Reader interface {
 }
 
 // Filter says which events are a call's: an organizer whose email domain is
-// one of OrgDomains, and who is in Testers while that list is not empty; the
-// bot user BotUser among the attendees; and a Google Meet link.
+// one of OrgDomains and who is a tester (Testers); the bot user BotUser among
+// the attendees; and a Google Meet link.
 type Filter struct {
-	OrgDomains, Testers []string
-	BotUser             string
+	OrgDomains []string
+	Testers    Testers
+	BotUser    string
 }
+
+// Testers answers whether an organizer is in the group of the people whose
+// events the bridge takes. An error is no answer.
+type Testers interface {
+	IsTester(ctx context.Context, email string) (bool, error)
+}
+
+// TesterCheckError is a read whose check of an event's organizer against the
+// tester group got no answer.
+type TesterCheckError struct {
+	Event string // the event whose organizer was asked about
+	Err   error
+}
+
+func (e *TesterCheckError) Error() string {
+	return "event " + e.Event + ": check its organizer against the tester group: " + e.Err.Error()
+}
+
+func (e *TesterCheckError) Unwrap() error { return e.Err }

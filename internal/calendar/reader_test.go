@@ -3,6 +3,7 @@ package calendar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -30,7 +31,29 @@ const (
 	mallory = "mallory@example.net"
 )
 
-var memberFilter = Filter{OrgDomains: []string{"example.com"}, BotUser: botUser}
+var memberFilter = Filter{OrgDomains: []string{"example.com"}, Testers: everyTester{}, BotUser: botUser}
+
+// everyTester counts each organizer as a tester, for the tests of the other
+// rules of a call's event.
+type everyTester struct{}
+
+func (everyTester) IsTester(context.Context, string) (bool, error) { return true, nil }
+
+// testerGroup is a Testers that answers from members, refuses each organizer
+// of refuse with its error, and keeps each organizer it was asked about.
+type testerGroup struct {
+	members map[string]bool
+	refuse  map[string]error
+	asked   []string
+}
+
+func (g *testerGroup) IsTester(_ context.Context, email string) (bool, error) {
+	g.asked = append(g.asked, email)
+	if err := g.refuse[email]; err != nil {
+		return false, err
+	}
+	return g.members[email], nil
+}
 
 // calendarFake is the Calendar API's events of one calendar, "primary" of the
 // bot user, served over HTTP as the API serves them (calendar-api.json in
@@ -353,35 +376,50 @@ func TestAnEventCountsOnlyWithAMemberOrganizerTheBotAndAMeetLink(t *testing.T) {
 	}
 }
 
-func TestOnlyListedOrganizersCountWhileTheListIsSet(t *testing.T) {
+func TestOnlyTheTesterGroupsMembersCount(t *testing.T) {
 	f, svc := newCalendarFake(t)
 	f.add(meetCall("alice-call", alice, "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", "https://meet.google.com/aaa-bbbb-ccc", botUser))
 	f.add(meetCall("carol-call", carol, "2026-12-01T18:00:00Z", "2026-12-01T18:30:00Z", "https://meet.google.com/ccc-dddd-eee", botUser))
 	f.add(meetCall("mallory-call", mallory, "2026-12-01T19:00:00Z", "2026-12-01T19:30:00Z", "https://meet.google.com/mmm-nnnn-ooo", botUser))
-
-	for _, tc := range []struct {
-		name    string
-		testers []string
-		want    []string
-	}{
-		{"no tester list", nil, []string{"alice-call", "carol-call"}},
-		{"alice listed", []string{"Alice@example.com"}, []string{"alice-call"}},
-		{"a listed organizer outside the member domains", []string{mallory}, nil},
-	} {
-		filter := memberFilter
-		filter.Testers = tc.testers
-		got, err := NewReader(svc, filter).Events(context.Background(), readFrom, readTo)
-		if err != nil {
-			t.Fatalf("%s: Events: %v", tc.name, err)
+	ids := func(evs []Event) []string {
+		var out []string
+		for i := range evs {
+			out = append(out, evs[i].ID)
 		}
-		var ids []string
-		for i := range got {
-			ids = append(ids, got[i].ID)
-		}
-		if !slices.Equal(ids, tc.want) {
-			t.Errorf("%s: events %q, want %q", tc.name, ids, tc.want)
-		}
+		return out
 	}
+	read := func(group *testerGroup) ([]Event, error) {
+		filter := memberFilter
+		filter.Testers = group
+		return NewReader(svc, filter).Events(context.Background(), readFrom, readTo)
+	}
+
+	t.Run("a member's event counts and a non-member's does not", func(t *testing.T) {
+		group := &testerGroup{members: map[string]bool{alice: true, mallory: true}}
+		got, err := read(group)
+		if err != nil {
+			t.Fatalf("Events: %v", err)
+		}
+		if !slices.Equal(ids(got), []string{"alice-call"}) {
+			t.Errorf("events %q, want alice's alone: carol is no member of the group", ids(got))
+		}
+		// mallory is a member, but outside the member domains, so the group is not asked.
+		if !slices.Equal(group.asked, []string{alice, carol}) {
+			t.Errorf("the group was asked about %q, want alice and carol", group.asked)
+		}
+	})
+	t.Run("a check that gets no answer fails the read", func(t *testing.T) {
+		refused := errors.New("the broker answered 503")
+		group := &testerGroup{members: map[string]bool{alice: true}, refuse: map[string]error{carol: refused}}
+		got, err := read(group)
+		var check *TesterCheckError
+		if !errors.As(err, &check) || !errors.Is(err, refused) || check.Event != "carol-call" {
+			t.Fatalf("Events error %v, want a TesterCheckError for carol-call that holds the refusal", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("events %q, want none: a read with an unanswered check takes no event, alice's included", ids(got))
+		}
+	})
 }
 
 func TestEachOccurrenceIsItsOwnEvent(t *testing.T) {
