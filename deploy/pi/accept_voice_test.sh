@@ -1822,6 +1822,10 @@ def send_state_probe():
         # The unit starts recording while the test session registers, as a spoken phrase starts a
         # recording from listening: the unit is no longer paused when the control would stop it.
         write("paused", "0\n")
+    if "send-unsaved-at-register" in SCENARIO:
+        # The saved capture state becomes 0 while the unit still reads paused, as a pause whose save
+        # is lost leaves it: a start would resume recording, so the control must not stop the unit.
+        set_row("capture_paused", "0")
     print(json.dumps({"step": "registered", "session": session}), flush=True)
     deadline = time.time() + 40
     while time.time() < deadline:
@@ -4610,6 +4614,8 @@ run_send_state_cases() {
   launch send-state-control-unsaved send-state '' -- $control_args
   # shellcheck disable=SC2086
   launch send-state-control-changed send-state,send-records-at-register '' -- $control_args
+  # shellcheck disable=SC2086
+  launch send-state-control-unsaved-late send-state,send-unsaved-at-register '' -- $control_args
   branch_env[send-state-control-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
   # shellcheck disable=SC2086
   launch send-state-control-unit send-state '' -- $control_args --unit ghost-wispr-branch.service
@@ -4828,6 +4834,14 @@ check_send_state_cases() {
   expect_line send-state-control-changed 'UNKNOWN: agent-send-state: control not-live: the unit changed after the reads: /api/status reads {"paused":false,'
   expect_sent_nothing send-state-control-changed
   expect_no_line send-state-control-changed 'restore:'
+  # The unit still reads paused, but its saved state became 0: it stops nothing and sends nothing.
+  expect_rc send-state-control-unsaved-late 2
+  expect_line send-state-control-unsaved-late 'UNKNOWN: agent-send-state: control not-live: the unit changed after the reads: /api/status reads {"paused":true,'
+  expect_line send-state-control-unsaved-late 'with the saved state 0, where the control found it paused'
+  expect_sent_nothing send-state-control-unsaved-late
+  expect_no_line send-state-control-unsaved-late 'restore:'
+  [[ $(saved_row "$root/send-state-control-unsaved-late") == 0 ]] \
+    || check_failed "send-state-control-unsaved-late: the saved capture state is $(saved_row "$root/send-state-control-unsaved-late"), want the 0 the case wrote"
   expect_rc send-state-control-unit 2
   expect_exact_line send-state-control-unit 'UNKNOWN: agent-send-state --control not-live with --unit: the control stops and starts the unit, and with --unit the driver never does; run it on the release, without --unit. The driver changed nothing'
   expect_rc send-state-control-other-value 1
@@ -4838,7 +4852,8 @@ check_send_state_cases() {
     expect_no_request "$name"
   done
   for name in send-state-control-recording send-state-control-not-paused send-state-control-unsaved \
-    send-state-control-changed send-state-control-unit send-state-control-other-value send-state-control-other-step; do
+    send-state-control-changed send-state-control-unsaved-late send-state-control-unit \
+    send-state-control-other-value send-state-control-other-step; do
     expect_units_kept "$name"
   done
   # The state-blind driver passes the check on a hub that answers no_receiver, so the check's own

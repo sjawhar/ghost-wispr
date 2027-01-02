@@ -243,15 +243,18 @@ Options:
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --control not-live  agent-send-state: the check's negative control, on the release. The step makes
-                      the check's reads, then stops ghost-wispr.service, so that no process of the
-                      voice holds its Envoy session, and sends the same message. Envoy must answer a
-                      state other than connected and live, and the step must print its FAIL line
-                      that names that state: the control passes on that line alone, exit 1. A PASS
-                      on Envoy's answer is UNKNOWN, exit 2: this run does not show that the step reads
-                      Envoy's state. It waits for no notice, as no voice runs to send one. It
-                      refuses unless the unit is paused with a saved capture state of 1 or 2, and
-                      its exit starts the unit and reads it paused, in the capture state and saved
-                      state it found, with the voice's Envoy session live again. UNKNOWN with --unit.
+                      the check's reads, reads the unit again, then stops ghost-wispr.service, so
+                      that no process of the voice holds its Envoy session, and sends the same
+                      message. Envoy must answer a state other than connected and live, and the
+                      step must print its FAIL line that names that state: the control passes on
+                      that line alone, exit 1, with every restore: line PASS. A PASS on Envoy's
+                      answer is UNKNOWN, exit 2: this run does not show that the step reads Envoy's
+                      state. It waits for no notice, as no voice runs to send one. It refuses
+                      unless the unit is paused with a saved capture state of 1 or 2, and it is
+                      UNKNOWN, with nothing changed, if the unit changed between its reads and the
+                      stop. Its exit starts the unit and reads it paused, in the capture state and
+                      saved state it found, with the voice's Envoy session live again; each read
+                      prints a restore: line. UNKNOWN with --unit.
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
                       the pull request's build that deploy/pi/branch-run.sh starts. Only states,
                       reach and agent-send-state run with --unit, and the last two write nothing on
@@ -4522,10 +4525,11 @@ send_control_precondition() {
 # stop that failed.
 send_control_stop() {
   local status_json capture saved state pid
+  # The saved state first and /api/status last, so that the last read comes nearest the stop.
+  saved=$(app_state "$control_db" capture_paused 2>/dev/null) || saved=
   status_json=$(api_status 2>/dev/null) \
     || unknown "agent-send-state: control not-live: cannot read $api/api/status again before the stop; the control changed nothing"
   capture=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
-  saved=$(app_state "$control_db" capture_paused 2>/dev/null) || saved=
   if ! jq -e '.paused == true and .active_session_id == ""' >/dev/null 2>&1 <<<"$status_json" \
     || [[ $capture != "$control_capture" || $saved != "$control_saved" ]]; then
     unknown "agent-send-state: control not-live: the unit changed after the reads: /api/status reads $(jq -c '{paused, active_session_id, capture_state}' <<<"$status_json" 2>/dev/null) with the saved state ${saved:-unreadable}, where the control found it paused, capture $control_capture, saved $control_saved; the control changed nothing"
