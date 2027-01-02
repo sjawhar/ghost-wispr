@@ -86,19 +86,19 @@ scale_of() {
   if (($(milli "$floor") > $(milli "$time_scale"))); then printf '%s' "$floor"; else printf '%s' "$time_scale"; fi
 }
 
-# Every file of the run, the fakes' and the driver's, lives in memory, in /dev/shm. The fakes keep
-# the hardware's pace with file writes and renames, and a busy disk stalls those: on the near-full
-# XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
-# over a minute, and held a fake service in the kernel for over 150 s once, while in /dev/shm the
-# most was 0.6 ms (2026-11-29). A run holds about 75 MB at its end; the test asks for 256 MB free.
-shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
-shm_free_kb=$(df -k --output=avail /dev/shm 2>/dev/null | tail -n 1)
-if [[ $shm_kind != tmpfs || ! ${shm_free_kb// /} =~ ^[0-9]+$ ]] || ((shm_free_kb < 256 * 1024)); then
-  printf 'voice acceptance test: /dev/shm is %s with %s KB free; its fakes need a memory filesystem (tmpfs) with 256 MB free to keep their pace\n' \
-    "${shm_kind:-missing}" "${shm_free_kb:-no}"
+# Every file of the run, the fakes' and the driver's, lives in one directory that mktemp makes under
+# TMPDIR (/tmp where it is unset), which the exit removes; each driver's own TMPDIR is a directory in
+# it too (driver_env), so a run makes no file in /dev/shm, which others on the machine share. The
+# fakes keep the hardware's pace with file writes and renames, and a busy disk stalls those: on a
+# near-full, busy XFS a rename took 41 ms at the median and 168 ms at the most over a minute, and
+# held a fake service in the kernel for over 150 s once, while in a memory filesystem (tmpfs) the
+# most was 0.6 ms (2026-11-29). Where the disk is that busy, point TMPDIR at a tmpfs of your own. A
+# run holds about 75 MB at its end; the test asks for 256 MB free there. It names the directory on
+# stderr, which ci_deploy_tests_test.sh reads to check that it follows TMPDIR.
+root=$(mktemp -d) || {
+  printf 'voice acceptance test: cannot make its directory under %s\n' "${TMPDIR:-/tmp}"
   exit 1
-fi
-root=$(mktemp -d -p /dev/shm)
+}
 cleanup() {
   local pid_file
   for pid_file in "$root"/*/state/main.pid; do
@@ -107,6 +107,12 @@ cleanup() {
   rm -rf -- "$root"
 }
 trap cleanup EXIT
+printf 'voice acceptance test: its files are in %s\n' "$root" >&2
+root_free_kb=$(df -k --output=avail "$root" 2>/dev/null | tail -n 1)
+if [[ ! ${root_free_kb// /} =~ ^[0-9]+$ ]] || ((root_free_kb < 256 * 1024)); then
+  printf 'voice acceptance test: %s has %s KB free; its fakes need 256 MB\n' "$root" "${root_free_kb:-no}"
+  exit 1
+fi
 mkdir -p "$root/bin"
 cp -- "$repo_root/internal/wake/local/testdata/stop-vctk47.wav" "$root/bin/agent-speech.wav"
 cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
