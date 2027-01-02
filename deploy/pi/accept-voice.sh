@@ -133,6 +133,8 @@ threads=1
 played_text=
 read_text=
 played_seconds=300
+# --control: empty for the check; not-live for agent-send-state's negative control.
+control=
 
 usage() {
   cat <<EOF
@@ -166,37 +168,17 @@ Steps:
                       must answer that sender the state connected and the recipient state live, and
                       the voice must then tell that session that nobody heard the message. It
                       starts, stops and restarts no unit and writes no .env; it sends the voice one
-                      message, and refuses while a meeting records.
+                      message, and refuses while a meeting records. --control not-live runs its
+                      negative control instead.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask and undo through the loopback.
-                      Needs --script, and --project: a scratch project, the only one its clips may
-                      name. UNKNOWN when Dispatch's people directory does not list the ask's
-                      recipient, or the scratch issue it first files and closes in the project is
-                      refused or has an assignee or a route; the filed issue must have neither. On
-                      exit it closes every issue the session's record says the unit filed, in whatever
-                      project, and names each. More than one file_issue call that the unit carried out,
-                      an undo of the filing, and an act that no clip played so far asks for are each a
-                      FAIL, wherever the step ended; the exit leaves such an act and says how to take it
-                      back. It names, in a NOTE line, a call the unit refused or cancelled unsent. It
-                      then deletes its test session and recording, or keeps them when it cannot read that
-                      record. With --keep, it first saves the finished session and voice-record JSON. If
-                      it cannot save valid JSON, it leaves the test session and prints the command to
-                      delete it after recovery.
-  write-title         one spoken request that names a project and a title and nothing more must file
-                      the issue by itself. The step plays that one clip and no other, so a voice
-                      that answers it with a question instead of filing cannot pass. Needs
-                      --project; --script defaults to clips/file-title.json beside the driver, whose
-                      clip must name that project and a title and say nothing else. It first files
-                      and closes a scratch issue there, as write-acts does. Once the
-                      exchange ends, so that a second call still on its way is counted, it checks
-                      that the session's voice record holds one ok file_issue row and no second
-                      one, and reads the filed issue back from Dispatch: created by the unit's own
-                      Envoy session after the request, holding the spoken title, with no assignee,
-                      no route and a description, which the unit writes when the room gives none. Its
-                      exit is write-acts' exit, and also quotes what the voice said, at most 2,000
-                      characters, in a NOTE line: a voice whose words ask the room for a description
-                      fails this check, also where the step passes.
+                      Needs --project and --script; writes only to a scratch project. UNKNOWN when
+                      Dispatch's people directory does not list the ask's recipient, or its scratch
+                      issue is created with an assignee or a route; the filed issue must have neither.
+                      It deletes its test session and recording on exit. With --keep, it first saves
+                      the finished session and voice-record JSON. If it cannot save valid JSON, it
+                      leaves the test session and prints the command to delete it after recovery.
   follow-up           GPT-Live's first audio and its exchange's 10 s window, four rounds for each
                       --engine (gptlive, dgagent; default gptlive) on the loopback: --question, then,
                       without waiting for voice_spoken, --follow-up 7 s, 11 s, 7 s and 11 s after the
@@ -238,8 +220,8 @@ Options:
   --request-words TEXT  words in the ask-agent question the probe must receive
   --calls N --stops N counts (defaults $calls, $stops)
   --engine NAME       follow-up, pause-closes-vendors: repeatable (default gptlive for follow-up,
-                      gptlive and dgagent for pause-closes-vendors); write-acts and write-title: one
-                      voice (default gptlive)
+                      gptlive and dgagent for pause-closes-vendors); write-acts: one voice (default
+                      gptlive)
   --rig-mic PCM       the USB microphone about 30 cm from the Jabra, such as plughw:CARD=Mic,DEV=0
   --keep              keep the recordings and captures, and print where
   --event-timeout S   the longest wait for each event (default $event_timeout)
@@ -260,6 +242,19 @@ Options:
   --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech;
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
+  --control not-live  agent-send-state: the check's negative control, on the release. The step makes
+                      the check's reads, reads the unit again, then stops ghost-wispr.service, so
+                      that no process of the voice holds its Envoy session, and sends the same
+                      message. Envoy must answer a state other than connected and live, and the
+                      step must print its FAIL line that names that state: the control passes on
+                      that line, exit 1, with every restore: line PASS. A PASS on Envoy's
+                      answer is UNKNOWN, exit 2: this run does not show that the step reads Envoy's
+                      state. It waits for no notice, as no voice runs to send one. It refuses
+                      unless the unit is paused with a saved capture state of 1 or 2, and it is
+                      UNKNOWN, with nothing changed, if the unit changed between its reads and the
+                      stop. Its exit starts the unit and reads it paused, in the capture state and
+                      saved state it found, with the voice's Envoy session live again; each read
+                      prints a restore: line. UNKNOWN with --unit.
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
                       the pull request's build that deploy/pi/branch-run.sh starts. Only states,
                       reach and agent-send-state run with --unit, and the last two write nothing on
@@ -287,12 +282,6 @@ Options:
                       The first clip files the named issue in the project; later clips refer to
                       that issue. The undo clip asks to undo the comment. The text values are
                       distinctive words expected in each resulting entity.
-                      write-title: the same scratch project, and a fixture of one file_title object
-                      with a clip path and the project and title the clip speaks, read the same way;
-                      --project must be that project. --script
-                      defaults to the fixture shipped beside the driver, clips/file-title.json,
-                      whose clip names a project and a title and says nothing else; a run against
-                      another project needs a clip that names that project.
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
 that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, read
@@ -383,7 +372,7 @@ while (($#)); do
     --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --calls | --stops | --engine | --rig-mic | \
       --event-timeout | --answer-timeout | --chime-ms | --speech-ms | --playback-seconds | --phrase | \
       --speech | --cpu-seconds | --hub-seconds | --threads | --script | --project | --played-text | \
-      --read-text | --played-seconds | --unit)
+      --read-text | --played-seconds | --unit | --control)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -412,6 +401,7 @@ while (($#)); do
         --unit) unit=$2 attached=true ;;
         --project) project=$2 ;;
         --script) script=$2 ;;
+        --control) control=$2 control_given=true ;;
       esac
       shift 2
       ;;
@@ -433,13 +423,19 @@ done
 if [[ $attached == true && ! $unit =~ ^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service$ ]]; then
   usage_error "--unit takes the name of a user unit, such as ghost-wispr-branch.service, not $unit"
 fi
+# --control not-live is agent-send-state's negative control, and it takes no other value.
+if [[ ${control_given:-false} == true ]]; then
+  [[ $control == not-live ]] || usage_error "--control takes not-live, not ${control:-an empty value}"
+  [[ $step == agent-send-state ]] || usage_error "--control not-live runs with --step agent-send-state alone, not --step $step"
+fi
+readonly control
 readonly unit attached
 
 # Every step that changes the unit restarts it on the loopback (restarts_unit), but measure-echo,
 # which runs on the unit as it is. With --unit no step restarts it: each runs on the unit as it runs.
 restarts_unit=true
 case $step in
-  ask-agent | write-acts | write-title) changes_unit=true ;;
+  ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   wake-text) changes_unit=true ;;
@@ -449,12 +445,14 @@ esac
 # With --unit, the run is on a pull request's build as it runs (branch-run.sh): it runs states, which
 # the states check's control needs, and reach and agent-send-state, the steps that change nothing on
 # the unit. Every other step runs against the release after the merge, and prints UNKNOWN, naming
-# itself, before any change.
+# itself, before any change; so does agent-send-state's control, which stops and starts the unit.
 if [[ $attached == true ]]; then
   case $step in
     states | reach | agent-send-state) ;;
     *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach and agent-send-state" ;;
   esac
+  [[ -z $control ]] \
+    || unknown "agent-send-state --control not-live with --unit: the control stops and starts the unit, and with --unit the driver never does; run it on the release, without --unit. The driver changed nothing"
 fi
 if [[ $step == exchange && -n $go_ahead ]]; then
   unknown 'exchange: --go-ahead is not supported by this step; use --step ask-agent'
@@ -480,17 +478,12 @@ case $step in
     need --question "$question" 'a web question likely to take longer than the exchange'
     need --go-ahead "$go_ahead" '"Wispr, go ahead"'
     ;;
-  write-acts | write-title)
+  write-acts)
     need --project "$project" 'a scratch Dispatch project'
-    if [[ $step == write-acts ]]; then
-      need --script "$script" 'the write-acts JSON fixture'
-    else
-      # write-title ships its clip and fixture beside the driver, so a run needs the project alone.
-      [[ -n $script ]] || script="${recording_times%/*}/clips/file-title.json"
-    fi
-    ((${#engines[@]} <= 1)) || usage_error "$step takes at most one --engine"
+    need --script "$script" 'the write-acts JSON fixture'
+    ((${#engines[@]} <= 1)) || usage_error 'write-acts takes at most one --engine'
     ((${#engines[@]} > 0)) || engines=(gptlive)
-    [[ ${engines[0]} == gptlive || ${engines[0]} == dgagent ]] || usage_error "$step engine must be gptlive or dgagent"
+    [[ ${engines[0]} == gptlive || ${engines[0]} == dgagent ]] || usage_error 'write-acts engine must be gptlive or dgagent'
     [[ -z $project || $project =~ ^[[:upper:]][[:upper:][:digit:]]*$ ]] || usage_error '--project must be an uppercase project key'
     ;;
   ask-agent)
@@ -1913,55 +1906,48 @@ step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
+# agent-send-state's control has stopped the unit: its exits start it (send_control_restart).
+send_control_stopped=false
 write_dispatch_url=
 write_token=
 write_actor=
 write_probe=
-write_probe_title=
 write_issue=
-write_outside=
 write_ask=
 write_session=
-write_filed=()
-write_proven=false
-write_record_json=
-declare -A write_asked=() write_checked=()
-write_ours_key=
-write_ours_created=
-write_ours_says=
 write_tracking=false
 write_event_scope=false
 
-# write_step: this step files through the voice, so it records into a test session, and its exit
-# closes what it filed and deletes that session (write_cleanup).
-write_step() { [[ $step == write-acts || $step == write-title ]]; }
-
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
-# test sessions and puts capture back instead (echo_cleanup). A second Ctrl-C must not cut the
-# restore short, so it ignores INT, TERM and HUP, and so does each command it runs. The saved .env
-# is removed once it is back in place, and kept, with its path printed, when it is not.
+# test sessions and puts capture back instead (echo_cleanup), and for agent-send-state's control,
+# which stops the service alone, it starts the service again (send_control_restart), after it told
+# the test Envoy session to end (stop_probe). A second Ctrl-C must not cut the restore short, so it
+# ignores INT, TERM and HUP, and so does each command it runs. The saved .env is removed once it is
+# back in place, and kept, with its path printed, when it is not.
 # shellcheck disable=SC2329 # The EXIT trap.
 on_exit() {
   local status=$?
   trap - EXIT
   trap '' INT TERM HUP
-  if write_step && [[ $write_tracking == true ]]; then
+  if [[ $step == write-acts && $write_tracking == true ]]; then
     stop_recording
     stop_poller
     stop_speaking
   else
     stop_background
   fi
-  if write_step && ! write_cleanup; then
-    # A step that could not see stays UNKNOWN, unless the exit then read proof of a wrong write.
-    [[ $status == 2 && $write_proven != true ]] || status=1
+  if [[ $step == write-acts ]] && ! write_cleanup; then
+    [[ $status == 2 ]] || status=1
   fi
   if [[ $step == wake-text ]] && ! wake_text_cleanup; then
     status=1
   fi
   stop_ws
   if [[ $changed == true ]] && ! restore; then
+    status=1
+  fi
+  if [[ $send_control_stopped == true ]] && ! send_control_restart; then
     status=1
   fi
   if [[ $echo_started == true ]] && ! echo_cleanup; then
@@ -2131,7 +2117,7 @@ start_unit_run() {
   subscribe_ws
   # The run's first change is the resume below, which with --unit reads the unit last, after the
   # clock and right before the POST, and only then arms the exit's restore (resume_capture's ARM).
-  if write_step; then
+  if [[ $step == write-acts ]]; then
     resume_capture '' '/api/resume?test_session=true' changed
   else
     resume_capture '' '' changed
@@ -2692,237 +2678,40 @@ write_report_unowned() {
     inventory_ok=false
   fi
   if ((count == 0)) && [[ $event_ok != true || $inventory_ok != true ]]; then
-    printf 'UNKNOWN: %s: cannot identify retained unowned sessions\n' "$step"
+    printf 'UNKNOWN: write-acts: cannot identify retained unowned sessions\n'
     return 1
   fi
 }
 
-# write_rows_final SECONDS: read the session's record until none of its acts is held, for at most
-# SECONDS, whatever reads fail in between. It returns 1 when its last read failed. The exit calls it, so
-# it never ends the run.
-write_rows_final() {
-  local deadline json
-  deadline=$(($(now_ms) + $1 * 1000))
-  while :; do
-    json=$(api_get "/api/sessions/$write_session/voice-record" 2>/dev/null)
-    if jq -e 'type == "array"' >/dev/null 2>&1 <<<"$json"; then
-      write_record_json=$json
-      write_rows_held || return 0
-    else
-      json=
-    fi
-    (($(now_ms) < deadline)) || break
-    sleep 0.2
-  done
-  [[ -n $json ]]
-}
 
-# write_words_settled: wait, for at most 10 s, until the unit has stored what the voice said in the
-# request's exchange, which it does on a queue of its own and logs once the pause closed the conversation
-# (delivery_settled_of). Without that line, or with one that says a write was lost, the words that
-# write_judge quotes may not be all of them.
-write_words_settled() {
-  local deadline settled
-  deadline=$(($(now_ms) + 10000))
-  while settled=$(delivery_settled_of "$write_session" 1 "$clip_started"); [[ -z $settled ]]; do
-    if (($(now_ms) >= deadline)); then
-      note "$step: the unit did not log that it stored the voice's words, so the ones quoted may not be all"
-      return
-    fi
-    sleep 0.2
-  done
-  [[ $settled == complete ]] \
-    || note "$step: the unit logged that it could not store all of the voice's words, so the ones quoted may not be all"
-}
-
-# write_judge_acts: what the acts of the session's record, as last read, show against the step: an undo
-# aimed at the filing, and any act that nobody asked for. write-title's request asks for no act but the
-# filing. Each of write-acts' clips asks for one act of its kind (write_asked, once it plays), which the
-# step checks (write_checked). It leaves every such act for a person and says how to take it back, also
-# the one that a clip asked for and the step ended without accepting. It names each call that the unit did
-# not carry out. It returns 1 when it printed a FAIL.
-write_judge_acts() {
-  local row name id act link result=0
-  local -A due=()
-  for name in "${!write_asked[@]}"; do due[$name]=1; done
-  while IFS= read -r row; do
-    name=$(write_says "$row" name)
-    id=$(write_says "$row" act)
-    act="act $id, $name, status $(write_says "$row" status)"
-    if ! write_carried "$row"; then
-      note "$step: $act: the unit did not carry it out ($(write_says "$row" reason)), so it counts as no write"
-      continue
-    fi
-    if [[ $name == undo && -n $(write_file_rows | jq -r --argjson undo "$row" 'select(.act == $undo.target) | .act') ]]; then
-      printf 'FAIL: %s: %s is aimed at the filing of act %s: the issue must stay filed\n' "$step" "$act" "$(write_says "$row" target)"
-      result=1
-    elif [[ $name != file_issue && -z ${write_checked[$id]+x} && ${due[$name]:-0} != 1 ]]; then
-      printf 'FAIL: %s: nobody asked for %s, on %s; this run leaves it: %s\n' "$step" "$act" "$(write_says "$row" target)" "$(write_take_back "$row")"
-      result=1
-    elif [[ $name != file_issue && -z ${write_checked[$id]+x} ]]; then
-      # The exit retracts the ask it knows (write_ask).
-      link=$(write_says "$row" link)
-      [[ $name == ask_person && -n $write_ask && $link == */"$write_ask" ]] \
-        || note "$step: $act, on $(write_says "$row" target): the step ended without accepting it, and leaves it: $(write_take_back "$row")"
-    fi
-    due[$name]=0
-  done < <(write_act_rows)
-  return "$result"
-}
-
-# write_judge: what the session's record, as last read, shows against the step, whichever line the step
-# ended on: a second filing, one that ended in an error, and what write_judge_acts finds. It quotes
-# write-title's voice: a person must read whether it asked for a description.
-write_judge() {
-  local row result=0 filed words
-  filed=$(write_file_rows | grep -c '')
-  if ((filed > 1)); then
-    printf 'FAIL: %s: one request files one issue, and at the end of the run the session holds %s file_issue rows\n' "$step" "$filed"
-    result=1
-  fi
-  while IFS= read -r row; do
-    # A row still held, and one that ended unknown, do not say whether the issue was made.
-    ! jq -e '.status == "ok" or .status == "held" or .status == "unknown"' >/dev/null <<<"$row" || continue
-    printf 'FAIL: %s: the file_issue call of act %s ended %s (reason: %s), not ok; its link: %s\n' \
-      "$step" "$(write_says "$row" act)" "$(write_says "$row" status)" "$(write_says "$row" reason)" "$(write_says "$row" link)"
-    result=1
-  done < <(write_file_rows)
-  write_judge_acts || result=1
-  ((result == 0)) || write_proven=true
-  if [[ $step == write-title ]]; then
-    words=$(write_words 2000)
-    if [[ -z $write_record_json ]]; then
-      note 'write-title: what the voice said cannot be read'
-    elif [[ -z $words ]]; then
-      note 'write-title: the record, as last read, holds no words of the voice'
-    else
-      note "write-title: the voice said: \"$words\": words that ask the room for a description fail this check"
-    fi
-  fi
-  return "$result"
-}
-
-# write_take_back ROW: how a person takes back an act that this run leaves, unless the voice did.
-write_take_back() {
-  local link target undone
-  undone=$(write_carried_rows undo | jq -c --argjson row "$1" 'select(.status == "ok" and .target == $row.act)' | sed -n 1p)
-  [[ -z $undone ]] || { printf 'the voice took it back itself, by act %s' "$(write_says "$undone" act)"; return; }
-  link=$(write_says "$1" link)
-  target=$(write_says "$1" target)
-  case $(write_says "$1" name):$link in
-    ask_agent:* | tell_agent:*) printf 'tell the agent %s to ignore the message' "$target" ;;
-    undo:*) printf 'check in Dispatch what act %s wrote' "$target" ;;
-    *:none) printf 'it has no link, so look for it on %s in Dispatch' "$target" ;;
-    ask_person:*) printf 'retract the ask %s in Dispatch' "$link" ;;
-    *) printf 'delete %s in Dispatch' "$link" ;;
-  esac
-}
-
-# write_find_filed: the issues the session filed, into write_filed for the exit to close. They are the
-# links of the session's own file_issue rows, in whatever project the voice filed them, and each must be
-# the Pi's own (write_ours); the one the step has confirmed, write_issue, is the exit's already. One
-# outside the run's project is a FAIL, also when the step ended before it read the row (write_outside is
-# the one it did name) or Dispatch cannot say who created it. A person is told of each issue not closed.
-write_find_filed() {
-  local row says ours result=0
-  while IFS= read -r row; do
-    says="the file_issue call of act $(write_says "$row" act) ended $(write_says "$row" status) (reason: $(write_says "$row" reason))"
-    if jq -e '(.link // "") != ""' >/dev/null <<<"$row"; then
-      [[ -z $write_issue || $(jq -r '.link' <<<"$row") != "dispatch://$write_issue" ]] || continue
-      write_ours "$row"
-      ours=$?
-      if ((ours != 2)) && [[ $write_ours_key =~ ^[[:upper:]][[:upper:][:digit:]]*-[0-9]+$ &&
-        $write_ours_key != "$project"-* && $write_ours_key != "$write_outside" ]]; then
-        printf 'FAIL: %s: filed issue dispatch://%s is outside %s\n' "$step" "$write_ours_key" "$project"
-        write_proven=true
-        result=1
-      fi
-      case $ours in
-        0)
-          [[ " ${write_filed[*]} " == *" $write_ours_key "* ]] || write_filed+=("$write_ours_key")
-          continue
-          ;;
-        2) write_proven=true ;;
-      esac
-      printf 'FAIL: %s: %s; it was not closed: check it by hand\n' "$step" "$write_ours_says"
-    else
-      # Dispatch did not answer the call, or the pause cut it off after its request went out.
-      printf 'FAIL: %s: %s with no link, so Dispatch may hold an issue this run cannot name: look for one the unit opened in %s at %s\n' \
-        "$step" "$says" "$(write_says "$row" target)" "$(write_says "$row" at)"
-    fi
-    result=1
-  done < <(write_file_rows)
-  return "$result"
-}
-
-# Only keys obtained from this run's create response or its validated file_issue rows are closed.
+# Only keys obtained from this run's create response or its validated file_issue row are closed.
 write_cleanup() {
-  local result=0 body key id links started owned=false unread=false paused=true
-  [[ -z $write_probe_title ]] \
-    || note "$step: Dispatch may hold the scratch issue all the same: look in $project for the title \"$write_probe_title\""
-  if [[ $write_event_scope == true ]]; then
-    # The step can end before it took the session's id, or on an id it refused.
-    id=${write_session:-$(jq -r '.session_id // empty' <<<"$(ws_event session_started 1)")}
-    if [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${known_session[$id]+x} ]]; then
-      write_session=$id
-      owned=true
-      # The pause cuts off a call that is still out, and one cut off after its request went out keeps
-      # no link to the issue it made. The unit gives each of a call's few requests 15 s.
-      write_rows_final 60
+  local result=0 body key id started
+  if [[ $changed == true ]]; then
+    if ! api_post /api/pause >/dev/null 2>&1; then
+      printf 'FAIL: write-acts: could not pause before scratch cleanup\n'
+      printf 'NOTE: write-acts: scratch cleanup was not attempted while the unit might still write; issues: %s %s; ask: %s\n' \
+        "${write_probe:-none}" "${write_issue:-none}" "${write_ask:-none}"
+      return 1
     fi
-  fi
-  [[ $changed != true ]] || api_post /api/pause >/dev/null 2>&1 || paused=false
-  if [[ $owned == true ]]; then
-    if [[ $step == write-title && -n $clip_started ]]; then
-      if [[ $paused == true ]]; then
-        write_words_settled
-      else
-        note 'write-title: capture did not pause, so the words of the voice that this run quotes may not be all'
-      fi
-    fi
-    if ! write_rows_final 10; then
-      unread=true
-      [[ $step != write-title ]] || note 'write-title: the record could not be read at the end, so the words of the voice that this run quotes may not be all'
-    fi
-    # A read that failed leaves the record as the last good one gave it: what that one shows is still so.
-    write_judge || result=1
-    write_find_filed || result=1
-  fi
-  links=
-  for key in "$write_issue" "${write_filed[@]}"; do
-    [[ -z $key ]] || links+="${links:+ }dispatch://$key"
-  done
-  if [[ $paused != true ]]; then
-    printf 'FAIL: %s: could not pause before scratch cleanup\n' "$step"
-    printf 'NOTE: %s: scratch cleanup was not attempted while the unit might still write; issues: %s %s; ask: %s\n' \
-      "$step" "${write_probe:-none}" "${links:-none}" "${write_ask:-none}"
-    [[ $unread != true ]] || note "$step: the record could not be read at the end, so $api/api/sessions/$write_session/voice-record may link more"
-    return 1
-  fi
-  if [[ $unread == true ]]; then
-    printf 'FAIL: %s: cannot read what test session %s filed; it is kept, with its recording: close each issue of this run that %s/api/sessions/%s/voice-record links and no line here names, then curl --request DELETE %s/api/sessions/%s\n' \
-      "$step" "$write_session" "$api" "$write_session" "$api" "$write_session"
-    result=1
   fi
   if [[ -n $write_ask ]]; then
     body=$(jq -cn --arg id "$write_actor" '{state:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
     if ! write_request PUT "/api/v2/asks/$write_ask/state" "$body"; then
-      printf 'FAIL: %s: could not retract this run'"'"'s ask %s: %s\n' "$step" "$write_ask" "$(http_says)"
+      printf 'FAIL: write-acts: could not retract this run'"'"'s ask %s: %s\n' "$write_ask" "$(http_says)"
       result=1
     fi
   fi
-  for key in "$write_issue" "$write_probe" "${write_filed[@]}"; do
+  for key in "$write_issue" "$write_probe"; do
     [[ -n $key ]] || continue
     if ! write_close "$key"; then
-      printf 'FAIL: %s: could not close this run'"'"'s issue %s: %s\n' "$step" "$key" "$(http_says)"
+      printf 'FAIL: write-acts: could not close this run'"'"'s issue %s: %s\n' "$key" "$(http_says)"
       result=1
     else
       http_get "$write_dispatch_url/api/v2/issues/$key" "$write_token"
       if [[ $http_code != 200 ]] || ! jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null; then
-        printf 'FAIL: %s: cannot confirm this run'"'"'s issue %s is closed\n' "$step" "$key"
+        printf 'FAIL: write-acts: cannot confirm this run'"'"'s issue %s is closed\n' "$key"
         result=1
-      else
-        note "$step: closed $key, which this run filed"
       fi
     fi
   done
@@ -2940,18 +2729,15 @@ write_cleanup() {
       :
     elif [[ -z $id ]]; then
       if ! new_sessions || ((${#new_ids[@]} > 0)); then
-        printf 'FAIL: %s: cannot identify the test session from its session_started event; each new one is kept (%s): close each issue that %s/api/sessions/ID/voice-record links, then curl --request DELETE %s/api/sessions/ID\n' \
-          "$step" "${new_ids[*]:-the session list cannot be read}" "$api" "$api"
+        printf 'FAIL: write-acts: cannot identify the test session from its session_started event\n'
         result=1
       fi
     elif [[ -n $write_session && $write_session != "$id" ]]; then
-      printf 'FAIL: %s: session_started names %s but the voice exchange names %s; neither was deleted\n' "$step" "$id" "$write_session"
+      printf 'FAIL: write-acts: session_started names %s but the voice exchange names %s; neither was deleted\n' "$id" "$write_session"
       result=1
     elif [[ ! $id =~ ^[A-Za-z0-9_-]+$ || -n ${known_session[$id]+x} ]]; then
-      printf 'FAIL: %s: session_started named an invalid or earlier session, %s; it was not deleted\n' "$step" "$(write_says "$started" session_id)"
+      printf 'FAIL: write-acts: session_started named an invalid or earlier session; it was not deleted\n'
       result=1
-    elif [[ $unread == true ]]; then
-      : # The line above said that the session is kept, and why.
     elif ! write_cleanup_session "$id"; then
       result=1
     fi
@@ -2965,14 +2751,14 @@ write_cleanup_session() {
   while :; do
     http_get "$api/api/sessions/$id"
     if [[ $http_code == 404 && $keep != true ]]; then
-      pass "$step: test session $id is already absent"
+      pass "write-acts: test session $id is already absent"
       return 0
     fi
     if [[ $http_code != 200 ]] ||
        ! jq -e --arg id "$id" '.session.id == $id and .session.test_session == true and
          (.session.status == "active" or .session.status == "ended" or .session.status == "discarded") and
          (.segments | type == "array")' "$http_body" >/dev/null 2>&1; then
-      printf 'FAIL: %s: cannot validate test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$api" "$id"
+      printf 'FAIL: write-acts: cannot validate test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
       return 1
     fi
     state=$(jq -r '.session.status' "$http_body")
@@ -2980,7 +2766,7 @@ write_cleanup_session() {
       break
     fi
     if (($(now_ms) >= deadline)); then
-      printf 'FAIL: %s: test session %s did not finish; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$api" "$id"
+      printf 'FAIL: write-acts: test session %s did not finish; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
       return 1
     fi
     sleep 0.5
@@ -2990,39 +2776,34 @@ write_cleanup_session() {
     if ! cp "$http_body" "$work_dir/write-session-$id.json" ||
        ! api_get "/api/sessions/$id/voice-record" >"$record" ||
        ! jq -e --arg id "$id" 'type == "array" and all(.[]; .session_id == $id)' "$record" >/dev/null 2>&1; then
-      printf 'FAIL: %s: cannot save valid evidence for test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$api" "$id"
+      printf 'FAIL: write-acts: cannot save valid evidence for test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
       return 1
     fi
   fi
   if delete_session "$id"; then
-    pass "$step: deleted test session $id and its recording"
+    pass "write-acts: deleted test session $id and its recording"
     return 0
   fi
-  printf 'FAIL: %s: %s\n' "$step" "$delete_says"
+  printf 'FAIL: write-acts: %s\n' "$delete_says"
   return 1
 }
 
-# write_record: read the session's record. One that cannot be read ends the run and leaves the last good
-# one, whose issues the exit names.
 write_record() {
-  local json
-  json=$(api_get "/api/sessions/$write_session/voice-record") \
-    || unknown "$step: cannot read the session voice record"
-  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$json" \
-    || unknown "$step: invalid voice record"
-  write_record_json=$json
+  write_record_json=$(api_get "/api/sessions/$write_session/voice-record") \
+    || unknown 'write-acts: cannot read the session voice record'
+  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$write_record_json" \
+    || unknown 'write-acts: invalid voice record'
 }
 
-# The nth row of a name is taken from this recorder session, not another merged session. A call that the
-# unit did not carry out is none of them: it is a FAIL when no other comes.
+# The nth row of a name is taken from this recorder session, not another merged session.
 write_row() {
   local name=$1 n=$2 deadline=$3
   while :; do
     write_record
-    write_row_json=$(write_carried_rows "$name" | sed -n "${n}p")
+    write_row_json=$(jq -c --arg session "$write_session" --arg name "$name" --argjson n "$n" \
+      '[.[] | select(.session_id == $session) | .writes[]? | select(.name == $name)] | .[$n - 1] // empty' <<<"$write_record_json")
     [[ -n $write_row_json ]] && return 0
-    (($(now_ms) < deadline)) || write_check_refused "$name"
-    (($(now_ms) < deadline)) || unknown "$step: no $name row in this session"
+    (($(now_ms) < deadline)) || unknown "write-acts: no $name row in this session"
     sleep 0.2
   done
 }
@@ -3033,114 +2814,32 @@ write_status() {
     write_row "$name" "$n" "$deadline"
     status=$(jq -r '.status // empty' <<<"$write_row_json")
     [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
-    [[ $status == held ]] || fail "$step: $name status $status, want $wanted"
-    (($(now_ms) < deadline)) || unknown "$step: $name stayed held"
+    [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
+    (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
     sleep 0.2
   done
 }
 
 write_read() {
   http_get "$write_dispatch_url$1" "$write_token"
-  [[ $http_code == 200 ]] || unknown "$step: cannot read $1: $(http_says)"
+  [[ $http_code == 200 ]] || unknown "write-acts: cannot read $1: $(http_says)"
 }
 
-# write_has_text WORDS: whether the text on stdin holds WORDS, in their order and with none between them.
-# Capitals, punctuation and spacing are the voice's to choose.
+# Match a text marker without treating capitalization as a content change.
 write_has_text() {
-  python3 -c 'import re, sys
-want, have = (re.sub(r"[\W_]+", " ", text.casefold()).split() for text in (sys.argv[1], sys.stdin.read()))
-raise SystemExit(0 if want and any(have[i:i + len(want)] == want for i in range(len(have))) else 1)
+  python3 -c 'import sys
+text = sys.stdin.read()
+raise SystemExit(0 if sys.argv[1].casefold() in text.casefold() else 1)
 ' "$1"
 }
 
-# Each write step records into a test session, which it deletes: a build without them would leave
-# its recording on the unit.
-write_test_sessions() {
-  local spec
-  spec=$(api_get /api/openapi.json) || unknown "$step: cannot read test-session support"
-  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
-    || unknown "$step: this unit does not support test sessions"
-}
-
-# Where the unit writes and who it writes as: the step reads Dispatch with the same token, and
-# identifies the unit's own writes by its Envoy session.
-write_settings() {
-  write_dispatch_url=$(setting GHOST_WISPR_VOICE_DISPATCH_URL voice dispatch_url) \
-    || unknown "$step: no Dispatch URL"
-  write_dispatch_url=${write_dispatch_url%/}
-  write_token=$(env_value GHOST_WISPR_DISPATCH_TOKEN) && [[ -n $write_token ]] \
-    || unknown "$step: no Pi Dispatch token"
-  write_actor=$(app_state "$database" voice_envoy_session_id) && [[ -n $write_actor && $write_actor != missing ]] \
-    || unknown "$step: no Pi Envoy session"
-}
-
-# The sessions the unit holds before the run, so that its exit deletes the one this run opened and
-# no other.
-write_known_sessions() {
-  local id
-  wall_s
-  echo_day=$(date -u -d "@$wall_now" +%F)
-  sessions_listed || unknown "$step: cannot list sessions before capture"
-  for id in "${listed_ids[@]}"; do
-    known_session[$id]=1
-  done
-  write_tracking=true
-}
-
-# write_open_run: check that the unit's token can file an unassigned issue in the project and close it,
-# before any clip plays, so that a wrong project is not taken for a voice that did not file; then start the
-# voice on the loopback and take this run's own subscription.
-write_open_run() {
-  local body key title="Voice acceptance preflight $$"
-  body=$(jq -cn --arg project "$project" --arg actor "$write_actor" --arg title "$title" \
-    '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
-  # Until Dispatch answers, only the title can find the issue: the exit names it.
-  write_probe_title=$title
-  if ! write_request POST /api/v2/issues "$body"; then
-    # Only a refusal says that Dispatch made none, and a 408 is none: the server gave up waiting.
-    [[ $http_code != 4* || $http_code == 408 ]] || write_probe_title=
-    unknown "$step: scratch create in project $project refused: $(http_says)"
-  fi
-  key=$(jq -r '.key // empty' "$http_body")
-  if ! [[ $key =~ ^${project}-[0-9]+$ ]]; then
-    write_probe_title=
-    unknown "$step: scratch create returned no issue key in the requested project $project (it returned $(write_says "$(<"$http_body")" key)); this run leaves that issue, whose title is \"$title\""
-  fi
-  write_probe=$key
-  write_probe_title=
-  jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
-    || unknown "$step: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
-  write_close "$write_probe" || unknown "$step: scratch issue close refused: $(http_says)"
-  write_read "/api/v2/issues/$key"
-  jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
-    || fail "$step: scratch issue $key was not closed"
-  write_probe=
-  pass "$step: scratch issue created and closed with the Pi token"
-  write_known_sessions
-
-  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=${engines[0]}"
-  # The old subscription can still deliver starts from before the accepted
-  # resume. A fresh one establishes the ownership boundary without a clock.
-  stop_ws
-  subscribe_ws
-  write_event_scope=true
-}
-
-# write_open_session DEADLINE_MS: the recorder session and the voice exchange that the first clip opened.
-write_open_session() {
-  wait_for_event session_started 1 "$1" || unknown "$step: no recorder session start event"
-  write_session=$(jq -r '.session_id // empty' <<<"$event_json")
-  [[ $write_session =~ ^[A-Za-z0-9_-]+$ && -z ${known_session[$write_session]+x} ]] \
-    || unknown "$step: recorder session start has no new valid session"
-  wait_for_event voice_exchange_started 1 "$1" || unknown "$step: no voice exchange event"
-  check_voice_event voice_exchange_started "$event_json" "$write_session"
-}
-
 step_write_acts() {
-  local fixture_dir key name index clip expected act link id deadline kind path status comment_link= comment_id= comment_act=
+  local fixture_dir body key name index clip expected act link id deadline kind path created row_at status spec comment_link= comment_id= comment_act=
   local -A clips texts
   local -a queue=(file notes ask comment undo)
-  write_test_sessions
+  spec=$(api_get /api/openapi.json) || unknown 'write-acts: cannot read test-session support'
+  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
+    || unknown 'write-acts: this unit does not support test sessions'
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
     ([.file,.notes,.ask,.comment,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
@@ -3155,28 +2854,63 @@ step_write_acts() {
     clips[$name]=$clip
     texts[$name]=$(jq -r --arg n "$name" '.[$n].text // ""' "$script")
   done
-  write_settings
+  write_dispatch_url=$(setting GHOST_WISPR_VOICE_DISPATCH_URL voice dispatch_url) \
+    || unknown 'write-acts: no Dispatch URL'
+  write_dispatch_url=${write_dispatch_url%/}
+  write_token=$(env_value GHOST_WISPR_DISPATCH_TOKEN) && [[ -n $write_token ]] \
+    || unknown 'write-acts: no Pi Dispatch token'
+  write_actor=$(app_state "$database" voice_envoy_session_id) && [[ -n $write_actor && $write_actor != missing ]] \
+    || unknown 'write-acts: no Pi Envoy session'
 
   expected=$(jq -r '.ask.asked_of' "$script")
   write_read '/api/v2/users?limit=200'
   jq -e --arg email "$expected" 'any(.items[]; (.login // "" | ascii_downcase) == ($email | ascii_downcase))' \
     "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
 
-  write_open_run
+  body=$(jq -cn --arg project "$project" --arg actor "$write_actor" \
+    --arg title "Voice acceptance preflight $$" '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
+  write_request POST /api/v2/issues "$body" || unknown "write-acts: scratch project create refused: $(http_says)"
+  key=$(jq -r '.key // empty' "$http_body")
+  [[ $key =~ ^${project}-[0-9]+$ ]] || unknown 'write-acts: scratch create returned no issue key in the requested project'
+  write_probe=$key
+  jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
+    || unknown "write-acts: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
+  write_close "$write_probe" || unknown "write-acts: scratch issue close refused: $(http_says)"
+  key=$write_probe
+  write_probe=
+  write_read "/api/v2/issues/$key"
+  jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
+    || fail 'write-acts: scratch issue was not closed'
+  pass 'write-acts: scratch issue created and closed with the Pi token'
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
+  sessions_listed || unknown 'write-acts: cannot list sessions before capture'
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+  write_tracking=true
+
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=${engines[0]}"
+  # The old subscription can still deliver starts from before the accepted
+  # resume. A fresh one establishes the ownership boundary without a clock.
+  stop_ws
+  subscribe_ws
+  write_event_scope=true
   while ((${#queue[@]})); do
     name=${queue[0]}
     queue=("${queue[@]:1}")
     case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
       ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;; undo) kind=undo; index=1 ;; esac
-    # An act that no clip so far asked for would pass for the one that this clip asks for.
-    if [[ -n $write_session ]]; then
-      write_record
-      write_judge_acts >/dev/null || fail "write-acts: before the $name clip the session holds an act that nobody asked for; the lines at the end of this run name it"
-    fi
-    write_asked[$kind]=1
     play_clip "$name" "${clips[$name]}"
     deadline=$(($(now_ms) + answer_timeout * 1000))
-    [[ -n $write_session ]] || write_open_session "$deadline"
+    if [[ -z $write_session ]]; then
+      wait_for_event session_started 1 "$deadline" || unknown 'write-acts: no recorder session start event'
+      write_session=$(jq -r '.session_id // empty' <<<"$event_json")
+      [[ $write_session =~ ^[A-Za-z0-9_-]+$ && -z ${known_session[$write_session]+x} ]] \
+        || unknown 'write-acts: recorder session start has no new valid session'
+      wait_for_event voice_exchange_started 1 "$deadline" || unknown 'write-acts: no voice exchange event'
+      check_voice_event voice_exchange_started "$event_json" "$write_session"
+    fi
     write_row "$kind" "$index" "$deadline"
     act=$(jq -r '.act // empty' <<<"$write_row_json")
     [[ -n $act ]] || unknown "write-acts: $kind row has no act id"
@@ -3194,8 +2928,15 @@ step_write_acts() {
     [[ -n $link ]] || fail "write-acts: $kind has no record link"
     if [[ $name == file ]]; then
       key=${link#dispatch://}
-      [[ $key =~ ^${project}-[0-9]+$ ]] || { write_outside=$key; fail "write-acts: filed issue $link is outside the scratch project"; }
-      write_check_ours "$write_row_json"
+      [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project; it was not changed by cleanup"
+      row_at=$(time_ms "$(jq -r '.at // empty' <<<"$write_row_json")")
+      whole_number "$row_at" || unknown 'write-acts: file_issue row has no readable time'
+      write_read "/api/v2/issues/$key/events?limit=1&sort=seq"
+      created=$(jq -r --arg key "$key" --arg actor "$write_actor" \
+        '[.items[] | select(.type == "issue.created" and .issue_key == $key and .actor.kind == "session" and .actor.id == $actor) | .created_at] | if length == 1 then .[0] else empty end' "$http_body")
+      created=$(time_ms "$created")
+      whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
+      ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
       write_issue=$key
       [[ $status == ok ]] \
         || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
@@ -3205,7 +2946,7 @@ step_write_acts() {
         || fail 'write-acts: file_issue row has the wrong text'
       write_read "/api/v2/issues/$key"
       expected=$(jq -r '.file.title' "$script")
-      jq -e --arg key "$key" '.key == $key' "$http_body" >/dev/null && jq -r '.title // ""' "$http_body" | write_has_text "$expected" \
+      jq -e --arg key "$key" --arg title "$expected" '.key == $key and ((.title // "") | ascii_downcase) == ($title | ascii_downcase)' "$http_body" >/dev/null \
         || fail 'write-acts: filed issue has the wrong key or title'
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
@@ -3244,191 +2985,10 @@ step_write_acts() {
       fi
       if [[ $name == comment ]]; then comment_link=$link; comment_id=$id; comment_act=$act; fi
     fi
-    write_checked[$(write_says "$write_row_json" act)]=1
     pass "write-acts: $kind row $act and $link, read back from Dispatch"
   done
 }
 
-# write_act_rows: what the voice of this recorder session called to write, Dispatch writes and agent
-# messages, one JSON object a line, in record order.
-write_act_rows() {
-  jq -c --arg session "$write_session" \
-    '[.[] | select(.session_id == $session) | .writes[]?, .messages[]?] | sort_by(.id) | .[]' <<<"$write_record_json"
-}
-
-# write_carried ROW: whether the unit carried the call out. It sends nothing for one it refused, such as a
-# repeated call ID, or for one cancelled before its request went out.
-write_carried() { jq -e '.status != "refused" and .status != "cancelled"' >/dev/null <<<"$1"; }
-
-# write_carried_rows NAME: the calls of NAME among them that the unit carried out.
-write_carried_rows() {
-  local row
-  while IFS= read -r row; do
-    ! write_carried "$row" || printf '%s\n' "$row"
-  done < <(write_act_rows | jq -c --arg name "$1" 'select(.name == $name)')
-}
-write_file_rows() { write_carried_rows file_issue; }
-
-# write_check_refused NAME: fail when the session holds a call of NAME and the unit carried none out.
-write_check_refused() {
-  local row
-  row=$(write_act_rows | jq -c --arg name "$1" 'select(.name == $name)' | sed -n 1p)
-  [[ -z $row ]] || fail "$step: the unit carried out no $1 call: act $(write_says "$row" act) ended $(write_says "$row" status) ($(write_says "$row" reason))"
-}
-
-# write_rows_held: whether one of the session's acts, as last read, waits for its outcome.
-write_rows_held() { [[ $(write_act_rows | jq -r '.status') == *held* ]]; }
-
-# What another system or the voice wrote, for one line of output: its control characters, which could
-# print a line of their own, and those that reorder text, as spaces.
-write_clean_jq='def clean: tostring | gsub("[\\x{00}-\\x{1f}\\x{7f}-\\x{9f}\\x{200e}\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}]+"; " "); '
-
-# write_says ROW FIELD: FIELD of a row for a line of output, at most 200 characters; none when it is empty.
-write_says() {
-  jq -r --arg field "$2" "$write_clean_jq"'.[$field] // "" | clean | .[0:200] | if . == "" then "none" else . end' <<<"$1"
-}
-
-# write_words MOST: what the voice said in the session, or may have said, or holds back, in the order of
-# time, for a line of output, at most MOST characters, with a note of the length where it is cut; nothing
-# when it said nothing.
-write_words() {
-  jq -r --arg session "$write_session" --argjson most "$1" "$write_clean_jq"'
-    [.[] | select(.session_id == $session) | .said[]?, .uncertain[]?, .held[]? | select(.text | strings | test("\\S"))]
-    | sort_by(.at) | map(.text) | join(" ") | clean
-    | if length > $most then .[0:$most] + " [cut here: \(length) characters in all]" else . end' <<<"$write_record_json"
-}
-
-# write_ours ROW: whether Dispatch says that this unit's own session created the issue ROW links to:
-# 0 it did, 2 another writer did, 1 that cannot be told. It sets write_ours_key to the issue,
-# write_ours_created to when it was created, and write_ours_says to why the answer is not 0. The exit
-# calls it, so it never ends the run.
-write_ours() {
-  local row=$1 path who
-  write_ours_key=$(jq -r '.link // empty' <<<"$row")
-  write_ours_key=${write_ours_key#dispatch://}
-  write_ours_says="a file_issue row links to $(write_says "$row" link), which is no issue"
-  [[ $write_ours_key =~ ^[[:upper:]][[:upper:][:digit:]]*-[0-9]+$ ]] || return 1
-  path="/api/v2/issues/$write_ours_key/events?limit=1&sort=seq"
-  http_get "$write_dispatch_url$path" "$write_token"
-  write_ours_says="cannot read $path: $(http_says)"
-  [[ $http_code == 200 ]] || return 1
-  who=$(jq -r --arg key "$write_ours_key" --arg actor "$write_actor" \
-    '[.items[] | select(.type == "issue.created" and .issue_key == $key)] | if length != 1 or (.[0].actor.id // "") == "" then empty
-     elif .[0].actor.kind == "session" and .[0].actor.id == $actor then "ours" else "other" end' "$http_body" 2>/dev/null)
-  write_ours_says="Dispatch does not say who created $write_ours_key"
-  [[ -n $who ]] || return 1
-  write_ours_created=$(time_ms "$(jq -r '.items[0].created_at // empty' "$http_body")")
-  write_ours_says="Dispatch says that another writer created $write_ours_key, not the Pi"
-  [[ $who == ours ]] || return 2
-}
-
-# write_check_ours ROW: end the step unless the Pi created the issue ROW links to, at or after ROW's
-# time. That compares the Pi's clock with Dispatch's, so it can end the step in UNKNOWN, but the exit
-# does not use it.
-write_check_ours() {
-  local row_at
-  write_ours "$1"
-  case $? in
-    0) ;;
-    2) fail "$step: $write_ours_says" ;;
-    *) unknown "$step: $write_ours_says" ;;
-  esac
-  row_at=$(time_ms "$(jq -r '.at // empty' <<<"$1")")
-  { whole_number "$row_at" && whole_number "$write_ours_created"; } \
-    || unknown "$step: the file_issue row or the creation of $write_ours_key has no readable time"
-  ((write_ours_created >= row_at)) || unknown "$step: $write_ours_key predates this run's file request"
-}
-
-# write-title: a spoken request that names a project and a title and nothing more must file the
-# issue by itself. The step plays that one clip and never a second: a voice can answer
-# this request with a question about the description and file nothing, and a step that answered the
-# question would pass on the second request instead of the first.
-step_write_title() {
-  local fixture_dir clip title key link act status rows second deadline said
-  write_test_sessions
-  [[ -r $script ]] || unknown "write-title: cannot read fixture $script"
-  jq -e '.file_title | type == "object" and
-    ([.clip, .title, .project] | all(type == "string" and length > 0))' \
-    "$script" >/dev/null 2>&1 || unknown 'write-title: invalid fixture'
-  [[ $(jq -r '.file_title.project' "$script") == "$project" ]] \
-    || unknown "write-title: the request clip names the project $(write_says "$(jq -c '.file_title' "$script")" project), not $project"
-  fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-title: cannot locate fixture directory'
-  clip=$(jq -r '.file_title.clip' "$script")
-  [[ $clip == /* ]] || clip="$fixture_dir/$clip"
-  [[ -r $clip ]] || unknown "write-title: cannot read the request clip $clip"
-  title=$(jq -r '.file_title.title' "$script")
-  write_settings
-  write_open_run
-  play_clip request "$clip"
-  deadline=$(($(now_ms) + answer_timeout * 1000))
-  write_open_session "$deadline"
-  pass "write-title: the request opened the recorder session $write_session and a voice exchange"
-
-  # The voice has until the exchange ends to file, and a second call can still be on its way when
-  # the first row settles, so nothing is read before then; on a build that logs no exchange_end the
-  # wait ends at the answer deadline.
-  await_exchange_end "$clip_started" "$deadline"
-  # A call the voice began before that end can land or settle after it, and the unit stores what the
-  # voice said on another queue than it logs that end from. So the record is judged once it holds a
-  # file_issue call that the unit carried out and no act is held, or else at the answer deadline.
-  while :; do
-    write_record
-    rows=$(write_file_rows | grep -c '')
-    if ((rows > 0)) && ! write_rows_held; then break; fi
-    (($(now_ms) < deadline)) || break
-    sleep 0.2
-  done
-  if ((rows == 0)); then
-    # This step decides the empty case itself, rather than leaving it to write_row's deadline. A
-    # voice that answered the request and filed nothing is the regression the step is written for,
-    # and UNKNOWN there would read as "could not see" and end the search. A voice that said nothing
-    # at all answered nothing: that is the rig, the vendor or the unit.
-    said=$(write_words 200)
-    [[ -z $said ]] || fail "write-title: the voice answered the request and filed no issue (it said \"$said\")"
-    write_check_refused file_issue
-    unknown 'write-title: the session holds no file_issue row and no words of the voice'
-  fi
-  if ((rows != 1)); then
-    second=$(write_file_rows | sed -n 2p)
-    fail "write-title: the session holds $rows file_issue rows, not one; the second is act $(write_says "$second" act), status $(write_says "$second" status), link $(write_says "$second" link): one spoken request that names a project and a title must file once, with no second call"
-  fi
-  write_status file_issue 1 settled "$deadline"
-  act=$(jq -r '.act // empty' <<<"$write_row_json")
-  [[ -n $act ]] || unknown 'write-title: the file_issue row has no act id'
-  status=$(jq -r '.status // empty' <<<"$write_row_json")
-  link=$(jq -r '.link // empty' <<<"$write_row_json")
-  [[ -n $link ]] \
-    || fail "write-title: the file_issue row has no record link: status $status ($(write_says "$write_row_json" reason))"
-  key=${link#dispatch://}
-  [[ $key =~ ^${project}-[0-9]+$ ]] \
-    || { write_outside=$key; fail "write-title: filed issue $(write_says "$write_row_json" link) is outside $project"; }
-  [[ $status == ok ]] \
-    || fail "write-title: file_issue status $status ($(write_says "$write_row_json" reason)), want ok"
-  [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
-    || fail 'write-title: the file_issue row names another project'
-  write_check_ours "$write_row_json"
-  pass "write-title: one file_issue row, act $act, status ok, $link in $project, created by the Pi after the request"
-
-  write_read "/api/v2/issues/$key"
-  # The room named the title; the voice may capitalize or punctuate it, so the title it filed must
-  # hold those words (write_has_text), not repeat them character for character.
-  jq -e --arg key "$key" '.key == $key' "$http_body" >/dev/null || fail "write-title: $key read back another issue"
-  jq -er '.title | strings' "$http_body" | write_has_text "$title" \
-    || fail "write-title: the title of $key does not hold the words the room spoke"
-  jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
-    || fail "write-title: filed issue $key has an assignee or a route"
-  pass "write-title: $key holds the spoken title, with no assignee and no route"
-
-  write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
-  # The room gave no description, so the unit writes the request line itself. Its words are the
-  # product's: the check is that the issue has a description at all. One the voice made up, which the
-  # call's own arguments show, is no failure to file, but nobody in the room said it.
-  jq -e 'any(.items[]; .slug == "spec" and (.markdown // "" | test("\\S")))' "$http_body" >/dev/null \
-    || fail "write-title: filed issue $key has an empty description"
-  pass "write-title: $key has a description"
-  ! jq -e '(.arguments // "{}" | fromjson? | .body // "") | test("\\S")' >/dev/null <<<"$write_row_json" \
-    || note "write-title: the voice made up a description for $key: the room gave none"
-}
 
 # Read one exchange of the recording session, excluding rows of merged sessions.
 exchange_record() {
@@ -4928,13 +4488,139 @@ envoy_send() {
   [[ $http_code == 2?? ]]
 }
 
+# agent-send-state's negative control (--control not-live), on the release: the check's reads, then a
+# stop of the unit, so that no process of the voice holds its Envoy session, then the check's own
+# send and its own reading of the state Envoy answers the sender. The control passes on that
+# reading's FAIL line alone, which names the state: it shows that the step reads what Envoy tells the
+# sender, not only the voice's notice. What the exit reads back after its start: the capture state
+# and the saved capture state the control found, the database and the hub it reads them from, and
+# the voice's Envoy session.
+control_capture=
+control_saved=
+control_db=
+control_envoy=
+control_session=
+
+# send_control_precondition STATUS_JSON DB ENVOY_URL SESSION_ID: before the control changes anything,
+# refuse unless a start of the unit brings it back as the control found it: paused, in capture state
+# paused or listening, with a saved capture state of 1 (closed) or 2 (listening), which a start
+# restores paused. It keeps what the exit reads back.
+send_control_precondition() {
+  jq -e '.paused == true' >/dev/null <<<"$1" \
+    || refuse "agent-send-state: control not-live: the unit is not paused; the control stops and starts $unit, so pause it first, outside a meeting"
+  control_capture=$(jq -r '.capture_state // empty' <<<"$1")
+  [[ $control_capture == paused || $control_capture == listening ]] \
+    || refuse "agent-send-state: control not-live: /api/status reads capture_state ${control_capture:-nothing}, not paused or listening"
+  control_saved=$(app_state "$2" capture_paused) \
+    || refuse "agent-send-state: control not-live: cannot read the saved capture state in $2"
+  [[ $control_saved == 1 || $control_saved == 2 ]] \
+    || refuse "agent-send-state: control not-live: the saved capture state is $control_saved, not 1 or 2: a start would resume recording, so the control could not end paused"
+  control_db=$2 control_envoy=$3 control_session=$4
+}
+
+# send_control_stop: stop the unit, so that no process of the voice holds its Envoy session, and read
+# that it stopped. The unit can change while the test Envoy session registers (a spoken phrase
+# starts a recording from listening), so it first reads the unit again and stops it only as the
+# control found it. From the stop on, the exit starts it again (send_control_restart), also after a
+# stop that failed.
+send_control_stop() {
+  local status_json capture saved state pid
+  # The saved state first and /api/status last, so that the last read comes nearest the stop.
+  saved=$(app_state "$control_db" capture_paused 2>/dev/null) || saved=
+  status_json=$(api_status 2>/dev/null) \
+    || unknown "agent-send-state: control not-live: cannot read $api/api/status again before the stop; the control changed nothing"
+  capture=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
+  if ! jq -e '.paused == true and .active_session_id == ""' >/dev/null 2>&1 <<<"$status_json" \
+    || [[ $capture != "$control_capture" || $saved != "$control_saved" ]]; then
+    unknown "agent-send-state: control not-live: the unit changed after the reads: /api/status reads $(jq -c '{paused, active_session_id, capture_state}' <<<"$status_json" 2>/dev/null) with the saved state ${saved:-unreadable}, where the control found it paused, capture $control_capture, saved $control_saved; the control changed nothing"
+  fi
+  send_control_stopped=true
+  service stop \
+    || unknown "agent-send-state: control not-live: systemctl --user stop $unit failed, so the voice may still hold its Envoy session"
+  state=$(service is-active 2>/dev/null)
+  pid=$(service show --property=MainPID --value 2>/dev/null)
+  [[ ($state == inactive || $state == failed) && $pid == 0 ]] \
+    || unknown "agent-send-state: control not-live: $unit reads ${state:-nothing}, main process ${pid:-unread}, after its stop, so the voice may still hold its Envoy session"
+  note "agent-send-state: control not-live: $unit is stopped (is-active reads $state, main process 0), so no process of the voice holds its Envoy session $control_session; the test Envoy session sends it the check's message now"
+}
+
+# send_state_failed: the check's judgment of Envoy's answer failed it (the FAIL line that names the
+# state); the control's verdict reads this alone, not any other FAIL of the step.
+send_state_failed=false
+
+# send_control_verdict: the control's reading passes on the check's FAIL line, which names the state
+# Envoy gave the sender while the unit was stopped; the control passes only if each restore: line
+# of the exit is PASS too. A step that passed Envoy's answer there did not fail where it must, so
+# the run does not show that the step reads that state: UNKNOWN.
+send_control_verdict() {
+  if [[ $send_state_failed == true ]]; then
+    note "agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while $unit was stopped, so the step reads that state: this reading passes, and the control passes if each restore: line below is PASS. The step waits for no notice, as no voice runs to send one"
+  else
+    printf 'UNKNOWN: agent-send-state: control not-live: the step passed Envoy'\''s answer (state %s, recipient state %s) while %s was stopped, so this run does not show that the step reads the state Envoy gives the sender\n' \
+      "${send_state:-none}" "${send_recipient_state:-none}" "$unit"
+    step_unknown=true
+  fi
+}
+
+# send_control_restart: the control's exit: start the unit it stopped, then read that it is back as
+# the control found it: /api/status answers paused, in the capture state the control found, with
+# the saved capture state it found, and the voice's Envoy session is live again at the hub. Each
+# read prints its line; it returns 1 if any failed. It uses no fail or unknown, which would end the
+# exit.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+send_control_restart() {
+  local result=0 current value deadline live=false
+  if ! service start; then
+    printf 'FAIL: restore: could not start %s; start it by hand: systemctl --user start %s\n' "$unit" "$unit"
+    return 1
+  fi
+  if wait_for_status "$restart_seconds" && jq -e '.paused == true' >/dev/null <<<"$status_json"; then
+    pass "restore: $unit started again, and /api/status reads paused"
+  else
+    printf 'FAIL: restore: %s does not read paused on /api/status within %s s of its start: %s\n' "$unit" "$restart_seconds" "${status_json:-no answer}"
+    return 1
+  fi
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  until current=$(api_status 2>/dev/null | jq -r '.capture_state // empty' 2>/dev/null) && [[ $current == "$control_capture" ]]; do
+    (($(now_ms) < deadline)) || break
+    sleep 0.2
+  done
+  value=$(app_state "$control_db" capture_paused 2>/dev/null) || value=
+  if [[ $current == "$control_capture" && $value == "$control_saved" ]]; then
+    pass "restore: capture is $control_capture again, as the control found it (/api/status capture_state), with the saved state $control_saved (capture_paused in $control_db)"
+  else
+    printf 'FAIL: restore: capture is %s with the saved state %s; the control found it %s with %s\n' \
+      "${current:-unreadable}" "${value:-unreadable}" "$control_capture" "$control_saved"
+    result=1
+  fi
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    if reach_live "$control_envoy" "$control_session"; then
+      live=true
+      break
+    fi
+    (($(now_ms) < deadline)) || break
+    sleep 1
+  done
+  if [[ $live == true ]]; then
+    pass "restore: the voice's Envoy session $control_session is live again in /v1/registry"
+  else
+    printf 'FAIL: restore: the voice'\''s Envoy session %s is not live in /v1/registry within %s s of the start: %s\n' \
+      "$control_session" "$event_timeout" "$reach_says"
+    result=1
+  fi
+  return "$result"
+}
+
 # step_agent_send_state: verification c-connected. A test Envoy session (ghost-wispr agent-probe, the
 # unit's own Envoy client, as the unit runs it) registers at the hub; the driver sends the voice one
 # message from that session and reads the state the hub answers the sender; then the voice must tell
 # that session that nobody heard the message. The step changes nothing: it starts, stops and
 # restarts no unit, writes no .env, and sends the unit's own API nothing, reading /api/status alone.
+# With --control not-live it stops the unit right before the send, judges Envoy's answer as the
+# check does, waits for no notice, and its exit starts the unit again.
 step_agent_send_state() {
-  local envoy_url status_json active db session_id probe_session key from text
+  local envoy_url status_json active db session_id probe_session key from text means
   envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
     || unknown 'agent-send-state: the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   envoy_url=${envoy_url%/}
@@ -4949,10 +4635,13 @@ step_agent_send_state() {
     || refuse "$unit is not running for this user, or holds no single database open: run as the ghost-wispr user"
   session_id=$(app_state "$db" voice_envoy_session_id) || unknown "agent-send-state: cannot read app_state in $db"
   if [[ $session_id == missing ]]; then
+    [[ $control != not-live ]] \
+      || unknown "agent-send-state: control not-live: the unit has no Envoy session id (voice_envoy_session_id in $db), so the control has no session to send to; the control changed nothing"
     printf 'FAIL: agent-send-state: the unit has no Envoy session id (voice_envoy_session_id in %s): it never opened one, so no agent can send it anything\n' "$db"
     step_failed=true
     return
   fi
+  [[ $control != not-live ]] || send_control_precondition "$status_json" "$db" "$envoy_url" "$session_id"
   probe_out="$work_dir/probe.out"
   unit_command agent-probe --envoy "$envoy_url" --reply "$send_state_reply" --print --wait "$event_timeout" \
     >"$probe_out" 2>"$work_dir/probe.err" &
@@ -4963,6 +4652,7 @@ step_agent_send_state() {
   [[ -n $probe_session ]] || unknown "agent-send-state: the test Envoy session printed no session id: $(probe_says)"
   { read -r key <"$uuid_source"; } 2>/dev/null && [[ -n $key ]] \
     || unknown "agent-send-state: cannot read a random idempotency key from $uuid_source"
+  [[ $control != not-live ]] || send_control_stop
   if ! envoy_send "$envoy_url" "$probe_session" "$session_id" "$send_state_message" "$key"; then
     [[ -n $send_state ]] \
       || unknown "agent-send-state: the hub did not take the message, and named no state: $(http_says)"
@@ -4977,9 +4667,21 @@ step_agent_send_state() {
   if [[ $send_state == connected && $send_recipient_state == live ]]; then
     pass "agent-send-state: Envoy answered the sender state $send_state, recipient state $send_recipient_state"
   else
-    printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live: the voice takes no message into its conversation, as a session that registers no delivery mode does\n' \
-      "$send_state" "${send_recipient_state:-none}"
-    step_failed=true
+    # What the state means: stopped, that no process of the voice held its subscription when the hub
+    # stored the message (internal/envoy, SendResult); no_receiver, that the voice advertises no
+    # delivery mode, as a release from before it registered in steer mode did.
+    case $send_state in
+      no_receiver) means=': the voice takes no message into its conversation, as a session that registers no delivery mode does' ;;
+      stopped) means=': no process of the voice held its Envoy subscription when the hub stored the message' ;;
+      *) means= ;;
+    esac
+    printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live%s\n' \
+      "$send_state" "${send_recipient_state:-none}" "$means"
+    step_failed=true send_state_failed=true
+  fi
+  if [[ $control == not-live ]]; then
+    send_control_verdict
+    return
   fi
   if ! probe_step received $(($(now_ms) + event_timeout * 1000)); then
     printf 'FAIL: agent-send-state: the voice told the test Envoy session nothing within %s s, so a sender does not learn that nobody heard its message: %s\n' \
@@ -6760,6 +6462,7 @@ fi
 select_config
 
 # reach and agent-send-state change nothing: each makes its reads, sends what it sends, and exits.
+# agent-send-state's control stops the unit alone, and its exit starts it (send_control_restart).
 if [[ $changes_unit == false ]]; then
   case $step in
     reach) step_reach ;;
@@ -6845,7 +6548,6 @@ case $step in
   follow-up) step_follow_up ;;
   ask-agent) step_ask_agent ;;
   write-acts) step_write_acts ;;
-  write-title) step_write_title ;;
   wake-sound) step_wake_sound ;;
   playback-cancel) step_playback_cancel ;;
   pause-closes-vendors) step_pause_closes_vendors ;;

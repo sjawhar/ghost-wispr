@@ -11,9 +11,7 @@ func Routing(functions []Function) []string {
 	declared := declaredNames(functions)
 	var lines []string
 	if declared["file_issue"] {
-		lines = append(lines,
-			"For work that is too long for the meeting, use file_issue.",
-			IssueGuidance)
+		lines = append(lines, "For work that is too long for the meeting, use file_issue.")
 	}
 	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
 	if writes || declared["undo"] {

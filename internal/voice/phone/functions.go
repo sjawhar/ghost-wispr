@@ -38,11 +38,11 @@ type Note struct {
 
 // FunctionsConfig is what the phone's functions use.
 type FunctionsConfig struct {
-	Records      tools.Records
-	NamesProject func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
-	ProjectKeys  func() []string
-	Signature    string
-	Dispatch     *Dispatch
+	// Set is the function set (internal/voice/tools) built with only its
+	// Dispatch reader: dispatch_search, dispatch_read and people. nil
+	// declares none of them.
+	Set      *tools.Set
+	Dispatch *Dispatch
 	// GitHub, when set, declares github_pull, github_file and
 	// github_job_log.
 	GitHub *GitHub
@@ -73,7 +73,6 @@ type askSnap struct {
 type Functions struct {
 	cfg      FunctionsConfig
 	handlers map[string]handler
-	set      *tools.Set
 	logf     func(string, ...any)
 	ctx      context.Context
 	stop     context.CancelFunc
@@ -86,10 +85,10 @@ type Functions struct {
 	snaps   map[string][]askSnap   // by ask id, oldest first
 	reads   map[*tools.Call][]*Ask // the asks a read found, until the voice has its result
 	titles  map[string]string      // agents' titles, by session
-	talk    map[string]string      // phone session to the conversation it belongs to
-	current string
-	review  *reviewTurns
-	routes  []route // Dispatch's routes, once read (dispatchRoutes)
+	written []*written             // every write asked for, in the order asked
+	orders  int                    // how many were
+	talk    []string               // the calls (tools.Call.SessionID) of this conversation
+	routes  []route                // Dispatch's routes, once read (dispatchRoutes)
 	replies []Note
 	seen    map[string]bool  // reply ids already noted
 	listen  func(*Note) bool // the live call's
@@ -101,7 +100,6 @@ type Functions struct {
 func NewFunctions(cfg *FunctionsConfig) *Functions {
 	f := &Functions{cfg: *cfg, handlers: map[string]handler{}, refs: map[string]string{}, ids: map[string]string{},
 		snaps: map[string][]askSnap{}, reads: map[*tools.Call][]*Ask{}, titles: map[string]string{}, seen: map[string]bool{}, logf: cfg.Logf}
-	f.talk = make(map[string]string)
 	if f.logf == nil {
 		f.logf = logf
 	}
@@ -112,12 +110,6 @@ func NewFunctions(cfg *FunctionsConfig) *Functions {
 		f.cfg.ReplyWatch = 2 * time.Hour
 	}
 	f.ctx, f.stop = context.WithCancel(context.Background())
-	shared := &tools.Config{Records: cfg.Records, Store: &tools.MemoryStore{}, NamesProject: cfg.NamesProject,
-		ProjectKeys: cfg.ProjectKeys, Signature: cfg.Signature, KeepWrites: true, UndoLastWrite: true, Logf: f.logf}
-	if cfg.Dispatch != nil {
-		shared.Writer, shared.Agents = personWriter{f}, personAgents{f}
-	}
-	f.set = tools.New(shared)
 	f.register()
 	return f
 }
@@ -153,7 +145,20 @@ func (f *Functions) register() {
 			schema(ask+`,"option":{"type":"string","description":"The option's number or label; separate several with |"},"text":{"type":"string","description":"The answer in words, or the reason"}`, `"ask"`), true, f.answerAsk)
 		add("decline_ask", "Decline a question ask as Sami, at once: it closes with no answer, and the asking agent decides alone.",
 			schema(ask+`,"note":{"type":"string"}`, `"ask"`), true, f.declineAsk)
+		add("comment", "Write a comment as Sami, at once: on an issue (issue), as a reply under an ask without answering it (ask), or as a reply to a comment (issue and reply_to).",
+			schema(`"issue":{"type":"string","description":"An issue key, such as INFRA-12"},"ask":{"type":"string","description":"An ask's ref or id"},"reply_to":{"type":"string","description":"A comment's id"},"body":{"type":"string"}`, `"body"`), true, f.comment)
+		add("agents", "Find the agent sessions that run now, by words of their titles, such as a name, a project or an issue key. Names heard on a call can be misspelled: with no match it lists the named agents, so that you can pick the one that sounds right.",
+			schema(`"query":{"type":"string"}`, `"query"`), false, f.agents)
+		add("ask_agent", "Ask an agent a question as Sami, at once, beside its work. Its reply comes to you later as a program note.",
+			schema(`"agent":{"type":"string","description":"A session id, or the agent's name"},"text":{"type":"string"}`, `"agent","text"`), true, f.askAgent)
+		add("tell_agent", "Give an agent an instruction as Sami, at once: it changes what the agent does now. Its reply comes to you later as a program note.",
+			schema(`"agent":{"type":"string","description":"A session id, or the agent's name"},"text":{"type":"string"}`, `"agent","text"`), true, f.tellAgent)
 		add("agent_replies", "Read the replies agents sent to the messages from this voice.", schema(``, ``), false, f.agentReplies)
+		add("create_issue", "Create a Dispatch issue as Sami, at once.",
+			schema(`"project":{"type":"string","description":"The project key, such as INFRA"},"title":{"type":"string"},"body":{"type":"string","description":"The issue's text, in markdown"},"parent":{"type":"string","description":"The key of its parent issue"}`, `"project","title","body"`), true, f.createIssue)
+		add("undo", "Take back the last write, or the one act names, if it is a comment or a message. A comment is deleted; an agent is told to ignore the message. To change an answer, call answer_ask again.",
+			schema(`"act":{"type":"string","description":"The act in the write's result, such as w2; empty for the last write"}`, ``), true, f.undo)
+		add("sent", "Read every write of this call, and of the call it resumed, in order, and how each ended. Use it when Sami asks what was sent, answered or changed: you may no longer remember the start of a long call.", schema(``, ``), false, f.sent)
 		add("dispatch_routes", "Find the Dispatch API routes that do something no other function does. Two you need not look up: PATCH /api/v2/issues/{key} changes an issue's status, priority or assignee, with "+phoneActor+" in the body, and GET /api/v2/agents/{session_id}/messages reads an agent's conversations.",
 			schema(`"query":{"type":"string","description":"Words of what you want to do"}`, `"query"`), false, f.dispatchRoutes)
 		add("dispatch_api", "Call one Dispatch API route as Sami, at once. Find the route and its fields with dispatch_routes first. A list answers a page of items and their total: read the rest with offset.",
@@ -179,13 +184,23 @@ func (f *Functions) Only(names []string) (missing []string) {
 			missing = append(missing, name)
 		}
 	}
-	return f.set.Only(missing)
+	if len(missing) == 0 || f.cfg.Set == nil {
+		f.cfg.Set = nil
+		return missing
+	}
+	return f.cfg.Set.Only(missing)
 }
 
 // Functions declares the set's functions and the phone's, ordered by name.
 func (f *Functions) Functions() []tools.Function {
 	var out []tools.Function
-	out = append(out, f.set.Functions()...)
+	if f.cfg.Set != nil {
+		for _, fn := range f.cfg.Set.Functions() {
+			if _, mine := f.handlers[fn.Name]; !mine {
+				out = append(out, fn)
+			}
+		}
+	}
 	for _, h := range f.handlers {
 		out = append(out, h.function)
 	}
@@ -201,81 +216,54 @@ func (f *Functions) Writes(call *tools.Call) bool {
 	if call.Name == "dispatch_api" && decode(call, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Method), http.MethodGet) {
 		return false
 	}
-	if h, ok := f.handlers[call.Name]; ok {
-		return h.function.Writes
-	}
-	return f.set.Writes(call.Name)
+	return f.handlers[call.Name].function.Writes
 }
 
-// begin links a phone call to its new or resumed conversation.
-func (f *Functions) begin(session string, resumes bool) *reviewTurns {
+// order gives write call its place among the writes, before any of it runs:
+// undo goes by the order they were asked for in, and not by which began or
+// ended first. Run does it for a call that has none.
+func (f *Functions) order(call *tools.Call) *written {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !resumes || f.current == "" {
-		f.current = session
-		f.review = &reviewTurns{}
+	for _, w := range f.written {
+		if w.call == call {
+			return w
+		}
 	}
-	f.talk[session] = f.current
-	return f.review
+	f.orders++
+	w := &written{ID: "w" + strconv.Itoa(f.orders), Kind: call.Name, Text: cut(string(call.Args), 200), call: call}
+	f.written = append(f.written, w)
+	return w
 }
 
-func (f *Functions) conversation(session string) string {
+// settle ends write call's record when the function returned with no write.
+func (f *Functions) settle(call *tools.Call) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if session == "" {
-		session = f.current
+	for _, w := range f.written {
+		if w.call == call && w.state == "" {
+			w.state = writeFailed
+		}
 	}
-	if group, ok := f.talk[session]; ok {
-		session = group
-	}
-	if session == "" {
-		return "phone"
-	}
-	return session
-}
-
-func (f *Functions) reserve(call *tools.Call) error {
-	call.SessionID = f.conversation(call.SessionID)
-	return f.set.ReserveWrite(call)
 }
 
 // Run runs one call and audits it with its result.
 func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
-	return f.run(ctx, call, nil)
-}
-
-func (f *Functions) run(ctx context.Context, call *tools.Call, wrote func()) (r tools.Result) {
+	if f.Writes(call) {
+		f.order(call)
+		defer f.settle(call)
+	}
 	f.cfg.Audit.Write(call.ID, "call", map[string]any{"function": call.Name, "args": string(call.Args), "heard": call.Heard})
-	defer func() {
-		f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": cut(r.Output, 4000)})
-	}()
-	ctx = context.WithValue(ctx, writeCallKey{}, call)
-	h, local := f.handlers[call.Name]
-	if !f.Writes(call) {
-		if local {
-			return h.run(ctx, call)
-		}
-		if call.Name == "sent" {
-			copy := *call
-			copy.SessionID = f.conversation(call.SessionID)
-			return f.set.Run(ctx, copy)
-		}
-		return f.set.Run(ctx, *call)
+	var r tools.Result
+	switch h, ok := f.handlers[call.Name]; {
+	case ok:
+		r = h.run(ctx, call)
+	case f.cfg.Set != nil:
+		r = f.cfg.Set.Run(ctx, *call)
+	default:
+		r = jsonOut(tools.StatusError, map[string]string{"error": "no function " + call.Name})
 	}
-	if err := f.reserve(call); err != nil {
-		return failed(err)
-	}
-	if local {
-		r = f.set.RecordWrite(ctx, call, func(ctx context.Context) tools.Result { return h.run(ctx, call) })
-	} else {
-		copy := *call
-		copy.ID = fmt.Sprintf("%s/%p", call.ID, call)
-		r = f.set.Run(ctx, copy)
-	}
-	if r.Status == tools.StatusOK && wrote != nil {
-		wrote()
-	}
-	f.noteWrite(call, &r)
+	f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": cut(r.Output, 4000)})
 	return r
 }
 

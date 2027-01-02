@@ -27,35 +27,18 @@ func registerAgentHandlers(set *Set, cfg *Config) {
 	if cfg.Agents == nil {
 		return
 	}
-	_, person := cfg.Agents.(PersonAgents)
 	properties := `"title":{"type":"string"},"role":{"type":"string"},"page":{"type":"integer","minimum":1}`
 	if cfg.Records != nil {
 		properties += `,"issue":{"type":"string"}`
 	}
-	description := "Find an issue's agent, sessions by title, or a role's holder. Title results are paged, 20 at a time, live first."
-	if person {
-		properties = `"query":{"type":"string"}`
-		description = "Find agent sessions by words of their titles, such as a name, project or issue key. With no match, lists named agents so you can pick the one that sounds right."
-	}
 	set.handlers["agents"] = handler{
-		function: Function{Name: "agents", Description: description, Parameters: json.RawMessage(`{"type":"object","properties":{` + properties + `},"additionalProperties":false}`)},
+		function: Function{Name: "agents", Description: "Find an issue's agent, sessions by title, or a role's holder. Title results are paged, 20 at a time, live first.", Parameters: json.RawMessage(`{"type":"object","properties":{` + properties + `},"additionalProperties":false}`)},
 		run:      func(ctx context.Context, call *Call) Result { return listAgents(ctx, cfg, call) },
 	}
 	for _, name := range []string{"ask_agent", "tell_agent"} {
 		name := name
-		description := "Send a request or information to a session ID or role:name. Room words and a capture-time pointer are added by the recorder."
-		target := "target"
-		targetSchema := `{"type":"string"}`
-		if person {
-			target = "agent"
-			targetSchema = `{"type":"string","description":"An agent's name or session ID"}`
-			description = "Ask an agent a question alongside its work. Its reply comes later as a program note."
-			if name == "tell_agent" {
-				description = "Give an agent an instruction that changes what it does now. Its reply comes later as a program note."
-			}
-		}
 		set.handlers[name] = handler{
-			function: Function{Name: name, Description: description, Parameters: json.RawMessage(`{"type":"object","properties":{"` + target + `":` + targetSchema + `,"text":{"type":"string"}},"required":["` + target + `","text"],"additionalProperties":false}`), Writes: true},
+			function: Function{Name: name, Description: "Send a request or information to a session ID or role:name. Room words and a capture-time pointer are added by the recorder.", Parameters: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"],"additionalProperties":false}`), Writes: true},
 			run:      func(ctx context.Context, call *Call) Result { return set.sendAgent(ctx, cfg, call) },
 		}
 	}
@@ -68,26 +51,6 @@ type issueAgent struct {
 }
 
 func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
-	if a, ok := cfg.Agents.(PersonAgents); ok {
-		var args struct {
-			Query string `json:"query"`
-		}
-		if decodeArgs(call, &args) != nil {
-			return refusedResult("query is required")
-		}
-		found, named, err := a.Find(ctx, args.Query)
-		if err != nil {
-			return errorResult(err)
-		}
-		if len(found) != 0 {
-			return jsonResult(map[string]any{"agents": found[:min(len(found), 12)], "matches": len(found)})
-		}
-		return jsonResult(map[string]any{"matches": 0, "named_agents": named})
-	}
-	room, ok := cfg.Agents.(RoomAgents)
-	if !ok {
-		return errorResult(errors.New("the agent directory is unavailable"))
-	}
 	var args struct {
 		Issue string `json:"issue"`
 		Title string `json:"title"`
@@ -132,7 +95,7 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 			if err := envoy.ValidSessionID(issue.Claim.Actor.ID); err != nil {
 				return refusedResult(err.Error())
 			}
-			info, lookupErr := room.Lookup(ctx, issue.Claim.Actor.ID)
+			info, lookupErr := cfg.Agents.Lookup(ctx, issue.Claim.Actor.ID)
 			if lookupErr != nil {
 				return envoyErrorResult("the Envoy session lookup", lookupErr)
 			}
@@ -142,7 +105,7 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 			if err := envoy.ValidSessionID(role.Session); err != nil {
 				return refusedResult(err.Error())
 			}
-			info, lookupErr := room.Lookup(ctx, role.Session)
+			info, lookupErr := cfg.Agents.Lookup(ctx, role.Session)
 			if lookupErr != nil {
 				return envoyErrorResult("the Envoy session lookup", lookupErr)
 			}
@@ -154,13 +117,13 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 		if err := envoy.ValidRole(args.Role); err != nil {
 			return refusedResult(err.Error())
 		}
-		role, err := room.Role(ctx, args.Role)
+		role, err := cfg.Agents.Role(ctx, args.Role)
 		if err != nil {
 			return envoyErrorResult("the Envoy role lookup", err)
 		}
 		return jsonResult(role)
 	}
-	sessions, err := room.Sessions(ctx, args.Title, "")
+	sessions, err := cfg.Agents.Sessions(ctx, args.Title, "")
 	if err != nil {
 		return envoyErrorResult("the Envoy session list", err)
 	}
@@ -197,9 +160,20 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	s.sending++
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.sending--; s.mu.Unlock() }()
-	rowID, err := s.heldActRow(call, "", "")
+	at := call.At
+	if at.IsZero() {
+		at = s.clock()
+	}
+	arguments := string(call.Args)
+	rowID, inserted, err := cfg.Store.AddVoiceItem(storage.VoiceItem{
+		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: "message",
+		Name: call.Name, Act: call.act, Status: string(StatusHeld), Arguments: &arguments,
+	})
 	if err != nil {
 		return errorResult(fmt.Errorf("record the message before sending: %w", err))
+	}
+	if !inserted {
+		return errorResult(errors.New("the message was not recorded; nothing was sent"))
 	}
 	var eventID string
 	defer func() {
@@ -209,41 +183,18 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	}()
 	var args struct {
 		Target string `json:"target"`
-		Agent  string `json:"agent"`
 		Text   string `json:"text"`
 	}
-	if err := decodeArgs(call, &args); err != nil || strings.TrimSpace(args.Text) == "" {
+	if err := decodeArgs(call, &args); err != nil || strings.TrimSpace(args.Target) == "" || strings.TrimSpace(args.Text) == "" {
 		return refusedResult("A target and request text are required.")
 	}
-	body := ""
-	var to NamedAgent
-	person, personal := cfg.Agents.(PersonAgents)
-	if personal {
-		if strings.TrimSpace(args.Agent) == "" {
-			return refusedResult("An agent and request text are required.")
-		}
-		var r Result
-		to, r = person.Resolve(ctx, strings.TrimSpace(args.Agent))
-		if r.Status != StatusOK {
-			return r
-		}
-		args.Target = to.Session
-		body = paragraphs(strings.TrimSpace(args.Text), cfg.Signature)
-	} else {
-		args.Target = strings.TrimSpace(args.Target)
-		body = agentMessage(call, args.Text)
-	}
-	room, _ := cfg.Agents.(RoomAgents)
+	args.Target = strings.TrimSpace(args.Target)
 	role, isRole := strings.CutPrefix(args.Target, "role:")
-	isRole = isRole && !personal
 	if isRole {
-		if room == nil {
-			return refusedResult("Role messaging is unavailable.")
-		}
 		if err := envoy.ValidRole(role); err != nil {
 			return refusedResult(err.Error())
 		}
-		holder, err := room.Role(ctx, role)
+		holder, err := cfg.Agents.Role(ctx, role)
 		if err != nil {
 			return envoyErrorResult("the Envoy role lookup", err)
 		}
@@ -259,6 +210,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	if err := ctx.Err(); err != nil {
 		return Result{Status: StatusCancelled}
 	}
+	body := agentMessage(call, args.Text)
 	if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
 		return errorResult(fmt.Errorf("record the message before sending: %w", err))
 	}
@@ -270,7 +222,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	key := uuid.NewString()
 	var state envoy.SessionState
 	if isRole {
-		result, err := room.Publish(ctx, &envoy.PublishRequest{Role: role, Message: body, Reply: reply, IdempotencyKey: key})
+		result, err := cfg.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: body, Reply: reply, IdempotencyKey: key})
 		if err != nil {
 			return envoyErrorResult("the Envoy publish", err)
 		}
@@ -278,27 +230,9 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	} else {
 		result, err := cfg.Agents.Send(ctx, &envoy.SendRequest{Target: args.Target, Message: body, Reply: reply, IdempotencyKey: key})
 		if err != nil {
-			var reported *WriteError
-			if errors.As(err, &reported) {
-				return writeErrorResult(reported)
-			}
 			return envoyErrorResult("the Envoy send", err)
 		}
 		eventID, state = result.EventID, result.RecipientState
-		if personal {
-			if eventID == "" {
-				return errorResult(errors.New("no message ID in the Dispatch receipt"))
-			}
-			out := map[string]any{"done": true, "act": call.act, "to": to.Title, "target": args.Target, "event_id": eventID}
-			if waits := deliveryWait(result.State); waits != "" {
-				out["not_delivered_yet"] = waits
-				r := jsonResult(out)
-				r.reason = waitingPrefix + waits
-				return r
-			}
-			out["delivery"] = "delivered"
-			return jsonResult(out)
-		}
 	}
 	if eventID == "" {
 		return errorResult(errors.New("envoy returned no event id for the message"))
@@ -309,17 +243,6 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 		EventID string             `json:"event_id"`
 		State   envoy.SessionState `json:"state"`
 	}{call.act, args.Target, eventID, state})
-}
-
-func deliveryWait(state string) string {
-	switch state {
-	case "sent", "accepted":
-		return ""
-	case "queued":
-		return "the agent is not running now, and Dispatch keeps the message for it"
-	default:
-		return "it is on its way"
-	}
 }
 
 // envoyErrorResult fails with err, which call to Envoy returned. The voice is

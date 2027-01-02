@@ -39,7 +39,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,7 +46,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -117,19 +115,6 @@ func loadSetUp(path string) (*config.Config, error) {
 	if cfg.DispatchToken == "" {
 		return nil, fmt.Errorf("%s is not set: %s names it for the Dispatch token", cmp.Or(cfg.Voice.DispatchTokenEnv, config.EnvPrefix+"DISPATCH_TOKEN"), path)
 	}
-	if slices.Contains(cfg.Voice.Tools, "file_issue") {
-		if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
-			return nil, fmt.Errorf("%s: file_issue project review needs voice.backend_model", path)
-		}
-		signIn := providers.New(&cfg, providers.Options{})
-		p, _, err := signIn.Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-		if err == nil {
-			err = p.Ready()
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%s: file_issue project review: %w", path, err)
-		}
-	}
 	return &cfg, nil
 }
 
@@ -149,19 +134,7 @@ func run() error {
 		return err
 	}
 	records.UserAgent = d.UserAgent
-	signIn := providers.New(cfg, providers.Options{})
-	var projectKeys atomic.Value
-	review := func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-		p, _, err := signIn.Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-		if err != nil {
-			return "", err
-		}
-		client, err := llm.NewClient(p, cfg.Voice.BackendModel, llm.WithReasoningEffort("medium"))
-		if err != nil {
-			return "", err
-		}
-		return tools.ReviewProject(ctx, client, q)
-	}
+	set := tools.New(&tools.Config{Records: records})
 
 	var gh *phone.GitHub
 	if ghToken := githubToken(); ghToken != nil {
@@ -179,11 +152,7 @@ func run() error {
 		return err
 	}
 	defer func() { _ = audit.Close() }()
-	functions := phone.NewFunctions(&phone.FunctionsConfig{Records: records, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf,
-		Signature: cfg.Voice.WriteSignature, NamesProject: review, ProjectKeys: func() []string {
-			keys, _ := projectKeys.Load().([]string)
-			return keys
-		}})
+	functions := phone.NewFunctions(&phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf})
 
 	missing := functions.Only(cfg.Voice.Tools)
 	if gh == nil {
@@ -193,6 +162,7 @@ func run() error {
 		return fmt.Errorf("%s: voice.tools names %s, which the program does not have", path, strings.Join(missing, ", "))
 	}
 
+	signIn := providers.New(cfg, providers.Options{})
 	if _, err := engines.New(cfg, signIn, nil); err != nil {
 		return err
 	}
@@ -207,17 +177,8 @@ func run() error {
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
 			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			var names []string
-			var reads sync.WaitGroup
-			reads.Go(func() { names = functions.Names(nctx) })
-			keys, err := records.Projects(nctx)
-			reads.Wait()
+			names := functions.Names(nctx)
 			cancel()
-			if err == nil {
-				projectKeys.Store(keys)
-			} else {
-				logf("inbox-voice: could not refresh Dispatch project keys: %v", err)
-			}
 			v, err := engines.New(cfg, signIn, append(slices.Clone(cfg.Voice.Keyterms), names...))
 			if err != nil {
 				return nil, err

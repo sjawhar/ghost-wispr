@@ -123,21 +123,17 @@ func runAct(t *testing.T, s *Set, kind, args string, exchange int) Result {
 func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 	w := &actWriter{refuseParent: true}
 	store := &actStore{}
-	s := New(&Config{NamesProject: roomNamedIt, Writer: w, Store: store})
+	s := New(&Config{Writer: w, Store: store})
 	runAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
-	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" {
+	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.Contains(w.issues[1].Body, "TEST-2") {
 		t.Fatalf("issues: %+v", w.issues)
-	}
-	// The room's words come first, and the paragraph after them names the parent.
-	if paragraphs := strings.Split(w.issues[1].Body, "\n\n"); len(paragraphs) != 3 || paragraphs[0] != "details" || !strings.Contains(paragraphs[1], "TEST-2") {
-		t.Fatalf("description: %q", w.issues[1].Body)
 	}
 }
 
 func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
 	w := &actWriter{}
 	store := &actStore{fakeStore: fakeStore{segments: []transcribe.Segment{{Text: "a transcript"}}}}
-	s := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
+	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
 		if session != "meeting-1" || !strings.Contains(transcript, "a transcript") {
 			t.Fatalf("summary input %q %q", session, transcript)
 		}
@@ -208,7 +204,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	client.SetActorSource(func() string { return currentActor })
 	agents := &agentFixture{sendState: envoy.StateLive}
 	store := &actStore{}
-	set := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
+	set := New(&Config{Records: actRecords{}, Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"title","body":"body"}`},
 		{"comment", `{"issue":"TEST-1","body":"body"}`},
@@ -247,7 +243,7 @@ func TestUndoRefusesAnotherSessionsAct(t *testing.T) {
 			w := &actWriter{}
 			agents := &agentFixture{sendState: envoy.StateLive}
 			store := &actStore{rows: []storage.VoiceItem{{SessionID: "another", Act: "a1", Kind: tc.kind, Name: tc.name, Status: "ok", Target: tc.target, Link: tc.link, EventID: tc.eventID}}}
-			s := New(&Config{NamesProject: roomNamedIt, Writer: w, Agents: agents, Store: store})
+			s := New(&Config{Writer: w, Agents: agents, Store: store})
 			result := s.Run(context.Background(), Call{ID: "undo", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1"})
 			if result.Status != StatusRefused {
 				t.Fatalf("undo from another meeting: %+v", result)
@@ -308,7 +304,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	}
 	client.SetActorSource(func() string { return "pi-session" })
 	store := &actStore{}
-	set := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: client, Store: store})
+	set := New(&Config{Records: actRecords{}, Writer: client, Store: store})
 	runAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
 	if fmt.Sprint(paths) != "[POST /api/v2/issues/TEST-1/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
 		t.Fatalf("paths %v question %q", paths, question)
@@ -341,7 +337,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 	}
 	client.SetActorSource(func() string { return "pi" })
 	store := &actStore{}
-	set := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
+	set := New(&Config{Records: actRecords{}, Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"work","body":"text"}`},
 		{"comment", `{"issue":"TEST-1","body":"text"}`},
@@ -371,7 +367,7 @@ func TestUndoWithoutWriterWithdrawsMessage(t *testing.T) {
 func TestAWriteIsMadeAndRecordedBeforeItReturns(t *testing.T) {
 	store := &actStore{}
 	writer := &actWriter{}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store})
+	set := New(&Config{Writer: writer, Store: store})
 	result := set.Run(context.Background(), Call{ID: "call-1", Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"secret"}`), SessionID: "meeting-1", Exchange: 4})
 	var output struct{ Act, Key, Link string }
 	if err := json.Unmarshal([]byte(result.Output), &output); err != nil {
@@ -399,7 +395,7 @@ func TestUndoRoleMessagePublishesNoticeToSameRole(t *testing.T) {
 }
 
 func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
-	set := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: &actWriter{}, Store: &actStore{}})
+	set := New(&Config{Records: actRecords{}, Writer: &actWriter{}, Store: &actStore{}})
 	got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"TEST-1","person":"ben@example.test","question":"Question?"}`), SessionID: "meeting-1"})
 	var result struct {
 		WaitsOn string `json:"waits_on"`
@@ -415,7 +411,7 @@ func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
 func TestAskPersonRefusesUnknownOrMalformedRecipientsBeforeQueuingAWrite(t *testing.T) {
 	store := &actStore{}
 	writer := &actWriter{}
-	set := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: writer, Store: store})
+	set := New(&Config{Records: actRecords{}, Writer: writer, Store: store})
 	for _, person := range []string{"Aditya", "", "Aditya <a@example.test>"} {
 		args, err := json.Marshal(map[string]string{"issue": "TEST-1", "person": person, "question": "Question?"})
 		if err != nil {
@@ -439,7 +435,7 @@ func TestAskPersonRefusesUnknownOrMalformedRecipientsBeforeQueuingAWrite(t *test
 func TestTheRecordKeepsTheTextActuallySent(t *testing.T) {
 	w := &actWriter{refuseParent: true}
 	store := &actStore{}
-	s := New(&Config{NamesProject: roomNamedIt, Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "actual meeting notes", nil }})
+	s := New(&Config{Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "actual meeting notes", nil }})
 	runAct(t, s, "file_issue", `{"project":"TEST","title":"release","body":"issue body","parent":"TEST-2"}`, 1)
 	if store.rows[0].Text != w.issues[1].Body || !strings.Contains(store.rows[0].Text, "Requested parent: TEST-2") {
 		t.Fatalf("fallback row %+v, sent %+v", store.rows[0], w.issues[1])
@@ -459,7 +455,7 @@ func (*failingActStore) AddVoiceItem(storage.VoiceItem) (int64, bool, error) {
 func TestAnUnrecordableWriteIsNeverSent(t *testing.T) {
 	store := &failingActStore{}
 	writer := &actWriter{}
-	set := New(&Config{Store: store, NamesProject: roomNamedIt, Writer: writer})
+	set := New(&Config{Store: store, Writer: writer})
 	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
 		Args: json.RawMessage(`{"issue":"TEST-1","body":"message"}`), SessionID: "meeting-1"})
 	if result.Status != StatusError {
@@ -472,7 +468,7 @@ func TestAnUnrecordableWriteIsNeverSent(t *testing.T) {
 
 func TestWriteArgumentsKeepWhitespaceAndDuplicateKeys(t *testing.T) {
 	store := &actStore{}
-	set := New(&Config{Store: store, NamesProject: roomNamedIt, Writer: &actWriter{}})
+	set := New(&Config{Store: store, Writer: &actWriter{}})
 	const args = ` { "issue": "TEST-1", "body": "value", "extra": 1, "extra": 2 } `
 	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
 		Args: json.RawMessage(args), SessionID: "meeting-1"})

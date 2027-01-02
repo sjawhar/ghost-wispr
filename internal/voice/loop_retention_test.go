@@ -1,7 +1,6 @@
 package voice
 
 import (
-	"context"
 	"fmt"
 	"runtime"
 	"testing"
@@ -17,9 +16,8 @@ import (
 // or a timer's change makes it scan the heap (INFRA-1027, weakly). The test
 // clock keeps every timer stopped before it ran, as Go's runtime may; the
 // talk's cap, due two minutes after its exchange ended, is one of them. The
-// fake voice keeps each conversation, and the fake function set each call and
-// each talk's act hooks: the test drops them, so that what remains is the loop's. A call's
-// HeardNow, which an open question holds, does not keep its exchange either.
+// fake voice keeps each conversation, and the fake function set each talk's
+// act hooks: the test drops them, so that what remains is the loop's.
 func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
@@ -27,17 +25,14 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	const exchanges = 4
 	var exs []weak.Pointer[loopExchange]
 	var talks []weak.Pointer[talk]
-	var heard []func() string
 	for range exchanges {
 		c := r.wake("what is happening?")
-		c.call(t, "c1", r.clock.Now())
-		heard = append(heard, r.tools.waitRun(t).HeardNow)
 		r.l.mu.Lock()
 		ex := r.l.ex
 		tk := ex.talk
 		r.l.mu.Unlock()
 		exs, talks = append(exs, weak.Make(ex)), append(talks, weak.Make(tk))
-		r.endExchange()
+		r.quiet()
 		eventually(t, "the exchange's session to close", c.isClosed)
 		eventually(t, "the exchange's talk to be gone", func() bool {
 			r.l.mu.Lock()
@@ -49,9 +44,6 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	if kept < exchanges {
 		t.Fatalf("control: the test clock kept %d stopped timers for %d exchanges", kept, exchanges)
 	}
-	r.tools.mu.Lock()
-	r.tools.runs, r.tools.ctxs = nil, map[string]context.Context{}
-	r.tools.mu.Unlock()
 	n := reachable(r, func() (n int) {
 		for i := range exs {
 			if exs[i].Value() != nil {
@@ -63,11 +55,6 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 		}
 		return n
 	})
-	for _, said := range heard {
-		if said() != "Wispr, what is happening?" {
-			t.Errorf("HeardNow of an ended exchange is %q", said())
-		}
-	}
 	if n != 0 {
 		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, kept)
 	}

@@ -66,9 +66,6 @@ type settings struct {
 	// temperature is the sampling temperature each request asks at; nil
 	// sends none, so the model answers at its provider's default.
 	temperature *float32
-	// effort is the reasoning effort each request asks for; "" sends none,
-	// so the model reasons at its own default.
-	effort string
 }
 
 // WithTemperature has every request of the client ask at temperature t. A
@@ -76,13 +73,6 @@ type settings struct {
 // at its provider's default.
 func WithTemperature(t float32) Option {
 	return func(s *settings) { s.temperature = &t }
-}
-
-// WithReasoningEffort has every request of an OpenAI API client ask for
-// reasoning effort e, such as low. The clients of the other APIs do not send
-// it.
-func WithReasoningEffort(e string) Option {
-	return func(s *settings) { s.effort = e }
 }
 
 // NewClient returns the client of model on provider p, by the wire API p

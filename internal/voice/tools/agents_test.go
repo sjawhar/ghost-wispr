@@ -138,22 +138,6 @@ func TestAgentFunctionSchemasAreValidWithAndWithoutDispatch(t *testing.T) {
 	}
 }
 
-func TestMeetingAgentMessageSchemasMatchTheOriginal(t *testing.T) {
-	const want = `{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"],"additionalProperties":false}`
-	functions := New(&Config{Agents: &agentFixture{}}).Functions()
-	for _, name := range []string{"ask_agent", "tell_agent"} {
-		var got string
-		for _, fn := range functions {
-			if fn.Name == name {
-				got = string(fn.Parameters)
-			}
-		}
-		if got != want {
-			t.Errorf("%s parameters = %s, want %s", name, got, want)
-		}
-	}
-}
-
 func TestAgentMessageRecordKeepsTheSentText(t *testing.T) {
 	agents := &agentFixture{sendState: envoy.StateLive}
 	store := &agentStore{}

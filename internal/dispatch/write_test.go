@@ -362,8 +362,8 @@ func TestCreatedWritesRequireTheirReturnedIdentity(t *testing.T) {
 	fake.answer("/api/v2/issues/ABC-1/comments", `{"comment":{}}`)
 	fake.answer("/api/v2/issues/ABC-1/asks", `{}`)
 	ctx := context.Background()
-	if _, err := client.CreateIssue(ctx, NewIssue{Project: "ABC", Title: "title"}); !errors.Is(err, ErrUnreadable) {
-		t.Errorf("an issue answer with no key: %v; want ErrUnreadable, since the issue can be there", err)
+	if _, err := client.CreateIssue(ctx, NewIssue{Project: "ABC", Title: "title"}); err == nil {
+		t.Error("issue with no key succeeded")
 	}
 	if _, err := client.Comment(ctx, "ABC-1", "body"); err == nil {
 		t.Error("comment with no id succeeded")

@@ -27,17 +27,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-func TestReplayLogsTheIssueWriterMethod(t *testing.T) {
-	log := &replayLog{}
-	writer := dryWriter{log: log}
-	if _, err := writer.CreateIssue(t.Context(), dispatch.NewIssue{Project: "WORK", Title: "Broken latch"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(log.writes) != 1 || log.writes[0].Method != "create_issue" || log.writes[0].Name != "file_issue" {
-		t.Fatalf("dry writes = %+v, want writer method create_issue and tool name file_issue", log.writes)
-	}
-}
-
 // testClock is a replay clock a test moves: each Sleep moves it at once.
 type testClock struct {
 	mu  sync.Mutex

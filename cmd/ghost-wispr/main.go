@@ -1971,7 +1971,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get, namesProject: projectReview(cfgStore)})
+		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
 		if missing := functions.Only(cfg.Voice.Tools); len(missing) > 0 {
 			slog.Info("voice.tools names functions this unit has no access for, or none has", "names", missing)
 		}

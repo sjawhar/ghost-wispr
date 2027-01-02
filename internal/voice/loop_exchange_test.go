@@ -35,16 +35,6 @@ func (r *loopRig) quietPastWork() {
 	r.clock.Advance(loopWorkWait + 100*time.Millisecond)
 }
 
-// endExchange moves the clock until the exchange has ended. Its quiet counts from
-// the end of its calls' work, which can come after one step of the clock.
-func (r *loopRig) endExchange() {
-	r.t.Helper()
-	eventually(r.t, "the exchange to end", func() bool {
-		r.quietPastWork()
-		return !r.exchangeOpen()
-	})
-}
-
 // TestAWakeOpensOrUnmutesTheSession fails if a wake does not open the voice's
 // session with the meeting's context, the functions and the speaker, or, on a
 // voice that keeps its session, if a later wake opens another instead of

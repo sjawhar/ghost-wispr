@@ -26,10 +26,6 @@ var ErrBadIssueKey = errors.New("dispatch: an issue key is a project key, a dash
 // name, a refused connection or a timeout.
 var ErrUnreachable = errors.New("dispatch: no answer")
 
-// ErrUnreadable is a write that Dispatch took, with an answer that cannot be
-// read: what it made is not known.
-var ErrUnreadable = errors.New("dispatch: decode write answer")
-
 var (
 	issueKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
 	slugPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)

@@ -428,10 +428,11 @@ func TestAWriteOutlivesItsCall(t *testing.T) {
 	conv, c := testCall(t, f)
 	conv.call("c1", "tell_agent", tellWatch)
 	waitFor(t, "the write to begin", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.running == 1 })
-	conv.atEnd = func() {
-		conv.call("c2", "comment", `{"issue":"ISSUE-1","body":"Hi."}`)
-	}
-	c.cancel()
+	// The voice asks for the comment as the ended call closes the
+	// conversation, after the call took its last event. It comes through
+	// atEnd, in the goroutine that closes the events, as a real
+	// conversation sends them: a send from here could meet the close.
+	conv.atEnd = func() { conv.call("c2", "comment", `{"issue":"ISSUE-1","body":"Hi."}`) }
 	c.Close()
 	close(s.hold)
 	waitFor(t, "the message and the comment", func() bool { return len(s.took()) == 2 })
@@ -510,12 +511,7 @@ func TestOtherWordsDoNotTellAReply(t *testing.T) {
 		f.note(&Note{Kind: "agent_reply", Title: "WATCH", Text: "The build is stopped."})
 		waitFor(t, "the reply's prompt", func() bool { return conv.prompted("The build is stopped.") == 1 })
 		conv.speak(1, said)
-		waitFor(t, "the words' delivery", func() bool {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			_, awaitingDelivery := c.fragments[said]
-			return !c.speaking && len(c.recent) == 1 && !awaitingDelivery
-		})
+		waitFor(t, "the words' delivery", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return !c.speaking && len(c.recent) == 1 })
 		c.Close()
 		f.mu.Lock()
 		untold := len(f.untold)

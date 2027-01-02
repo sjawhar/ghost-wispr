@@ -8,28 +8,22 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
 	"github.com/sjawhar/ghost-wispr/internal/voice/phone"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
-
-func inboxTestSetup(t *testing.T) string {
-	t.Helper()
-	t.Setenv("DEEPGRAM_ADMIN_KEY", "key")
-	t.Setenv("SAMI_SPEC_APPROVER", "token")
-	t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", "http://dispatch.test")
-	return filepath.Join("..", "..", "deploy", "inbox", "inbox.yaml")
-}
 
 // TestTheInboxFileSetsUpTheVoice fails if deploy/inbox/inbox.yaml loads with
 // a warning, builds no voice, names a function the program does not have, or
 // tells the voice of a function that it does not give it.
 func TestTheInboxFileSetsUpTheVoice(t *testing.T) {
-	t.Setenv("GHOST_WISPR_OPENAI_API_KEY", "review-key")
+	t.Setenv("DEEPGRAM_ADMIN_KEY", "key")
+	t.Setenv("SAMI_SPEC_APPROVER", "token")
 	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", "the unit's")
-	cfg, err := loadSetUp(inboxTestSetup(t))
+	t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", "http://dispatch.test")
+	cfg, err := loadSetUp(filepath.Join("..", "..", "deploy", "inbox", "inbox.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,9 +32,6 @@ func TestTheInboxFileSetsUpTheVoice(t *testing.T) {
 	}
 	if _, err := engines.New(cfg, providers.New(cfg, providers.Options{}), cfg.Voice.Keyterms); err != nil {
 		t.Error(err)
-	}
-	if _, _, err := providers.New(cfg, providers.Options{}).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model); err != nil || cfg.Voice.BackendModel == "" {
-		t.Errorf("the configured file_issue reviewer needs a provider and backend model: %v", err)
 	}
 	audit, err := phone.OpenAudit("", t.Logf)
 	if err != nil {
@@ -51,7 +42,7 @@ func TestTheInboxFileSetsUpTheVoice(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := phone.NewFunctions(&phone.FunctionsConfig{
-		Records: records, Signature: cfg.Voice.WriteSignature, Dispatch: phone.NewDispatch("http://dispatch.test", "token", nil),
+		Set: tools.New(&tools.Config{Records: records}), Dispatch: phone.NewDispatch("http://dispatch.test", "token", nil),
 		GitHub: phone.NewGitHub("", func(string) (string, error) { return "token", nil }, nil, nil), Audit: audit, Logf: t.Logf})
 	defer f.Close()
 	if missing := f.Only(cfg.Voice.Tools); len(cfg.Voice.Tools) == 0 || len(missing) > 0 {
@@ -100,36 +91,5 @@ func TestAWrongSetUpIsRefused(t *testing.T) {
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
 		}
-	}
-}
-
-func TestInboxRefusesToStartWithoutTheProjectReviewKey(t *testing.T) {
-	const reviewKey = "GHOST_WISPR_OPENAI_API_KEY"
-	t.Setenv(reviewKey, "")
-	path := inboxTestSetup(t)
-	if _, err := loadSetUp(path); err == nil || !strings.Contains(err.Error(), reviewKey) {
-		t.Fatalf("start without reviewer key = %v, want a refusal naming %s", err, reviewKey)
-	}
-	t.Setenv(reviewKey, "test-key")
-	if _, err := loadSetUp(path); err != nil {
-		t.Fatalf("start with reviewer key: %v", err)
-	}
-}
-
-func TestInboxRefusesToStartWithoutTheProjectReviewModel(t *testing.T) {
-	t.Setenv("GHOST_WISPR_OPENAI_API_KEY", "review-key")
-	data, err := os.ReadFile(inboxTestSetup(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "inbox.yaml")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(config.LocalSettingsPath(path), []byte("voice:\n  backend_model: ' '\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadSetUp(path); err == nil || !strings.Contains(err.Error(), "voice.backend_model") {
-		t.Fatalf("start without reviewer model = %v, want a refusal naming voice.backend_model", err)
 	}
 }

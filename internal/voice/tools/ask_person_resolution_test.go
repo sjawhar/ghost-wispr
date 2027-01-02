@@ -54,7 +54,7 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 			}
 			client.SetActorSource(func() string { return "actor-1" })
 			store := &actStore{}
-			set := New(&Config{Records: client, NamesProject: roomNamedIt, Writer: client, Store: store})
+			set := New(&Config{Records: client, Writer: client, Store: store})
 			args, err := json.Marshal(map[string]string{"issue": "TEST-1", "person": tc.person, "question": "Ready?"})
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +106,7 @@ func TestAskPersonLookupCanBeCancelledWithoutBlockingOtherActs(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := &actWriter{}
-	set := New(&Config{Records: client, NamesProject: roomNamedIt, Writer: writer, Store: &actStore{}})
+	set := New(&Config{Records: client, Writer: writer, Store: &actStore{}})
 	result := make(chan Result, 1)
 	go func() {
 		result <- set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", SessionID: "meeting-1",

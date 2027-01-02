@@ -2,7 +2,6 @@ package phone
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -25,23 +23,16 @@ import (
 type write struct {
 	Method, Path string
 	Body         map[string]any
-	Recipients   []string
-}
-
-type standInComment struct {
-	ID     string `json:"id"`
-	Author Author `json:"author"`
 }
 
 // standIn is a Dispatch the tests drive: an Inbox of two asks, four agent
 // sessions, and every write it was sent. As the real one, it serves no address
 // outside /api/v2 and refuses a query key that a route does not declare.
 type standIn struct {
-	mu       sync.Mutex
-	asks     []Ask
-	comments map[string]standInComment
-	writes   []write
-	replies  []ConversationReply // of agents, to each message
+	mu      sync.Mutex
+	asks    []Ask
+	writes  []write
+	replies []ConversationReply // of agents, to each message
 	// fail, when set, answers a write in the place of the stand-in, and
 	// reports whether it did.
 	fail func(w http.ResponseWriter, r *http.Request) bool
@@ -133,12 +124,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.noReplies()
 			refuse(w, http.StatusGone, "API_V1_ENDED")
 		case strings.HasPrefix(path, "/comments/"):
-			id := strings.TrimPrefix(path, "/comments/")
-			if comment, ok := s.comments[id]; ok {
-				out(comment)
-				return
-			}
-			out(map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)})
+			out(map[string]any{"id": strings.TrimPrefix(path, "/comments/"), "replies": append([]ConversationReply{}, s.replies...)})
 		case path == "":
 			recorded(w, "routes.json")
 		default:
@@ -210,9 +196,6 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.State, a.Answer = "answered", &AskAnswer{At: &at}
 		}
 	}
-	if r.Method == http.MethodPost && strings.HasSuffix(path, "/comments") {
-		got.Recipients = s.commentRecipients(got.Body)
-	}
 	s.writes = append(s.writes, got)
 	n := len(s.writes)
 	switch {
@@ -221,10 +204,9 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/messages"):
 		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}})
 	case strings.HasSuffix(path, "/comments"):
-		out(map[string]any{"id": fmt.Sprintf("comment-%d", n), "body": got.Body["body"]})
+		out(map[string]any{"id": fmt.Sprintf("comment-%d", n)})
 	case path == "/issues":
-		project, _ := got.Body["project"].(string)
-		out(map[string]any{"key": project + "-7", "route": nil, "assignee": nil})
+		out(map[string]any{"key": "WORK-7"})
 	default:
 		out(map[string]any{"ok": true})
 	}
@@ -252,25 +234,6 @@ func recorded(w http.ResponseWriter, name string) {
 	_, _ = w.Write(data)
 }
 
-func (s *standIn) commentRecipients(body map[string]any) []string {
-	var recipients []string
-	askID, _ := body["ask_id"].(string)
-	for i := range s.asks {
-		if id := s.asks[i].AuthorSession(); s.asks[i].ID == askID && id != "" {
-			recipients = append(recipients, "session:"+id)
-		}
-	}
-	mentions, _ := body["mentions"].([]any)
-	for _, mention := range mentions {
-		item, _ := mention.(map[string]any)
-		target, _ := item["target"].(string)
-		if target != "" && !slices.Contains(recipients, target) {
-			recipients = append(recipients, target)
-		}
-	}
-	return recipients
-}
-
 // took is the writes the stand-in took.
 func (s *standIn) took() []write {
 	s.mu.Lock()
@@ -286,14 +249,7 @@ func testFunctions(t *testing.T, s *standIn) *Functions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := dispatch.NewClient(srv.URL, "token", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := NewFunctions(&FunctionsConfig{Records: records, Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf,
-		Signature: "(by voice)", NamesProject: func(_ context.Context, _ *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-			return tools.ProjectNamed, nil
-		}})
+	f := NewFunctions(&FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, ReplyPoll: 20 * time.Millisecond, Logf: t.Logf})
 	t.Cleanup(f.Close)
 	f.begin("", false) // the calls of call(t, f, …) have no session
 	return f

@@ -44,7 +44,7 @@ func liveRunSession(t *testing.T) (*Set, *actStore, *actWriter) {
 	t.Helper()
 	w := &actWriter{}
 	store := &actStore{}
-	s := New(&Config{Records: actRecords{}, NamesProject: roomNamedIt, Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return liveRunNotes, nil }})
+	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return liveRunNotes, nil }})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"SMOKE","title":"Voice acceptance paper bridge","body":"The paper bridge needs a final check."}`},
 		{"put_notes", `{"issue":"SMOKE-132"}`},
@@ -193,7 +193,7 @@ func TestUndoRefusalSaysWhyTheNamedActCannotBeUndone(t *testing.T) {
 func TestUndoRefusalSaysWhenNothingCanBeUndone(t *testing.T) {
 	w := &actWriter{}
 	store := &actStore{}
-	s := New(&Config{NamesProject: roomNamedIt, Writer: w, Store: store})
+	s := New(&Config{Writer: w, Store: store})
 	a := heldRow(s, store, "comment", "SMOKE-132", 1)
 	s.setActRow(&a, string(StatusCancelled), "", "")
 	got, raw := refuseUndo(t, s, store, w, "a1")
@@ -206,7 +206,7 @@ func TestUndoRefusalNamesAMessageWithItsTarget(t *testing.T) {
 	agents := &agentFixture{sendState: envoy.StateLive}
 	store := &actStore{}
 	w := &actWriter{}
-	s := New(&Config{NamesProject: roomNamedIt, Writer: w, Agents: agents, Store: store})
+	s := New(&Config{Writer: w, Agents: agents, Store: store})
 	if got := s.Run(context.Background(), agentCall("tell_agent", "worker", "the build is green", 1)); got.Status != StatusOK {
 		t.Fatal(got)
 	}

@@ -817,91 +817,9 @@ and Wispr reports success only when Dispatch confirms them as its recipient. A n
 assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
 failed and keeps the issue's link in the record, and does not close the issue. Each write
 identifies the requester when the room supplied a name, or says "a person in the meeting".
-For `file_issue`, a project key and a title are enough: Wispr files at once and asks the room for no
-description. What the room said about the issue becomes the description, and with nothing said the
-description is the line that names the requester and the meeting's date. When no word of the request
-is like a project's key, Wispr asks which project, and is told never to choose one itself. Wispr
-matches the supplied project key case-insensitively against the current Dispatch keys; without a key
-snapshot it sends the supplied value unchanged for Dispatch to validate, without guessing a project
-name.
-
-A word like a key does not always say where the issue goes, and the voice's model guesses at times. So
-the unit has each filing reviewed before it goes to Dispatch. It asks `voice.backend_model`, in a
-request of its own at medium reasoning effort, whether the room said that the issue goes in that
-project. The review answers yes, no or unsure, and only a yes files:
-
-- On a no, the voice asks the room which project.
-- It is unsure when the room used a word like the project's key, but perhaps not to say where to
-  file: to describe the problem ("we ran into a web issue"), in the title, or inside a longer name
-  ("in open data"). Then the voice asks one question, "Do you mean the WEB project?". When the room
-  says yes, in that exchange or the next one, the issue is filed once. When it says the key of another
-  project, the issue goes there; "no, the other one" gets a question. Any other answer, a question back
-  included, is meant to file nothing. With two unclear issues in one request, the voice is sent to ask
-  about one, and the other waits for the answer. While that question is open, a yes could be to either, so
-  the other issue gets no question of its own: once the room has spoken, the voice has it say the other
-  project's key, and only the key files that issue. A yes after that could be to either, so it files
-  neither, and the review is asked which project the room named, not whether it said yes. The answer to
-  the first question does not count for the other issue. All this holds in the next exchange too.
-- When the review fails, or gives no answer in 15 seconds, the error sound plays, and the voice is
-  told to say that the issue was not filed, and why.
-
-An issue is filed once in a meeting. When the voice calls again for a project and title that it has filed
-there, nothing more is filed, and the voice gets the first issue's key to tell the room. Nothing more is filed
-either when Dispatch gave no clear answer to the first filing: the voice then tells the room to look in Dispatch. For a second issue,
-the room gives another title, or has the first one undone.
-
-Once the voice was sent to ask the room about a project in a meeting, only a key that the room says after a "no"
-counts: "Garden. No, docs." files nothing in GARDEN, and neither does "No." and then "Yes." in the next exchange.
-A request like "in WEB: the page has no title" gets a question then. Before the first question the review alone
-weighs a "no".
-
-A "no" in a later exchange stops each call that is still being reviewed then, whatever it is about, and the
-voice asks again. An issue that is already written stays, and the room can have it undone. When the same title
-then goes to another project, the voice gets both keys to tell the room.
-
-The unit checks the words itself too. When the review says yes, but the room's words have the key only as the
-start of a longer word, the voice asks as well: "the Smokehouse project" can be one that Dispatch does not
-have, and is no reason to file in SMOKE. The same check asks about a longer form that does mean the
-project, such as "infrastructure" for INFRA, and about an issue's key, such as WEB-12. It is not made when
-the room also said the key as a word, unless the longer form is, or starts, another project's key: then the
-room can mean either, and neither gets the issue.
-It reads the room's answer too, so "Yes, planning." gets the question again. The unit sends the voice to ask
-about one project at most twice in an exchange, also when other issues are called for or filed in between.
-Then it tells the voice not to ask that again, to say that nothing was filed, and to have the room say the
-project's key. Only the key files the issue then, not a yes. The voice's model can still ask once more by itself.
-
-The recorder's last words can come after the voice's call. When some do, the review is made once more,
-with them, and has 15 seconds again. When still more come during that second review, its yes counts as
-unsure, since no review has read them: in a room that goes on talking, Wispr asks more often. An answer
-that repeats the project's name within 1.5 seconds of the question ("Yes, the WEB project.") can be dropped
-as Wispr's own voice; the voice then asks again.
-
-The review gets what the room said in this exchange, the project keys, the key that the voice chose
-and the title. After a question it also gets that question, what the room had said before it (also when
-that was in the previous exchange), and what the room said since. The request goes
-to the provider of `voice.gptlive.model`, also when the Deepgram voice runs: without an OpenAI
-provider that serves the model, no voice files an issue.
-
-The models were asked with the functions a Pi declares, on requests written by someone who had not
-seen the review's instructions. Each was one conversation, given as text, with a test list of ten
-project keys or with the 30 of a real Dispatch, where keys are also common words and people's first names.
-
-| | GPT-Live's backend | Deepgram's model |
-| --- | --- | --- |
-| no project named, filed at once | 0 of 1,980 | 2 of 1,980 |
-| filed after the question though the room said no yes | 0 of 1,123 | 0 of 566 |
-| project named, filed at once | 626 of 744 | 617 of 744 |
-| project named, "Do you mean ...?" asked first | 118 of 744 | 110 of 744 |
-| filed once after a yes to the question | 407 of 407 | 193 of 197 |
-
-The 2 are one request, filed in 2 of its 6 conversations, for a project that Dispatch does not have, whose
-name has the same first letters as a key. "Do you mean ...?" mostly comes first when the room uses a longer
-form of the key ("the planning project"), when the recorder writes no pause between the project and the
-title, or when the room corrects itself. Deepgram's model ended 36 of those 2,724 conversations without a
-word before it filed or asked, and said nothing after 72 of 921 answers to the question, 3 of them a yes.
-The review adds about 1.5 seconds to a filing, and 3.2 or more to one in 20. The counts hold for the phrases
-that were measured. What the recorder makes of a spoken key, and what GPT-Live's speaking model does, is not
-measured.
+For `file_issue`, Wispr matches the supplied project key case-insensitively against the current
+Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
+validate, without guessing a project name.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
@@ -934,8 +852,7 @@ When undo cannot take back the act named, it is refused with the reason
 (cancelled, refused, failed, sent with an unknown outcome, which names its issue to check, not
 finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
-kind, target and the start of its text, so the voice can name one or ask the room. An issue filed on
-a title alone shows that title instead, and notes with no summary show their issue.
+kind, target and the start of its text, so the voice can name one or ask the room.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
 document, approve, or answer an ask.
 
@@ -1030,11 +947,6 @@ What the voice hears, and where the room's words go:
   fallback runs. The session's settings carry `mip_opt_out`, so Deepgram does not use the session
   to train its models. Between exchanges no room audio goes to the Voice Agent; a session with a
   pending function can remain open to receive its result.
-- On either voice, before an issue is filed, what the room said in the exchange, Dispatch's project
-  keys, the project and the title go to OpenAI, or to the provider that `voice.gptlive.model` names,
-  for the review of the project. When the voice has asked whether the room means that project, the
-  question, the room's answer and what the room had said before the question go too, also when the
-  answer comes in the next exchange.
 - On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
   token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
   words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text
@@ -1176,7 +1088,7 @@ What the voice hears, and where the room's words go:
 | `voice.keyterms` | — | Words the speech-to-text of the voice on a phone listens for, beside the names of the agents that run |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
 | `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
-| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions. On either voice, it also reviews whether the room named the project of an issue before the unit files it, on the provider of `voice.gptlive.model` |
+| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
 | `voice.gptlive.reasoning_effort` (`GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT`) | `low` | GPT-Live's backend model's reasoning effort, `none`, `low`, `medium` or `high`; lower answers sooner. Another value warns at start and uses `low` |
 | `voice.gptlive.service_tier` (`GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER`) | `auto` | GPT-Live's backend model's OpenAI service tier, `auto` (the OpenAI project's setting), `default`, `flex` or `priority` (Fast mode, at twice the price). Another value warns at start and uses `auto` |
 | `voice.gptlive.backend_instructions` | the meeting's, in `internal/config/meeting.yaml` | What the backend model is told; blank, `voice.instructions`. A file that sets `voice.instructions` sets or blanks this too |
@@ -1468,6 +1380,11 @@ Envoy reads present no token, on HTTP or on NATS.
 ```bash
 # Run backend tests (cmd/ghost-wispr embeds the web build, so run `make build` first)
 go test ./...
+
+# The tests of some packages put their temporary directories in /dev/shm when it is a usable memory
+# filesystem. Where /dev/shm counts against a container's memory limit, keep them on disk: with
+# GHOST_WISPR_TEST_TMP_ON_DISK=1 they stay in GOTMPDIR, else TMPDIR, else /tmp
+GHOST_WISPR_TEST_TMP_ON_DISK=1 go test ./...
 
 # The build with the paused listener, as CI and the release build it: fetch sherpa-onnx's static
 # libraries and its model (checked against pinned sha256s), then build and test with -tags kws

@@ -26,31 +26,17 @@ type Function struct {
 
 // Call is one request from a voice to run a Function.
 type Call struct {
-	ID, Name  string
-	Args      json.RawMessage
-	SessionID string
-	Exchange  int
-	At        time.Time
-	Heard     string
-	HeardFrom time.Time
-	HeardTo   time.Time
-	// ReviewTurns is the caller's recent turns for a filing review. Nil uses
-	// the room's current exchange and any stored project question.
-	ReviewTurns []string
-	// HeardNow is Heard with the room's words that came since the call; nil:
-	// none came. HeardLater is what the room has said in later exchanges, and
-	// whether there is one, open or ended; nil: there is none.
-	HeardNow       func() string
-	HeardLater     func() (said string, followed bool)
+	ID, Name       string
+	Args           json.RawMessage
+	SessionID      string
+	Exchange       int
+	At             time.Time
+	Heard          string
+	HeardFrom      time.Time
+	HeardTo        time.Time
 	act            string
-	rowID          int64
-	undoClaim      string
-	undoRefused    *Result
 	resolvedPerson string
-	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct
-	created        dispatch.Created // what runAct made, also when Dispatch did not confirm it
-	unanswered     bool             // Dispatch can have made it: runAct sent it and got no answer
-	filing         *filing          // the issue that this call files (filedAlready)
+	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
 
 	// Record, when set, reads the rows of recorder session SessionID as the
 	// caller would tell them: the voice loop first writes what its exchanges
@@ -77,9 +63,8 @@ const (
 
 // Result is what a function returns to its voice.
 type Result struct {
-	Output   string
-	Status   Status
-	repeated *filing
+	Output string
+	Status Status
 	// reason is why a write or message was not made, as its record row
 	// keeps it: refusal text the function set wrote where it refused, an
 	// error of its own, or remoteReason of a call to another service; never
@@ -100,19 +85,9 @@ type Config struct {
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
-	// NamesProject is asked before file_issue files: whether the room named
-	// the project the voice chose. The voice's own instructions do not keep it
-	// from choosing one. Only ProjectNamed files. With nil no issue is filed.
-	NamesProject func(context.Context, *ProjectQuestion) (ProjectVerdict, error)
-	GitHub       GitHub
-	Clock        func() time.Time
-	Logf         func(format string, args ...any)
-	// KeepWrites lets a requested write finish after the speaker interrupts.
-	KeepWrites bool
-	// UndoLastWrite lets undo without an act name the last requested write.
-	UndoLastWrite bool
-	// Signature is the person's attribution line, when the voice acts for a person.
-	Signature string
+	GitHub      GitHub
+	Clock       func() time.Time
+	Logf        func(format string, args ...any)
 }
 
 // Records reads the Dispatch record.
@@ -128,75 +103,30 @@ type Records interface {
 type Writer interface {
 	CreateIssue(context.Context, dispatch.NewIssue) (dispatch.Created, error)
 	Comment(context.Context, string, string) (dispatch.Created, error)
+	OpenAsk(context.Context, string, dispatch.NewAsk) (dispatch.Created, error)
 	DeleteComment(context.Context, string) error
+	RetractAsk(context.Context, string) error
 	CloseIssue(context.Context, string, string) error
 }
 
-type roomWriter interface {
-	Writer
-	OpenAsk(context.Context, string, dispatch.NewAsk) (dispatch.Created, error)
-	RetractAsk(context.Context, string) error
-}
-
-// ThreadWriter can resolve an ask reference or reply to a comment as a person.
-type ThreadWriter interface {
-	Writer
-	ResolveComment(context.Context, *CommentTarget) error
-	CommentThread(context.Context, *CommentTarget, string) (dispatch.Created, error)
-}
-
-type CommentTarget struct {
-	Issue, Ask, ReplyTo, Title string
-}
-
-// WriteError is a write outcome interpreted from its transport's receipt.
-type WriteError struct {
-	Status  Status
-	Message string
-}
-
-func (e *WriteError) Error() string { return e.Message }
-
-// Agents sends a message to a session.
+// Agents reaches the Pi's Envoy session and listener.
 type Agents interface {
-	Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error)
-}
-
-// RoomAgents adds the Envoy directory and role operations.
-type RoomAgents interface {
-	Agents
+	ID() string
 	Lookup(context.Context, string) (envoy.SessionInfo, error)
 	Sessions(context.Context, string, string) ([]envoy.ListedSession, error)
 	Role(context.Context, string) (envoy.RoleHolder, error)
+	Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error)
 	Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error)
 }
 
-// PersonAgents adds the Dispatch directory used by a person.
-type PersonAgents interface {
-	Agents
-	Find(context.Context, string) (matches, named []NamedAgent, err error)
-	Resolve(context.Context, string) (NamedAgent, Result)
-	Title(session string) string
-}
-
-type NamedAgent struct {
-	Session string `json:"session"`
-	Title   string `json:"title"`
-	State   string `json:"state"`
-	Active  string `json:"last_activity,omitempty"`
-}
-
-// Store records writes within a conversation.
+// Store reads and writes the local meeting record.
 type Store interface {
-	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
-	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
-	VoiceItems(string) ([]storage.VoiceItem, error)
-}
-
-type meetingStore interface {
-	Store
 	SegmentsBetween(string, time.Time, time.Time) ([]transcribe.Segment, error)
 	PastMeetings(string, int) ([]storage.PastMeeting, error)
+	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
+	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
+	SetVoiceItemText(int64, string) error
+	VoiceItems(string) ([]storage.VoiceItem, error)
 }
 
 // WisprState is the state exposed by wispr_state.
@@ -224,7 +154,6 @@ type handler struct {
 type runningCall struct {
 	cancel    context.CancelFunc
 	cancelled bool
-	keep      bool
 	// session and act name the act a running write or send makes; act is
 	// empty for a read. undoes is the act a running undo takes back.
 	session, act, undoes string
@@ -243,15 +172,9 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
-	// asked holds, by session, the question whether the room means a project
-	// (reviewProject), until a yes or, by its key, a filing of the same
-	// issue, and then how often each question was sent.
-	asked map[string]*projectAsk
-	// filings holds, by issue, the call that files or has filed it.
-	filings map[issueKey]*filing
 }
 
-// New declares the functions supported by the supplied dependencies.
+// New returns the S1 read functions configured with their dependencies.
 func New(cfg *Config) *Set {
 	if cfg == nil {
 		cfg = &Config{}
@@ -259,8 +182,6 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
-		asked:     make(map[string]*projectAsk),
-		filings:   make(map[issueKey]*filing),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -272,7 +193,6 @@ func New(cfg *Config) *Set {
 	registerStateHandler(set, cfg)
 	registerAgentHandlers(set, cfg)
 	registerActHandlers(set, cfg)
-	registerSent(set, cfg)
 	return set
 }
 
@@ -286,8 +206,7 @@ func (s *Set) Functions() []Function {
 			if s.actConfig.ProjectKeys != nil {
 				keys = s.actConfig.ProjectKeys()
 			}
-			_, person := s.actConfig.Writer.(ThreadWriter)
-			function.Description += " " + projectKeyInstructions(keys, person)
+			function.Description += " " + projectKeyInstructions(keys)
 		}
 		if function.Name != "" {
 			functions[function.Name] = function
@@ -305,25 +224,12 @@ func (s *Set) Functions() []Function {
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
-	return s.endFiling(&call, s.runCall(ctx, &call))
-}
-
-// Writes reports whether the named function makes an act.
-func (s *Set) Writes(name string) bool { return s.handlers[name].function.Writes }
-
-func (s *Set) runCall(ctx context.Context, call *Call) Result {
-	h := s.handlers[call.Name]
-	keep := h.function.Writes && s.actConfig.KeepWrites
-	if keep {
-		ctx = context.WithoutCancel(ctx)
-		call.HeardNow, call.HeardLater = nil, nil
-	}
 	if err := ctx.Err(); err != nil {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]
 		if ok && handler.function.Writes {
 			call.act = s.nextAct(call.SessionID)
-			result := s.recordRejected(call, Result{Status: StatusCancelled})
+			result := s.recordRejected(&call, Result{Status: StatusCancelled})
 			s.mu.Unlock()
 			return result
 		}
@@ -331,16 +237,8 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 		return Result{Status: StatusCancelled}
 	}
 
-	// What a call must wait for before it is admitted, off the lock.
-	var prepare func(context.Context, *Call) Result
-	switch call.Name {
-	case "ask_person":
-		prepare = s.resolveAskPerson
-	case "file_issue":
-		prepare = s.reviewProject
-	}
 	var preparation *Result
-	if prepare != nil {
+	if call.Name == "ask_person" {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]
 		if !ok || handler.run == nil {
@@ -348,17 +246,17 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 			return Result{Status: StatusError}
 		}
 		if s.callInFlightLocked(call.ID) {
-			result := s.refuseDuplicateLocked(call, handler.function.Writes)
+			result := s.refuseDuplicateLocked(&call, handler.function.Writes)
 			s.mu.Unlock()
 			return result
 		}
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		running := &runningCall{cancel: cancel, keep: keep}
+		running := &runningCall{cancel: cancel}
 		s.calls[call.ID] = running
 		s.mu.Unlock()
 
-		result := prepare(callCtx, call)
+		person, result := s.resolveAskPerson(callCtx, &call)
 		s.mu.Lock()
 		owned := s.calls[call.ID] == running
 		if owned {
@@ -369,6 +267,8 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 		}
 		if result.Status != StatusOK {
 			preparation = &result
+		} else {
+			call.resolvedPerson = person
 		}
 	} else {
 		s.mu.Lock()
@@ -380,20 +280,20 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	}
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
-		result := s.recordRejected(call, *preparation)
+		result := s.recordRejected(&call, *preparation)
 		s.mu.Unlock()
 		return result
 	}
 	if s.callInFlightLocked(call.ID) {
-		result := s.refuseDuplicateLocked(call, handler.function.Writes)
+		result := s.refuseDuplicateLocked(&call, handler.function.Writes)
 		s.mu.Unlock()
 		return result
 	}
-	if handler.function.Writes && call.act == "" {
+	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
 	}
 	if preparation != nil {
-		result := s.recordRejected(call, *preparation)
+		result := s.recordRejected(&call, *preparation)
 		s.mu.Unlock()
 		return result
 	}
@@ -401,9 +301,9 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 	// under the lock that allocates its act id, so an undo always finds it.
 	undoes := ""
 	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
-		a, refused, ok := s.admitAct(ctx, call)
+		a, refused, ok := s.admitAct(ctx, &call)
 		if !ok {
-			result := s.recordRejected(call, refused)
+			result := s.recordRejected(&call, refused)
 			s.mu.Unlock()
 			return result
 		}
@@ -413,7 +313,7 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 		}
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act, undoes: undoes, keep: keep}
+	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act, undoes: undoes}
 	s.calls[call.ID] = running
 	s.mu.Unlock()
 
@@ -425,7 +325,7 @@ func (s *Set) runCall(ctx context.Context, call *Call) Result {
 		}
 		s.mu.Unlock()
 	}()
-	result := handler.run(callCtx, call)
+	result := handler.run(callCtx, &call)
 	if callCtx.Err() != nil {
 		return Result{Status: StatusCancelled}
 	}
@@ -455,18 +355,24 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.SessionID == "" || s.actConfig.Store == nil {
 		return result
 	}
-	update := storage.VoiceItemUpdate{Status: string(result.Status), Reason: result.reason}
-	if f := result.repeated; call.rowID != 0 && f != nil {
-		update.Target, update.Link = f.act, f.created.Link
+	at := call.At
+	if at.IsZero() {
+		at = s.clock()
 	}
-	var err error
-	if call.rowID != 0 {
-		err = s.actConfig.Store.SetVoiceItem(call.rowID, &update)
-	} else {
-		_, err = s.addActRow(call, &update)
+	kind := "write"
+	if call.Name == "ask_agent" || call.Name == "tell_agent" {
+		kind = "message"
 	}
+	arguments := string(call.Args)
+	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
+		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
+		Name: call.Name, Act: call.act, Status: string(result.Status), Reason: result.reason, Arguments: &arguments,
+	})
 	if err != nil {
 		return errorResult(err)
+	}
+	if !inserted {
+		return errorResult(errors.New("the refused write was not recorded"))
 	}
 	return result
 }
@@ -555,9 +461,6 @@ func (s *Set) Sending() bool {
 func (s *Set) Cancel(callID string) {
 	s.mu.Lock()
 	running := s.calls[callID]
-	if running != nil && running.keep {
-		running = nil
-	}
 	if running != nil {
 		running.cancelled = true
 	}

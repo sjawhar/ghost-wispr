@@ -62,7 +62,7 @@ func TestARejectedAskKeepsNoBackendTextInItsReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := echoingDispatch(t, http.StatusBadRequest, tc.code)
 			store := &actStore{}
-			set := New(&Config{Records: client, NamesProject: roomNamedIt, Writer: client, Store: store})
+			set := New(&Config{Records: client, Writer: client, Store: store})
 			got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Sami","question":"Is it ready?"}`), SessionID: "meeting-1", Exchange: 1})
 			if got.Status != StatusError || len(store.rows) != 1 || store.rows[0].Status != string(StatusError) {
 				t.Fatalf("result %+v, rows %+v", got, store.rows)

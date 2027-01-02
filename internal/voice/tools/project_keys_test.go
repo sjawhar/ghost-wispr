@@ -21,7 +21,7 @@ func TestFileIssueResolvesTheProjectKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, store := &actWriter{}, &actStore{}
-			set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
+			set := New(&Config{Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
 			args, err := json.Marshal(map[string]string{"project": tc.project, "title": "paper bridge", "body": "check it"})
 			if err != nil {
 				t.Fatal(err)
@@ -47,7 +47,7 @@ func TestFileIssueDoesNotGuessUnknownOrAmbiguousProject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, store := &actWriter{}, &actStore{}
-			set := New(&Config{NamesProject: roomNamedIt, Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
+			set := New(&Config{Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
 			args, err := json.Marshal(map[string]string{"project": tc.project, "title": "title", "body": "body"})
 			if err != nil {
 				t.Fatal(err)
@@ -65,7 +65,7 @@ func TestFileIssueDoesNotGuessUnknownOrAmbiguousProject(t *testing.T) {
 
 func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 	keys := []string{"SMOKE", "INFRA"}
-	set := New(&Config{NamesProject: roomNamedIt, Writer: &actWriter{}, ProjectKeys: func() []string { return keys }})
+	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return keys }})
 	find := func() string {
 		for _, fn := range set.Functions() {
 			if fn.Name == "file_issue" {
@@ -84,7 +84,7 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 }
 
 func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
-	set := New(&Config{NamesProject: roomNamedIt, Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
+	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
 	remaining := map[string]bool{"file_issue": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
 	for _, fn := range set.Functions() {
 		if !remaining[fn.Name] {

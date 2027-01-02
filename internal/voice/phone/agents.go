@@ -8,9 +8,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
+
+// agentOut is one agent session as the voice reads it.
+type agentOut struct {
+	Session string `json:"session"`
+	Title   string `json:"title"`
+	State   string `json:"state"`
+	Active  string `json:"last_activity,omitempty"`
+}
 
 // maxAgents is the most sessions a search lists, and maxNamed the most it
 // lists when none match.
@@ -116,28 +123,38 @@ func (f *Functions) Names(ctx context.Context) []string {
 	return names[:min(len(names), maxNames)]
 }
 
-func agentsOut(found []Agent, most int) []tools.NamedAgent {
-	out := make([]tools.NamedAgent, 0, min(len(found), most))
+func agentsOut(found []Agent, most int) []agentOut {
+	out := []agentOut{}
 	for _, a := range found[:min(len(found), most)] {
-		out = append(out, tools.NamedAgent{Session: a.SessionID, Title: a.Title, State: a.State, Active: a.LastActivity})
+		out = append(out, agentOut{Session: a.SessionID, Title: a.Title, State: a.State, Active: a.LastActivity})
 	}
 	return out
 }
 
-type personAgents struct{ f *Functions }
-
-func (p personAgents) Title(session string) string { return p.f.title(session) }
-
-func (p personAgents) Find(ctx context.Context, query string) ([]tools.NamedAgent, []tools.NamedAgent, error) {
-	all, err := p.f.directory(ctx)
+func (f *Functions) agents(ctx context.Context, call *tools.Call) tools.Result {
+	var args struct {
+		Query string `json:"query"`
+	}
+	if err := decode(call, &args); err != nil {
+		return refused("query is required")
+	}
+	all, err := f.directory(ctx)
 	if err != nil {
-		return nil, nil, err
+		return failed(err)
 	}
-	found, matched := findAgents(all, query)
+	found, matched := findAgents(all, args.Query)
 	if matched {
-		return agentsOut(found, len(found)), nil, nil
+		return jsonOut(tools.StatusOK, map[string]any{"agents": agentsOut(found, maxAgents), "matches": len(found)})
 	}
-	return nil, agentsOut(found, maxNamed), nil
+	return jsonOut(tools.StatusOK, map[string]any{"matches": 0, "named_agents": agentsOut(found, maxNamed)})
+}
+
+func (f *Functions) askAgent(ctx context.Context, call *tools.Call) tools.Result {
+	return f.message(ctx, call, "btw")
+}
+
+func (f *Functions) tellAgent(ctx context.Context, call *tools.Call) tools.Result {
+	return f.message(ctx, call, "steer")
 }
 
 // directory is every agent session, and keeps their titles.
@@ -158,14 +175,24 @@ func (f *Functions) title(session string) string {
 	return cmp.Or(f.titles[session], "the agent")
 }
 
-// Resolve accepts an exact session ID or the one session whose title matches.
-func (p personAgents) Resolve(ctx context.Context, session string) (tools.NamedAgent, tools.Result) {
-	f := p.f
+// message sends an agent a message as Sami. The agent is named by its
+// session's id, or by words that one live session's title alone matches
+// best.
+func (f *Functions) message(ctx context.Context, call *tools.Call, delivery string) tools.Result {
+	var args struct {
+		Agent string `json:"agent"`
+		Text  string `json:"text"`
+	}
+	if err := decode(call, &args); err != nil || strings.TrimSpace(args.Agent) == "" || strings.TrimSpace(args.Text) == "" {
+		return refused("agent and text are required")
+	}
+	session, text := strings.TrimSpace(args.Agent), strings.TrimSpace(args.Text)
+	// A session's id needs no look-up: nothing holds the message back.
 	to := Agent{SessionID: session, Title: f.title(session)}
 	if len(session) < 20 || !safeID(session) {
 		all, err := f.directory(ctx)
 		if err != nil {
-			return tools.NamedAgent{}, failed(err)
+			return failed(err)
 		}
 		found, matched := findAgents(all, session)
 		if live := slices.DeleteFunc(slices.Clone(found), func(a Agent) bool { return a.State != "live" }); matched && len(live) > 0 {
@@ -173,33 +200,46 @@ func (p personAgents) Resolve(ctx context.Context, session string) (tools.NamedA
 		}
 		switch {
 		case !matched:
-			return tools.NamedAgent{}, jsonOut(tools.StatusRefused, map[string]any{"done": false,
-				"error": "Not sent yet: no agent has that name. Pick the one that sounds right from named_agents and send it again, or ask the caller which one.", "named_agents": agentsOut(found, maxNamed)})
+			return jsonOut(tools.StatusRefused, map[string]any{"done": false,
+				"error": "Not sent yet: no agent has that name. Pick the one that sounds right from named_agents and send it again, or ask Sami which one.", "named_agents": agentsOut(found, maxNamed)})
 		case len(found) > 1:
-			return tools.NamedAgent{}, jsonOut(tools.StatusRefused, map[string]any{"done": false,
-				"error": "Not sent yet: several agents match. Pick the one the caller means and send it again with its session, or ask which one.", "agents": agentsOut(found, maxAgents)})
+			return jsonOut(tools.StatusRefused, map[string]any{"done": false,
+				"error": "Not sent yet: several agents match. Pick the one Sami means and send it again with its session, or ask which one.", "agents": agentsOut(found, maxAgents)})
 		}
 		to = found[0]
 	}
-	return tools.NamedAgent{Session: to.SessionID, Title: to.Title}, tools.Result{Status: tools.StatusOK}
+	out := map[string]any{"to": to.Title}
+	w := &written{Title: to.Title, Text: text, session: to.SessionID}
+	r := f.write(call, w, out, func(ctx context.Context) error {
+		sent, err := f.cfg.Dispatch.SendToAgent(ctx, to.SessionID, signed(text), delivery, "")
+		if err != nil {
+			return err
+		}
+		w.message = sent.ID
+		if w.waits, err = reached(sent); err == nil && w.waits == "" {
+			out["delivery"] = "delivered"
+		}
+		return err
+	})
+	if r.Status == tools.StatusOK {
+		go f.watchReplies(w.message, to)
+	}
+	return r
 }
 
-func (p personAgents) Send(ctx context.Context, req *envoy.SendRequest) (envoy.SendResult, error) {
-	delivery := "steer"
-	if req.Reply == envoy.ReplyRequired {
-		delivery = "btw"
+// reached says why the agent a message was sent to does not have it yet, ""
+// when it does. The error is one of a message it will not get.
+func reached(sent MessageSent) (waits string, err error) {
+	switch sent.State {
+	case "failed":
+		return "", &undelivered{cut(Plain(sent.Error), 200)}
+	case "sent", "accepted":
+		return "", nil
+	case "queued":
+		return "the agent is not running now, and Dispatch keeps the message for it", nil
+	default:
+		return "it is on its way", nil
 	}
-	sent, err := sendWrite(ctx, p.f, req.IdempotencyKey, false, func(ctx context.Context) (MessageSent, error) {
-		sent, err := p.f.cfg.Dispatch.SendToAgent(ctx, req.Target, req.Message, delivery, req.InReplyTo)
-		if err == nil && sent.State == "failed" {
-			err = &undelivered{cut(Plain(sent.Error), 200)}
-		}
-		return sent, err
-	})
-	if err == nil && req.Reply != envoy.ReplyNone {
-		go p.f.watchReplies(sent.ID, Agent{SessionID: req.Target, Title: p.f.title(req.Target)})
-	}
-	return envoy.SendResult{EventID: sent.ID, State: sent.State}, err
 }
 
 // watchReplies notes each reply the session writes in message id's

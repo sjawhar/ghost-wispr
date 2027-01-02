@@ -18,7 +18,7 @@ import (
 //go:noinline
 func reviewQueueEndedOwner(t *testing.T, out *audio.Output) weak.Pointer[loopExchange] {
 	t.Helper()
-	ex := &loopExchange{roomWords: &roomWords{}, sessionID: "review-ended-owner"}
+	ex := &loopExchange{sessionID: "review-ended-owner"}
 	w := weak.Make(ex)
 	pb := out.Begin(audio.InputVoice, ex)
 	if err := pb.Write(t.Context(), make([]byte, 960), audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {

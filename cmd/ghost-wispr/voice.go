@@ -15,7 +15,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
-	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -318,35 +317,7 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 }
 
 type voiceFunctionOptions struct {
-	projectKeys  func() []string
-	namesProject func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
-}
-
-// projectReviewEffort is the reasoning effort of the model that reviews a
-// filing's project: at low it lets more guesses through, and refuses more
-// filings whose project the room named.
-const projectReviewEffort = "medium"
-
-// projectReview reviews the project of each issue a voice files, whichever
-// voice runs, by the settings saved last: it asks voice.backend_model on
-// GPT-Live's provider.
-func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
-		cfg := store.Get()
-		model := strings.TrimSpace(cfg.Voice.BackendModel)
-		if model == "" {
-			return "", errors.New("set voice.backend_model to the model that reviews a filing's project")
-		}
-		p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
-		if err != nil {
-			return "", err
-		}
-		client, err := llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
-		if err != nil {
-			return "", err
-		}
-		return tools.ReviewProject(ctx, client, q)
-	}
+	projectKeys func() []string
 }
 
 // voiceFunctions builds the loop's functions over the unit's dependencies.
@@ -354,7 +325,7 @@ func projectReview(store interface{ Get() config.Config }) func(context.Context,
 func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize}
 	if len(options) != 0 {
-		c.ProjectKeys, c.NamesProject = options[0].projectKeys, options[0].namesProject
+		c.ProjectKeys = options[0].projectKeys
 	}
 	if agents != nil {
 		c.Agents = agents

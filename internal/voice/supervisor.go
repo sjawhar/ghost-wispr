@@ -241,11 +241,10 @@ type Loop struct {
 	closed         bool
 	off            bool
 	closings       int
-	ex             *loopExchange              // the open exchange; at most one is
-	newest         weak.Pointer[loopExchange] // the one that opened last, while anything else holds it
-	floor          chan struct{}              // closed once no exchange is open
-	talks          []*talk                    // the voice's conversations, open or closing
-	unstarted      []*talk                    // those that are gone and whose answers wait for a start (awaitStartLocked)
+	ex             *loopExchange // the open exchange; at most one is
+	floor          chan struct{} // closed once no exchange is open
+	talks          []*talk       // the voice's conversations, open or closing
+	unstarted      []*talk       // those that are gone and whose answers wait for a start (awaitStartLocked)
 	numbers        map[string]int
 	recent         []TurnText
 	saved          []SeedTurn // the saved conversation of savedFor
@@ -337,20 +336,11 @@ type talk struct {
 	stopped    chan struct{} // closed as it begins to close
 }
 
-// roomWords is what the room said in an exchange (K2's Call.Heard). It is apart
-// from the exchange, which an open question about a project must not keep.
-type roomWords struct {
-	finals             []string
-	interim            string
-	heardFrom, heardTo time.Time
-}
-
 // loopExchange is one exchange: from a wake to the quiet that ends it.
 type loopExchange struct {
 	talk      *talk
-	n         int           // its number in its recorder session, once bound
-	sessionID string        // its recorder session, "" until bound
-	next      *loopExchange // the exchange that opened after it
+	n         int    // its number in its recorder session, once bound
+	sessionID string // its recorder session, "" until bound
 	openSeq   uint64
 	bound     bool // its session is settled: sessionID, or none (but see takeStartsLocked)
 	noCalls   bool // it ended before its session started, so its calls are refused
@@ -359,8 +349,11 @@ type loopExchange struct {
 	openedAt  time.Time
 	endedAt   time.Time
 
-	*roomWords
-	said []*loopSaid // transcript fragments, grouped by speech owner
+	// What the room said in it (K2's Call.Heard).
+	finals             []string
+	interim            string
+	heardFrom, heardTo time.Time
+	said               []*loopSaid // transcript fragments, grouped by speech owner
 	// Once it ended: when its late transcript will have had no fragment for
 	// loopSaidSettle (Loop.settling).
 	saidQuiet time.Time
@@ -1160,12 +1153,8 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		return
 	}
 	sessionID, starts := l.sessionMark()
-	ex := &loopExchange{roomWords: &roomWords{}, openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
+	ex := &loopExchange{openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
 	l.ex = ex
-	if before := l.newest.Value(); before != nil {
-		before.next = ex // for a call of before that is still in flight (HeardLater)
-	}
-	l.newest = weak.Make(ex)
 	l.floor = make(chan struct{})
 	if out := l.cfg.Output; out != nil {
 		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
@@ -2871,9 +2860,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 		ex.waiting = nil
-		if how.refusal != "" || tk.refusal != "" {
-			ex.finals, ex.interim = nil, "" // else a call of an earlier exchange can still read them (HeardLater)
-		}
+		ex.finals, ex.interim = nil, ""
 	}
 	tk.shutAudio()
 	conv := tk.conv
@@ -3121,23 +3108,6 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
-	words := ex.roomWords
-	c.call.HeardNow = func() string {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		text, _, _ := words.heardText()
-		return text
-	}
-	c.call.HeardLater = func() (string, bool) {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		var said []string
-		for later := ex.next; later != nil; later = later.next {
-			text, _, _ := later.heardText()
-			said = append(said, text)
-		}
-		return strings.Join(said, " "), ex.next != nil
-	}
 	l.bindLocked(ex)
 	tk.calls[c.call.ID] = c
 	switch {
@@ -3163,17 +3133,13 @@ func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
 	}
 }
 
-// acts says whether name is a function that does something outside the unit: a
-// write to Dispatch, an undo or a message to an agent.
-func (tk *talk) acts(name string) bool {
-	return slices.ContainsFunc(tk.functions, func(f tools.Function) bool { return f.Name == name && f.Writes })
-}
-
 // refusedRowLocked records call of ex, which the loop refused, why: a call
 // row that reads refused, with a write's arguments, and its timing line.
 func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, why string) {
 	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: call.Name, Status: string(tools.StatusRefused), Text: why}
-	if tk.acts(call.Name) {
+	if slices.ContainsFunc(tk.functions, func(f tools.Function) bool {
+		return f.Name == call.Name && f.Writes
+	}) {
 		arguments := string(call.Args)
 		item.Arguments = &arguments
 	}
@@ -3266,10 +3232,6 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 	c.result = r
 	l.setRowLocked(c, rowStatus(r))
 	tk := c.talk
-	// A failed act is not left to the voice's words alone, which may not come.
-	if (r.Status == tools.StatusError || r.Status == tools.StatusUnreachable) && !c.ex.ended && tk.acts(c.call.Name) {
-		l.exErrorLocked(c.ex)
-	}
 	if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
 		tk.keptBack = append(tk.keptBack, c)
 		return
@@ -3856,36 +3818,36 @@ func (l *Loop) onAudible(e *audio.AudibleEvent) {
 
 // --- what the room said ---
 
-// hear takes t's text into w: a final joins it, an interim stands for what
-// follows the last final.
-func (w *roomWords) hear(t *Transcript, text string) {
+// hear takes t's text into ex's heard text: a final joins it, an interim
+// stands for what follows the last final.
+func (ex *loopExchange) hear(t *Transcript, text string) {
 	text = strings.TrimSpace(text)
 	if t.IsFinal {
 		if text != "" {
-			w.finals = append(w.finals, text)
+			ex.finals = append(ex.finals, text)
 		}
-		w.interim = ""
+		ex.interim = ""
 	} else {
-		w.interim = text
+		ex.interim = text
 	}
-	w.heardTo = t.endsAt()
-	if w.heardFrom.IsZero() {
-		w.heardFrom = t.At
+	ex.heardTo = t.endsAt()
+	if ex.heardFrom.IsZero() {
+		ex.heardFrom = t.At
 	}
 }
 
-// heardText is w so far, and when it was said, by capture.
-func (w *roomWords) heardText() (string, time.Time, time.Time) {
-	parts := slices.Clone(w.finals)
-	if w.interim != "" {
-		parts = append(parts, w.interim)
+// heardText is what the room said in ex so far, and when, by capture.
+func (ex *loopExchange) heardText() (string, time.Time, time.Time) {
+	parts := slices.Clone(ex.finals)
+	if ex.interim != "" {
+		parts = append(parts, ex.interim)
 	}
-	return strings.Join(parts, " "), w.heardFrom, w.heardTo
+	return strings.Join(parts, " "), ex.heardFrom, ex.heardTo
 }
 
 // dropHeard forgets what the room said in ex.
 func (ex *loopExchange) dropHeard() {
-	*ex.roomWords = roomWords{}
+	ex.finals, ex.interim, ex.heardFrom, ex.heardTo = nil, "", time.Time{}, time.Time{}
 	ex.said = nil
 }
 

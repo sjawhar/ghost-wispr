@@ -170,7 +170,7 @@ summarization:
 #   engine: gptlive                   # gptlive (voice B, OpenAI GPT-Live) or dgagent (voice C, Deepgram)
 #   wake_phrases: [Wispr, Ghost Wispr]
 #   paused_listener: false            # a pause listens for "Wispr, start recording" (a -tags kws build, the Jabra button)
-#   backend_model: gpt-6-luna         # voice B: the model GPT-Live hands each turn to (Responses delegation); B and C: it reviews each filed issue's project
+#   backend_model: gpt-6-luna         # voice B: the model GPT-Live hands each turn to (Responses delegation)
 #   gptlive:
 #     model: openai/gpt-live-1.1      # voice B: GPT-Live on an openai provider
 #     reasoning_effort: low           # voice B: the backend model's reasoning effort: none, low, medium or high

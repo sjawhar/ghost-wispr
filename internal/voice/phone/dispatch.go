@@ -481,23 +481,6 @@ func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	return a, nil
 }
 
-func (d *Dispatch) commentAuthor(ctx context.Context, id string) (Author, error) {
-	if !safeID(id) {
-		return Author{}, errors.New("a comment id is letters, digits and dashes")
-	}
-	var answer struct {
-		ID     string `json:"id"`
-		Author Author `json:"author"`
-	}
-	if err := d.call(ctx, http.MethodGet, "comment_author", "/api/v2/comments/"+id, nil, &answer); err != nil {
-		return Author{}, err
-	}
-	if answer.ID == "" || answer.Author.Kind == "" || answer.Author.ID == "" {
-		return Author{}, errors.New("GET comment: the answer has no comment or author")
-	}
-	return answer.Author, nil
-}
-
 // VersionText reads one version of a document as markdown.
 func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version int) (string, error) {
 	if !safeID(artifactID) || version <= 0 {
@@ -595,7 +578,7 @@ const phoneSessionID = "ghost-wispr-phone"
 // the model to put in a body of its own.
 const phoneActor = `"actor":{"kind":"session","id":"` + phoneSessionID + `"}`
 
-func voiceActor(signature string) map[string]any {
+func voiceActor() map[string]any {
 	return map[string]any{
 		"kind":   "session",
 		"id":     phoneSessionID,
@@ -606,20 +589,16 @@ func voiceActor(signature string) map[string]any {
 // Comment writes on an issue as the phone session and returns the comment
 // ID. It can write under an ask or reply to a comment. A receipt that includes
 // a body must match the text sent.
-func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signature, replySession string) (string, error) {
+func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
-	in := map[string]any{"body": body, "actor": voiceActor(signature)}
+	in := map[string]any{"body": body, "actor": voiceActor()}
 	if askID != "" {
 		in["ask_id"] = askID
 	} else if replyTo != "" {
 		in["reply_to"] = replyTo
-		if replySession != "" {
-			in["mentions"] = []map[string]string{{"target": "session:" + replySession}}
-			in["delivery"] = "steer"
-		}
 	}
 	var answer struct {
 		ID   string `json:"id"`
@@ -637,14 +616,17 @@ func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo, signa
 	return answer.ID, nil
 }
 
+// NewIssue is an issue to create.
+type NewIssue struct {
+	Project string `json:"project"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	Parent  string `json:"parent"`
+}
+
 // CreateIssue files an issue as the phone session and returns its key.
-func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue, signature string) (string, error) {
-	in := map[string]any{
-		"project": strings.ToUpper(strings.TrimSpace(n.Project)),
-		"title":   n.Title,
-		"spec":    n.Body,
-		"actor":   voiceActor(signature),
-	}
+func (d *Dispatch) CreateIssue(ctx context.Context, n *NewIssue) (string, error) {
+	in := map[string]any{"project": strings.ToUpper(strings.TrimSpace(n.Project)), "title": n.Title, "spec": n.Body, "actor": voiceActor()}
 	if n.Parent != "" {
 		in["parent"] = strings.ToUpper(strings.TrimSpace(n.Parent))
 	}
@@ -698,11 +680,11 @@ func (d *Dispatch) API(ctx context.Context, method, path string, body json.RawMe
 }
 
 // DeleteComment deletes a comment the phone session wrote.
-func (d *Dispatch) DeleteComment(ctx context.Context, id, signature string) error {
+func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 	if !safeID(id) {
 		return fmt.Errorf("%w: a comment id is letters, digits and dashes", errNotSent)
 	}
-	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, map[string]any{"actor": voiceActor(signature)}, nil)
+	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, map[string]any{"actor": voiceActor()}, nil)
 }
 
 // SendToAgent sends a session a message as the token's person, with the

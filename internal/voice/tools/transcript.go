@@ -22,8 +22,7 @@ const (
 )
 
 func registerTranscriptHandlers(set *Set, cfg *Config) {
-	store, ok := cfg.Store.(meetingStore)
-	if !ok {
+	if cfg.Store == nil {
 		return
 	}
 	set.handlers["transcript"] = handler{
@@ -32,7 +31,7 @@ func registerTranscriptHandlers(set *Set, cfg *Config) {
 			Description: "Read this meeting's recent transcript with speaker labels.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}`),
 		},
-		run: func(ctx context.Context, call *Call) Result { return transcript(ctx, cfg, store, call) },
+		run: func(ctx context.Context, call *Call) Result { return transcript(ctx, cfg, call) },
 	}
 	set.handlers["past_meetings"] = handler{
 		function: Function{
@@ -40,11 +39,11 @@ func registerTranscriptHandlers(set *Set, cfg *Config) {
 			Description: "Search summaries and titles of ended meetings on this Wispr.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}`),
 		},
-		run: func(ctx context.Context, call *Call) Result { return pastMeetings(ctx, store, call) },
+		run: func(ctx context.Context, call *Call) Result { return pastMeetings(ctx, cfg, call) },
 	}
 }
 
-func transcript(_ context.Context, cfg *Config, store meetingStore, call *Call) Result {
+func transcript(_ context.Context, cfg *Config, call *Call) Result {
 	var args struct {
 		From  string `json:"from"`
 		To    string `json:"to"`
@@ -52,6 +51,9 @@ func transcript(_ context.Context, cfg *Config, store meetingStore, call *Call) 
 	}
 	if err := decodeArgs(call, &args); err != nil {
 		return refusedResult("transcript arguments must be an object")
+	}
+	if cfg.Store == nil {
+		return errorResult(errors.New("meeting record is unavailable"))
 	}
 	now := time.Now()
 	if cfg.Clock != nil {
@@ -72,7 +74,7 @@ func transcript(_ context.Context, cfg *Config, store meetingStore, call *Call) 
 	if from.After(to) {
 		return refusedResult("transcript from must not be after to")
 	}
-	segments, err := store.SegmentsBetween(call.SessionID, from, to)
+	segments, err := cfg.Store.SegmentsBetween(call.SessionID, from, to)
 	if err != nil {
 		return resultFromError("the transcript read", err)
 	}
@@ -160,14 +162,17 @@ func trimTranscriptLine(line string, encode func([]string, bool) string) string 
 	return prefix + text[start:]
 }
 
-func pastMeetings(_ context.Context, store meetingStore, call *Call) Result {
+func pastMeetings(_ context.Context, cfg *Config, call *Call) Result {
 	var args struct {
 		Query string `json:"query"`
 	}
 	if err := decodeArgs(call, &args); err != nil {
 		return refusedResult("past_meetings arguments must be an object")
 	}
-	meetings, err := store.PastMeetings(args.Query, maxPastMeetings)
+	if cfg.Store == nil {
+		return errorResult(errors.New("meeting record is unavailable"))
+	}
+	meetings, err := cfg.Store.PastMeetings(args.Query, maxPastMeetings)
 	if err != nil {
 		return resultFromError("the past meetings read", err)
 	}

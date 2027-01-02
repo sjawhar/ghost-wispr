@@ -40,7 +40,7 @@ func (c *openaiClient) request(messages []Message) openai.ChatCompletionRequest 
 	for i, m := range messages {
 		msgs[i] = openai.ChatCompletionMessage{Role: m.Role, Content: m.Content}
 	}
-	req := openai.ChatCompletionRequest{Model: c.model, Messages: msgs, MaxCompletionTokens: maxAnswerTokens, ReasoningEffort: c.effort}
+	req := openai.ChatCompletionRequest{Model: c.model, Messages: msgs, MaxCompletionTokens: maxAnswerTokens}
 	if c.temperature != nil {
 		req.Temperature = max(*c.temperature, math.SmallestNonzeroFloat32)
 	}
