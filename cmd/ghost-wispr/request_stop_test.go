@@ -268,7 +268,14 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	if len(routes) < 40 {
 		t.Fatalf("control: UNKNOWN: the server registered %d routes, want every one (about 50)", len(routes))
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	// The bound on each request the test waits for turns a handler that
+	// waits for the held work, which ends only at the stop after the last
+	// request, into a failure that names the route, not a hang. It is not a
+	// bound on real store work: the DELETE of a session overwrites the whole
+	// write-ahead log before it answers (storage.SQLiteStore.DeleteSession),
+	// which took 9 to 13 s with the temporary directories on a busy disk
+	// (GHOST_WISPR_TEST_TMP_ON_DISK=1), past the 5 s bound this had.
+	client := &http.Client{Timeout: 2 * time.Minute}
 	send := func(method, path, body string, bridge bool) (*http.Response, error) {
 		request, err := http.NewRequest(method, base+path, bytes.NewBufferString(body))
 		if err != nil {
