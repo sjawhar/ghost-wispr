@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -42,10 +43,11 @@ func unclear(err error) bool {
 }
 
 // gone reports whether err, a second delete's, says that the first one was
-// made. Dispatch answers 409 for other reasons too, and then wrote nothing.
+// made. Its code says so, not its status: an address that Dispatch does not
+// serve answers 404 or 410 too, and a 409 can have another reason.
 func gone(err error) bool {
 	var h *HTTPError
-	return errors.As(err, &h) && (h.Status == http.StatusNotFound || h.Status == http.StatusGone || h.Code == "POST_DELETED")
+	return errors.As(err, &h) && (h.Code == "POST_DELETED" || h.Status == http.StatusNotFound && strings.HasSuffix(h.Code, "NOT_FOUND"))
 }
 
 type writeCallKey struct{}
@@ -226,16 +228,23 @@ func (f *Functions) dispatchAPI(ctx context.Context, call *tools.Call) tools.Res
 		Path   string          `json:"path"`
 		Body   json.RawMessage `json:"body"`
 	}
-	if err := decode(call, &args); err != nil || !strings.HasPrefix(args.Path, "/api/") {
-		return refused("method and path are required, the path beginning with /api/")
+	if err := decode(call, &args); err != nil {
+		return refused("method and path are required")
 	}
-	request, err := url.ParseRequestURI(args.Path)
+	// The client parses the address with url.Parse too. ParseRequestURI keeps
+	// a # in the path, where the request ends before it.
+	request, err := url.Parse(args.Path)
 	if err != nil {
 		return refused("path is not a valid API request path")
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	route := path.Clean(request.Path)
-	if method == http.MethodPost && (route == "/api/v1/issues" || route == "/api/v2/issues") {
+	// The path goes after Dispatch's own address, so one that begins with a
+	// host or a scheme could send the token to another host.
+	if !strings.HasPrefix(args.Path, "/api/") || route != "/api/v2" && !strings.HasPrefix(route, "/api/v2/") {
+		return refused("The path must begin with /api/v2/. Find the route with dispatch_routes, or use file_issue to file an issue.")
+	}
+	if method == http.MethodPost && route == "/api/v2/issues" {
 		return refused("Use file_issue to file an issue.")
 	}
 	// The body comes as JSON text in a string, or as the JSON itself.
@@ -280,22 +289,27 @@ func (f *Functions) dispatchRoutes(ctx context.Context, call *tools.Call) tools.
 	routes := f.routes
 	f.mu.Unlock()
 	if routes == nil {
-		answer, err := f.cfg.Dispatch.API(ctx, http.MethodGet, "/api/v1", nil)
+		var err error
+		routes, err = dispatch.ReadList(ctx, "/api/v2", func(r *route) string { return r.Method + " " + r.Path }, f.cfg.Dispatch.reader("routes"))
 		if err != nil {
 			return failed(err)
 		}
-		var index struct {
-			Routes []route `json:"routes"`
-		}
-		if err := json.Unmarshal(answer, &index); err != nil {
-			return failed(err)
-		}
-		routes = index.Routes
 		f.mu.Lock()
 		f.routes = routes
 		f.mu.Unlock()
 	}
 	words := strings.Fields(norm(args.Query))
+	// "an" says nothing beside a longer word. Alone, "pr" is a word of its own
+	// and not the start of "priority".
+	if long := slices.DeleteFunc(slices.Clone(words), func(w string) bool { return len(w) < 3 }); len(long) > 0 {
+		words = long
+	}
+	has := func(text, w string) bool {
+		if len(w) < 3 {
+			return slices.Contains(strings.Fields(text), w)
+		}
+		return strings.Contains(text, w)
+	}
 	type hit struct {
 		route
 		score int
@@ -307,10 +321,10 @@ func (f *Functions) dispatchRoutes(ctx context.Context, call *tools.Call) tools.
 		path, first := norm(strings.ReplaceAll(r.Path, "/", " ")), norm(cut(r.Description, 200))
 		score := 0
 		for _, w := range words {
-			if strings.Contains(path, w) {
+			if has(path, w) {
 				score += 3
 			}
-			if strings.Contains(first, w) {
+			if has(first, w) {
 				score += 2
 			}
 		}

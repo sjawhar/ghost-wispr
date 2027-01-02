@@ -3,6 +3,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +42,10 @@ const maxAnswerBytes = 8 << 20
 
 // Client calls one Dispatch server.
 type Client struct {
+	// UserAgent names the program and its commit in Dispatch's request log.
+	// Set it before sharing the client.
+	UserAgent string
+
 	base        *url.URL
 	token       string
 	http        *http.Client
@@ -104,10 +110,11 @@ type SearchHit struct {
 
 // Projects lists Dispatch's project keys.
 func (c *Client) Projects(ctx context.Context) ([]string, error) {
-	var projects []struct {
+	type project struct {
 		Key string `json:"key"`
 	}
-	if err := c.get(ctx, "projects", "/api/v1/projects", nil, &projects); err != nil {
+	projects, err := ReadList(ctx, apiRoot+"projects?limit="+strconv.Itoa(pageRows), func(p *project) string { return p.Key }, c.reader("projects"))
+	if err != nil {
 		return nil, err
 	}
 	keys := make([]string, 0, len(projects))
@@ -120,8 +127,8 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 // People matches names and emails case-insensitively. A person without a name
 // matches the email's local part or the complete email, not its domain alone.
 func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
-	var people []Person
-	if err := c.get(ctx, "people", "/api/v1/people", nil, &people); err != nil {
+	people, err := ReadPeople(ctx, c.reader("people"))
+	if err != nil {
 		return nil, err
 	}
 	query = strings.ToLower(strings.TrimSpace(query))
@@ -158,34 +165,31 @@ func (c *Client) search(ctx context.Context, query string, limit int, keywordsOn
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
 	}
-	route, path := "search", "/api/v1/search"
+	route := "search"
 	if keywordsOnly {
-		// The route that declares keywords_only: an older Dispatch answers
-		// the plain route 200 with the member dropped, a full search.
 		params.Set("keywords_only", "true")
-		route, path = "search_keywords", "/api/v1/search/results"
+		route = "search_keywords"
 	}
-	var answer struct {
-		Results []struct {
-			Kind  string `json:"kind"`
-			Issue *struct {
-				Key    string `json:"key"`
-				Title  string `json:"title"`
-				Status string `json:"status"`
-			} `json:"issue"`
-			Artifact *struct {
-				Slug string `json:"slug"`
-			} `json:"artifact"`
-			Snippet string  `json:"snippet"`
-			Href    string  `json:"href"`
-			Rank    float64 `json:"rank"`
-		} `json:"results"`
+	type searchResult struct {
+		Kind  string `json:"kind"`
+		Issue *struct {
+			Key    string `json:"key"`
+			Title  string `json:"title"`
+			Status string `json:"status"`
+		} `json:"issue"`
+		Artifact *struct {
+			Slug string `json:"slug"`
+		} `json:"artifact"`
+		Snippet string  `json:"snippet"`
+		Href    string  `json:"href"`
+		Rank    float64 `json:"rank"`
 	}
-	if err := c.get(ctx, route, path, params, &answer); err != nil {
+	results, err := onePage[searchResult](ctx, c, route, apiRoot+"search-results?"+params.Encode())
+	if err != nil {
 		return nil, err
 	}
-	hits := make([]SearchHit, 0, len(answer.Results))
-	for _, result := range answer.Results {
+	hits := make([]SearchHit, 0, len(results))
+	for _, result := range results {
 		hit := SearchHit{Kind: result.Kind, Snippet: markTags.Replace(result.Snippet), Href: result.Href, Score: result.Rank}
 		if result.Issue != nil {
 			hit.IssueKey, hit.Title, hit.Status = result.Issue.Key, result.Issue.Title, result.Issue.Status
@@ -231,16 +235,18 @@ type Claim struct {
 // is empty for no claim and for a person's claim. LastSeen is when the
 // listener last saw that session, nil when it is in no list.
 type Issue struct {
-	Key         string     `json:"key"`
-	Title       string     `json:"title"`
-	Status      string     `json:"status"`
-	Priority    int        `json:"priority"`
-	Assignee    string     `json:"assignee"`
-	Parent      string     `json:"parent"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	Claim       *Claim     `json:"claim"`
-	HolderState string     `json:"holder_state"`
-	LastSeen    *time.Time `json:"last_seen"`
+	Key       string    `json:"key"`
+	Title     string    `json:"title"`
+	Status    string    `json:"status"`
+	Priority  int       `json:"priority"`
+	Assignee  string    `json:"assignee"`
+	Parent    string    `json:"parent"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Claim     *Claim    `json:"claim"`
+	Reach     struct {
+		HolderState string     `json:"holder_state"`
+		LastSeen    *time.Time `json:"last_seen"`
+	} `json:"reach"`
 	// OpenAsks counts the asks still open on the issue.
 	OpenAsks          int
 	PrimaryArtifactID string `json:"primary_artifact_id"`
@@ -271,12 +277,35 @@ func (c *Client) Issue(ctx context.Context, key string) (*Issue, error) {
 		Issue
 		OpenAsks []json.RawMessage `json:"open_asks"`
 	}
-	if err := c.get(ctx, "issue", "/api/v1/issues/"+key, nil, &answer); err != nil {
+	if err := c.issue(ctx, key, &answer, "open_asks", "reach"); err != nil {
 		return nil, err
 	}
 	issue := answer.Issue
 	issue.OpenAsks = len(answer.OpenAsks)
 	return &issue, nil
+}
+
+// issue reads issue key into into, with the members that Dispatch answers only
+// when asked. One that it leaves out all the same is an error, as into would
+// show it as none. Only pull_request is left out where an issue has none.
+func (c *Client) issue(ctx context.Context, key string, into any, include ...string) error {
+	var answer json.RawMessage
+	if err := c.get(ctx, "issue", apiRoot+"issues/"+key+"?include="+strings.Join(include, ","), &answer); err != nil {
+		return err
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(answer, &members); err != nil {
+		return fmt.Errorf("dispatch: decode the issue answer: %w", err)
+	}
+	for _, member := range include {
+		if _, ok := members[member]; !ok && member != "pull_request" {
+			return fmt.Errorf("dispatch: the issue answer holds no %s", member)
+		}
+	}
+	if err := json.Unmarshal(answer, into); err != nil {
+		return fmt.Errorf("dispatch: decode the issue answer: %w", err)
+	}
+	return nil
 }
 
 // Event is one event of an issue's log. Seq is its place in the issue's
@@ -297,18 +326,14 @@ func (c *Client) Events(ctx context.Context, key string, before int64, limit int
 	if err != nil {
 		return nil, err
 	}
-	params := url.Values{"order": {"desc"}}
+	params := url.Values{"sort": {"-seq"}}
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
 	}
 	if before > 0 {
 		params.Set("before", strconv.FormatInt(before, 10))
 	}
-	var events []Event
-	if err := c.get(ctx, "events", "/api/v1/issues/"+key+"/events", params, &events); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return onePage[Event](ctx, c, "events", apiRoot+"issues/"+key+"/events?"+params.Encode())
 }
 
 // RoleHolder is the session that holds one Legion role of an issue
@@ -318,21 +343,49 @@ type RoleHolder struct {
 	Session string `json:"session"`
 }
 
-// RoleHolders reads the sessions that hold an issue's Legion roles, as the
-// Legion daemon last published them, in workflow order; none when no session
-// holds a role, as for an issue Legion does not run.
+// RoleHolders reads the sessions that hold an issue's Legion roles, one for
+// each role, in Dispatch's order; none when no session holds a role, as for an
+// issue Legion does not run. Of several sessions with one role, the holder is
+// the one that works a step, then the one recorded last.
 func (c *Client) RoleHolders(ctx context.Context, key string) ([]RoleHolder, error) {
 	key, err := NormalizeIssueKey(key)
 	if err != nil {
 		return nil, err
 	}
-	var answer struct {
-		Holders []RoleHolder `json:"holders"`
+	type grant struct {
+		RoleHolder
+		WorksStep  bool      `json:"works_step"`
+		RecordedAt time.Time `json:"recorded_at"`
 	}
-	if err := c.get(ctx, "role_holders", "/api/v1/issues/"+key+"/role-holders", nil, &answer); err != nil {
+	var answer struct {
+		// Holders is not in the answer to a caller who may not see them.
+		Holders *[]grant `json:"holders"`
+	}
+	if err := c.get(ctx, "role_holders", apiRoot+"issues/"+key+"/runs", &answer); err != nil {
 		return nil, err
 	}
-	return answer.Holders, nil
+	if answer.Holders == nil {
+		return nil, errors.New("dispatch: the role_holders answer holds no holders")
+	}
+	var kept []grant
+	for _, g := range *answer.Holders {
+		i := slices.IndexFunc(kept, func(k grant) bool { return k.Role == g.Role })
+		switch {
+		case i < 0:
+			kept = append(kept, g)
+		case g.WorksStep != kept[i].WorksStep:
+			if g.WorksStep {
+				kept[i] = g
+			}
+		case cmp.Or(g.RecordedAt.Compare(kept[i].RecordedAt), cmp.Compare(g.Session, kept[i].Session)) > 0:
+			kept[i] = g
+		}
+	}
+	holders := make([]RoleHolder, 0, len(kept))
+	for _, k := range kept {
+		holders = append(holders, k.RoleHolder)
+	}
+	return holders, nil
 }
 
 // DocumentText reads an issue document's markdown by its slug.
@@ -344,13 +397,11 @@ func (c *Client) DocumentText(ctx context.Context, key, slug string) (string, er
 	if !slugPattern.MatchString(slug) || strings.Contains(slug, "..") {
 		return "", fmt.Errorf("dispatch: %q is no document slug", slug)
 	}
-	var answer struct {
-		Markdown string `json:"markdown"`
-	}
-	if err := c.get(ctx, "document", "/api/v1/issues/"+key+"/artifacts/"+slug+"/text", nil, &answer); err != nil {
+	found, err := c.findDocument(ctx, &reference{issue: key, slug: slug}, "text")
+	if err != nil {
 		return "", err
 	}
-	return answer.Markdown, nil
+	return found.text()
 }
 
 // NormalizeIssueKey checks that key is PROJECT-NUMBER (ErrBadIssueKey) and
@@ -363,18 +414,27 @@ func NormalizeIssueKey(key string) (string, error) {
 	return strings.ToUpper(key), nil
 }
 
-// get reads path into into. Its errors name route, never path. The status
-// is read before the body: an answer that is no success is an APIError even
-// when its body never comes (a 503 whose body stalls to the call's end), so
-// a refusal is never taken for an answer that did not come.
-func (c *Client) get(ctx context.Context, route, path string, params url.Values, into any) error {
+// authorize gives a request the token and the program's name.
+func (c *Client) authorize(request *http.Request) {
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	if c.UserAgent != "" {
+		request.Header.Set("User-Agent", c.UserAgent)
+	}
+}
+
+// get reads path, with its query, into into. Its errors name route, never
+// path. The status is read before the body: an answer that is no success is an
+// APIError even when its body never comes (a 503 whose body stalls to the
+// call's end), so a refusal is never taken for an answer that did not come.
+func (c *Client) get(ctx context.Context, route, path string, into any) error {
+	path, query, _ := strings.Cut(path, "?")
 	target := c.base.JoinPath(path)
-	target.RawQuery = params.Encode()
+	target.RawQuery = query
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), http.NoBody)
 	if err != nil {
 		return fmt.Errorf("dispatch: build the %s call: %w", route, withoutURL(err))
 	}
-	request.Header.Set("Authorization", "Bearer "+c.token)
+	c.authorize(request)
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {

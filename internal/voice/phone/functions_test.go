@@ -25,11 +25,12 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
 	}{
-		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/asks/ask-0001/answer", map[string]string{"selected": `["Cut the hosted query service"]`}},
-		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/answer", map[string]string{"text": `"Neither: ask me next week.\n\n(by voice)"`}},
-		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/answer", map[string]string{"selected": `["Approve"]`}},
-		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/answer",
+		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/asks/ask-0001/state", map[string]string{"state": `"answered"`, "selected": `["Cut the hosted query service"]`}},
+		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/state", map[string]string{"text": `"Neither: ask me next week.\n\n(by voice)"`}},
+		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/state", map[string]string{"selected": `["Approve"]`}},
+		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/state",
 			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(by voice)"`}},
+		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/asks/ask-0001/state", map[string]string{"state": `"declined"`, "reason": `"Not mine.\n\n(by voice)"`}},
 		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
 			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
 		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
@@ -37,11 +38,10 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		{"a question to an agent by session", "ask_agent", `{"agent":"11111111-aaaa-bbbb-cccc-000000000001","text":"How far?"}`, watch, map[string]string{"delivery": `"btw"`}},
 		{"an issue", "file_issue", `{"project":"work","title":"Fix the page","body":"It is blank."}`, "/issues",
 			map[string]string{"project": `"WORK"`, "title": `"Fix the page"`, "actor": sessionActor}},
-		{"a declined ask", "decline_ask", `{"ask":"a1","note":"Later."}`, "/asks/ask-0001/decline", map[string]string{"note": `"Later.\n\n(by voice)"`}},
-		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v1/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
+		{"a comment edit", "dispatch_api", `{"method":"patch","path":"/api/v2/comments/comment-1","body":"{\"body\":\"Updated.\"}"}`, "/comments/comment-1",
 			map[string]string{"body": `"Updated."`}},
-		{"a caller-supplied actor", "dispatch_api", `{"method":"post","path":"/api/v1/issues/WORK-7/status-change","body":{"status":"done","actor":{"id":"example-session","kind":"session"}}}`,
-			"/issues/WORK-7/status-change", map[string]string{"status": `"done"`, "actor": `{"id":"example-session","kind":"session"}`}},
+		{"a caller-supplied actor", "dispatch_api", `{"method":"patch","path":"/api/v2/issues/WORK-7","body":{"status":"done","actor":{"id":"example-session","kind":"session"}}}`,
+			"/issues/WORK-7", map[string]string{"status": `"done"`, "actor": `{"id":"example-session","kind":"session"}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStandIn()
@@ -424,8 +424,12 @@ func TestARetriedWriteIsToldRight(t *testing.T) {
 		want   tools.Status
 	}{
 		{http.MethodPatch, 200, "", tools.StatusOK},
+		{http.MethodPut, 200, "", tools.StatusOK},
 		{http.MethodDelete, 409, "POST_DELETED", tools.StatusOK},
 		{http.MethodDelete, 404, "COMMENT_NOT_FOUND", tools.StatusOK},
+		{http.MethodDelete, 404, "NO_ROUTE", tools.StatusUnknown},
+		{http.MethodDelete, 404, "", tools.StatusUnknown},
+		{http.MethodDelete, 410, "API_V1_ENDED", tools.StatusUnknown},
 		{http.MethodDelete, 409, "DELETE_CONTENDED", tools.StatusUnknown},
 	} {
 		method := tc.method
@@ -439,12 +443,12 @@ func TestARetriedWriteIsToldRight(t *testing.T) {
 			_, _ = io.WriteString(w, `{"code":"`+tc.code+`"}`)
 			return true
 		}
-		r := call(t, testFunctions(t, s), "dispatch_api", `{"method":"`+method+`","path":"/api/v1/comments/c1","body":{"body":"Hi."}}`)
+		r := call(t, testFunctions(t, s), "dispatch_api", `{"method":"`+method+`","path":"/api/v2/comments/c1","body":{"body":"Hi."}}`)
 		if r.Status != tc.want || len(keys) != 2 {
 			t.Errorf("%s answered %d %s = %+v after %d tries, want %s after 2", method, tc.second, tc.code, r, len(keys), tc.want)
 		}
-		if method == http.MethodPatch && (keys[0] == "" || keys[0] != keys[1]) {
-			t.Errorf("the tries of PATCH had keys %q, want one key", keys)
+		if method != http.MethodDelete && (keys[0] == "" || keys[0] != keys[1]) {
+			t.Errorf("the tries of %s had keys %q, want one key", method, keys)
 		}
 	}
 }
@@ -598,12 +602,27 @@ func TestTheVerdictIsWhatSamiSaid(t *testing.T) {
 	}
 }
 
-// TestRoutesAreFoundByWords fails if dispatch_routes does not find a route
-// by the words of its path and description, or lists one with none of them.
+// TestRoutesAreFoundByWords fails if dispatch_routes does not find, among
+// Dispatch's own, the route that the words describe, or lists one with none of
+// them. A short word is one of them only as a word of its own: "PR" is not in
+// "priority".
 func TestRoutesAreFoundByWords(t *testing.T) {
-	r := call(t, testFunctions(t, newStandIn()), "dispatch_routes", `{"query":"change an issue's status"}`)
-	if !strings.Contains(r.Output, "status-change") || strings.Contains(r.Output, "/people") {
-		t.Fatalf("dispatch_routes = %+v, want the status route alone", r)
+	f := testFunctions(t, newStandIn())
+	for _, query := range []string{"change an issue's status", "change an issue's priority", "or"} {
+		r := call(t, f, "dispatch_routes", `{"query":"`+query+`"}`)
+		var out struct{ Routes []route }
+		if err := json.Unmarshal([]byte(r.Output), &out); err != nil {
+			t.Fatal(err)
+		}
+		found := func(method, path string) bool {
+			return slices.ContainsFunc(out.Routes, func(r route) bool { return r.Method == method && r.Path == path })
+		}
+		if !found("PATCH", "/api/v2/issues/{key}") || found("GET", "/api/v2/users") {
+			t.Errorf("%s: dispatch_routes = %+v, want the change of an issue and not the users", query, r)
+		}
+	}
+	if r := call(t, f, "dispatch_routes", `{"query":"PR"}`); r.Status == tools.StatusError || strings.Contains(r.Output, `"PATCH"`) {
+		t.Errorf("PR: dispatch_routes = %+v, want no route that names only a priority", r)
 	}
 }
 

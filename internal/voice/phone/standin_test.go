@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -30,8 +33,9 @@ type standInComment struct {
 	Author Author `json:"author"`
 }
 
-// standIn is a Dispatch the tests drive: an Inbox of two asks, three agent
-// sessions, and every write it was sent.
+// standIn is a Dispatch the tests drive: an Inbox of two asks, four agent
+// sessions, and every write it was sent. As the real one, it serves no address
+// outside /api/v2 and refuses a query key that a route does not declare.
 type standIn struct {
 	mu       sync.Mutex
 	asks     []Ask
@@ -45,11 +49,17 @@ type standIn struct {
 	delivery string
 	// noAgents has the list of agents fail.
 	noAgents bool
+	// noReplies, when set, runs as the replies to a message are read, and has
+	// the read refused.
+	noReplies func()
 	// beforeRead, when set, runs as something is read, before the answer.
 	beforeRead func(path string)
 	// hold, when set, is waited on by each write before it is taken.
 	hold chan struct{}
 }
+
+// servedWrites are the writes of /api/v2 that the phone makes.
+var servedWrites = regexp.MustCompile(`^(POST /issues(/[\w-]+/comments)?|POST /agents/[\w-]+/messages|PUT /asks/[\w-]+/state|PATCH /(issues|comments)/[\w-]+|DELETE /comments/[\w-]+)$`)
 
 func newStandIn() *standIn {
 	text := "2026-12-30T10:00:00Z"
@@ -62,7 +72,11 @@ func newStandIn() *standIn {
 }
 
 func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
+	path, ok := strings.CutPrefix(r.URL.Path, "/api/v2")
+	if !ok {
+		refuse(w, http.StatusGone, "API_V1_ENDED")
+		return
+	}
 	s.mu.Lock()
 	before := s.beforeRead
 	s.mu.Unlock()
@@ -70,44 +84,65 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		before(path)
 	}
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	// list answers rows as the only page of a list.
+	list := func(rows ...any) {
+		out(map[string]any{"items": rows, "total": len(rows), "limit": 200, "offset": 0})
+	}
 	if r.Method == http.MethodGet {
+		declared := map[string][]string{"/me/inbox": {"waiting_on", "type"}, "/users": {"limit", "offset"}, "/agents": {"limit", "after"}}[path]
+		if strings.HasPrefix(path, "/asks/") {
+			declared = []string{"include"}
+		}
+		for key := range r.URL.Query() {
+			if !slices.Contains(declared, key) {
+				refuse(w, http.StatusBadRequest, "QUERY_KEY_UNKNOWN")
+				return
+			}
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch {
-		case path == "/inbox" || path == "/asks":
-			out(s.asks)
-		case path == "/people":
-			out([]Person{{Name: "Kim Example", Email: "kim@example.test"}, {Email: "lee@example.test"}})
+		case path == "/me/inbox":
+			var rows []any
+			for i := range s.asks {
+				rows = append(rows, map[string]any{"kind": "ask", "type": s.asks[i].Kind, "ask": withThread(&s.asks[i])})
+			}
+			list(rows...)
+		case path == "/users":
+			list(map[string]any{"login": "kim@example.test", "name": "Kim Example"}, map[string]any{"login": "lee@example.test", "name": nil})
 		case path == "/agents" && s.noAgents:
 			w.WriteHeader(http.StatusBadGateway)
 		case path == "/agents":
-			out([]Agent{
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WATCH: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000002", Title: "BUILD: service", State: "live", LastActivity: "2027-01-01T11:00:00Z"},
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000003", Title: "BUILD: site", State: "live", LastActivity: "2027-01-01T09:00:00Z"},
-				{SessionID: "11111111-aaaa-bbbb-cccc-000000000004", Title: "Legion tester · ISSUE-9", State: "live", LastActivity: "2027-01-01T12:00:00Z"},
-			})
+			list(Agent{SessionID: "11111111-aaaa-bbbb-cccc-000000000001", Title: "WATCH: oversee the fleet", State: "live", LastActivity: "2027-01-01T10:00:00Z"},
+				Agent{SessionID: "11111111-aaaa-bbbb-cccc-000000000002", Title: "BUILD: service", State: "live", LastActivity: "2027-01-01T11:00:00Z"},
+				Agent{SessionID: "11111111-aaaa-bbbb-cccc-000000000003", Title: "BUILD: site", State: "live", LastActivity: "2027-01-01T09:00:00Z"},
+				Agent{SessionID: "11111111-aaaa-bbbb-cccc-000000000004", Title: "Legion tester · ISSUE-9", State: "live", LastActivity: "2027-01-01T12:00:00Z"})
 		case strings.HasPrefix(path, "/asks/"):
 			for i := range s.asks {
 				if s.asks[i].ID == strings.TrimPrefix(path, "/asks/") {
-					out(s.asks[i])
+					if r.URL.Query().Get("include") == "thread" {
+						out(withThread(&s.asks[i]))
+					} else {
+						out(s.asks[i])
+					}
 					return
 				}
 			}
-			http.NotFound(w, r)
-		case strings.HasPrefix(path, "/api/v2/comments/"):
-			if comment, ok := s.comments[strings.TrimPrefix(path, "/api/v2/comments/")]; ok {
+			refuse(w, http.StatusNotFound, "ASK_NOT_FOUND")
+		case strings.HasPrefix(path, "/comments/") && s.noReplies != nil:
+			s.noReplies()
+			refuse(w, http.StatusGone, "API_V1_ENDED")
+		case strings.HasPrefix(path, "/comments/"):
+			id := strings.TrimPrefix(path, "/comments/")
+			if comment, ok := s.comments[id]; ok {
 				out(comment)
 				return
 			}
-			http.NotFound(w, r)
-		case strings.HasPrefix(path, "/messages/"):
-			out(map[string]any{"replies": s.replies})
+			out(map[string]any{"id": id, "replies": append([]ConversationReply{}, s.replies...)})
 		case path == "":
-			out(map[string]any{"routes": []route{{Method: "POST", Path: "/api/v1/issues/{key}/status-change", Description: "Write the status of an issue."},
-				{Method: "GET", Path: "/api/v1/people", Description: "List the people."}}})
+			recorded(w, "routes.json")
 		default:
-			http.NotFound(w, r)
+			refuse(w, http.StatusNotFound, "NO_ROUTE")
 		}
 		return
 	}
@@ -123,18 +158,20 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != nil && fail(w, r) {
 		return
 	}
-	if r.Method == http.MethodPost && (path == "/issues" || strings.HasPrefix(path, "/issues/") &&
-		(strings.HasSuffix(path, "/comments") || strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/status-change"))) {
+	if strings.HasPrefix(path, "/issues") && (r.Method == http.MethodPost || r.Method == http.MethodPatch) {
 		actor, _ := got.Body["actor"].(map[string]any)
 		id, _ := actor["id"].(string)
 		if actor["kind"] != "session" || strings.TrimSpace(id) == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"code":"ACTOR_KIND","error":"bearer callers require actor.kind session"}`)
+			refuse(w, http.StatusBadRequest, "ACTOR_KIND")
 			return
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !servedWrites.MatchString(r.Method + " " + path) {
+		refuse(w, http.StatusNotFound, "NO_ROUTE")
+		return
+	}
 	if r.Method == http.MethodDelete && strings.HasPrefix(path, "/comments/") {
 		for i, original := range s.writes {
 			if original.Method != http.MethodPost || !strings.HasSuffix(original.Path, "/comments") || path != fmt.Sprintf("/comments/comment-%d", i+1) {
@@ -143,14 +180,14 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			author, _ := original.Body["actor"].(map[string]any)
 			actor, _ := got.Body["actor"].(map[string]any)
 			if author["kind"] != actor["kind"] || author["id"] != actor["id"] {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = io.WriteString(w, `{"code":"NOT_AUTHOR","error":"only the comment author may delete it"}`)
+				refuse(w, http.StatusForbidden, "NOT_AUTHOR")
 				return
 			}
 			break
 		}
 	}
-	if strings.HasSuffix(path, "/answer") {
+	answers := got.Body["state"] == "answered"
+	if answers {
 		for i := range s.asks {
 			a := &s.asks[i]
 			if !strings.Contains(path, a.ID) {
@@ -161,13 +198,12 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case *a.EditedAt != got.Body["expected_edited_at"]:
 				code = "ASK_EDITED"
 			case a.Answer != nil && at == nil:
-				code = "ASK_CLOSED"
+				code = "ASK_ANSWERED"
 			case a.Answer != nil && at != *a.Answer.At:
 				code = "ASK_ANSWER_CHANGED"
 			}
 			if code != "" {
-				w.WriteHeader(http.StatusConflict)
-				_, _ = fmt.Fprintf(w, `{"code":%q,"error":"no"}`, code)
+				refuse(w, http.StatusConflict, code)
 				return
 			}
 			at := fmt.Sprintf("2027-01-01T10:00:%02dZ", len(s.writes))
@@ -180,7 +216,7 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.writes = append(s.writes, got)
 	n := len(s.writes)
 	switch {
-	case strings.HasSuffix(path, "/answer"):
+	case answers:
 		out(map[string]any{"id": strings.Split(path, "/")[2], "state": "answered", "answer": map[string]any{"selected": got.Body["selected"], "text": cmp.Or(got.Body["text"], any(nil))}})
 	case strings.HasSuffix(path, "/messages"):
 		out(map[string]any{"id": fmt.Sprintf("msg-%d", n), "deliveries": []map[string]any{{"attempt": 1, "state": cmp.Or(s.delivery, "sent"), "error": "no such session"}}})
@@ -192,6 +228,28 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		out(map[string]any{"ok": true})
 	}
+}
+
+// withThread is ask a with a thread that nobody replied in.
+func withThread(a *Ask) Ask {
+	answer := *a
+	answer.Thread = &Thread{Replies: []Reply{}}
+	return answer
+}
+
+// refuse answers a request with a refusal in the form of /api/v2.
+func refuse(w http.ResponseWriter, status int, code string) {
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"type":"about:blank","title":%q,"status":%d,"detail":"no","code":%q,"error":"no"}`, http.StatusText(status), status, code)
+}
+
+// recorded answers with an answer of production, its personal data replaced.
+func recorded(w http.ResponseWriter, name string) {
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		panic(err)
+	}
+	_, _ = w.Write(data)
 }
 
 func (s *standIn) commentRecipients(body map[string]any) []string {

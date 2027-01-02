@@ -21,15 +21,15 @@ func TestDuplicateAskCallCannotWriteAfterCancellation(t *testing.T) {
 	var reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /api/v1/people":
+		case "GET /api/v2/users":
 			reads.Add(1)
 			entered <- struct{}{}
 			select {
 			case <-release:
-				_, _ = w.Write([]byte(`[{"name":null,"email":"sam@example.test"}]`))
+				_, _ = w.Write([]byte(`{"items":[{"login":"sam@example.test","name":null}],"total":1,"limit":200,"offset":0}`))
 			case <-r.Context().Done():
 			}
-		case "POST /api/v1/issues/TEST-1/asks":
+		case "POST /api/v2/issues/TEST-1/asks":
 			var body struct {
 				AskedOf string `json:"asked_of"`
 			}

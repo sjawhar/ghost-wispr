@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -87,6 +88,10 @@ func (f *Functions) Names(ctx context.Context) []string {
 			names = append(names, name)
 		}
 	}
+	var all []Agent
+	var agentsErr error
+	var agents sync.WaitGroup
+	agents.Go(func() { all, agentsErr = f.directory(ctx) })
 	people, err := f.cfg.Dispatch.People(ctx)
 	if err != nil {
 		f.logf("phone: no people's names to listen for: %v", err)
@@ -98,9 +103,9 @@ func (f *Functions) Names(ctx context.Context) []string {
 		}
 		add(first)
 	}
-	all, err := f.directory(ctx)
-	if err != nil {
-		f.logf("phone: no agents' names to listen for: %v", err)
+	agents.Wait()
+	if agentsErr != nil {
+		f.logf("phone: no agents' names to listen for: %v", agentsErr)
 	}
 	named, _ := findAgents(all, "")
 	for i := range named {
@@ -203,6 +208,7 @@ func (f *Functions) watchReplies(id string, to Agent) {
 	ticker := time.NewTicker(f.cfg.ReplyPoll)
 	defer ticker.Stop()
 	end := time.After(f.cfg.ReplyWatch)
+	failure := ""
 	for {
 		select {
 		case <-f.ctx.Done():
@@ -215,8 +221,13 @@ func (f *Functions) watchReplies(id string, to Agent) {
 		replies, err := f.cfg.Dispatch.Replies(ctx, id)
 		cancel()
 		if err != nil {
+			if err.Error() != failure {
+				failure = err.Error()
+				f.logf("phone: cannot read the replies to message %s, and goes on trying: %v", id, err)
+			}
 			continue
 		}
+		failure = ""
 		for _, r := range replies {
 			f.mu.Lock()
 			seen := f.seen[r.ID]

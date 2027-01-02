@@ -24,8 +24,8 @@ func TestPhoneFilesAndUndoesATitleOnlyIssue(t *testing.T) {
 		t.Fatalf("undo the filing: %+v", r)
 	}
 	if got := s.took(); len(got) != 3 || got[0].Path != "/issues" || got[0].Body["spec"] != f.cfg.Signature || got[0].Body["unassigned"] != nil ||
-		got[1].Path != "/issues/WORK-7/messages" || got[1].Body["body"] != "Filed by mistake and taken back.\n\n"+f.cfg.Signature ||
-		got[2].Path != "/issues/WORK-7/status-change" || got[2].Body["status"] != "done" {
+		got[1].Path != "/issues/WORK-7/comments" || got[1].Body["body"] != "Filed by mistake and taken back.\n\n"+f.cfg.Signature ||
+		got[2].Method != http.MethodPatch || got[2].Path != "/issues/WORK-7" || got[2].Body["status"] != "done" {
 		t.Fatalf("Dispatch took %+v, want a signed filing using the default assignee, a signed reason and closure", got)
 	}
 }
@@ -37,8 +37,8 @@ func TestPhoneClosesAnIssueAsTheVoiceSession(t *testing.T) {
 		t.Fatalf("close the issue: %v", err)
 	}
 	got := s.took()
-	if len(got) != 2 || got[0].Path != "/issues/WORK-7/messages" || got[1].Path != "/issues/WORK-7/status-change" {
-		t.Fatalf("close sent %+v, want a withdrawal message followed by a status change", got)
+	if len(got) != 2 || got[0].Path != "/issues/WORK-7/comments" || got[1].Method != http.MethodPatch || got[1].Path != "/issues/WORK-7" {
+		t.Fatalf("close sent %+v, want a withdrawal comment followed by a status change", got)
 	}
 	const want = `{"id":"ghost-wispr-phone","kind":"session","origin":{"session_title":"(by voice)"}}`
 	for _, write := range got {
@@ -161,7 +161,7 @@ func TestPhoneUndoAfterARepeatedFilingTakesBackTheIssue(t *testing.T) {
 	if r := call(t, f, "undo", `{}`); r.Status != tools.StatusOK {
 		t.Fatalf("undo after repeated filing: %+v", r)
 	}
-	if got := s.took(); len(got) != 3 || got[2].Path != "/issues/WORK-7/status-change" {
+	if got := s.took(); len(got) != 3 || got[2].Method != http.MethodPatch || got[2].Path != "/issues/WORK-7" {
 		t.Fatalf("writes: %+v, want one filing and its closure", got)
 	}
 }
@@ -603,7 +603,7 @@ func TestPhoneFilingInAnotherProjectKeepsItsReceipt(t *testing.T) {
 }
 
 func TestPhoneDispatchAPICannotFileAnIssue(t *testing.T) {
-	for _, route := range []string{"/api/v1/issues", "/api/v1/issues?from=phone", "/api/v1/i%73sues", "/api/v1//issues/", "/api/v2/issues"} {
+	for _, route := range []string{"/api/v2/issues", "/api/v2/issues?from=phone", "/api/v2/i%73sues", "/api/v2//issues/", "/api/v2/issues#x", "/api/v1/issues"} {
 		t.Run(route, func(t *testing.T) {
 			s := newStandIn()
 			f := testFunctions(t, s)

@@ -122,7 +122,7 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		Assignee json.RawMessage `json:"assignee"`
 		Route    json.RawMessage `json:"route"`
 	}
-	err = c.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
+	err = c.write(ctx, http.MethodPost, apiRoot+"issues", body, &answer, n.Parent != "")
 	if err != nil {
 		return Created{}, err
 	}
@@ -149,7 +149,7 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	var answer struct {
 		ID string `json:"id"`
 	}
-	err = c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/comments", struct {
+	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
 		Body  string     `json:"body"`
 		Actor writeActor `json:"actor"`
 	}{quotePartyAddresses(body), actor}, &answer, false)
@@ -181,7 +181,7 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 		ID              string `json:"id"`
 		WaitingOnPerson string `json:"waiting_on_person"`
 	}
-	err = c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/asks", struct {
+	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/asks", struct {
 		Question string     `json:"question"`
 		AskedOf  string     `json:"asked_of"`
 		Actor    writeActor `json:"actor"`
@@ -208,7 +208,7 @@ func (c *Client) DeleteComment(ctx context.Context, id string) error {
 	if !validSlug(id) {
 		return errors.New("dispatch: invalid comment id")
 	}
-	return c.write(ctx, http.MethodDelete, "/api/v1/comments/"+id, struct {
+	return c.write(ctx, http.MethodDelete, apiRoot+"comments/"+id, struct {
 		Actor writeActor `json:"actor"`
 	}{actor}, nil, false)
 }
@@ -222,8 +222,8 @@ func (c *Client) RetractAsk(ctx context.Context, id string) error {
 	if !validSlug(id) {
 		return errors.New("dispatch: invalid ask id")
 	}
-	return c.write(ctx, http.MethodPost, "/api/v1/asks/"+id+"/resolve", struct {
-		Kind   string     `json:"kind"`
+	return c.write(ctx, http.MethodPut, apiRoot+"asks/"+id+"/state", struct {
+		State  string     `json:"state"`
 		Reason string     `json:"reason"`
 		Actor  writeActor `json:"actor"`
 	}{"retracted", "undone in the room", actor}, nil, false)
@@ -240,7 +240,7 @@ func (c *Client) CloseIssue(ctx context.Context, key, reason string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/messages", struct {
+	if err := c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/comments", struct {
 		Body  string     `json:"body"`
 		Actor writeActor `json:"actor"`
 	}{quotePartyAddresses(reason), actor}, nil, false); err != nil {
@@ -250,7 +250,7 @@ func (c *Client) CloseIssue(ctx context.Context, key, reason string) error {
 	if err != nil {
 		return err
 	}
-	return c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/status-change", struct {
+	return c.write(ctx, http.MethodPatch, apiRoot+"issues/"+key, struct {
 		Status string     `json:"status"`
 		Actor  writeActor `json:"actor"`
 	}{"done", actor}, nil, false)
@@ -265,7 +265,7 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	if err != nil {
 		return fmt.Errorf("dispatch: build write: %w", withoutURL(err))
 	}
-	request.Header.Set("Authorization", "Bearer "+c.token)
+	c.authorize(request)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)

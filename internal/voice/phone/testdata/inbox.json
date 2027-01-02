@@ -1,0 +1,603 @@
+{
+ "items": [
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-02T09:00:00Z",
+   "ask": {
+    "id": "none",
+    "issue_key": "WORK-9",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-02T09:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": null,
+    "resolved_priority": null,
+    "priority_from": null,
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-9",
+     "title": "Paint the door",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  },
+  {
+   "kind": "thread",
+   "type": "thread",
+   "at": "2027-01-02T08:30:00Z",
+   "thread": {}
+  },
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-02T08:00:00Z",
+   "ask": {
+    "id": "own-3",
+    "issue_key": "WORK-3",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-01T08:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": 3,
+    "resolved_priority": 3,
+    "priority_from": "WORK-3",
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [
+      {
+       "id": "reply-1",
+       "issue_key": "WORK-3",
+       "artifact_id": null,
+       "author": {
+        "kind": "session",
+        "id": "00000000-0000-7000-8000-00000000000a",
+        "origin": {
+         "host": "omp",
+         "machine": "machine-1",
+         "cwd": "/work",
+         "session_title": "BUILD: service"
+        }
+       },
+       "body": "Both are in stock.",
+       "anchor": null,
+       "reply_to": null,
+       "answers": null,
+       "ask_id": "own-3",
+       "turn": null,
+       "resolved": false,
+       "resolved_by": null,
+       "resolved_at": null,
+       "edited_at": null,
+       "deleted_at": null,
+       "deleted_by": null,
+       "suggestion": null,
+       "created_at": "2027-01-01T09:00:00Z",
+       "mentions": [],
+       "deliveries": [],
+       "reply_block": null
+      },
+      {
+       "id": "reply-2",
+       "issue_key": "WORK-3",
+       "artifact_id": null,
+       "author": {
+        "kind": "session",
+        "id": "00000000-0000-7000-8000-00000000000a",
+        "origin": {
+         "host": "omp",
+         "machine": "machine-1",
+         "cwd": "/work",
+         "session_title": "BUILD: service"
+        }
+       },
+       "body": "The brass one costs more.",
+       "anchor": null,
+       "reply_to": null,
+       "answers": null,
+       "ask_id": "own-3",
+       "turn": null,
+       "resolved": false,
+       "resolved_by": null,
+       "resolved_at": null,
+       "edited_at": null,
+       "deleted_at": null,
+       "deleted_by": null,
+       "suggestion": null,
+       "created_at": "2027-01-02T08:00:00Z",
+       "mentions": [],
+       "deliveries": [],
+       "reply_block": null
+      }
+     ],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-3",
+     "title": "Oil the hinges",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  },
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-02T07:00:00Z",
+   "ask": {
+    "id": "an-agents-turn",
+    "issue_key": "WORK-4",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-02T07:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "agent",
+    "waiting_on_person": "lee@example.test",
+    "priority": 0,
+    "resolved_priority": 0,
+    "priority_from": "WORK-4",
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-4",
+     "title": "Order the keys",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  },
+  {
+   "kind": "ask",
+   "type": "approval",
+   "at": "2027-01-02T06:00:00Z",
+   "ask": {
+    "id": "none-on-a-document",
+    "issue_key": null,
+    "artifact_id": "doc-1",
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "approval",
+    "question": "Approve the plan for the door.",
+    "options": [
+     {
+      "id": "o1",
+      "label": "Approve"
+     },
+     {
+      "id": "o2",
+      "label": "Request changes"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-02T06:00:00Z",
+    "edited_at": "2027-01-02T06:30:00Z",
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": null,
+    "resolved_priority": null,
+    "priority_from": null,
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "approval": {
+     "artifact_id": "doc-1",
+     "name": "spec.md",
+     "version": 4,
+     "requested_version": 4,
+     "documents": [
+      {
+       "artifact_id": "doc-1",
+       "name": "spec.md",
+       "version": 4,
+       "requested_version": 4
+      },
+      {
+       "artifact_id": "doc-2",
+       "name": "verification.md",
+       "version": 2,
+       "requested_version": 2
+      }
+     ]
+    },
+    "document": {
+     "project": "WORK",
+     "slug": "spec-md",
+     "name": "spec.md"
+    }
+   }
+  },
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-02T05:00:00Z",
+   "ask": {
+    "id": "own-1",
+    "issue_key": "WORK-5",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-02T05:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": 1,
+    "resolved_priority": 1,
+    "priority_from": "WORK-5",
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-5",
+     "title": "Hang the door",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  },
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-02T04:00:00Z",
+   "ask": {
+    "id": "own-1-older",
+    "issue_key": "WORK-6",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-02T04:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": 1,
+    "resolved_priority": 1,
+    "priority_from": "WORK-6",
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-6",
+     "title": "Order the door",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  },
+  {
+   "kind": "ask",
+   "type": "question",
+   "at": "2027-01-01T03:00:00Z",
+   "ask": {
+    "id": "inherits-0",
+    "issue_key": "WORK-8",
+    "artifact_id": null,
+    "block_id": null,
+    "author": {
+     "kind": "session",
+     "id": "00000000-0000-7000-8000-00000000000a",
+     "origin": {
+      "host": "omp",
+      "machine": "machine-1",
+      "cwd": "/work",
+      "session_title": "BUILD: service"
+     }
+    },
+    "kind": "question",
+    "question": "Which latch do we buy?",
+    "options": [
+     {
+      "id": "o1",
+      "label": "The steel one"
+     },
+     {
+      "id": "o2",
+      "label": "The brass one"
+     }
+    ],
+    "multiple": false,
+    "urgency": "med",
+    "anchor": null,
+    "state": "open",
+    "answer": null,
+    "created_at": "2027-01-01T03:00:00Z",
+    "edited_at": null,
+    "asked_of": null,
+    "asked_of_by": null,
+    "asked_of_at": null,
+    "revision": 1,
+    "opened_event_id": 100,
+    "referenced_by_count": 0,
+    "question_document": null,
+    "waiting_on": "human",
+    "waiting_on_person": "lee@example.test",
+    "priority": null,
+    "resolved_priority": 0,
+    "priority_from": "WORK-7",
+    "last_reply": null,
+    "snoozed_until": null,
+    "thread": {
+     "replies": [],
+     "edits": [],
+     "answers": [],
+     "followers": [],
+     "claimant": null,
+     "route": null,
+     "route_status": null,
+     "route_holder": null,
+     "route_status_reason": null
+    },
+    "issue": {
+     "key": "WORK-8",
+     "title": "Broken latch",
+     "status": "in_progress",
+     "assignee": "lee@example.test"
+    }
+   }
+  }
+ ],
+ "counts": {
+  "asks_waiting": 6,
+  "threads_unread": 0,
+  "needs_you": 6,
+  "by_type": {
+   "question": 5,
+   "decision": 0,
+   "approval": 1,
+   "thread": 0
+  }
+ },
+ "total": 8
+}

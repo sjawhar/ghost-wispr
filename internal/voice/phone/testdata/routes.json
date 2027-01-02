@@ -1,0 +1,142 @@
+{
+ "docs": "skill://using-dispatch",
+ "total": 9,
+ "limit": 9,
+ "offset": 0,
+ "items": [
+  {
+   "method": "GET",
+   "path": "/api/v2/artifacts/{id}/changes",
+   "auth": "any",
+   "scopes": [],
+   "description": "What changed between two stored versions of one document, version_from=<n>&version_to=<m>: both versions read from their stored markdown with every ask block cut out, so the block index's deferred pass is never waited for. Exactly one of three holds: decision_only, true when the two stored texts dif",
+   "resource": "changes",
+   "kind": "report",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/design-gate-changes",
+   "auth": "any",
+   "scopes": [],
+   "description": "The changes of issues' design-gate records in a UTC day, oldest first by changed_at and then id: each change's id, its issue and when it changed. An issue's record is its design gates and its publication's open; a write that leaves the record as it was, a republish, is no change. The changes of an i",
+   "resource": "design-gate-changes",
+   "kind": "report",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v2/issues/{key}",
+   "auth": "any",
+   "scopes": [],
+   "description": "Change an issue, a bearer naming its session in actor: title (over 1000 characters is 400 CAP_EXCEEDED), status, priority, labels (or labels_add, which adds to the labels the issue holds when the write commits rather than replacing them; not with labels), route, parent, needs, blocked_by, advances (",
+   "resource": "issues",
+   "kind": "item",
+   "key": "{key}",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/issues/{key}/handoffs",
+   "auth": "any",
+   "scopes": [],
+   "description": "List an issue's handoffs, a closed issue's too, each with check_states_serial only where a handoff another release wrote stores one: this build stores none, so the member is absent from every handoff it writes; and step_session where the handoff stores one (a handoff the issue's own Legion daemon wr",
+   "resource": "handoffs",
+   "kind": "collection",
+   "key": "{id}",
+   "time_fields": [],
+   "position": null,
+   "list": {
+    "default_limit": 50,
+    "max_limit": 200,
+    "min_limit": 1
+   },
+   "cross_project": false
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/issues/{key}/handoffs/bodies",
+   "auth": "any",
+   "scopes": [],
+   "description": "The bodies of the issue's handoffs ?ids= names, comma-separated, 1 to 20 whole uuids, in one answer: {bodies: [{id, body}], left: [id]}. bodies holds one entry for each id answered, in the order asked, body the text as stored, or null for an id that is no handoff of this issue, another issue's hando",
+   "resource": "bodies",
+   "kind": "report",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v2/issues/{key}/plans/{id}",
+   "auth": "any",
+   "scopes": [],
+   "description": "Select a task plan under the original issue. Each runnable task has one role. Needs can name local tasks, selected tasks in other issues, or whole issues. A task can keep a need into another issue that it holds in the selected plan. Dispatch adds a new need into another issue, of a task or of a whol",
+   "resource": "plans",
+   "kind": "item",
+   "key": "{id}",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "POST",
+   "path": "/api/v2/issues/{key}/status-writes",
+   "auth": "any",
+   "scopes": [],
+   "description": "Write an issue's status as PATCH /api/v2/issues/{key} writes it, marked with a UUID of the caller's own that the write stores on its own issue event, so the caller can tell that event from any other write's. The body is {status, expected_sequence, write_id, actor}, a bearer naming its session in act",
+   "resource": "status-writes",
+   "kind": "collection",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/users",
+   "auth": "any",
+   "scopes": [],
+   "description": "Everyone who has signed in, by lowercase email, each {login, name}: the assignee picker's options, and the directory of people. name is null until a sign-in supplies a name claim. A stored name keeps at most 256 Unicode code points after control characters and invisible format characters other than ",
+   "resource": "users",
+   "kind": "collection",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": {
+    "default_limit": 50,
+    "max_limit": 200,
+    "min_limit": 1
+   },
+   "cross_project": false
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/workflow-changes",
+   "auth": "any",
+   "scopes": [],
+   "description": "The writes of issues' plans and of runs of their acceptance steps in a UTC day, oldest first by the time of the write, then by kind and node: each write's workflow node (the plan's or the run's id), kind (plan or acceptance), issue, and changed_at, the time Dispatch stamped the write with. A node wr",
+   "resource": "workflow-changes",
+   "kind": "report",
+   "key": "",
+   "time_fields": [],
+   "position": null,
+   "list": null,
+   "cross_project": false
+  }
+ ]
+}

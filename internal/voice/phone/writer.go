@@ -83,17 +83,17 @@ func (p personWriter) CloseIssue(ctx context.Context, key, reason string) error 
 		return errors.New("an issue key is a project key, a dash and a number")
 	}
 	d := p.f.cfg.Dispatch
-	base := "/api/v1/issues/" + key
+	path := "/api/v2/issues/" + key
 	noteKey := uuid.NewSHA1(uuid.NameSpaceURL, []byte("dispatch://"+key+"/voice-withdrawal-reason")).String()
 	actor := voiceActor(p.f.cfg.Signature)
 	_, err := sendWrite(ctx, p.f, noteKey, false, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, d.call(ctx, http.MethodPost, "issue_message", base+"/messages", map[string]any{"body": reason, "actor": actor}, nil)
+		return struct{}{}, d.call(ctx, http.MethodPost, "comment", path+"/comments", map[string]any{"body": reason, "actor": actor}, nil)
 	})
 	if err != nil {
 		return err
 	}
 	_, err = sendWrite(ctx, p.f, "", false, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, d.call(ctx, http.MethodPost, "status_change", base+"/status-change", map[string]any{"status": "done", "actor": actor}, nil)
+		return struct{}{}, d.call(ctx, http.MethodPatch, "issue", path, map[string]any{"status": "done", "actor": actor}, nil)
 	})
 	return err
 }

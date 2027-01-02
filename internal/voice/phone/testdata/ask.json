@@ -1,0 +1,109 @@
+{
+ "id": "00000000-0000-7000-8000-000000000001",
+ "issue_key": "ABC-1",
+ "artifact_id": null,
+ "block_id": null,
+ "author": {
+  "kind": "session",
+  "id": "00000000-0000-7000-8000-000000000002",
+  "origin": {
+   "host": "omp",
+   "machine": "text 1",
+   "cwd": "text 2",
+   "session_title": "text 3"
+  }
+ },
+ "kind": "question",
+ "question": "text 4",
+ "multiple": false,
+ "urgency": "low",
+ "anchor": null,
+ "state": "answered",
+ "created_at": "2026-12-23T09:21:49.071345Z",
+ "referenced_by_count": 4,
+ "revision": 2,
+ "edited_at": null,
+ "asked_of": null,
+ "asked_of_by": null,
+ "asked_of_at": null,
+ "waiting_on_person": "person-1@example.test",
+ "options": [
+  {
+   "id": "text 5",
+   "label": "text 6",
+   "description": "text 7"
+  },
+  {
+   "id": "text 8",
+   "label": "text 9",
+   "description": "text 10"
+  }
+ ],
+ "answer": {
+  "id": "text 11",
+  "user": "person-1@example.test",
+  "selected": [
+   "text 6"
+  ],
+  "text": "text 12",
+  "at": "2026-12-23T09:50:56.428838Z",
+  "act": {
+   "session": "00000000-0000-7000-8000-000000000003",
+   "token_id": "00000000-0000-7000-8000-000000000004",
+   "token_name": "text 13",
+   "scopes": [
+    "text 14",
+    "text 15",
+    "text 16"
+   ]
+  }
+ },
+ "question_document": "00000000-0000-7000-8000-000000000005",
+ "opened_event_id": 9531389,
+ "ref": "text 17",
+ "issue": {
+  "key": "ABC-1",
+  "title": "text 18",
+  "status": "done",
+  "assignee": "person-1@example.test"
+ },
+ "document": null,
+ "priority": 2,
+ "last_reply": null,
+ "scope_artifact_id": "00000000-0000-7000-8000-000000000005",
+ "thread": {
+  "replies": [],
+  "edits": [],
+  "answers": [
+   {
+    "user": "person-1@example.test",
+    "selected": [
+     "text 6"
+    ],
+    "text": "text 12",
+    "at": "2026-12-23T09:50:56.428838Z",
+    "act": {
+     "session": "00000000-0000-7000-8000-000000000003",
+     "token_id": "00000000-0000-7000-8000-000000000004",
+     "token_name": "text 13",
+     "scopes": [
+      "text 14",
+      "text 15",
+      "text 16"
+     ]
+    }
+   }
+  ],
+  "followers": [
+   {
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "since": "2026-12-23T09:21:49.071345Z"
+   }
+  ],
+  "claimant": null,
+  "route": null,
+  "route_status": null,
+  "route_holder": null,
+  "route_status_reason": null
+ }
+}

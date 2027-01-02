@@ -2651,9 +2651,9 @@ write_request() {
 write_close() {
   local key=$1 body
   body=$(jq -cn --arg id "$write_actor" '{body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
-  write_request POST "/api/v1/issues/$key/messages" "$body" || return 1
+  write_request POST "/api/v2/issues/$key/comments" "$body" || return 1
   body=$(jq -cn --arg id "$write_actor" '{status:"done",actor:{kind:"session",id:$id}}')
-  write_request POST "/api/v1/issues/$key/status-change" "$body"
+  write_request PATCH "/api/v2/issues/$key" "$body"
 }
 
 # When our resume was refused, name starts without treating them as ours.
@@ -2905,8 +2905,8 @@ write_cleanup() {
     result=1
   fi
   if [[ -n $write_ask ]]; then
-    body=$(jq -cn --arg id "$write_actor" '{kind:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
-    if ! write_request POST "/api/v1/asks/$write_ask/resolve" "$body"; then
+    body=$(jq -cn --arg id "$write_actor" '{state:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
+    if ! write_request PUT "/api/v2/asks/$write_ask/state" "$body"; then
       printf 'FAIL: %s: could not retract this run'"'"'s ask %s: %s\n' "$step" "$write_ask" "$(http_says)"
       result=1
     fi
@@ -2917,7 +2917,7 @@ write_cleanup() {
       printf 'FAIL: %s: could not close this run'"'"'s issue %s: %s\n' "$step" "$key" "$(http_says)"
       result=1
     else
-      http_get "$write_dispatch_url/api/v1/issues/$key" "$write_token"
+      http_get "$write_dispatch_url/api/v2/issues/$key" "$write_token"
       if [[ $http_code != 200 ]] || ! jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null; then
         printf 'FAIL: %s: cannot confirm this run'"'"'s issue %s is closed\n' "$step" "$key"
         result=1
@@ -3096,7 +3096,7 @@ write_open_run() {
     '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
   # Until Dispatch answers, only the title can find the issue: the exit names it.
   write_probe_title=$title
-  if ! write_request POST /api/v1/issues "$body"; then
+  if ! write_request POST /api/v2/issues "$body"; then
     # Only a refusal says that Dispatch made none, and a 408 is none: the server gave up waiting.
     [[ $http_code != 4* || $http_code == 408 ]] || write_probe_title=
     unknown "$step: scratch create in project $project refused: $(http_says)"
@@ -3111,7 +3111,7 @@ write_open_run() {
   jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
     || unknown "$step: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
   write_close "$write_probe" || unknown "$step: scratch issue close refused: $(http_says)"
-  write_read "/api/v1/issues/$key"
+  write_read "/api/v2/issues/$key"
   jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
     || fail "$step: scratch issue $key was not closed"
   write_probe=
@@ -3137,7 +3137,7 @@ write_open_session() {
 }
 
 step_write_acts() {
-  local fixture_dir key name index clip expected act link id deadline kind path field status comment_link= comment_id= comment_act=
+  local fixture_dir key name index clip expected act link id deadline kind path status comment_link= comment_id= comment_act=
   local -A clips texts
   local -a queue=(file notes ask comment undo)
   write_test_sessions
@@ -3158,8 +3158,8 @@ step_write_acts() {
   write_settings
 
   expected=$(jq -r '.ask.asked_of' "$script")
-  write_read /api/v1/people
-  jq -e --arg email "$expected" 'type == "array" and any(.[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' \
+  write_read '/api/v2/users?limit=200'
+  jq -e --arg email "$expected" 'any(.items[]; (.login // "" | ascii_downcase) == ($email | ascii_downcase))' \
     "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
 
   write_open_run
@@ -3203,43 +3203,43 @@ step_write_acts() {
         || fail 'write-acts: file_issue row names the wrong project'
       jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[file]}" \
         || fail 'write-acts: file_issue row has the wrong text'
-      write_read "/api/v1/issues/$key"
+      write_read "/api/v2/issues/$key"
       expected=$(jq -r '.file.title' "$script")
       jq -e --arg key "$key" '.key == $key' "$http_body" >/dev/null && jq -r '.title // ""' "$http_body" | write_has_text "$expected" \
         || fail 'write-acts: filed issue has the wrong key or title'
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
-      write_read "/api/v1/issues/$key/artifacts/spec/text"
-      jq -er '.markdown | strings' "$http_body" | write_has_text "${texts[file]}" \
+      write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
+      jq -er '.items[] | select(.slug == "spec") | .markdown | strings' "$http_body" | write_has_text "${texts[file]}" \
         || fail 'write-acts: filed issue has the wrong text'
     elif [[ $name == undo ]]; then
       [[ $link == "$comment_link" ]] || fail 'write-acts: undo does not name the comment'
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$comment_act" ]] || fail 'write-acts: undo names another act'
-      write_read "/api/v1/comments/$comment_id"
-      jq -e '.comment.deleted_at != null and (.comment.body // "") == ""' "$http_body" >/dev/null \
+      write_read "/api/v2/comments/$comment_id"
+      jq -e '.deleted_at != null and (.body // "") == ""' "$http_body" >/dev/null \
         || fail 'write-acts: undone comment is not marked deleted'
     else
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
         || fail "write-acts: $kind targeted another issue"
       case $name in
-        notes|comment) [[ $link == "dispatch://$write_issue/comment/"* ]] || fail "write-acts: invalid $kind link"; id=${link##*/}; path="/api/v1/comments/$id"; field=comment ;;
-        ask) [[ $link == "dispatch://$write_issue/ask/"* ]] || fail 'write-acts: invalid ask link'; id=${link##*/}; path="/api/v1/asks/$id"; field=ask ;;
+        notes|comment) [[ $link == "dispatch://$write_issue/comment/"* ]] || fail "write-acts: invalid $kind link"; id=${link##*/}; path="/api/v2/comments/$id" ;;
+        ask) [[ $link == "dispatch://$write_issue/ask/"* ]] || fail 'write-acts: invalid ask link'; id=${link##*/}; path="/api/v2/asks/$id" ;;
       esac
       [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || fail "write-acts: invalid $kind id"
       jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[$name]}" \
         || fail "write-acts: $kind row has the wrong text"
       write_read "$path"
-      jq -e --arg field "$field" --arg id "$id" --arg issue "$write_issue" --arg actor "$write_actor" \
-        '.[$field] | .id == $id and .issue_key == $issue and .author.kind == "session" and .author.id == $actor' \
+      jq -e --arg id "$id" --arg issue "$write_issue" --arg actor "$write_actor" \
+        '.id == $id and .issue_key == $issue and .author.kind == "session" and .author.id == $actor' \
         "$http_body" >/dev/null || fail "write-acts: $kind does not belong to this run's issue and actor"
       [[ $name != ask ]] || write_ask=$id
-      jq -er --arg field "$field" '.[$field] | (.body // .question // "") | strings' "$http_body" \
+      jq -er '(.body // .question // "") | strings' "$http_body" \
         | write_has_text "${texts[$name]}" \
         || fail "write-acts: $kind read back the wrong text"
       if [[ $name == ask ]]; then
         expected=$(jq -r '.ask.asked_of' "$script")
         jq -e --arg expected "$expected" \
-          '(.ask.waiting_on_person // "" | ascii_downcase) == ($expected | ascii_downcase)' "$http_body" >/dev/null \
+          '(.waiting_on_person // "" | ascii_downcase) == ($expected | ascii_downcase)' "$http_body" >/dev/null \
           || fail 'write-acts: ask_person waits on the wrong person'
       fi
       if [[ $name == comment ]]; then comment_link=$link; comment_id=$id; comment_act=$act; fi
@@ -3308,16 +3308,16 @@ write_ours() {
   write_ours_key=${write_ours_key#dispatch://}
   write_ours_says="a file_issue row links to $(write_says "$row" link), which is no issue"
   [[ $write_ours_key =~ ^[[:upper:]][[:upper:][:digit:]]*-[0-9]+$ ]] || return 1
-  path="/api/v1/issues/$write_ours_key/events?after=0&limit=1&order=asc"
+  path="/api/v2/issues/$write_ours_key/events?limit=1&sort=seq"
   http_get "$write_dispatch_url$path" "$write_token"
   write_ours_says="cannot read $path: $(http_says)"
   [[ $http_code == 200 ]] || return 1
   who=$(jq -r --arg key "$write_ours_key" --arg actor "$write_actor" \
-    '[.[] | select(.type == "issue.created" and .issue_key == $key)] | if length != 1 or (.[0].actor.id // "") == "" then empty
+    '[.items[] | select(.type == "issue.created" and .issue_key == $key)] | if length != 1 or (.[0].actor.id // "") == "" then empty
      elif .[0].actor.kind == "session" and .[0].actor.id == $actor then "ours" else "other" end' "$http_body" 2>/dev/null)
   write_ours_says="Dispatch does not say who created $write_ours_key"
   [[ -n $who ]] || return 1
-  write_ours_created=$(time_ms "$(jq -r '.[0].created_at // empty' "$http_body")")
+  write_ours_created=$(time_ms "$(jq -r '.items[0].created_at // empty' "$http_body")")
   write_ours_says="Dispatch says that another writer created $write_ours_key, not the Pi"
   [[ $who == ours ]] || return 2
 }
@@ -3340,7 +3340,7 @@ write_check_ours() {
 }
 
 # write-title: a spoken request that names a project and a title and nothing more must file the
-# issue by itself (INFRA-1027). The step plays that one clip and never a second: a voice can answer
+# issue by itself. The step plays that one clip and never a second: a voice can answer
 # this request with a question about the description and file nothing, and a step that answered the
 # question would pass on the second request instead of the first.
 step_write_title() {
@@ -3409,7 +3409,7 @@ step_write_title() {
   write_check_ours "$write_row_json"
   pass "write-title: one file_issue row, act $act, status ok, $link in $project, created by the Pi after the request"
 
-  write_read "/api/v1/issues/$key"
+  write_read "/api/v2/issues/$key"
   # The room named the title; the voice may capitalize or punctuate it, so the title it filed must
   # hold those words (write_has_text), not repeat them character for character.
   jq -e --arg key "$key" '.key == $key' "$http_body" >/dev/null || fail "write-title: $key read back another issue"
@@ -3419,11 +3419,11 @@ step_write_title() {
     || fail "write-title: filed issue $key has an assignee or a route"
   pass "write-title: $key holds the spoken title, with no assignee and no route"
 
-  write_read "/api/v1/issues/$key/artifacts/spec/text"
+  write_read "/api/v2/issues/$key/artifacts?slug=spec&include=text"
   # The room gave no description, so the unit writes the request line itself. Its words are the
   # product's: the check is that the issue has a description at all. One the voice made up, which the
   # call's own arguments show, is no failure to file, but nobody in the room said it.
-  jq -e '(.markdown // "") | strings | test("\\S")' "$http_body" >/dev/null \
+  jq -e 'any(.items[]; .slug == "spec" and (.markdown // "" | test("\\S")))' "$http_body" >/dev/null \
     || fail "write-title: filed issue $key has an empty description"
   pass "write-title: $key has a description"
   ! jq -e '(.arguments // "{}" | fromjson? | .body // "") | test("\\S")' >/dev/null <<<"$write_row_json" \
@@ -4671,9 +4671,9 @@ step_wake_sound() {
 # real reads.
 reach_says=
 
-# reach_whoami URL TOKEN: Dispatch at URL answers whoami with TOKEN 200, with scopes [].
+# reach_whoami URL TOKEN: Dispatch at URL says with 200 who TOKEN is, with scopes [].
 reach_whoami() {
-  http_get "$1/api/v1/whoami" "$2"
+  http_get "$1/api/v2/me" "$2"
   if [[ $http_code == 200 ]] && jq -e '.scopes == []' >/dev/null 2>&1 <"$http_body"; then
     return 0
   elif [[ $http_code == 200 ]]; then
@@ -4686,7 +4686,7 @@ reach_whoami() {
 
 # reach_projects URL TOKEN: Dispatch's API at URL answers its projects with TOKEN 200.
 reach_projects() {
-  http_get "$1/api/v1/projects" "$2"
+  http_get "$1/api/v2/projects" "$2"
   [[ $http_code == 200 ]] && return 0
   reach_says=$(http_says)
   return 1

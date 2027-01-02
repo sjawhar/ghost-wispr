@@ -238,16 +238,17 @@ func TestDispatchSearchGivesOneHitPerIssue(t *testing.T) {
 // TestEachSearchHitsReferenceReadsItsItem: each reference dispatch_search
 // gives, a result's ref and its snippet_ref, reads its item.
 func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
-	issuePath := regexp.MustCompile(`^/api/v1/issues/(ABC-[0-9]+)$`)
+	issuePath := regexp.MustCompile(`^/api/v2/issues/(ABC-[0-9]+)$`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if match := issuePath.FindStringSubmatch(r.URL.Path); match != nil {
-			_, _ = w.Write([]byte(`{"key":"` + match[1] + `","title":"Voice work","status":"in_progress","primary_artifact_id":"spec","artifacts":[{"id":"spec","slug":"spec"}]}`))
+			_, _ = w.Write([]byte(`{"key":"` + match[1] + `","title":"Voice work","status":"in_progress","primary_artifact_id":"spec-of-` + match[1] + `","artifacts":[{"id":"spec-of-` + match[1] + `","slug":"spec"}],
+				"open_asks":[],"children":[],"comment_count":0,"reach":{"holder_state":null,"last_seen":null}}`))
 			return
 		}
 		switch r.URL.Path {
-		case "/api/v1/search":
-			_, _ = w.Write([]byte(`{"results":[
+		case "/api/v2/search-results":
+			_, _ = w.Write([]byte(`{"items":[
 				{"kind":"issue","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"issue","href":"/issues/ABC-1"},
 				{"kind":"document","issue":{"key":"ABC-2","title":"Voice work","status":"in_progress"},"snippet":"spec","href":"/issues/ABC-2/spec"},
 				{"kind":"document","issue":{"key":"ABC-3","title":"Voice work","status":"in_progress"},"snippet":"artifact","href":"/issues/ABC-3/artifacts/design"},
@@ -258,27 +259,25 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 				{"kind":"comment","snippet":"project comment two","href":"/projects/OPS/documents/guide?comment=project-comment-2"},
 				{"kind":"ask","snippet":"project ask","href":"/projects/OPS/documents/guide?ask=project-ask"},
 				{"kind":"message","issue":{"key":"ABC-7","title":"Voice work","status":"in_progress"},"snippet":"reply","href":"/issues/ABC-7/messages/reply-1"}
-			]}`))
-		case "/api/v1/issues/ABC-2/artifacts/spec/text":
-			_, _ = w.Write([]byte(`{"markdown":"the spec"}`))
-		case "/api/v1/issues/ABC-6/artifacts/spec/text":
-			_, _ = w.Write([]byte(`{"markdown":"prefix block text suffix","blocks":[{"id":"plan","from":7,"to":17}]}`))
-		case "/api/v1/issues/ABC-3/artifacts/design/text":
-			_, _ = w.Write([]byte(`{"markdown":"design text"}`))
-		case "/api/v1/projects/OPS/artifacts/guide/text":
-			_, _ = w.Write([]byte(`{"markdown":"guide text"}`))
-		case "/api/v1/comments/issue-comment-1":
-			_, _ = w.Write([]byte(`{"comment":{"body":"issue document comment"}}`))
-		case "/api/v1/comments/issue-comment-2":
-			_, _ = w.Write([]byte(`{"comment":{"body":"issue direct comment"}}`))
-		case "/api/v1/comments/project-comment-1":
-			_, _ = w.Write([]byte(`{"comment":{"body":"project comment one"}}`))
-		case "/api/v1/comments/project-comment-2":
-			_, _ = w.Write([]byte(`{"comment":{"body":"project comment two"}}`))
-		case "/api/v1/asks/project-ask":
-			_, _ = w.Write([]byte(`{"ask":{"question":"project ask"}}`))
-		case "/api/v1/messages/reply-1":
-			_, _ = w.Write([]byte(`{"message":{"id":"message-1","body":"message root"},"replies":[{"id":"reply-1","body":"message reply"}]}`))
+			],"total":10,"limit":50,"offset":0}`))
+		case "/api/v2/artifacts/spec-of-ABC-2":
+			_, _ = w.Write([]byte(`{"id":"spec-of-ABC-2","markdown":"the spec"}`))
+		case "/api/v2/artifacts/spec-of-ABC-6":
+			_, _ = w.Write([]byte(`{"id":"spec-of-ABC-6","markdown":"prefix block text suffix","blocks":[{"id":"plan","from":7,"to":17}]}`))
+		case "/api/v2/issues/ABC-3/artifacts":
+			_, _ = w.Write([]byte(`{"items":[{"id":"design-id","slug":"design","markdown":"design text"}],"total":1,"limit":20,"offset":0}`))
+		case "/api/v2/comments/issue-comment-1":
+			_, _ = w.Write([]byte(`{"id":"issue-comment-1","body":"issue document comment","replies":[]}`))
+		case "/api/v2/comments/issue-comment-2":
+			_, _ = w.Write([]byte(`{"id":"issue-comment-2","body":"issue direct comment","replies":[]}`))
+		case "/api/v2/comments/project-comment-1":
+			_, _ = w.Write([]byte(`{"id":"project-comment-1","body":"project comment one","replies":[]}`))
+		case "/api/v2/comments/project-comment-2":
+			_, _ = w.Write([]byte(`{"id":"project-comment-2","body":"project comment two","replies":[]}`))
+		case "/api/v2/asks/project-ask":
+			_, _ = w.Write([]byte(`{"id":"project-ask","question":"project ask"}`))
+		case "/api/v2/comments/reply-1":
+			_, _ = w.Write([]byte(`{"id":"reply-1","body":"message reply","reply_to":"message-1","replies":[]}`))
 		default:
 			http.NotFound(w, r)
 		}

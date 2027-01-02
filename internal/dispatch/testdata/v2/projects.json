@@ -1,0 +1,4 @@
+{"items":[
+{"key": "P1", "name": "text 1", "open_asks": 25, "gated_steps": ["text 2"], "default_repository": "text 3", "proven_sessions": false, "created_at": "2026-11-10T00:44:06.468488Z"},
+{"key": "P2", "name": "text 4", "open_asks": 3, "gated_steps": [], "proven_sessions": false, "created_at": "2026-10-25T21:03:18.220767Z"}
+],"total": 2, "limit": 2, "offset": 0}

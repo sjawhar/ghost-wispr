@@ -1225,7 +1225,7 @@ def write_rows():
 
 
 # write-title: the one spoken request of the write-title step, which names a project and a title
-# and nothing else (INFRA-1027). TITLE_ISSUE is the issue the voice's one call files, TITLE_SECOND
+# and nothing else. TITLE_ISSUE is the issue the voice's one call files, TITLE_SECOND
 # and TITLE_THIRD those of a second and a third call, TITLE_ELSEWHERE one filed in another project.
 # title-shipped plays the clip shipped with the driver, so it takes that clip's project and title.
 TITLE_PROJECT = read("title-project").strip() or "ABC"
@@ -2867,14 +2867,20 @@ def curl(args):
         if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
+            if not path.startswith("api/v2/"):
+                return served(410, {"code": "API_V1_ENDED", "error": "Dispatch does not serve this address"})
+
+            def page(rows):
+                return answer(200, {"items": rows, "total": len(rows), "limit": 200, "offset": 0})
+
             # write-late-second, write-second-early: write-acts' voice files a second issue, served as write-title's are.
             title_keys = TITLE_KEYS if "write-title" in SCENARIO else (TITLE_SECOND,) if SCENARIO & {"write-late-second", "write-second-early"} else ()
             if title_keys:
                 # The write-title step reads back the issue its one request filed, and its exit closes
                 # it. Its scratch issue is served below, with write-acts'.
-                key = path.split("/")[3] if path.startswith("api/v1/issues/") else ""
+                key = re.split("[/?]", path)[3] if path.startswith("api/v2/issues/") else ""
                 if key in title_keys and method == "GET":
-                    if path == "api/v1/issues/%s/events?after=0&limit=1&order=asc" % key:
+                    if path == "api/v2/issues/%s/events?limit=1&sort=seq" % key:
                         if "title-no-events" in SCENARIO or "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
                             return answer(503, {"error": "events temporarily unavailable"})
                         # title-other-writer: the row links an issue another session created.
@@ -2883,10 +2889,10 @@ def curl(args):
                         writer = "other-session-1" if "title-other-writer" in SCENARIO else "pi-session-1"
                         created = (min(i["due"] for i in timeline() if i["kind"] == "write-row") - 60000
                                    if "title-clock-behind" in SCENARIO else now_ms())
-                        return answer(200, [{"type": "issue.created", "issue_key": key,
-                                             "actor": {"kind": "session", "id": writer},
-                                             "created_at": iso(created)}])
-                    if path == "api/v1/issues/" + key:
+                        return page([{"type": "issue.created", "issue_key": key,
+                                      "actor": {"kind": "session", "id": writer},
+                                      "created_at": iso(created)}])
+                    if path == "api/v2/issues/" + key:
                         # title-capitals, -colon, -hyphen and -spaces: the voice capitalized, punctuated or
                         # spaced the title it filed, as a voice may; title-wrong-title: a title that holds
                         # none of its words; title-partial: one that lacks the last of them; title-reordered:
@@ -2904,7 +2910,7 @@ def curl(args):
                                             "assignee": "owner@example.invalid" if "title-assigned" in SCENARIO else None,
                                             "route": {"kind": "role", "id": "role-1"} if "title-routed" in SCENARIO else None,
                                             "status": "done" if read("closed-" + key) else "backlog"})
-                    if path == "api/v1/issues/%s/artifacts/spec/text" % key:
+                    if path == "api/v2/issues/%s/artifacts?slug=spec&include=text" % key:
                         # title-late-cancelled: as the step makes its last read, the voice calls file_issue
                         # again. That call stays held until a read of the record has followed one that
                         # failed, and is then cancelled before it was sent; a pause before that cuts it off.
@@ -2912,25 +2918,25 @@ def curl(args):
                             t = now_ms()
                             write("late-held-at", "%d\n" % t)
                             emit(kind="write-row", due=t, act="file-again", row=title_row(2, "file-again", t))
-                        return answer(200, {"markdown": "" if "title-no-spec" in SCENARIO else TITLE_SPEC})
-                if key in title_keys and method == "POST" and path.endswith(("/messages", "/status-change")):
+                        return page([{"slug": "spec", "markdown": "" if "title-no-spec" in SCENARIO else TITLE_SPEC}])
+                if key in title_keys and (method, path) in (("POST", "api/v2/issues/%s/comments" % key), ("PATCH", "api/v2/issues/" + key)):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
-                    if path.endswith("/messages"):
-                        return answer(201, {"id": "message-1", "body": data.get("body", "")})
+                    if method == "POST":
+                        return answer(201, {"id": "comment-9", "body": data.get("body", "")})
                     write("closed-" + key, "1")
                     return answer(200, {"issue": {"key": key, "status": data.get("status")}, "changed": True})
             if SCENARIO & {"write-acts", "write-title"}:
                 # Both steps first file a scratch issue in the project and close it.
                 scratch = TITLE_PROJECT + "-1"
-                # Shapes and codes as Dispatch's routes give them (legion 3ffa7833): a refusal is
-                # {code, error}, a create 201, a status change and an ask resolve 200.
-                if method == "GET" and path == "api/v1/people":
+                # Shapes and codes as Dispatch's routes give them: a refusal holds {code, error}, a
+                # create is a 201, a change of an issue's status or of an ask's state a 200.
+                if method == "GET" and path == "api/v2/users?limit=200":
                     if "write-no-people" in SCENARIO:
                         return answer(404, {"code": "NOT_FOUND", "error": "no route"})
-                    return answer(200, [{"name": None, "email": "other@example.invalid"},
-                                        {"name": "Reader Person", "email": "reader@example.invalid"}])
-                if method == "POST" and path == "api/v1/issues":
+                    return page([{"login": "other@example.invalid", "name": None},
+                                 {"login": "reader@example.invalid", "name": "Reader Person"}])
+                if method == "POST" and path == "api/v2/issues":
                     if "write-refusal" in SCENARIO:
                         return answer(403, {"code": "REFUSED", "error": "refused"})
                     if "title-no-project" in SCENARIO:
@@ -2954,35 +2960,37 @@ def curl(args):
                     # Without unassigned: true, Dispatch's default-assignee rule names a person.
                     assigned = data.get("unassigned") is not True or "write-preflight-assigned" in SCENARIO
                     return answer(201, {"key": scratch, "assignee": "owner@example.invalid" if assigned else None, "route": None})
-                if method == "POST" and path in ("api/v1/issues/%s/messages" % scratch, "api/v1/issues/%s/status-change" % scratch,
-                                                   "api/v1/issues/ABC" "-2/messages", "api/v1/issues/ABC" "-2/status-change",
-                                                   "api/v1/asks/ask-1/resolve"):
+                if (method, path) in (("POST", "api/v2/issues/%s/comments" % scratch), ("PATCH", "api/v2/issues/" + scratch),
+                                      ("POST", "api/v2/issues/ABC" "-2/comments"), ("PATCH", "api/v2/issues/ABC" "-2"),
+                                      ("PUT", "api/v2/asks/ask-1/state")):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
-                    if "write-cleanup-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change":
+                    if "write-cleanup-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-2":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
-                    if "write-close-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-1/status-change":
+                    if "write-close-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-1":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
-                    if path.endswith("status-change") and not (
-                            "write-cleanup-no-close" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change"
-                            or "scratch-no-close" in SCENARIO and path == "api/v1/issues/%s/status-change" % scratch):
+                    if method == "PATCH" and not (
+                            "write-cleanup-no-close" in SCENARIO and path == "api/v2/issues/ABC" "-2"
+                            or "scratch-no-close" in SCENARIO and path == "api/v2/issues/" + scratch):
                         write("closed-" + path.split("/")[3], "1")
-                    if path.endswith("/resolve"):
+                    if method == "PUT":
+                        if data.get("state") != "retracted" or not data.get("reason"):
+                            return answer(400, {"code": "INVALID_INPUT", "error": "a retraction gives its state and its reason"})
                         write("ask-retracted", "1")
                         return answer(200, {"id": "ask-1", "state": "resolved", "resolution": {"kind": "retracted"}})
-                    if path.endswith("/messages"):
-                        return answer(201, {"id": "message-1", "body": data.get("body", "")})
+                    if method == "POST":
+                        return answer(201, {"id": "comment-9", "body": data.get("body", "")})
                     return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})
-                if method == "GET" and path == "api/v1/issues/ABC" "-2/events?after=0&limit=1&order=asc":
+                if method == "GET" and path == "api/v2/issues/ABC" "-2/events?limit=1&sort=seq":
                     row = next((row for row in write_rows() if row.get("act") == "file"), None)
                     if not row:
-                        return answer(200, [])
+                        return page([])
                     # write-other-writer: the file row links an issue that another session created.
                     writer = "other-session-1" if "write-other-writer" in SCENARIO else "pi-session-1"
-                    return answer(200, [{"type": "issue.created", "issue_key": "ABC" "-2",
-                                         "actor": {"kind": "session", "id": writer},
-                                         "created_at": iso(now_ms())}])
-                if method == "GET" and path in ("api/v1/issues/" + scratch, "api/v1/issues/ABC" "-2"):
+                    return page([{"type": "issue.created", "issue_key": "ABC" "-2",
+                                  "actor": {"kind": "session", "id": writer},
+                                  "created_at": iso(now_ms())}])
+                if method == "GET" and path in ("api/v2/issues/" + scratch, "api/v2/issues/ABC" "-2"):
                     issue = path.rsplit("/", 1)[1]
                     # write-case-dispatch: Dispatch keeps the voice's capitalization, as the 2026-12-13 live run's issue did,
                     # and write-case-colon the voice's punctuation;
@@ -2997,29 +3005,30 @@ def curl(args):
                     assignee = "owner@example.invalid" if issue == "ABC" "-2" and assigned else None
                     return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
                                         "assignee": assignee, "route": None})
-                if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
+                if method == "GET" and path == "api/v2/issues/ABC" "-2/artifacts?slug=spec&include=text":
                     markdown = "Straße" if "write-case-unicode" in SCENARIO else "Paper bridge marker" if "write-case-dispatch" in SCENARIO else "paper bridge marker"
-                    return answer(200, {"markdown": markdown})
-                if method == "GET" and path.startswith("api/v1/comments/"):
+                    return page([{"slug": "spec", "markdown": markdown}])
+                if method == "GET" and path.startswith("api/v2/comments/"):
                     ident = path.rsplit("/", 1)[1]
                     undone = any(row.get("act") == "undo" and row.get("status") == "ok" for row in write_rows())
                     body = "wrong text" if ident == "notes-1" and "write-wrong-result" in SCENARIO else ("meeting summary marker" if ident == "notes-1" else "comment marker")
-                    return answer(200, {"comment": {"id": ident, "issue_key": "ABC" "-2",
-                                                     "author": {"kind": "session", "id": "pi-session-1"},
-                                                     "body": "" if undone and ident == "comment-1" else body,
-                                                     "deleted_at": iso(now_ms()) if undone and ident == "comment-1" else None}})
-                if method == "GET" and path == "api/v1/asks/ask-1":
-                    return answer(200, {"ask": {"id": "ask-1", "issue_key": "ABC" "-2",
-                                                "author": {"kind": "session", "id": "pi-session-1"},
-                                                "question": "ask marker", "state": "open",
-                                                "asked_of": "reader@example.invalid",
-                                                "waiting_on_person": (None if "write-missing-recipient" in SCENARIO else
-                                                                      "other@example.invalid" if "write-wrong-recipient" in SCENARIO else
-                                                                      "reader@example.invalid")}})
-            if path == "api/v1/whoami":
-                return served(200, {"actor": "pi", "scopes": ["admin"] if "scoped-token" in SCENARIO else []})
-            if path == "api/v1/projects":
-                return served(200, [{"key": "abc"}])
+                    return answer(200, {"id": ident, "issue_key": "ABC" "-2",
+                                        "author": {"kind": "session", "id": "pi-session-1"},
+                                        "body": "" if undone and ident == "comment-1" else body,
+                                        "deleted_at": iso(now_ms()) if undone and ident == "comment-1" else None,
+                                        "replies": []})
+                if method == "GET" and path == "api/v2/asks/ask-1":
+                    return answer(200, {"id": "ask-1", "issue_key": "ABC" "-2",
+                                        "author": {"kind": "session", "id": "pi-session-1"},
+                                        "question": "ask marker", "state": "open",
+                                        "asked_of": "reader@example.invalid",
+                                        "waiting_on_person": (None if "write-missing-recipient" in SCENARIO else
+                                                              "other@example.invalid" if "write-wrong-recipient" in SCENARIO else
+                                                              "reader@example.invalid")})
+            if path == "api/v2/me":
+                return served(200, {"kind": "agent", "session": "pi", "scopes": ["admin"] if "scoped-token" in SCENARIO else []})
+            if path == "api/v2/projects":
+                return served(200, {"items": [{"key": "abc"}], "total": 1, "limit": 50, "offset": 0})
             return served(404, {"error": "not found"})
         if authorization:
             return served(401, {"error": "this hub takes no credential"})
@@ -5327,7 +5336,7 @@ expect_rc write-pause-fails 1
 expect_line write-pause-fails 'FAIL: write-acts: could not pause before scratch cleanup'
 expect_line write-pause-fails 'NOTE: write-acts: scratch cleanup was not attempted'
 expect_rc write-no-people 2
-expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v1/people: 404 no route'
+expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v2/users?limit=200: 404 no route'
 [[ ! -e $root/write-no-people/state/preflight-created ]] || check_failed 'write-no-people: an issue was created without the people directory'
 expect_rc write-preflight-assigned 2
 expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_probe_key was created with an assignee or a route"
@@ -5412,10 +5421,10 @@ done
 for name in write-pass write-case-record write-case-dispatch write-case-colon write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle write-other-writer write-extra-act write-refused-duplicate write-early-ask write-early-ask-only write-early-undo-only write-late-ask write-refused-ask write-unit-refused write-twice-pause-fails write-breaks-pause-fails; do
   while IFS= read -r request; do
     case $request in
-      "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$write_issue_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_issue_key/status-change") ;;
+      "POST https://dispatch.example/api/v2/issues/$write_probe_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_probe_key"|\
+      "POST https://dispatch.example/api/v2/issues/$write_issue_key/comments"|"PATCH https://dispatch.example/api/v2/issues/$write_issue_key") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
-      'DELETE '*|'POST https://dispatch.example/api/v1/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
+      'DELETE '*|'PATCH '*|'POST https://dispatch.example/api/v2/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done
@@ -5517,7 +5526,7 @@ expect_no_line title-late-file 'filed no issue'
 expect_rc title-twice-no-events 1
 expect_line title-twice-no-events "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
 expect_no_line title-twice-no-events 'UNKNOWN'
-expect_line title-twice-no-events "FAIL: write-title: cannot read /api/v1/issues/$title_second/events?after=0&limit=1&order=asc: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-twice-no-events "FAIL: write-title: cannot read /api/v2/issues/$title_second/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
 [[ -s $root/title-twice-no-events/state/closed-$title_issue ]] \
   || check_failed 'title-twice-no-events: the run left the issue of its first call open'
 [[ ! -e $root/title-twice-no-events/state/closed-$title_second ]] \
@@ -5587,7 +5596,7 @@ done
 expect_line title-other-unsaid 'UNKNOWN: write-title: no voice exchange event'
 expect_rc title-other-unsaid 1
 expect_line title-other-unsaid "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
-expect_line title-other-unsaid "cannot read /api/v1/issues/$title_elsewhere/events?after=0&limit=1&order=asc: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-other-unsaid "cannot read /api/v2/issues/$title_elsewhere/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
 [[ ! -e $root/title-other-unsaid/state/closed-$title_elsewhere ]] \
   || check_failed 'title-other-unsaid: the run closed an issue it could not attribute to the unit'
 expect_rc title-late-settle 2
@@ -5612,7 +5621,7 @@ done
 expect_rc title-foreign-no-exchange 1
 expect_line title-foreign-no-exchange "FAIL: write-title: Dispatch says that another writer created $title_issue, not the Pi; it was not closed: check it by hand"
 expect_rc title-unread-no-exchange 2
-expect_line title-unread-no-exchange "cannot read /api/v1/issues/$title_issue/events?after=0&limit=1&order=asc: 503 events temporarily unavailable; it was not closed: check it by hand"
+expect_line title-unread-no-exchange "cannot read /api/v2/issues/$title_issue/events?limit=1&sort=seq: 503 events temporarily unavailable; it was not closed: check it by hand"
 for name in title-other-writer title-foreign-no-exchange title-unread-no-exchange; do
   [[ ! -e $root/$name/state/closed-$title_issue ]] \
     || check_failed "$name: the run closed an issue that is not shown to be the unit's"
@@ -5744,15 +5753,15 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   expect_restored "$name"
   while IFS= read -r request; do
     case $request in
-      "POST https://dispatch.example/api/v1/issues/$title_probe/messages"|"POST https://dispatch.example/api/v1/issues/$title_probe/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/${title_shipped%-2}-1/messages"|"POST https://dispatch.example/api/v1/issues/${title_shipped%-2}-1/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_issue/messages"|"POST https://dispatch.example/api/v1/issues/$title_issue/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_second/messages"|"POST https://dispatch.example/api/v1/issues/$title_second/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_third/messages"|"POST https://dispatch.example/api/v1/issues/$title_third/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_shipped/messages"|"POST https://dispatch.example/api/v1/issues/$title_shipped/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_elsewhere/messages"|"POST https://dispatch.example/api/v1/issues/$title_elsewhere/status-change") ;;
+      "POST https://dispatch.example/api/v2/issues/$title_probe/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_probe"|\
+      "POST https://dispatch.example/api/v2/issues/${title_shipped%-2}-1/comments"|"PATCH https://dispatch.example/api/v2/issues/${title_shipped%-2}-1"|\
+      "POST https://dispatch.example/api/v2/issues/$title_issue/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_issue"|\
+      "POST https://dispatch.example/api/v2/issues/$title_second/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_second"|\
+      "POST https://dispatch.example/api/v2/issues/$title_third/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_third"|\
+      "POST https://dispatch.example/api/v2/issues/$title_shipped/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_shipped"|\
+      "POST https://dispatch.example/api/v2/issues/$title_elsewhere/comments"|"PATCH https://dispatch.example/api/v2/issues/$title_elsewhere") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
-      'DELETE '*|'POST https://dispatch.example/api/v1/issues/'*|'POST https://dispatch.example/api/v1/asks/'*) check_failed "$name: unexpected mutation: $request" ;;
+      'DELETE '*|'PATCH '*|'PUT '*|'POST https://dispatch.example/api/v2/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done
@@ -7839,9 +7848,9 @@ for name in reach-env reach-unit; do
   expect_no_line "$name" 'good-token'
   expect_untouched "$name"
 done
-grep -Fqx 'GET https://env.dispatch.example/api/v1/whoami' "$root/reach-env/state/curl.log" \
+grep -Fqx 'GET https://env.dispatch.example/api/v2/me' "$root/reach-env/state/curl.log" \
   || check_failed "reach-env: without --unit the step did not read Dispatch at the .env's URL: $(grep -F dispatch "$root/reach-env/state/curl.log" | tr '\n' '|')"
-grep -Fqx 'GET https://build.dispatch.example/api/v1/whoami' "$root/reach-unit/state/curl.log" \
+grep -Fqx 'GET https://build.dispatch.example/api/v2/me' "$root/reach-unit/state/curl.log" \
   || check_failed "reach-unit: with --unit the step did not read Dispatch at the build's URL: $(grep -F dispatch "$root/reach-unit/state/curl.log" | tr '\n' '|')"
 for pair in 'reach-env build.dispatch.example' 'reach-env //dispatch.example/' 'reach-unit env.dispatch.example' 'reach-unit //dispatch.example/'; do
   read -r name url <<<"$pair"
@@ -7858,7 +7867,7 @@ for pair in 'reach-unit-unicode-space build' 'reach-unit-config alt' 'reach-unit
   read -r name host <<<"$pair"
   expect_rc "$name" 0
   expect_untouched "$name"
-  grep -Fqx "GET https://$host.dispatch.example/api/v1/whoami" "$root/$name/state/curl.log" \
+  grep -Fqx "GET https://$host.dispatch.example/api/v2/me" "$root/$name/state/curl.log" \
     || check_failed "$name: the step did not read Dispatch at https://$host.dispatch.example: $(grep -F dispatch "$root/$name/state/curl.log" | tr '\n' '|')"
   if grep -Fq -- '//dispatch.example/' "$root/$name/state/curl.log"; then
     check_failed "$name: the step read Dispatch at the release config's URL: $(grep -F dispatch "$root/$name/state/curl.log" | tr '\n' '|')"
