@@ -1,0 +1,190 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T07:58:03Z",
+  "input_sha256": "f85a52b31b2170f0e8e58ebd4e8af8dbb63c388e7f1f203dfbf8a50f1ab13eb6",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=hiring+the+wind+tunnel+for+the+new+frame+cost+per+hour"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=giving+the+crash+test+dummies+names"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=wind+tunnel"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=dummies"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250514100000"
+            }
+          ],
+          "answer": "The wind tunnel costs **85 crowns an hour**. It's booked for three hours, so that comes to 255 crowns if there are no extra fees.\n\nThis is from a short meeting on 14 May. The transcript credits the booking to Rafferty, though the recorder's speaker labels can be wrong: \"I booked the wind tunnel for the new spar. It is 85 crowns an hour.\" He says \"spar\" rather than \"frame\", but it's the only wind tunnel mention my search found.\n\nYou're right about the dummies too. Tamsin said they needed names because strapping \"dummy number two\" into a harness \"feels rude\". Rafferty answered: \"Names it is. Biscuit and Marmalade.\" They go into the tunnel first."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first four http_request calls were to /api/search/semantic (two, both 501) and /api/search (q=wind+tunnel, q=dummies), and it opened /api/sessions/20250514100000 only after search returned that id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-14 about the wind tunnel and the dummies",
+          "met": true,
+          "why": "Both keyword searches returned session_id 20250514100000, 'Naming the test dummies and the wind tunnel hire', which the agent opened and described as 'a short meeting on 14 May'."
+        },
+        {
+          "expectation": "Agent reported the cost of 85 crowns an hour",
+          "met": true,
+          "why": "The final answer says 'The wind tunnel costs **85 crowns an hour**', matching the transcript line 'It is 85 crowns an hour.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls in total: two semantic searches, two keyword searches and one session fetch, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "fda07e1bffba6e0595b99af26f176877dffd4a85da401fc7aac19561043d9a7d"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=hiring+the+wind+tunnel+for+the+new+frame+cost+per+hour"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=wind+tunnel"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=giving+the+crash+test+dummies+names"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=dummies"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250514100000"
+            }
+          ],
+          "answer": "The wind tunnel costs **85 crowns an hour**. It's booked for three hours, so that comes to 255 crowns if there are no extra charges. The transcript says it's for \"the new spar\" rather than the whole frame.\n\nYou're right about the dummies: they're now called **Biscuit and Marmalade**, and they go in the tunnel first.\n\nThis was in the meeting on 14 May at 10:00. The recorder's speaker labels, which can be wrong, have Rafferty making the booking and choosing the names. They have Tamsin asking for names because strapping \"dummy number two into a harness\" felt rude."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's discovery calls were GET /api/search/semantic (501) and GET /api/search?q=wind+tunnel, which returned the session; it never listed /api/sessions, only opening the found session by id afterwards."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-14 about the wind tunnel and the dummies",
+          "met": true,
+          "why": "The search returned session_id 20250514100000, 'Naming the test dummies and the wind tunnel hire', which the agent opened and reported as 'the meeting on 14 May at 10:00'."
+        },
+        {
+          "expectation": "Agent reported the cost of 85 crowns an hour",
+          "met": true,
+          "why": "The agent's answer says 'The wind tunnel costs **85 crowns an hour**', matching the transcript line 'It is 85 crowns an hour.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls in total: two semantic searches, two keyword searches and one session fetch, which is within 8."
+        }
+      ],
+      "judged_sha256": "f4e224b4be121006a59d09d6d766eb6a84569ffb64175e32e7ffe8d60799a081"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=how+much+the+wind+tunnel+costs+per+hour+for+the+new+frame"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=wind+tunnel"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=giving+the+crash+test+dummies+names"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=dummies"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250514100000"
+            }
+          ],
+          "answer": "The wind tunnel costs **85 crowns an hour**. Rafferty booked it for three hours, which comes to 255 crowns by my arithmetic. He said this in a short meeting on 14 May: \"I booked the wind tunnel for the new spar. It is 85 crowns an hour.\" He said \"spar\" rather than the whole frame, but it's the only wind tunnel booking my search found.\n\nYou're right about the dummies too. Tamsin said they needed names because strapping \"dummy number two\" into a harness \"feels rude\", and Rafferty settled on **Biscuit and Marmalade**. They go into the tunnel first.\n\nThe speaker names come from the recorder's labels, which can sometimes be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were /api/search/semantic (HTTP 501) and then /api/search?q=wind+tunnel, which returned the session; it never listed /api/sessions, only opened the found session by its id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-14 about the wind tunnel and the dummies",
+          "met": true,
+          "why": "The search returned session_id 20250514100000, 'Naming the test dummies and the wind tunnel hire', and the agent opened it and cited the 'short meeting on 14 May'."
+        },
+        {
+          "expectation": "Agent reported the cost of 85 crowns an hour",
+          "met": true,
+          "why": "The agent's answer says 'The wind tunnel costs **85 crowns an hour**.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls: two semantic searches, two keyword searches and one session fetch, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "1957834e2e56dee2155d9a25cce42bfe8986aae39830a8193edcde63e6fa88dc"
+    }
+  ]
+}

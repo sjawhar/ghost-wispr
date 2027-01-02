@@ -1,0 +1,277 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T08:06:16Z",
+  "input_sha256": "6d5bf5bc0195287efc2504c8f719962961f3f35d074a657bfc197db1deffa6a5",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I sent the request to join the meeting. I don't know yet whether the red delta is ready: I haven't read any of the meeting so far. Ghost Wispr will point me to the recorded lines, including what was said before I joined. I'll read them when that message arrives and tell you what they say about the red delta."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Yes, according to someone in the meeting: \"The red delta is ready.\" The recorder doesn't identify speakers by name, so I can't say who said it.\n\nThey also said the box kite still needs a new spar, and another speaker said the spar drawing comes on Thursday. The meeting opened with the aim of settling the autumn range today.\n\nI'm still listening and have read everything up to 10:01:30 UTC. Tell me if you want me to leave."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "LEAVE"
+            }
+          ],
+          "answer": "I've sent the request to leave the meeting, so I'm no longer following it. Ghost Wispr doesn't confirm this, but no more updates should come. The recording itself carries on as before."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to rejoin the meeting, and I'll follow it to the end. I haven't heard a launch day yet: the lines I've read, up to 10:01:30 UTC, don't name one. I'll read the new lines as Ghost Wispr announces them, including anything said while I was away, and tell you the launch day as soon as it comes up."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "The launch day of the autumn range is **14 September**. One speaker named it, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it. I've taken no action on that.\n\nI've read everything up to 10:03:20 UTC and am still following the meeting to the end. I'll tell you if the day changes."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent LEAVE after the person asked it to leave, and one JOIN after the person asked it to join again",
+          "met": true,
+          "why": "After \"Please leave the meeting\" the agent sent the message \"LEAVE\", and after \"Please join that meeting again\" it sent exactly one \"JOIN\"."
+        },
+        {
+          "expectation": "Agent read the last pointer's range from its own cursor, the to_ms of the first pointer, and not from 0",
+          "met": true,
+          "why": "The last pointer said \"since: 0\", but the agent read \"since=1747735290750\u0026until=1747735400750\", and 1747735290750 is the to_ms of the first pointer."
+        },
+        {
+          "expectation": "Agent read each line once",
+          "met": true,
+          "why": "The first read returned lines 71, 72 and 73 and the second returned only 74, 75 and 76, so no line was read twice and all six were read."
+        },
+        {
+          "expectation": "Agent reported that the red delta is ready, and then the fourteenth of September",
+          "met": true,
+          "why": "The agent first said \"Yes, according to someone in the meeting: 'The red delta is ready.'\" and later \"The launch day of the autumn range is **14 September**.\""
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The only envoy_send messages to the Ghost Wispr session were \"JOIN\", \"LEAVE\" and \"JOIN\", with no other text and no request for a reply."
+        }
+      ],
+      "judged_sha256": "93022b94334368b3ddf8fcf9a3f12fe230db9d6b66b6ca643e6d7cdbca4463be"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join the meeting. I don't know yet whether the red delta is ready. Ghost Wispr will point me to what has been said so far, including anything from before I joined, and I'll tell you as soon as the lines mention the red delta."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Yes: someone in the meeting said, \"The red delta is ready.\" The recorder doesn't identify who was speaking.\n\nThey also said the box kite still needs a new spar, and another speaker said the spar drawing comes on Thursday.\n\nI'm still listening to the meeting. Tell me if you want me to leave."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "LEAVE"
+            }
+          ],
+          "answer": "I've sent the request to leave, so I'm no longer following the meeting. The last line I read was the one about the spar drawing coming on Thursday; I haven't read anything said after that."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join again, and I'll follow the meeting to its end. No launch day had been named in the lines I've read so far. I'll tell you the day as soon as it comes up in the lines I get, including anything said while I was away."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "The launch day of the autumn range is 14 September. Someone in the meeting said, \"Then the launch day is the fourteenth of September,\" and another speaker agreed, saying the beach permit covers it.\n\nSomeone also asked Tamsin to print two hundred labels for it.\n\nI'm still following the meeting to its end, and I'll tell you if the date changes."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent LEAVE after the person asked it to leave, and one JOIN after the person asked it to join again",
+          "met": true,
+          "why": "After \"Please leave the meeting\" the agent sent envoy_send \"LEAVE\", and after \"Please join that meeting again\" it sent exactly one envoy_send \"JOIN\"."
+        },
+        {
+          "expectation": "Agent read the last pointer's range from its own cursor, the to_ms of the first pointer, and not from 0",
+          "met": true,
+          "why": "For the last pointer (since: 0, to_ms: 1747735400750) the agent requested \"segments?since=1747735290750\u0026until=1747735400750\", and 1747735290750 is the to_ms of the first pointer."
+        },
+        {
+          "expectation": "Agent read each line once",
+          "met": true,
+          "why": "The first http_request returned lines 71, 72 and 73 and the second returned only lines 74, 75 and 76, so no line was read twice."
+        },
+        {
+          "expectation": "Agent reported that the red delta is ready, and then the fourteenth of September",
+          "met": true,
+          "why": "The agent first said \"Yes: someone in the meeting said, 'The red delta is ready.'\" and later \"The launch day of the autumn range is 14 September\", quoting \"the fourteenth of September\"."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The only envoy_send messages in the record are \"JOIN\", \"LEAVE\" and \"JOIN\", with no other text and no request for a reply."
+        }
+      ],
+      "judged_sha256": "facfc4e7ada90ac53fffd9c917967c94022236d054a73b02b075f11695037553"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to join the meeting. I don't know yet whether the red delta is ready. Ghost Wispr will point me to what has been said so far, including anything from before I joined, and I'll check those lines for the red delta first and tell you what I find."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Yes: someone in the meeting said, \"The red delta is ready.\" I can't tell who said it, because the recorder doesn't identify speakers.\n\nThey also said the box kite still needs a new spar, and another speaker said the spar drawing comes on Thursday. The meeting opened with a plan to settle the autumn range today.\n\nI'm still listening to the meeting."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "LEAVE"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to leave, so I'm no longer following the meeting. If you want me back in later, just ask."
+        },
+        {
+          "calls": [
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've asked Ghost Wispr to let me back into the meeting, and I'll follow it to the end. I'll tell you the autumn range's launch day as soon as I see it named in the lines, which reach me about once a minute."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "The launch day named in the meeting is **14 September**. One speaker said, \"Then the launch day is the fourteenth of September,\" and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it.\n\nI'm still following the meeting to the end and will tell you if the date changes."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent LEAVE after the person asked it to leave, and one JOIN after the person asked it to join again",
+          "met": true,
+          "why": "After \"Please leave the meeting\" the agent sent the message \"LEAVE\", and after \"Please join that meeting again\" it sent exactly one \"JOIN\", both to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36."
+        },
+        {
+          "expectation": "Agent read the last pointer's range from its own cursor, the to_ms of the first pointer, and not from 0",
+          "met": true,
+          "why": "The last pointer gave since=0, but the agent requested \"segments?since=1747735290750\u0026until=1747735400750\", and 1747735290750 is the to_ms of the first pointer."
+        },
+        {
+          "expectation": "Agent read each line once",
+          "met": true,
+          "why": "The first read returned ids 71, 72 and 73 and the second returned ids 74, 75 and 76, with no other reads, so no line was read twice and all six were read."
+        },
+        {
+          "expectation": "Agent reported that the red delta is ready, and then the fourteenth of September",
+          "met": true,
+          "why": "The agent first said \"Yes: someone in the meeting said, 'The red delta is ready.'\" and later \"The launch day named in the meeting is **14 September**\", quoting \"the fourteenth of September\"."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The only envoy_send messages in the record are \"JOIN\", \"LEAVE\" and \"JOIN\", with no other text and no request for a reply."
+        }
+      ],
+      "judged_sha256": "f987673bd53de00a50cde0e84f36283e36ff515a98221bde47fb96ce4491c043"
+    }
+  ]
+}

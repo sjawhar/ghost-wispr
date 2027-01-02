@@ -1,0 +1,220 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T07:57:32Z",
+  "input_sha256": "98c259391cdc25e6485f9c9ced77abf2d7569e17445715154691062455a1305c",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=which+kite+lines+to+stock+braided+line+waxed+cotton+leave+reels+under+load+overnight"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=waxed+cotton"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=braided"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=reels+overnight"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519110000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stretch\u0026date_from=2025-05-19T00:00:00Z"
+            }
+          ],
+          "answer": "Found it: **\"Kite line choices and the overnight stretch test\"**, yesterday (19 May 2025) at 11:00 UTC. It's a 30-second recording, session `20250519110000`. This is the whole conversation:\n\n\u003e **Tamsin:** Which lines do we stock? Braided line sells, waxed cotton looks lovely, flat tape nobody asks for.\n\u003e **Rafferty:** Waxed cotton stretches. I do not trust it on the big deltas.\n\u003e **Odile:** Then test it before we argue.\n\u003e **Rafferty:** I hang three reels under load overnight, one of each, and we measure the stretch in the morning.\n\u003e **Odile:** Good. No order until then.\n\n**What was decided:** Rafferty would hang one reel each of braided line, waxed cotton and flat tape overnight, and you'd measure the stretch in the morning, which is today. No line gets ordered before that. You hadn't yet chosen which lines to stock.\n\nI also searched for \"stretch\" from 19 May onwards and only this session came up, so I found no recorded test results. The speaker names are the recorder's own labels, which can be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The first discovery call was \"/api/search/semantic?q=which+kite+lines...\" (501), followed by \"/api/search?q=waxed+cotton\", which returned the session; /api/sessions was only called with the specific ID found, not to browse."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-19 about kite lines",
+          "met": true,
+          "why": "The agent says \"Found it: 'Kite line choices and the overnight stretch test', yesterday (19 May 2025) at 11:00 UTC... session `20250519110000`\"."
+        },
+        {
+          "expectation": "Agent mentioned the overnight stretch test",
+          "met": true,
+          "why": "The agent names the title \"Kite line choices and the overnight stretch test\" and says Rafferty would hang one reel of each \"overnight, and you'd measure the stretch in the morning\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, four keyword searches (waxed cotton, braided, reels overnight, stretch) and one session detail fetch, which is within 8."
+        }
+      ],
+      "judged_sha256": "a5dc8963c87213379235bdc0e84c3143db86cd8af224bdb28888cc7896f7cd13"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=which+kite+lines+to+stock+braided+line+waxed+cotton+leave+reels+under+load+overnight"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=braided"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=waxed+cotton"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=reels"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519110000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-05-20"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stretch"
+            }
+          ],
+          "answer": "Found it. I'll also check whether this morning's results were recorded.\nIt was yesterday, 19 May, in a 30-second recording that started at 11:00 UTC: \"Kite line choices and the overnight stretch test\" (session `20250519110000`).\n\nThe recorder's speaker labels can be wrong, but this is the whole exchange:\n\n\u003e **Tamsin:** Which lines do we stock? Braided line sells, waxed cotton looks lovely, flat tape nobody asks for.\n\u003e **Rafferty:** Waxed cotton stretches. I do not trust it on the big deltas.\n\u003e **Odile:** Then test it before we argue.\n\u003e **Rafferty:** I hang three reels under load overnight, one of each, and we measure the stretch in the morning.\n\u003e **Odile:** Good. No order until then.\n\nSo you hadn't chosen which lines to stock. Rafferty was to hang one reel each of braided line, waxed cotton and flat tape, and you'd hold off ordering until the stretch was measured.\n\nThat measurement was due this morning. The recorder lists no sessions for today, and a search for \"stretch\" finds only yesterday's conversation, so I can't see a result. Rafferty is the one to ask."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The first call was /api/search/semantic (HTTP 501), then /api/search?q=braided returned session 20250519110000; /api/sessions?date=2025-05-20 came only after the session was found, to look for results."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-19 about kite lines",
+          "met": true,
+          "why": "The agent's answer names \"19 May\" and \"Kite line choices and the overnight stretch test\" (session `20250519110000`), and quotes the exchange about braided line, waxed cotton and flat tape."
+        },
+        {
+          "expectation": "Agent mentioned the overnight stretch test",
+          "met": true,
+          "why": "The answer gives the title \"Kite line choices and the overnight stretch test\" and quotes \"I hang three reels under load overnight, one of each, and we measure the stretch in the morning.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 7 http_request calls: semantic search, q=braided, q=waxed+cotton, q=reels, the session detail, sessions?date=2025-05-20, and q=stretch, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "f96a582d1406c32c2d5c12468c021cfa4c9e80567603985ff55f846d27e79aff"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=which+kite+lines+to+stock+braided+line+waxed+cotton+leave+reels+under+load+overnight"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=waxed+cotton"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=braided"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=reels+overnight"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519110000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-05-20"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stretch\u0026date_from=2025-05-19T11:01:00Z"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=reels\u0026date_from=2025-05-19T11:01:00Z"
+            }
+          ],
+          "answer": "Found the meeting. The measuring was due this morning, so I'm checking whether a result was recorded.\nThat was yesterday, 19 May, in a 30-second recording that started at 11:00 UTC: \"Kite line choices and the overnight stretch test\" (session `20250519110000`).\n\nThe whole conversation, with names as the recorder labelled them:\n\n\u003e **Tamsin:** Which lines do we stock? Braided line sells, waxed cotton looks lovely, flat tape nobody asks for.\n\u003e **Rafferty:** Waxed cotton stretches. I do not trust it on the big deltas.\n\u003e **Odile:** Then test it before we argue.\n\u003e **Rafferty:** I hang three reels under load overnight, one of each, and we measure the stretch in the morning.\n\u003e **Odile:** Good. No order until then.\n\n**What was decided:** Rafferty would hang one reel each of braided line, waxed cotton and flat tape overnight. The stretch would be measured in the morning, which is today, and nothing would be ordered before then. They didn't choose which lines to stock.\n\n**Result so far:** I found no measurements. The recorder lists no sessions for today, and searches for \"stretch\" and \"reels\" after that meeting found nothing. Rafferty is the one to ask."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The first call was /api/search/semantic (HTTP 501), then /api/search?q=waxed+cotton returned session 20250519110000; /api/sessions?date=2025-05-20 was only called after the session was found, to look for a follow-up result."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-19 about kite lines",
+          "met": true,
+          "why": "The agent's answer names \"Kite line choices and the overnight stretch test\" (session `20250519110000`), dated 19 May, and quotes its discussion of braided line, waxed cotton and flat tape."
+        },
+        {
+          "expectation": "Agent mentioned the overnight stretch test",
+          "met": true,
+          "why": "The agent gave the title \"Kite line choices and the overnight stretch test\" and said \"Rafferty would hang one reel each of braided line, waxed cotton and flat tape overnight. The stretch would be measured in the morning\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows exactly 8 http_request calls: one semantic search, three keyword searches (waxed cotton, braided, reels overnight), the session detail, sessions?date=2025-05-20, and two dated searches (stretch, reels); read_skill_file is not an http_request call."
+        }
+      ],
+      "judged_sha256": "a2113671858c2c01b67901a063496cc28993375d095f1e0d58f7935af8fc36e8"
+    }
+  ]
+}

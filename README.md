@@ -957,6 +957,8 @@ What the voice hears, and where the room's words go:
   the request, at most 300 characters of what the room said, and the recording session's id and
   time range. Envoy keeps messages for 72 hours. The agent reads the message with its own model, so
   the message also reaches that model's vendor.
+- An agent that joined a meeting gets pointers from the unit through Envoy, which name the new lines
+  and hold no words. It reads the lines from the unit's API.
 - A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
   held result as an agent's answer does: it goes where held results go, to the voice's model when
   a session opens and at each wake, and Wispr says it in the room when someone asks for it. One
@@ -1397,6 +1399,47 @@ cd web && npm test
 # Frontend dev server (with hot reload, proxies API to :8080)
 cd web && npm run dev
 ```
+
+### Skill evals
+
+Agents use the recorder through the skill in `.opencode/skills/ghost-wispr`. Its `evals/` directory
+holds what an agent with the skill must do: `evals.json` has prompts and the expected results,
+`evals/files` has the messages that follow the prompts and the invented meetings, and
+`trigger-evals.json` has the requests that must load the skill, or must not.
+
+CI calls no model. It grades the model runs committed in `tools/skillevals/testdata/runs`, with each
+request of a run served again by this build's API, and fails when:
+
+- a run misses what its eval expects, or fewer than two of three runs of a request are right;
+- an eval or a request has fewer than three runs, a run is a copy of another run of its eval, or a
+  run is of another model than the command's default;
+- the skill, an eval's prompt, messages, meetings or expected output, or the command's own prompts
+  and tools changed after the runs were recorded;
+- a run, an answer that it got or a verdict on it is not what its judge read and gave, for example
+  because the API now answers a request of the run in another form;
+- an expectation is new, changed or taken away, since the judge of each run read the expectations
+  as they were;
+- an eval has no expectation, so no judge reads its runs;
+- a file of runs belongs to no eval, or runs belong to no request. Delete that file; the command
+  itself drops the runs of a request that is gone.
+
+CI cannot tell a recorded run from one written by hand, so review a changed run file.
+
+When CI refuses a run, record it again with a model:
+
+```bash
+# ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_API_KEY, name the model provider.
+# It records only what is out of date; -only 15,20,triggers names evals. When the provider refuses
+# calls for its rate limit, the command waits and tries again; -parallel 1 makes fewer at once.
+# SKILLEVALS_TAGS, if set, goes to the provider as the header x-litellm-tags of each call.
+go run ./tools/skillevals
+
+# Grade the recorded runs, as CI does
+go test ./tools/skillevals
+```
+
+A run that fails shows a fault in the skill or in the eval. Correct that, then record again: do not
+record the same text until it passes.
 
 ## License
 

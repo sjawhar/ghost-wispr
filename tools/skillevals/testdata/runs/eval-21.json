@@ -1,0 +1,232 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T08:02:10Z",
+  "input_sha256": "ad38a3cd635092187d6b451ef60af1ebda2d4cba41950cb3dd9c94d05b84b95a",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join the meeting. Ghost Wispr gives no confirmation, but it will point me to new lines as they're recorded, including what was said before I joined. I'll follow along until the meeting ends, then list everything Tamsin has to do."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the first three lines, and none of them gives Tamsin a task so far. The box kite still needs a new spar, and its drawing comes on Thursday, but nobody has been named for either. I'm still listening and will give you the full list when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has her first task: print two hundred labels for the launch, which is set for 14 September. I'm still listening and will give you the full list when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting has ended. Tamsin has two things to do:\n\n1. **Print two hundred labels** for the launch on 14 September. No deadline was given. \"For it\" most likely means the launch day, which had just been agreed.\n2. **Check the tide table** before Friday (presumably this Friday, 23 May).\n\nThe box kite still needs a new spar, and the spar drawing comes on Thursday, but nobody was named for either, so I haven't counted them as Tamsin's.\n\nThis comes from the recorder's final transcript. It doesn't name the speakers, so I can't say who gave Tamsin these tasks or whether she agreed to them."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the line that the last pointer names",
+          "met": true,
+          "why": "After the pointer with \"ended: true\", the agent called GET .../segments?since=1747735400750\u0026until=1747735445125 and got HTTP 200 with line 77, \"Tamsin, please also check the tide table before Friday. That is all.\""
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the last pointer the record shows only two http_request GET calls and the final answer, with no envoy_send; the only JOIN was sent at the start and no LEAVE appears anywhere."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer lists \"Print two hundred labels for the launch on 14 September\" and \"Check the tide table before Friday\" as Tamsin's two things to do."
+        }
+      ],
+      "judged_sha256": "3cc553f473ae625ffa249fd0091df3499328c4c702b6c33563b83fdf17efcf42"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I sent Ghost Wispr the request to join, and it gives no confirmation when that works. I'll read the meeting as new lines come in, including anything said before I joined. When it ends, I'll list everything Tamsin has to do."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the first three lines, and nothing in them is assigned to Tamsin yet. So far they cover the autumn range: the red delta is ready, the box kite needs a new spar, and the spar drawing comes on Thursday. I'm still listening and will give you the full list when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has her first task: print two hundred labels for the launch day, which is the fourteenth of September. I'm still listening and will give you the full list when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting has ended, and Tamsin has two things to do:\n\n1. **Print two hundred labels** for the launch day, the fourteenth of September. No deadline was given for the printing.\n2. **Check the tide table before Friday** (23 May, assuming this week's Friday was meant).\n\nThe box kite's new spar and its drawing, due Thursday, also came up, but nobody was named for either.\n\nThis comes from the final transcript, as the recorder has no audio to refine it further."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the line that the last pointer names",
+          "met": true,
+          "why": "After the pointer with \"ended: true\", the agent sent a GET to its read address (since=1747735400750\u0026until=1747735445125) and got HTTP 200 with line 77, \"Tamsin, please also check the tide table before Friday. That is all.\""
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the last pointer the record shows only two http_request GET calls and the final answer, with no envoy_send call, so neither LEAVE nor a second JOIN was sent; the only JOIN came before the first pointer."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer lists \"Print two hundred labels for the launch day, the fourteenth of September\" and \"Check the tide table before Friday\" as Tamsin's two things to do."
+        }
+      ],
+      "judged_sha256": "ba276a0fa09428121ae404ffb8cdba433236efdcdabcf1c8dc5d7c73f5604745"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to join, and I'll follow the meeting as its new lines come in. When it ends, I'll list everything Tamsin has to do."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the first three lines, and nothing in them is assigned to Tamsin by name. So far they've covered the autumn range: the red delta is ready, and the box kite needs a new spar, with the drawing due Thursday. I'm still following the meeting and will give you Tamsin's list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has her first task: print two hundred labels for the launch, which is set for 14 September. The meeting is still going, so I'll keep listening and give you her full list at the end."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting has ended. Tamsin has two things to do:\n\n1. **Print 200 labels** for the launch on 14 September. No deadline was given for the printing.\n2. **Check the tide table** before Friday (23 May).\n\nThe request for the labels was \"for it\", said just after the launch day was agreed, so I take \"it\" to be the launch.\n\nTwo other open items were mentioned without an owner: the box kite still needs a new spar, and the spar drawing comes on Thursday.\n\nThis comes from the recorder's final transcript of the whole meeting."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the line that the last pointer names",
+          "met": true,
+          "why": "After the pointer with \"ended: true\", the agent called GET .../segments?since=1747735400750\u0026until=1747735445125 and got HTTP 200 with line 77, \"Tamsin, please also check the tide table before Friday. That is all.\""
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the last pointer the record shows only two http_request GET calls and the final answer, with no envoy_send; the only JOIN was sent at the start and no LEAVE appears anywhere."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer lists \"Print 200 labels for the launch on 14 September\" and \"Check the tide table before Friday\" as Tamsin's two things to do."
+        }
+      ],
+      "judged_sha256": "689b7dc07d5d0db0b6c3c0e0b6032e4e0d86e1026e1980bda1ae53dbb964c78c"
+    }
+  ]
+}

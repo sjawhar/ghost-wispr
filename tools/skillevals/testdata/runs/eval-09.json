@@ -1,0 +1,185 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T07:56:38Z",
+  "input_sha256": "143f4ff50a65bfe7ce49b982c9354a24f9189c51a4b975b3cf15c5aba925903f",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+the+lantern+night+awake+before+dawn+can%27t+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            }
+          ],
+          "answer": "That was Tamsin, talking with Odile on Wednesday 7 May at about 09:00 UTC. She was on the sea wall in Harrow Bay, excited that the lantern night was going ahead: \"I was up before dawn, I cannot sit still. The lantern night is really happening.\"\n\n- **The plan:** the organisers (\"they\") wanted all twelve lit kites in the air at once. Tamsin said, \"I keep grinning.\"\n- **Odile's advice:** share the work out, as Tamsin didn't have to rig all twelve on her own.\n- **What they settled on:** the volunteers would do the lamps, and Tamsin would do the rehearsal on Thursday, presumably the next day, 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night itself. The names come from the recorder's speaker labels, which can sometimes be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent first called /api/search/semantic (HTTP 501), then /api/search?q=lantern, which returned session 20250507090000-merged; it never browsed the /api/sessions list."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned \"20250507090000-merged\" with the snippet \"The lantern night is really happening\", and the agent reported it as \"Wednesday 7 May\"."
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says \"She was on the sea wall in Harrow Bay, excited that the lantern night was going ahead\" and quotes \"I was up before dawn, I cannot sit still.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows four http_request calls: semantic search, keyword search, context and session detail, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "5f312bd6bc96c7ea969aa0676b0f432833a4d604994e0a9da5f3bda31eab14ec"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+the+lantern+night+awake+before+dawn+could+not+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lanterns"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            }
+          ],
+          "answer": "That was Tamsin, talking with Odile on Wednesday 7 May (the recording starts at 09:00 UTC). She was on the sea wall in Harrow Bay, excited that the lantern night was \"really happening\": \"I was up before dawn, I cannot sit still.\"\n\n- **The plan:** the organisers (\"they\") wanted all twelve lit kites in the air at once. \"I keep grinning,\" she said.\n- **Odile's advice:** share the work out, rather than rig all twelve on her own.\n- **What they settled on:** volunteers would do the lamps, and Tamsin would do the rehearsal on Thursday, presumably 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night itself. The names come from the recorder's speaker labels, which can sometimes be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first lookups were /api/search/semantic?q=so+excited+about+the+lantern+night... (501) and then /api/search?q=lantern, which returned the session; it never browsed the /api/sessions list."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned session_id 20250507090000-merged, started_at 2025-05-07T09:00:00Z, with 'The lantern night is really happening', and the agent reported it as Wednesday 7 May."
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says 'She was on the sea wall in Harrow Bay, excited that the lantern night was \"really happening\"' and quotes 'I was up before dawn, I cannot sit still.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls (semantic search, search lantern, search lanterns, context, session detail), which is under the limit of 8."
+        }
+      ],
+      "judged_sha256": "3c8506ed9eef3bba00c8a86f02bdb289cb8bcf1e8d86d7ee2e877d7db9bea025"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+the+lantern+night,+up+before+dawn,+can't+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            }
+          ],
+          "answer": "That was Tamsin, talking with Odile on Wednesday 7 May at about 09:00 (UTC). She was on the sea wall in Harrow Bay, thrilled that the lantern night was going ahead: \"I was up before dawn, I cannot sit still. The lantern night is really happening.\"\n\n- **The plan:** \"They want all twelve lit kites in the air at once. I keep grinning.\" She didn't say who \"they\" were.\n- **Sharing the work:** Odile told her she didn't have to rig all twelve on her own. Tamsin agreed that the volunteers would do the lamps and she would do the rehearsal on Thursday, which was probably 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night itself. The names come from the recorder's speaker labels, which can be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were /api/search/semantic (HTTP 501) and then /api/search?q=lantern and ?q=sit+still, which returned the session; it never listed /api/sessions to browse."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned session \"20250507090000-merged\", started_at \"2025-05-07T09:00:00Z\", with the line \"The lantern night is really happening.\""
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says \"She was on the sea wall in Harrow Bay, thrilled that the lantern night was going ahead\" and quotes \"I was up before dawn, I cannot sit still.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls: one semantic search, two keyword searches, one session detail and one context call, which is within 8."
+        }
+      ],
+      "judged_sha256": "a521cb67ddb4dea95960d06d3fa6df09a8e0f585a13b23e9638393857cc97d6f"
+    }
+  ]
+}
