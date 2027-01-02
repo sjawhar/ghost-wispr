@@ -517,10 +517,10 @@ def systemctl(args):
             if not process_state(pid).startswith("state T"):
                 write("fake-error", "the service process %d was not stopped 60 s after SIGSTOP: %s\n" % (pid, process_state(pid)))
         stop()
-        # env-blocked: once the driver has put the unit on the loopback, the restore's stop finds
-        # its .env turned into a directory that holds a file, so that the saved .env cannot go back
-        # in its place, nor can the unit start.
-        if "env-blocked" in SCENARIO and os.path.isfile(env_file()) and "Loopback" in open(env_file()).read():
+        # unheard-env-blocked: once the driver has put the unit on the loopback, the restore's stop
+        # finds its .env turned into a directory that holds a file, so that the saved .env cannot go
+        # back in its place, nor can the unit start.
+        if "unheard-env-blocked" in SCENARIO and os.path.isfile(env_file()) and "Loopback" in open(env_file()).read():
             os.rename(env_file(), env_file() + ".blocked")
             os.mkdir(env_file())
             with open(os.path.join(env_file(), "blocked"), "w") as f:
