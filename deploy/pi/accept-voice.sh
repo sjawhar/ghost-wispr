@@ -8,12 +8,15 @@
 # The microphone is the loopback in every step that plays sound, never the room. The steps that time
 # sound at the Jabra (wake-sound, playback-cancel, pause-closes-vendors, ask-agent) leave the
 # speaker on the Jabra and record it with the rig microphone beside it, after a person confirms the
-# rig on the terminal. Every step that changes the unit refuses to start unless it is paused with no
-# session active, and afterwards puts back the .env byte for byte and the saved capture state it
-# read first.
-# One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
-# that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
-# deletes each test recording session it opens and puts capture back as it found it.
+# rig on the terminal. Every step that changes the unit starts only when it is paused with no session
+# active (else it refuses, or says UNKNOWN when it needs no person at the Pi), and afterwards puts
+# back the .env byte for byte and the saved capture state it read first.
+# measure-echo, measurement 1, records the room, with a person at the Pi who tells the room that a
+# test recording runs, on the unit as it runs, its .env and its microphone untouched; it deletes each
+# test recording session it opens and puts capture back as it found it.
+# unheard-notice runs with no person at the Pi: it holds a meeting of its own on the loopback, which
+# is no test session, pausing and resuming through the API, and deletes that meeting at the end, on
+# the unit and on its Drive folder, before the restore.
 # With --unit NAME the run is on that user unit as it runs, such as ghost-wispr-branch.service, the
 # pull request's build that branch-run.sh runs in the release's place: the driver never starts,
 # stops or restarts a unit and never writes the .env. Each setting a step would write into the .env
@@ -210,6 +213,19 @@ Steps:
                       people over the Jabra's speech, that the transcript loses. It records the room
                       in test sessions, which it deletes, and leaves any ordinary session that
                       starts meanwhile, whose part it reports UNKNOWN. Needs a person.
+  unheard-notice      the notice at the end of a meeting (R7), with no person at the Pi. On the
+                      loopback's microphone and speaker, the voice on, a plain POST /api/resume
+                      starts a meeting, which is no test session, with --speech played in again
+                      and again; a test Envoy session on the unit's own Envoy client sends the voice
+                      one message, which nobody asks for; POST /api/pause ends the meeting. The test
+                      Envoy session must get exactly one reply to that message, from the voice, with
+                      the end-of-meeting notice, within 120 s of the pause, and no other message
+                      from the voice. It prints counts and times, never words, and deletes each
+                      session it made, on the unit and on Drive. UNKNOWN when the unit is in use at
+                      the start, or the voice wakes meanwhile. On a release whose agent-probe
+                      cannot listen (its usage names no --listen), that probe ends at the first
+                      message it gets: no message is a FAIL, and a message UNKNOWN, as the step
+                      cannot count replies. Needs --speech.
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
 
@@ -232,7 +248,8 @@ Options:
   --playback-seconds S
                       playback-cancel: the playback that the underrun check needs (default $playback_seconds)
   --phrase WAV        states: "Wispr, start recording", spoken
-  --speech WAV        states, listener-cpu: speech that is not the phrase
+  --speech WAV        states, listener-cpu: speech that is not the phrase; unheard-notice: speech
+                      with no wake word, a few seconds long
   --cpu-seconds S     listener-cpu: each of its four windows (default $cpu_seconds)
   --hub-seconds S     states: the window of speech in listening for the Envoy hub check (default $hub_seconds)
   --threads N         states, listener-cpu: the spotter's threads, 1 to 8 (default $threads)
@@ -318,6 +335,13 @@ refuse() {
   exit 1
 }
 
+# busy REASON: the unit is in use (a meeting, or capture that runs) before any change. A step with
+# no person at the Pi (unattended) says UNKNOWN, since the same run later can pass; the others refuse.
+busy() {
+  [[ $unattended == false ]] || unknown "$step: $*; the driver changed nothing"
+  refuse "$@"
+}
+
 whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
 # The time scale, for accept_voice_test.sh's fake Pi alone: with GHOST_WISPR_TIME_SCALE=S, the
@@ -339,17 +363,26 @@ if [[ $time_scale == *.* ]]; then
 fi
 readonly time_scale_milli
 
-# sleep SECONDS: every sleep of the driver, on its clock: SECONDS, a decimal with up to six places,
-# times the time scale in real time.
-sleep() {
+# scaled_seconds SECONDS: SECONDS on the driver's clock, a decimal with up to six places, in real
+# seconds: times the time scale.
+scaled_seconds() {
   if ((time_scale_milli == 1000)); then
-    command sleep "$@"
+    printf '%s' "$1"
     return
   fi
   local whole=${1%%.*} frac=000000 us
   [[ $1 == *.* ]] && frac=${1#*.}000000
   us=$(((10#${whole:-0} * 1000000 + 10#${frac:0:6}) * time_scale_milli / 1000))
-  command sleep "$((us / 1000000)).$(printf '%06d' $((us % 1000000)))"
+  printf '%d.%06d' $((us / 1000000)) $((us % 1000000))
+}
+
+# sleep SECONDS: every sleep of the driver, on its clock: SECONDS times the time scale in real time.
+sleep() {
+  if ((time_scale_milli == 1000)); then
+    command sleep "$@"
+    return
+  fi
+  command sleep "$(scaled_seconds "$1")"
 }
 
 # wall_s: set wall_now to the wall clock, in Unix seconds, the driver's one read of it: at a time
@@ -433,10 +466,13 @@ readonly unit attached
 
 # Every step that changes the unit restarts it on the loopback (restarts_unit), but measure-echo,
 # which runs on the unit as it is. With --unit no step restarts it: each runs on the unit as it runs.
+# unattended: the step needs no person at the Pi (busy).
 restarts_unit=true
+unattended=false
 case $step in
   ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
+  unheard-notice) changes_unit=true unattended=true ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   wake-text) changes_unit=true ;;
   reach | agent-send-state) changes_unit=false ;;
@@ -525,6 +561,9 @@ case $step in
     need --speech "$speech" 'recorded speech that is not the phrase, several seconds long'
     ((threads >= 1 && threads <= 8)) || usage_error "--threads takes 1 to 8"
     ((cpu_seconds >= 1)) || usage_error '--cpu-seconds takes at least 1'
+    ;;
+  unheard-notice)
+    need --speech "$speech" 'speech with no wake word, a few seconds long, such as "This is a test recording, and it is deleted when the test ends."'
     ;;
   measure-echo)
     need --played-text "$played_text" 'the known speech the Jabra and a laptop play, one paragraph a line'
@@ -1902,10 +1941,21 @@ poller_pid=
 speak_pid=
 watcher_pid=
 probe_pid=
+# The step's end of the pipe a listening test agent reads (stop_probe).
+probe_fd=
 step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
+# A step with no person at the Pi has begun its meeting (meeting_start): the unit runs on the
+# loopback, and its exits delete the sessions it made (meeting_cleanup), then restore.
+meeting_started=false
+# The step has written the .env for a run of its own (start_unit_run): before that, a unit that
+# captures holds a meeting the step did not start.
+run_started=false
+# A function start_unit_run calls once the unit runs restarted and paused, right before it resumes
+# capture (meeting_start's meeting_baseline), or nothing.
+before_resume=
 # agent-send-state's control has stopped the unit: its exits start it (send_control_restart).
 send_control_stopped=false
 write_dispatch_url=
@@ -1922,9 +1972,10 @@ write_event_scope=false
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
 # test sessions and puts capture back instead (echo_cleanup), and for agent-send-state's control,
 # which stops the service alone, it starts the service again (send_control_restart), after it told
-# the test Envoy session to end (stop_probe). A second Ctrl-C must not cut the restore short, so it
-# ignores INT, TERM and HUP, and so does each command it runs. The saved .env is removed once it is
-# back in place, and kept, with its path printed, when it is not.
+# the test Envoy session to end (stop_probe). A step that held a meeting deletes its sessions before
+# the restore (meeting_cleanup). A second Ctrl-C must not cut the restore short, so it ignores INT,
+# TERM and HUP, and so does each command it runs. The saved .env is removed once it is back in
+# place, and kept, with its path printed, when it is not.
 # shellcheck disable=SC2329 # The EXIT trap.
 on_exit() {
   local status=$?
@@ -1944,6 +1995,9 @@ on_exit() {
     status=1
   fi
   stop_ws
+  if [[ $meeting_started == true ]] && ! meeting_cleanup; then
+    status=1
+  fi
   if [[ $changed == true ]] && ! restore; then
     status=1
   fi
@@ -1986,12 +2040,27 @@ stop_background() {
 }
 
 # stop_probe: end the test agent of a step that left one running (agent-send-state's, which waits
-# for the voice's notice). The step backgrounds unit_command, a function, so probe_pid is the shell
-# that runs it and the agent is that shell's child: a kill of the shell alone leaves the test Envoy
-# session registered until its own --wait ends, and it can still answer the voice after the step
-# printed its verdict.
+# for the voice's notice, and unheard-notice's, which listens through the meeting). The step
+# backgrounds unit_command, a function, so probe_pid is the shell that runs it and the agent is that
+# shell's child: a kill of the shell alone leaves the test Envoy session registered until its own
+# --wait ends, and it can still answer the voice after the step printed its verdict. A listening
+# agent reads its messages from a pipe the step holds open (probe_fd): closing that end ends its
+# input, and so the agent, which then closes its Envoy session itself; it is given 5 s for that
+# before the signal. Every child the driver starts after the agent holds a copy of that end, so the
+# step ends those (/ws's curl, the meeting's speech) before it closes its own.
 # shellcheck disable=SC2329 # stop_background calls it, from the EXIT trap.
 stop_probe() {
+  local deadline
+  if [[ -n $probe_fd ]]; then
+    exec {probe_fd}>&-
+    probe_fd=
+    if [[ -n $probe_pid ]]; then
+      deadline=$(($(now_ms) + 5000))
+      while kill -0 "$probe_pid" 2>/dev/null && (($(now_ms) < deadline)); do
+        sleep 0.2
+      done
+    fi
+  fi
   if [[ -n $probe_pid ]]; then
     pkill -P "$probe_pid" 2>/dev/null
     kill "$probe_pid" 2>/dev/null
@@ -2091,10 +2160,18 @@ start_unit_run() {
       IFS='|'
       printf '%s' "${keys[*]}"
     )
-    # A restart from capturing would start capturing: pause first, so the run's start is paused.
+    # A restart from capturing would start capturing: pause first, so the run's start is paused. A
+    # step with no person at the Pi that finds capture running before its first run did not start
+    # it: a person began a meeting after the precondition. The step changed nothing yet, so it
+    # leaves that meeting as it is, and its exit restores nothing (busy).
     if status_json=$(api_status 2>/dev/null) && jq -e '.paused == false' >/dev/null <<<"$status_json"; then
+      if [[ $unattended == true && $run_started == false ]]; then
+        changed=false
+        busy "capture runs (/api/status reads paused false, with $(jq -r '.active_session_id // "" | if . == "" then "no" else . end' <<<"$status_json") active session): a meeting began after the step's precondition, and the step leaves it"
+      fi
       api_post /api/pause >/dev/null || fail 'loopback: POST /api/pause before the restart failed'
     fi
+    run_started=true
     {
       awk -v pattern="^[[:space:]]*(export[[:space:]]+)?($pattern)=" '$0 !~ pattern' "$saved_env"
       printf '%s\n' "$@"
@@ -2114,6 +2191,7 @@ start_unit_run() {
     | ltrimstr("The meeting voice is off: ")' <<<"$status_json")
   [[ -z $voice_off_reason ]] || return 3
   jq -e '.paused == true' >/dev/null <<<"$status_json" || fail "loopback: $unit did not start paused"
+  [[ -z $before_resume ]] || "$before_resume"
   subscribe_ws
   # The run's first change is the resume below, which with --unit reads the unit last, after the
   # clock and right before the POST, and only then arms the exit's restore (resume_capture's ARM).
@@ -6449,6 +6527,703 @@ echo_cleanup() {
   return "$result"
 }
 
+# ---- a meeting with no person at the Pi ----
+
+# The steps that run with no person at the Pi (unattended) hold a meeting of their own on the
+# loopback. meeting_start restarts the unit with its microphone and its speaker on the loopback, so
+# that the room reaches no recording and nothing plays in the room, resumes capture with a plain POST
+# /api/resume, which calls what the power button calls, so that the meeting is an ordinary recorder
+# session, and plays speech into the loopback until meeting_end pauses with POST /api/pause, which
+# the power button calls too. The exit deletes every recorder session the step made and its Drive
+# folder, each by id (meeting_cleanup), and then the restore puts the .env back, restarts the unit
+# and reads it paused.
+# The speech plays again this long after each play ends: no stretch without speech lasts 60 s, and
+# the unit's silence timeout (silence_timeout, 300 s on the Pi) never ends the meeting.
+readonly meeting_speech_gap_s=30
+# Google Drive, and the scope that deletes a folder the Pi's own identity made: drive.file covers
+# the files the unit's service account created, which a meeting's folder is.
+readonly drive_api=https://www.googleapis.com/drive/v3
+readonly drive_scope=https://www.googleapis.com/auth/drive.file
+# The longest the cleanup waits for a meeting's Drive folder to be recorded. The unit records the
+# folder while it syncs the meeting, which begins once the meeting's recording is saved, and the
+# meeting ends seconds before the cleanup runs.
+readonly drive_folder_wait_s=120
+
+# The step's meeting, its recorder session; each recorder session the exit deletes; and whether
+# meeting_end has fixed that list. Until then the list grows, at the exit, by every session the unit
+# did not list right before the step's resume on the loopback (meeting_baseline): only the step's
+# speech reaches the loopback. meeting_before holds the sessions that started during the step before
+# that resume, which are no meeting of the step's, and meeting_listed whether the listing at the
+# pause worked.
+meeting_id=
+meeting_sessions=()
+meeting_fixed=false
+meeting_before=()
+meeting_listed=true
+# The pause, on the driver's clock: after meeting_pause_lo, when the read of /api/status began that
+# found the meeting recording last, and before meeting_pause_hi, when the first read that found
+# capture paused returned.
+meeting_pause_lo=
+meeting_pause_hi=
+
+# meeting_precondition: before any change, every session the unit holds already, from the step's
+# first day on (echo_day), which the step leaves (known_session). A unit that syncs meetings to Drive
+# (/api/config) must let the step sign in to Drive as the Pi, with which the exit deletes the step's
+# meeting's folder: the step mints that token now, before it starts a meeting it could not clean up.
+meeting_precondition() {
+  local id config
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
+  sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+  if ! config=$(api_get /api/config 2>/dev/null) || ! jq -e '.gdrive | type == "object"' >/dev/null 2>&1 <<<"$config"; then
+    refuse "cannot read whether the unit syncs meetings to Drive (GET /api/config, gdrive)"
+  fi
+  if jq -e '.gdrive | .sync_enabled == true and .folder_id != "" and .has_credentials == true' >/dev/null 2>&1 <<<"$config"; then
+    drive_token \
+      || refuse "cannot sign in to Drive as the Pi with its own Google identity ($(drive_credentials)): ${drive_says}; the step could not delete its meeting's Drive folder"
+    pass "precondition: signed in to Drive as the Pi, the identity that deletes the step's meeting's folder at the end"
+  fi
+}
+
+# meeting_baseline: right before meeting_start's resume, once the unit runs on the loopback, paused:
+# every session the unit lists now is no meeting of the step's. One that started since the
+# precondition began on the Jabra, before the restart; the exit names it and leaves it
+# (meeting_before). From here on the step's exits clean up (meeting_started).
+# shellcheck disable=SC2329 # start_unit_run calls it, through before_resume.
+meeting_baseline() {
+  local id
+  sessions_listed || fail "$step: loopback: cannot list the unit's sessions (GET /api/sessions) before the resume"
+  for id in "${listed_ids[@]}"; do
+    if [[ -z ${known_session[$id]+x} ]]; then
+      known_session[$id]=1
+      meeting_before+=("$id")
+    fi
+  done
+  meeting_started=true
+}
+
+# meeting_start SPEECH [SETTING...]: start the step's meeting. Restart the unit on the loopback's
+# microphone and speaker, with the voice on and each SETTING (start_voice_run, whose plain POST
+# /api/resume resumes capture); play SPEECH, a clip with no wake word, into the loopback; and wait,
+# for at most the answer timeout, for the recorder session it opens, which must be no test session.
+# From then on SPEECH plays again meeting_speech_gap_s after each play ends, in the background, until
+# meeting_end. It sets meeting_id, and adds it to meeting_sessions, which the exit deletes. The
+# session must be new since meeting_baseline, which runs between the restart and the resume.
+meeting_start() {
+  local speech=$1 deadline detail id=''
+  shift
+  before_resume=meeting_baseline
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$@"
+  before_resume=
+  play_clip "$step: loopback: the meeting's speech" "$speech"
+  meeting_speech "$speech" &
+  speak_pid=$!
+  deadline=$(($(now_ms) + answer_timeout * 1000))
+  while :; do
+    status_json=$(api_status 2>/dev/null) && id=$(jq -r '.active_session_id // empty' <<<"$status_json")
+    [[ -n $id ]] && break
+    (($(now_ms) < deadline)) \
+      || unknown "$step: loopback: the unit opened no recorder session within $answer_timeout s of the speech it took from the loopback, so the step has no meeting"
+    sleep 0.5
+  done
+  [[ -z ${known_session[$id]+x} ]] \
+    || unknown "$step: loopback: recorder session $id is active, and the unit listed it before the step's resume, so it is no meeting of the step's"
+  detail=$(api_get "/api/sessions/$id") || unknown "$step: loopback: cannot read recorder session $id"
+  jq -e '.session.test_session != true' >/dev/null <<<"$detail" \
+    || unknown "$step: loopback: the unit opened test session $id after a plain resume; the step needs a meeting that is no test session"
+  meeting_id=$id
+  meeting_sessions+=("$id")
+  pass "$step: loopback: the speech opened recorder session $id, which is no test session"
+}
+
+# meeting_speech SPEECH: in the background, play SPEECH into the loopback meeting_speech_gap_s after
+# each play ends, until stop_speaking ends it, and the clip that plays with it. It reads nothing of
+# the driver's clock, whose coprocess the driver's own shell reads; each play goes into
+# meeting-speech.log, played or failed, which meeting_end counts.
+meeting_speech() {
+  local child='' stopping=false gap code
+  # The gap in real time, so that the child is the sleep itself, which a kill ends (the driver's
+  # sleep is a function: backgrounded, it is a shell whose kill leaves its sleep behind).
+  gap=$(scaled_seconds "$meeting_speech_gap_s")
+  # A TERM marks the loop to stop and ends the child; the loop checks the mark after each start and
+  # each wait, so that a TERM between a start and its pid's read leaves no aplay playing.
+  # shellcheck disable=SC2329 # Only a signal calls it.
+  meeting_speech_stop() {
+    stopping=true
+    [[ -z $child ]] || kill "$child" 2>/dev/null
+  }
+  trap meeting_speech_stop TERM
+  while [[ $stopping == false ]]; do
+    command sleep "$gap" &
+    child=$!
+    [[ $stopping == false ]] || break
+    wait "$child"
+    [[ $stopping == false ]] || break
+    child=
+    aplay -q -D "$injection_device" "$1" 2>>"$work_dir/meeting-speech.err" &
+    child=$!
+    [[ $stopping == false ]] || break
+    wait "$child"
+    code=$?
+    [[ $stopping == false ]] || break
+    child=
+    if ((code == 0)); then
+      printf 'played\n' >>"$work_dir/meeting-speech.log"
+    else
+      printf 'failed\n' >>"$work_dir/meeting-speech.log"
+    fi
+  done
+  if [[ -n $child ]]; then
+    kill "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+  fi
+  exit 0
+}
+
+# meeting_end: end the step's meeting as the power button does, with POST /api/pause, once the
+# speech has stopped. The read of /api/status right before it must find capture running with
+# meeting_id active: a meeting that ended before, as the unit's silence timeout or a fault ends one,
+# did not end at the pause, and what the step times from the pause would be wrong, so that is
+# UNKNOWN. It sets meeting_pause_lo and meeting_pause_hi, and fixes meeting_sessions: every session
+# the unit then lists that it did not before the step. A session that starts later is not the
+# step's, and the exit leaves it.
+meeting_end() {
+  local deadline paused active played failed id
+  stop_speaking
+  played=$(grep -c '^played$' "$work_dir/meeting-speech.log" 2>/dev/null)
+  failed=$(grep -c '^failed$' "$work_dir/meeting-speech.log" 2>/dev/null)
+  note "$step: loopback: the speech played ${played:-0} more times, each $meeting_speech_gap_s s after the one before ended, and failed ${failed:-0} times$( ((${failed:-0} == 0)) || printf ': %s' "$(tail -n 2 "$work_dir/meeting-speech.err" 2>/dev/null | tr '\n' ' ' | head -c 300)")"
+  meeting_pause_lo=$(now_ms)
+  status_json=$(api_status 2>/dev/null) || unknown "$step: loopback: cannot read $api/api/status before the pause"
+  paused=$(jq -r '.paused | tostring' <<<"$status_json" 2>/dev/null)
+  active=$(jq -r '.active_session_id // ""' <<<"$status_json" 2>/dev/null)
+  [[ $paused == false && $active == "$meeting_id" ]] \
+    || unknown "$step: loopback: recorder session $meeting_id ended before the step paused (/api/status reads paused ${paused:-nothing}, with ${active:-no} active session): the unit's silence timeout or a fault ended it, not the pause"
+  api_post /api/pause >/dev/null || fail "$step: loopback: POST /api/pause failed"
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  until status_json=$(api_status 2>/dev/null) && jq -e '.paused == true' >/dev/null <<<"$status_json"; do
+    (($(now_ms) < deadline)) || fail "$step: loopback: /api/status does not read paused within $event_timeout s of POST /api/pause"
+    sleep 0.2
+  done
+  meeting_pause_hi=$(now_ms)
+  meeting_fixed=true
+  if new_sessions; then
+    for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+      [[ " ${meeting_sessions[*]} " == *" $id "* ]] || meeting_sessions+=("$id")
+    done
+  else
+    meeting_listed=false
+    note "$step: loopback: cannot list the unit's sessions after the pause (GET /api/sessions), so the exit deletes recorder session $meeting_id alone"
+  fi
+  pass "$step: loopback: paused capture (POST /api/pause), which ends recorder session $meeting_id: /api/status placed the pause within $((meeting_pause_hi - meeting_pause_lo)) ms"
+}
+
+# drive_credentials: the file that holds the Pi's own Google identity, the one the unit syncs a
+# meeting to Drive with and the step deletes its folder with.
+# shellcheck disable=SC2329 # meeting_precondition and drive_token call it.
+drive_credentials() {
+  local file
+  file=$(setting GHOST_WISPR_GOOGLE_CREDENTIALS_FILE '' google_credentials_file) || file=
+  printf '%s' "${file:-$deploy_dir/google-credentials.json}"
+}
+
+# drive_folder_of SESSION: set drive_folder to the Drive folder the unit synced recorder session
+# SESSION into, which must be read before the session is deleted. The unit records the folder while
+# it syncs the meeting, which begins once the meeting's recording is saved, so a unit that syncs is
+# waited on for drive_folder_wait_s: a meeting whose folder the step never learns is one it leaves on
+# Drive. A session the unit discarded as short, and a test session, it never syncs (internal/session,
+# manager.go, endSession), so neither has a folder to wait for; nor has a session whose summary
+# failed, which the unit syncs only in its sweep, unless that sweep is syncing it now (sync_state
+# SYNCING): it makes the folder before it records it (internal/gdrive); nor has any
+# session of a unit that syncs nothing, as /api/config says: Drive sync off (gdrive.sync_enabled), no
+# folder to sync into (gdrive.folder_id) or no Google identity (gdrive.has_credentials). It returns 0
+# with the folder, or with none when the session is one of those; 1 when the session cannot be read;
+# and 2 when the unit recorded no folder in that time. The identity the step deletes the folder with
+# it checked before any change, by signing in (meeting_precondition).
+drive_folder=
+# shellcheck disable=SC2329 # meeting_cleanup calls it, from the EXIT trap.
+drive_folder_of() {
+  local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail
+  while :; do
+    drive_folder=
+    detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
+    drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
+    valid_drive_id "$drive_folder" && return 0
+    drive_folder=
+    ! jq -e '.session.status == "discarded" or .session.test_session == true
+      or (.session.summary_status == "failed" and .session.sync_state != "SYNCING")' >/dev/null 2>&1 <<<"$detail" \
+      || return 0
+    ! api_get /api/config 2>/dev/null \
+      | jq -e '.gdrive | .sync_enabled == false or .folder_id == "" or .has_credentials == false' >/dev/null 2>&1 \
+      || return 0
+    (($(now_ms) < deadline)) || return 2
+    sleep 1
+  done
+}
+
+# drive_token: an access token for the Pi's own Google identity, the one the unit syncs with, for
+# the Drive scope alone (google_access_token, deploy/pi/pi-lib.sh). The token reaches curl on a file
+# descriptor, never a command line, and nothing prints it. drive_says holds why there is none.
+drive_access=
+drive_says=
+# shellcheck disable=SC2329 # drive_delete calls it, from the EXIT trap.
+drive_token() {
+  local token
+  [[ -z $drive_access ]] || return 0
+  token=$(google_access_token "$(drive_credentials)" "$drive_scope" 2>"$work_dir/drive-token.err") || {
+    drive_says=$(tr '\n' ' ' <"$work_dir/drive-token.err")
+    return 1
+  }
+  drive_access=$token
+}
+
+# drive_delete FOLDER: delete the Drive folder FOLDER with the Pi's own identity. It returns 0 once
+# Drive answers that it is gone (204, or 404: gone already); otherwise drive_says holds the answer.
+# An access token lasts 10 minutes and a long cleanup can outlast it, so a 401 mints one more.
+# shellcheck disable=SC2329 # meeting_cleanup calls it, from the EXIT trap.
+drive_delete() {
+  local code
+  for _ in 1 2; do
+    drive_token || return 1
+    code=$(curl --silent --max-time 60 --output "$work_dir/drive.body" --write-out '%{http_code}' \
+      --config <(printf 'header = "Authorization: Bearer %s"\n' "$drive_access") \
+      --request DELETE "$drive_api/files/$1?supportsAllDrives=true" 2>/dev/null)
+    case $code in
+      204 | 404) return 0 ;;
+      401) drive_access= ;;
+      *) break ;;
+    esac
+  done
+  drive_says="DELETE $drive_api/files/$1 answered ${code:-nothing}: $(head -c 200 "$work_dir/drive.body" 2>/dev/null | tr '\n' ' ')"
+  return 1
+}
+
+# meeting_cleanup: on every exit once the unit runs on the loopback for the step's meeting
+# (meeting_baseline), before the restore. Until meeting_end has paused, it pauses capture (POST
+# /api/pause), which ends the step's meeting, and takes every session the unit lists that it did not
+# right before the step's resume for the step's. For each recorder session the step made
+# (meeting_sessions) it deletes the Drive folder with the Pi's own identity, and then the session on
+# the unit, naming each; a session whose folder it could not delete it keeps, since the session
+# holds the folder's id. Then it reads that the unit lists none of them. It deletes nothing else: each
+# other session that started during the step it names and leaves. Each part prints its line and the
+# next runs whatever happened; it returns 1 if any failed. It uses no fail or unknown, which would end
+# the exit.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+meeting_cleanup() {
+  local result=0 id folder folder_read drive_gone left=() kept=() status_json
+  stop_speaking
+  if [[ $meeting_fixed == false ]]; then
+    if ! status_json=$(api_status 2>/dev/null); then
+      printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status, so the step'"'"'s meeting may still record\n' "$step" "$unit" "$api"
+      result=1
+    elif jq -e '.paused == false' >/dev/null <<<"$status_json"; then
+      if api_post /api/pause >/dev/null; then
+        pass "$step: cleanup: capture paused (POST /api/pause), which ends the step's meeting"
+      else
+        printf 'FAIL: %s: cleanup: POST /api/pause failed\n' "$step"
+        result=1
+      fi
+    fi
+    if new_sessions; then
+      for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+        [[ " ${meeting_sessions[*]} " != *" $id "* ]] || continue
+        note "$step: cleanup: recorder session $id started on the loopback during the step, which never took it for its meeting: the step's own, deleted here"
+        meeting_sessions+=("$id")
+      done
+    else
+      printf 'FAIL: %s: cleanup: cannot list the unit'"'"'s sessions (GET /api/sessions), so a meeting the step started may be left on the unit and on Drive; look for it on the page and delete it by hand\n' "$step"
+      result=1
+    fi
+  fi
+  for id in "${meeting_sessions[@]}"; do
+    drive_folder_of "$id"
+    folder_read=$?
+    folder=$drive_folder
+    drive_gone=false
+    if ((folder_read == 1)); then
+      printf 'FAIL: %s: cleanup: cannot read recorder session %s (GET /api/sessions/%s), so the step does not know the Drive folder it synced into\n' \
+        "$step" "$id" "$id"
+    elif ((folder_read == 2)); then
+      printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit syncs to Drive (/api/config): the sync may make one yet\n' \
+        "$step" "$id" "$drive_folder_wait_s"
+    elif [[ -z $folder ]]; then
+      drive_gone=true
+      note "$step: cleanup: recorder session $id names no Drive folder: the unit discarded it as short, it is a test session, its summary failed and no sync of it runs, or the unit syncs nothing to Drive, so the step deleted none"
+    elif drive_delete "$folder"; then
+      drive_gone=true
+      pass "$step: cleanup: deleted the Drive folder $folder of recorder session $id with the Pi's own Google identity"
+    else
+      printf 'FAIL: %s: cleanup: the Drive folder %s of recorder session %s is still there: %s\n' "$step" "$folder" "$id" "$drive_says"
+    fi
+    if [[ $drive_gone == false ]]; then
+      # The session holds the folder's id (gdrive_folder_id): kept, a person can still find the
+      # folder from it and delete both.
+      kept+=("$id")
+      printf 'FAIL: %s: cleanup: kept recorder session %s on the unit, which names its Drive folder: delete that folder by hand with the Pi'"'"'s own identity, then the session (curl --request DELETE %s/api/sessions/%s)\n' \
+        "$step" "$id" "$api" "$id"
+      result=1
+    elif delete_session "$id"; then
+      deleted_sessions=$((deleted_sessions + 1))
+      pass "$step: cleanup: deleted recorder session $id on the unit"
+    else
+      printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
+      result=1
+    fi
+  done
+  for id in "${meeting_before[@]}"; do
+    note "$step: cleanup: left session $id on the unit: it started during the step, before the step's resume on the loopback, so it is no meeting of the step's"
+  done
+  if new_sessions; then
+    for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+      if [[ " ${kept[*]} " == *" $id "* ]]; then
+        continue
+      elif [[ " ${meeting_sessions[*]} " == *" $id "* ]]; then
+        left+=("$id")
+      elif [[ $meeting_listed == true ]]; then
+        note "$step: cleanup: left session $id on the unit: it started during the step, after the step's meeting ended"
+      else
+        note "$step: cleanup: left session $id on the unit: it started during the step, and the step could not list the unit's sessions at its pause to tell whether it is its own; delete it by hand if it holds the step's speech"
+      fi
+    done
+    if ((${#left[@]} == 0 && ${#kept[@]} == 0)); then
+      pass "$step: cleanup: the unit lists none of the ${#meeting_sessions[@]} recorder sessions the step made"
+    elif ((${#left[@]} > 0)); then
+      printf 'FAIL: %s: cleanup: the unit still lists the recorder sessions %s the step made; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
+        "$step" "${left[*]}" "$api"
+      result=1
+    fi
+  else
+    printf 'FAIL: %s: cleanup: cannot list the unit'"'"'s sessions (GET /api/sessions), so what the step left is not known\n' "$step"
+    result=1
+  fi
+  return "$result"
+}
+
+# ---- unheard-notice ----
+
+# unheard-notice (c-unheard-pi): the notice at the end of a meeting (R7), with no person at the Pi.
+# In the step's meeting on the loopback (meeting_start), which is no test session, a test Envoy
+# session on the unit's own Envoy client sends the voice one message, which nobody asks for; the step
+# pauses (meeting_end), which ends the meeting; and the test Envoy session must get exactly one reply
+# to that message, from the voice, with the end-of-meeting notice, before the step ends
+# unheard_window_s after the pause. A test session queues no notice (internal/storage,
+# unheard_notices.go), so the meeting is an ordinary one, and the exit deletes it, on the unit and on
+# its Drive folder. The step prints counts and times, never the words of a message.
+# The message the test Envoy session sends the voice. It asks nothing, and nobody asks the voice for
+# it.
+readonly unheard_message='Ghost Wispr acceptance: a test message that nobody in the meeting asks for.'
+# The words of the end-of-meeting notice (internal/storage, unheard_notices.go, unheardNoticeText)
+# that the notice a message gets when no meeting records (NoMeetingNotice) does not hold.
+readonly unheard_clause='before the meeting ended, so nobody heard it'
+# The step ends this long after the pause: the notice must reach the test Envoy session within it,
+# and no second reply may.
+readonly unheard_window_s=120
+# The longest the test Envoy session stays open. The step ends it itself (stop_probe); this bounds
+# one that a killed driver leaves behind.
+readonly unheard_probe_wait_s=3600
+# What the test Envoy session of a release whose agent-probe cannot listen answers the first message
+# it gets with: that agent-probe replies to one message and ends (answer mode).
+readonly unheard_reply='Ghost Wispr acceptance: no answer is needed.'
+
+# The hub and the voice's own Envoy session, which the test Envoy session sends its message to.
+unheard_envoy=
+unheard_voice=
+# Whether the unit's agent-probe can listen (--listen): it then stays open and prints every message
+# it gets; otherwise it replies to the first one and ends.
+unheard_listens=
+# The test Envoy session's id.
+unheard_probe=
+# The Envoy event id the hub gave the message, which a reply to it names.
+unheard_event=
+# Each message the test Envoy session printed (its received line), in order, and when it arrived:
+# at unheard_lo[i] or later and at unheard_hi[i] or earlier, on the driver's clock. unheard_read_at is
+# when the last read of its output began.
+unheard_lines=()
+unheard_lo=()
+unheard_hi=()
+unheard_read_at=
+# How many voice_wake events /ws gave from before the meeting began to the end of the window.
+unheard_wakes=
+
+# unheard_precondition: before any change, what the step reads: the Envoy hub and the voice's own
+# Envoy session, which the test Envoy session sends its message to (the unit keeps that session's id
+# across a restart: internal/envoy, state.go); whether the unit's agent-probe can listen; and every
+# session the unit holds already, which the step leaves (meeting_precondition).
+unheard_precondition() {
+  local usage code
+  unheard_envoy=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
+    || refuse 'the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+  unheard_envoy=${unheard_envoy%/}
+  unheard_voice=$(app_state "$database" voice_envoy_session_id) || refuse "cannot read app_state in $database"
+  [[ $unheard_voice != missing ]] \
+    || refuse "the unit has no Envoy session id (voice_envoy_session_id in $database): it never opened one, so no agent can send it a message"
+  # With no arguments the unit's agent-probe prints its usage and exits 2, before it reads a
+  # setting or opens a connection (cmd/ghost-wispr/agent_probe.go): a build that can listen names
+  # --listen there.
+  usage=$(unit_command agent-probe 2>&1 >/dev/null)
+  code=$?
+  [[ $code == 2 && $usage == *'usage: ghost-wispr agent-probe '* ]] \
+    || refuse "the unit's binary gave no agent-probe usage (exit $code): $(head -c 300 <<<"$usage" | tr '\n' ' ')"
+  if [[ $usage == *'agent-probe --listen '* ]]; then
+    unheard_listens=true
+  else
+    unheard_listens=false
+    note "$step: this unit's agent-probe cannot listen (its usage names no --listen): it replies to the first message it gets and ends, so the step can tell no message from a message, and cannot count replies"
+  fi
+  meeting_precondition
+}
+
+# unheard_start_probe: open the test Envoy session on the unit's own Envoy client, as the unit runs
+# it (ghost-wispr agent-probe, internal/envoy), and read the session id it registers with the hub.
+# A listening agent-probe reads its standard input, a pipe the step holds open (probe_fd), to its
+# end, and sends nothing, since the step writes nothing there.
+unheard_start_probe() {
+  local fifo="$work_dir/probe.in"
+  probe_out="$work_dir/probe.out"
+  : >"$probe_out"
+  unheard_read_at=$(now_ms)
+  if [[ $unheard_listens == true ]]; then
+    mkfifo "$fifo" || unknown "$step: cannot make $fifo, the pipe that holds the test Envoy session open"
+    # Opened for reading and writing, so that neither end waits for the other. The agent's command
+    # closes the step's copy, or the agent would hold a writer of its own input, which then never
+    # ends.
+    exec {probe_fd}<>"$fifo"
+    (
+      exec {probe_fd}>&-
+      unit_command agent-probe --envoy "$unheard_envoy" --listen --tell-to "$unheard_voice" --print \
+        --wait "$unheard_probe_wait_s"
+    ) <"$fifo" >"$probe_out" 2>"$work_dir/probe.err" &
+  else
+    unit_command agent-probe --envoy "$unheard_envoy" --reply "$unheard_reply" --print --wait "$unheard_probe_wait_s" \
+      >"$probe_out" 2>"$work_dir/probe.err" &
+  fi
+  probe_pid=$!
+  probe_step registered $(($(now_ms) + event_timeout * 1000)) \
+    || unknown "$step: the test Envoy session did not register within $event_timeout s: $(probe_says)"
+  unheard_probe=$(jq -r '.session // empty' <<<"$probe_json")
+  [[ -n $unheard_probe ]] || unknown "$step: the test Envoy session printed no session id: $(probe_says)"
+  pass "$step: the test Envoy session registered with the hub as $unheard_probe"
+}
+
+# unheard_send: the test Envoy session sends the voice the message through the hub, as a session's
+# own send does (envoy_send), and unheard_event is the event id the hub gave it.
+unheard_send() {
+  local key
+  { read -r key <"$uuid_source"; } 2>/dev/null && [[ -n $key ]] \
+    || unknown "$step: cannot read a random idempotency key from $uuid_source"
+  envoy_send "$unheard_envoy" "$unheard_probe" "$unheard_voice" "$unheard_message" "$key" \
+    || unknown "$step: the hub did not take the test Envoy session's message: $(http_says)"
+  unheard_event=$(jq -r '.event_id // empty' "$http_body" 2>/dev/null)
+  [[ -n $unheard_event ]] \
+    || unknown "$step: the hub took the message and named no event id, so the step cannot tell a reply to it from another message"
+  pass "$step: the test Envoy session sent the voice a message of ${#unheard_message} characters, which the hub took as event $unheard_event (state ${send_state:-none}, recipient state ${send_recipient_state:-none})"
+}
+
+# unheard_held: wait, for at most the event timeout, until the meeting's voice record holds the
+# message unheard: a reply row of its text that is still held, as the voice stores a message an agent
+# sends while a meeting records (internal/voice, held.go), listed under an exchange's replies (GET
+# /api/sessions/ID/voice-record). The meeting's end owes a notice only for a message it holds.
+unheard_held() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) record held
+  while :; do
+    held=0
+    record=$(api_get "/api/sessions/$meeting_id/voice-record" 2>/dev/null) \
+      && held=$(jq --arg text "$unheard_message" \
+        '[.[]? | (.replies[]?, (.messages[]? | .replies[]?)) | select(.text == $text and .held == true)] | length' \
+        <<<"$record" 2>/dev/null)
+    whole_number "$held" || held=0
+    ((held == 0)) || break
+    (($(now_ms) < deadline)) \
+      || unknown "$step: recorder session $meeting_id's voice record holds no unheard copy of the message $event_timeout s after the hub took it, so its end owes the message no notice and the step can judge none"
+    sleep 0.5
+  done
+  pass "$step: recorder session $meeting_id holds the message unheard: $held held reply rows of its ${#unheard_message} characters in its voice record"
+}
+
+# unheard_read_log: take each received line the test Envoy session printed since the last read into
+# unheard_lines, with when it arrived: its CLOCK_MONOTONIC stamp (at_mono_ns), the clock the driver
+# reads too, where it has one; otherwise after the last read began, which did not find it, and before
+# this read ended.
+unheard_read_log() {
+  local began ended lines=() i mono
+  began=$(now_ms)
+  mapfile -t lines < <(jq -c 'select(type == "object" and .step == "received")' "$probe_out" 2>/dev/null)
+  ended=$(now_ms)
+  for ((i = ${#unheard_lines[@]}; i < ${#lines[@]}; i++)); do
+    unheard_lines+=("${lines[i]}")
+    mono=$(mono_ms "${lines[i]}")
+    if whole_number "$mono"; then
+      unheard_lo+=("$mono")
+      unheard_hi+=("$mono")
+    else
+      unheard_lo+=("$unheard_read_at")
+      unheard_hi+=("$ended")
+    fi
+  done
+  unheard_read_at=$began
+}
+
+# unheard_count_wakes: set unheard_wakes to how many voice_wake events /ws gave since the step
+# subscribed, before the meeting began. A subscription that ended, or a capture that cannot be read,
+# could have missed a wake, so each is UNKNOWN. A read can end in a message curl has not written
+# whole yet, which jq refuses, so it reads again, up to 10 times 0.1 s apart.
+unheard_count_wakes() {
+  local try
+  kill -0 "$ws_pid" 2>/dev/null \
+    || unknown "$step: the /ws subscription ended before the step's window did$(ws_ended), so a wake could have gone unseen"
+  for ((try = 0; try < 10; try++)); do
+    unheard_wakes=$(jq -n '[inputs | select(type == "object" and .type == "voice_wake")] | length' "$ws_capture" 2>/dev/null) \
+      && return
+    sleep 0.1
+  done
+  unknown "$step: cannot read /ws's events in $ws_capture, so a wake could have gone unseen"
+}
+
+# unheard_probe_says: why the test Envoy session ended, in counts and its errors alone: its output
+# holds the words of each message it got, which the step never prints (probe_says prints them).
+unheard_probe_says() {
+  local lines
+  lines=$(grep -c . "$probe_out" 2>/dev/null)
+  printf '%s lines on its output; its errors: %s' "${lines:-0}" \
+    "$(tail -n 3 "$work_dir/probe.err" 2>/dev/null | tr '\n' ' ' | head -c 400)"
+}
+
+# unheard_after LO HI: when a message that arrived between LO and HI came, against the pause, as far
+# as the step's reads of the pause (meeting_pause_lo, meeting_pause_hi) bound it.
+unheard_after() {
+  local from=$(($1 - meeting_pause_hi)) to=$(($2 - meeting_pause_lo))
+  if ((from >= 0)); then
+    printf '%d to %d ms after the pause' "$from" "$to"
+  elif ((to <= 0)); then
+    printf '%d to %d ms before the pause' "$((-to))" "$((-from))"
+  else
+    printf 'at the pause, as close as the step can read it'
+  fi
+}
+
+# step_unheard_notice: c-unheard-pi, with no person at the Pi. The test Envoy session registers; the
+# step's meeting starts on the loopback, with --speech played into it; the test Envoy session sends
+# the voice its message, which the meeting must hold; the step pauses; and it reads every message the
+# test Envoy session gets until unheard_window_s after the pause. It places each message by its
+# arrival. A reply that came before the pause, while the meeting still recorded, is no end-of-meeting
+# notice and fails the step; every other reply that came within the window counts, also one whose
+# arrival the step's reads of the pause cannot tell from the pause itself, since the window holds it
+# either way. A message whose arrival straddles the window's end is one the step cannot place.
+step_unheard_notice() {
+  local window_ms=$((unheard_window_s * 1000)) end alive i fields from has_key replies chars notice lo hi
+  local early=0 inside=0 unplaced=0 late=0 wrong=0 others=0 unplaced_others=0 strangers=0 no_key=0
+  local voice=0 reply_after='' reply_chars='' first_from='' first_after='' first_chars='' event duplicates=0
+  local -A seen_event=()
+  unheard_start_probe
+  meeting_start "$speech"
+  unheard_send
+  unheard_held
+  meeting_end
+
+  # The window: every message that reaches the test Envoy session up to unheard_window_s after the
+  # pause. The step reads until that long after the later bound of the pause, then once more.
+  end=$((meeting_pause_hi + window_ms))
+  while (($(now_ms) < end)); do
+    unheard_read_log
+    sleep 0.5
+  done
+  alive=true
+  kill -0 "$probe_pid" 2>/dev/null || alive=false
+  unheard_read_log
+  unheard_count_wakes
+  # /ws's curl started after the test agent, and holds a copy of the step's end of the agent's pipe:
+  # it ends first, so that closing that end ends the agent's input (stop_probe).
+  stop_ws
+  stop_probe
+
+  for i in "${!unheard_lines[@]}"; do
+    fields=$(jq -r --arg voice "$unheard_voice" --arg event "$unheard_event" --arg clause "$unheard_clause" \
+      '[((.event // "") | tostring | gsub("\\s"; "_") | if . == "" then "-" else . end), (.from == $voice),
+        has("in_reply_to"), (.in_reply_to == $event), ((.text // "") | length),
+        ((.text // "") | contains($clause))] | map(tostring) | join(" ")' <<<"${unheard_lines[i]}" 2>/dev/null)
+    read -r event from has_key replies chars notice <<<"$fields"
+    # The hub delivers a message again when the agent's acknowledgement was lost (internal/envoy):
+    # a second line with an event id already read is that message, not another one.
+    if [[ $event != - && -n ${seen_event[$event]+x} ]]; then
+      duplicates=$((duplicates + 1))
+      continue
+    fi
+    [[ $event == - ]] || seen_event[$event]=1
+    lo=${unheard_lo[i]} hi=${unheard_hi[i]}
+    if [[ -z $first_after ]]; then
+      first_after=$(unheard_after "$lo" "$hi")
+      first_chars=$chars
+      first_from='another session'
+      [[ $from != true ]] || first_from='the voice'
+    fi
+    if [[ $from != true ]]; then
+      strangers=$((strangers + 1))
+      continue
+    fi
+    voice=$((voice + 1))
+    if [[ $has_key != true ]]; then
+      no_key=$((no_key + 1))
+    elif [[ $replies == true ]]; then
+      if ((hi <= meeting_pause_lo)); then
+        early=$((early + 1))
+      elif ((hi <= meeting_pause_lo + window_ms)); then
+        inside=$((inside + 1))
+        reply_after=$(unheard_after "$lo" "$hi")
+        reply_chars=$chars
+        [[ $notice == true ]] || wrong=$((wrong + 1))
+      elif ((lo > meeting_pause_hi + window_ms)); then
+        late=$((late + 1))
+      else
+        unplaced=$((unplaced + 1))
+      fi
+    elif ((hi <= meeting_pause_lo + window_ms)); then
+      others=$((others + 1))
+    elif ((lo <= meeting_pause_hi + window_ms)); then
+      unplaced_others=$((unplaced_others + 1))
+    fi
+  done
+  note "$step: the test Envoy session got $((${#unheard_lines[@]} - duplicates)) messages ($duplicates more lines repeat a message it got): $voice from the voice, $((early + inside + unplaced + late)) of them replies to its message ($early before the pause, $inside within $unheard_window_s s after it, $unplaced the step cannot place against the window's end, $late later), $((others + unplaced_others)) other messages from the voice, and $strangers from other sessions"
+
+  if [[ $unheard_listens == false ]]; then
+    # Answer mode: the agent-probe replies to the first message it gets and ends, and says neither
+    # what that message replies to nor whether more came. Only a window with no message and the agent
+    # still there at its end decides anything.
+    ((unheard_wakes == 0)) \
+      || unknown "$step: /ws gave $unheard_wakes voice_wake events from before the meeting began to the window's end: the voice may have taken the speech for a question, and a message the voice said is owed no notice"
+    if ((${#unheard_lines[@]} == 0)); then
+      [[ $alive == true ]] \
+        || unknown "$step: the test Envoy session ended before the window did, so a reply could have gone unseen: $(unheard_probe_says)"
+      fail "$step: the test Envoy session got no reply to its message within $unheard_window_s s of the pause, though the meeting held it: the unit sent no end-of-meeting notice"
+    fi
+    unknown "$step: the test Envoy session got a message from $first_from, $first_after, of $first_chars characters; this unit's agent-probe ends at its first message and does not say what it replies to, so the step cannot count the replies"
+  fi
+
+  ((no_key == 0)) \
+    || unknown "$step: $no_key messages from the voice carry no in_reply_to, so the step cannot tell a reply to its message from another message: the unit's agent-probe does not say what a message replies to"
+  # A wake comes first: the voice may have taken the speech for a question, and then any reply the
+  # step counts may be the voice's answer to it, so it judges none.
+  ((unheard_wakes == 0)) \
+    || unknown "$step: /ws gave $unheard_wakes voice_wake events from before the meeting began to the window's end: the voice may have taken the speech for a question, and a message the voice said is owed no notice"
+  ((early == 0)) \
+    || fail "$step: the voice replied to the message $early times before the meeting ended; its end-of-meeting notice must come after the end"
+  ((inside <= 1)) \
+    || fail "$step: the test Envoy session got $inside replies to its message within $unheard_window_s s of the pause, want exactly one"
+  ((wrong == 0)) \
+    || fail "$step: the voice's reply to the message, $reply_after, is of $reply_chars characters and is not the end-of-meeting notice (internal/storage, unheard_notices.go)"
+  ((others == 0)) \
+    || fail "$step: the voice sent the test Envoy session $others messages that reply to nothing it sent, up to $unheard_window_s s after the pause"
+  [[ $alive == true ]] \
+    || unknown "$step: the test Envoy session ended before the window did, so a reply could have gone unseen: $(unheard_probe_says)"
+  ((inside + unplaced > 0)) \
+    || fail "$step: the test Envoy session got no reply to its message within $unheard_window_s s of the pause, though the meeting held it: the unit sent no end-of-meeting notice"
+  ((unplaced + unplaced_others == 0)) \
+    || unknown "$step: $((unplaced + unplaced_others)) messages from the voice arrived when the step's reads cannot place them against the window's end"
+  pass "$step: the test Envoy session got exactly one reply to its message within $unheard_window_s s of the pause, from the voice, $reply_after, with the end-of-meeting notice ($reply_chars characters), and no other message from the voice"
+}
+
 # ---- the run ----
 
 # With --unit, the run is on that unit as it runs, and on no other: a unit that is not active is
@@ -6476,6 +7251,8 @@ fi
 # Before any change: refuse unless what the step's exit puts back is the unit as a person left it,
 # and, for every step that restarts the unit on the loopback, unless the Pi can run it without
 # recording the room. measure-echo records the room, with a person at the Pi, on the unit as it is.
+# A unit in use (a meeting, or capture that runs) is UNKNOWN for a step with no person at the Pi
+# (busy).
 if [[ $restarts_unit == true ]]; then
   for command in aplay arecord cmp; do
     command -v "$command" >/dev/null || refuse "missing required command: $command"
@@ -6490,11 +7267,11 @@ if [[ $restarts_unit == true ]]; then
     || refuse 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
 fi
 status_json=$(api_status) || refuse "cannot read $api/api/status"
-jq -e '.paused == true' >/dev/null <<<"$status_json" || refuse 'the unit is not paused: pause it first, outside a meeting'
+jq -e '.paused == true' >/dev/null <<<"$status_json" || busy 'the unit is not paused: pause it first, outside a meeting'
 jq -e 'has("active_session_id") and (.active_session_id | type == "string")' >/dev/null <<<"$status_json" \
   || refuse '/api/status does not say whether a session is active (no active_session_id)'
 active_session=$(jq -r '.active_session_id' <<<"$status_json")
-[[ -z $active_session ]] || refuse "a session is active: $active_session"
+[[ -z $active_session ]] || busy "a session is active: $active_session"
 [[ -r $env_file ]] || refuse "cannot read $env_file"
 # With --unit the step reads the unit's own environment, never the .env: a .env that routes sound to
 # the loopback is the release's, and the run never restarts the release on it.
@@ -6509,14 +7286,21 @@ saved_state=$(app_state "$database" capture_paused) || refuse "cannot read the s
   || refuse "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 pass 'precondition: the unit is paused with no active session'
 if [[ $restarts_unit == false ]]; then
-  echo_precondition
-  step_measure_echo
+  case $step in
+    measure-echo)
+      echo_precondition
+      step_measure_echo
+      ;;
+    *) unknown "$step: the driver has no run of this step on the unit as it is; it changed nothing" ;;
+  esac
+  [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
   exit 0
 fi
 case $step in
   wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
   wake-text) wake_text_precondition ;;
+  unheard-notice) unheard_precondition ;;
 esac
 
 if [[ $attached == true ]]; then
@@ -6553,6 +7337,7 @@ case $step in
   pause-closes-vendors) step_pause_closes_vendors ;;
   states) step_states ;;
   listener-cpu) step_listener_cpu ;;
+  unheard-notice) step_unheard_notice ;;
 esac
 [[ $step_unknown == false ]] || exit 2
 exit 0

@@ -2,14 +2,15 @@
 # pi-lib.sh: the functions that deploy/pi/update.sh and deploy/pi/provision.sh share: the durable
 # write of a file, the config renderer, the .env filter, the override and drop-in checks, and the
 # drift checks of the bootstrap files and Tailscale Serve. deploy/pi/accept-voice.sh uses the
-# durable write too, and deploy/pi/callfault-run.sh and deploy/pi/branch-run.sh use the busy rule
-# and the lock of the temporary units. Each script sources the pi-lib.sh beside it, and
-# update.sh.prev sources pi-lib.sh.prev, so an old script never runs on a new library. Sourcing it
-# runs nothing. It defines no fail and makes no variable readonly, since each script that sources it
-# defines its own fail and readonly settings. Each local variable of its functions starts with pl_:
-# bash refuses a local whose name is readonly in the caller ("local: NAME: readonly variable"), and
-# provision.sh makes lower-case names readonly. The checks that read ghost-wispr's user manager run
-# systemctl --user, so they need the user's XDG_RUNTIME_DIR.
+# durable write and the Google token exchange too, and deploy/pi/callfault-run.sh and
+# deploy/pi/branch-run.sh use the busy rule and the lock of the temporary units. Each script
+# sources the pi-lib.sh beside it, and update.sh.prev sources pi-lib.sh.prev, so an old script
+# never runs on a new library. Sourcing it runs nothing. It defines no fail and makes no variable
+# readonly, since each script that sources it defines its own fail and readonly settings. Each
+# local variable of its functions starts with pl_: bash refuses a local whose name is readonly in
+# the caller ("local: NAME: readonly variable"), and provision.sh makes lower-case names readonly.
+# The checks that read ghost-wispr's user manager run systemctl --user, so they need the user's
+# XDG_RUNTIME_DIR.
 
 # The .env variables Ghost Wispr no longer reads, each of which a start warns about: the Envoy
 # webhook signing key an earlier provisioner wrote, and the variables of the removed settings
@@ -145,6 +146,74 @@ durable_remove() {
   pl_dir=$(dirname -- "$1") || return 1
   rm -f -- "$1" || return 1
   sync -- "$pl_dir"
+}
+
+# google_access_token CREDENTIALS_FILE SCOPE prints an access token for the Google identity
+# CREDENTIALS_FILE names, for SCOPE alone. The Pi's identity is an X.509 workload one: its device
+# certificate is exchanged for a federated token at the security token service, and that token
+# impersonates the service account the credentials name. Each token reaches curl on a file
+# descriptor (--config), never a command line, which any local user can read. On failure it prints
+# why on standard error and returns 1. deploy/pi/accept-voice.sh deletes a meeting's Drive folder
+# with it.
+google_access_token() {
+  local pl_file=$1 pl_scope=$2
+  local pl_config pl_audience pl_token_url pl_subject_type pl_impersonation pl_cert='' pl_key=''
+  local pl_der pl_answer pl_code pl_token
+  [[ -r $pl_file ]] || {
+    printf "cannot read the unit's Google credentials at %s\n" "$pl_file" >&2
+    return 1
+  }
+  pl_config=$(jq -r '.credential_source.certificate.certificate_config_location // empty' "$pl_file" 2>/dev/null)
+  pl_audience=$(jq -r '.audience // empty' "$pl_file" 2>/dev/null)
+  pl_token_url=$(jq -r '.token_url // empty' "$pl_file" 2>/dev/null)
+  pl_subject_type=$(jq -r '.subject_token_type // empty' "$pl_file" 2>/dev/null)
+  pl_impersonation=$(jq -r '.service_account_impersonation_url // empty' "$pl_file" 2>/dev/null)
+  if [[ -n $pl_config ]]; then
+    pl_cert=$(jq -r '.cert_configs.workload.cert_path // empty' "$pl_config" 2>/dev/null)
+    pl_key=$(jq -r '.cert_configs.workload.key_path // empty' "$pl_config" 2>/dev/null)
+  fi
+  if [[ -z $pl_cert || -z $pl_key || -z $pl_audience || -z $pl_token_url || -z $pl_subject_type || -z $pl_impersonation ]]; then
+    printf '%s, or the certificate config it names, lacks a field the token exchange needs\n' "$pl_file" >&2
+    return 1
+  fi
+  pl_der=$(openssl x509 -in "$pl_cert" -outform DER 2>/dev/null | base64 -w 0)
+  [[ -n $pl_der ]] || {
+    printf 'openssl read no certificate at %s\n' "$pl_cert" >&2
+    return 1
+  }
+  pl_answer=$(curl --silent --max-time 60 --cert "$pl_cert" --key "$pl_key" \
+    --data-urlencode "audience=$pl_audience" \
+    --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+    --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
+    --data-urlencode 'scope=https://www.googleapis.com/auth/cloud-platform' \
+    --data-urlencode "subject_token_type=$pl_subject_type" \
+    --data-urlencode "subject_token=$(jq -cn --arg certificate "$pl_der" '[$certificate]')" \
+    --write-out '\n%{http_code}' "$pl_token_url" 2>/dev/null)
+  pl_code=${pl_answer##*$'\n'}
+  pl_answer=${pl_answer%$'\n'*}
+  if [[ $pl_code != 200 ]]; then
+    printf 'the security token exchange answered %s: %s\n' "${pl_code:-nothing}" \
+      "$(jq -r '.error_description // .error // "no detail"' <<<"$pl_answer" 2>/dev/null)" >&2
+    return 1
+  fi
+  pl_answer=$(curl --silent --max-time 60 --cert "$pl_cert" --key "$pl_key" \
+    --config <(printf 'header = "Authorization: Bearer %s"\n' "$(jq -r '.access_token // empty' <<<"$pl_answer")") \
+    --header 'Content-Type: application/json' \
+    --data "$(jq -cn --arg scope "$pl_scope" '{scope: [$scope], lifetime: "600s"}')" \
+    --write-out '\n%{http_code}' "$pl_impersonation" 2>/dev/null)
+  pl_code=${pl_answer##*$'\n'}
+  pl_answer=${pl_answer%$'\n'*}
+  if [[ $pl_code != 200 ]]; then
+    printf 'the service account impersonation answered %s: %s\n' "${pl_code:-nothing}" \
+      "$(jq -r '.error.message // "no detail"' <<<"$pl_answer" 2>/dev/null)" >&2
+    return 1
+  fi
+  pl_token=$(jq -r '.accessToken // empty' <<<"$pl_answer")
+  [[ -n $pl_token ]] || {
+    printf 'the service account impersonation gave no token\n' >&2
+    return 1
+  }
+  printf '%s\n' "$pl_token"
 }
 
 valid_drive_id() {

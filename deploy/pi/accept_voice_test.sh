@@ -116,7 +116,7 @@ cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
 readonly fakepi="$root/bin/fakepi.py" fakepi_lib="$root/bin/fakepi_lib.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
-# build ran about 1 s a read, against about 20 ms, on two loaded cores of sami-devbox, and stretched
+# build ran about 1 s a read, against about 20 ms, on a busy development machine, and stretched
 # every step (Sol's run of #149 at 44738566 took 3398 s).
 if [[ -z $list_cases ]]; then
   (cd -- "$repo_root" && go build -race=false -o "$root/bin/journal-records" ./deploy/pi/journalrecords) \
@@ -517,6 +517,14 @@ def systemctl(args):
             if not process_state(pid).startswith("state T"):
                 write("fake-error", "the service process %d was not stopped 60 s after SIGSTOP: %s\n" % (pid, process_state(pid)))
         stop()
+        # unheard-env-blocked: once the driver has put the unit on the loopback, the restore's stop
+        # finds its .env turned into a directory that holds a file, so that the saved .env cannot go
+        # back in its place, nor can the unit start.
+        if "unheard-env-blocked" in SCENARIO and os.path.isfile(env_file()) and "Loopback" in open(env_file()).read():
+            os.rename(env_file(), env_file() + ".blocked")
+            os.mkdir(env_file())
+            with open(os.path.join(env_file(), "blocked"), "w") as f:
+                f.write("the .env is not a file\n")
         return 0
     if verb == "restart":
         if "earlier-timing" in SCENARIO and running():
@@ -615,6 +623,9 @@ def start(unit=RELEASE_UNIT):
         stop()
     starts = int(read("starts", "0").strip() or 0) + 1
     write("starts", "%d\n" % starts)
+    if os.path.isdir(env_file()):
+        sys.stderr.write("fake systemctl: %s is a directory, not the unit's .env\n" % env_file())
+        return 1
     with open(env_file()) as f:
         text = f.read()
     write("started-env.%d" % starts, text)
@@ -1796,6 +1807,19 @@ def aplay(args):
         # that is not the phrase does nothing.
         if words[0] == "phrase" and level() == "listening":
             set_level("recording")
+        # The unheard-notice step's meeting: while the unit records, the transcript takes two lines
+        # of its speech each play, enough for the unit to keep the meeting; with unheard-short, one
+        # line of the first play alone, so that the unit discards it as short at the end
+        # (MIN_SEGMENTS). unheard-test-session: a unit that opens a test session all the same, which
+        # queues no notice.
+        if words[0] == "speech" and "unheard" in SCENARIO:
+            if "unheard-test-session" in SCENARIO:
+                write("span", "test\n")
+            if "unheard-short" not in SCENARIO:
+                hear("the acceptance test speech from the loopback".split())
+                hear("and more of it for a few seconds".split())
+            elif not read("sessions-opened.log"):
+                hear("the acceptance test speech from the loopback".split())
     else:
         react(words[0], start, end)
     nap(max(0, end - now_ms()) / 1000)
@@ -1843,6 +1867,8 @@ def send_state_probe():
 
 
 def agent_probe(args):
+    if "unheard" in SCENARIO:
+        return unheard_probe(args)
     if "send-state" in SCENARIO:
         return send_state_probe()
     if "--tell-to" in args:
@@ -1866,6 +1892,212 @@ def agent_probe(args):
                 return 0
         time.sleep(0.02)
     return 1
+
+
+# ---- the test Envoy session and the voice of the unheard-notice step ----
+
+
+def unheard_texts():
+    """The texts of the unit's own source that the step meets, which run_unheard_notice_cases copies
+    beside this file at the start of the run: the end-of-meeting notice (notice) and the notice a
+    message gets when no meeting records (no_meeting), from internal/storage/unheard_notices.go; and
+    agent-probe's usage (usage), from cmd/ghost-wispr/agent_probe.go, whose first line alone is the
+    usage of a release whose agent-probe cannot listen (usage_old)."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "unheard-texts.json")) as f:
+        return json.load(f)
+
+
+# When the voice's messages reach the test Envoy session, after the event that sends each, in ms of
+# the fake's clock: the end-of-meeting notice 1 s after the meeting ends, as the unit sends it once
+# the end has queued it; with unheard-slow 70 s after it, inside the step's 120 s window; with
+# unheard-late 200 s after it, past the window. The step places the pause between its read of
+# /api/status before POST /api/pause and the first read after it that finds capture paused, and a
+# loaded machine widens that bracket. unheard-slow's notice must come before the window's end counted
+# from the bracket's earlier bound, and unheard-late's after it counted from the later one, so the two
+# keep 50 s and 80 s of margin on the fake's clock. unheard-early's reply comes as the message does,
+# while the meeting records.
+UNHEARD_NOTICE_MS = 1000
+UNHEARD_SLOW_MS = 70_000
+UNHEARD_LATE_MS = 200_000
+# The step's window after the pause (unheard_window_s in the driver), where unheard-edge stamps its
+# notice.
+UNHEARD_WINDOW_MS = 120_000
+
+
+def unheard_send(data):
+    """The hub takes the step's message, whose sender, recipient and words the fake curl has
+    checked, and delivers it to the voice. While the unit records a meeting the voice holds it as a
+    reply row of that meeting (unheard-held.json, which unheard_record lists); with unheard-not-held
+    it holds nothing. unheard-wake: someone wakes the voice just after the message comes. The answer
+    names the event id the hub gave the message, or none with unheard-no-event-id."""
+    t = now_ms()
+    event = "evt-unheard-1"
+    write("unheard-sent.json", json.dumps({"event": event, "at": t, "text": data["message"]}))
+    active = read("active-session").strip()
+    if level() == "recording" and active and "unheard-not-held" not in SCENARIO:
+        write("unheard-held.json", json.dumps({"session": active, "event": event, "at": t, "text": data["message"]}))
+    if "unheard-wake" in SCENARIO:
+        emit(kind="ws", due=t + 200, event={"type": "voice_wake", "session_id": active})
+    if "unheard-term" in SCENARIO:
+        # unheard-term: the driver is stopped with SIGTERM while its meeting records: the driver and
+        # its subshells, whose command lines name this case's speech, get TERM, as
+        # `pkill -f accept-voice.sh` sends it. (SIGINT cannot reach a driver this test starts in the
+        # background.)
+        import subprocess
+        speech = os.path.join(os.path.dirname(os.path.normpath(STATE)), "speech.wav")
+        subprocess.run(["pkill", "-TERM", "-f", "--", "--speech " + speech])
+    sent = {"state": "connected", "recipient_state": "live"}
+    if "unheard-no-event-id" not in SCENARIO:
+        sent["event_id"] = event
+    return sent
+
+
+# unheard-long: the voice record shows the held row this long after the message came, so that the
+# step's meeting runs past two gaps of its speech (meeting_speech_gap_s, 30 s) and a play of it, and
+# the speech plays again, within the step's 240 s wait for the row. A driver that waits 60 s between
+# plays still plays twice in it, so that the check of the gap's upper bound can fail.
+UNHEARD_LONG_HELD_MS = 100_000
+# unheard-folder-late: the unit records the meeting's Drive folder this long after the first read
+# of the ended meeting, which is the cleanup's, inside its 120 s wait for it (drive_folder_wait_s).
+UNHEARD_FOLDER_LATE_MS = 60_000
+
+
+def unheard_record(session_id):
+    """GET /api/sessions/ID/voice-record in the unheard-notice cases: the one exchange that holds
+    the step's message as a reply row, held until its meeting ends, in the shape internal/server
+    writes (voice_record.go); nothing for another session, nor before UNHEARD_LONG_HELD_MS with
+    unheard-long."""
+    held = json.loads(read("unheard-held.json") or "{}")
+    if held.get("session") != session_id:
+        return []
+    if "unheard-long" in SCENARIO and now_ms() < held["at"] + UNHEARD_LONG_HELD_MS:
+        return []
+    reply = {"id": 1, "at": iso(held["at"]), "text": held["text"], "held": not read("unheard-ended-at").strip()}
+    return [{"session_id": session_id, "exchange": 1, "at": iso(held["at"]), "heard": [], "said": [], "held": [],
+             "calls": [], "writes": [], "messages": [], "replies": [reply]}]
+
+
+def unheard_messages(texts, voice, sent):
+    """The messages the test Envoy session gets, each (DUE, FIELDS), DUE on the fake's clock, in
+    order: once the meeting that held the step's message ends (unheard-ended-at), the voice's
+    end-of-meeting notice in reply to it. unheard-silent, unheard-old and unheard-early send none
+    then: a release whose agent-probe listens but whose unit sends no notice, a release from before
+    both, and a build that replies at once, while the meeting records. The others change the voice:
+    unheard-slow and unheard-late send the notice later, unheard-wrong-text sends the notice of a
+    message that came with no meeting recording, unheard-two sends the notice twice, unheard-no-key
+    sends it with no in_reply_to, unheard-other sends a message that replies to nothing first, and
+    unheard-stranger has another session send the test session a message. unheard-timeout's meeting
+    ends by the unit's silence timeout 2 s after the message, before the step's pause, and the
+    notice follows then.
+
+    A message's FIELDS may hold _stamp, the arrival the test agent prints (at_mono_ns) when it is not
+    DUE: unheard-edge stamps the notice UNHEARD_WINDOW_MS after the meeting's end, where the step's
+    reads of the pause cannot tell whether it came inside the window; unheard-edge-other stamps there
+    a message that replies to nothing, beside the notice; and unheard-after stamps the notice 100 s
+    past the window's end. Each is printed a second after the end all the same, so that the step reads
+    it whatever the machine's pace, and must place it by its stamp."""
+    if not sent:
+        return []
+    out = []
+
+    def reply(at, text, n, key=True, stamp=None):
+        fields = {"from": voice, "event": "evt-voice-%d" % n, "in_reply_to": sent["event"], "text": text}
+        if not key:
+            del fields["in_reply_to"]
+        if stamp is not None:
+            fields["_stamp"] = stamp
+        out.append((at, fields))
+
+    if "unheard-early" in SCENARIO:
+        reply(sent["at"], texts["notice"], 0)
+    if "unheard-timeout" in SCENARIO:
+        reply(sent["at"] + 2 * UNHEARD_NOTICE_MS, texts["notice"], 1)
+        return out
+    ended = read("unheard-ended-at").strip()
+    if ended and not SCENARIO & {"unheard-silent", "unheard-old", "unheard-early"}:
+        ended = int(ended)
+        if "unheard-other" in SCENARIO:
+            out.append((ended + 500, {"from": voice, "event": "evt-voice-9", "in_reply_to": "", "text": "a message that replies to nothing"}))
+        if "unheard-edge-other" in SCENARIO:
+            out.append((ended + 500, {"from": voice, "event": "evt-voice-9", "in_reply_to": "", "text": "a message that replies to nothing",
+                                      "_stamp": ended + UNHEARD_WINDOW_MS}))
+        if "unheard-stranger" in SCENARIO:
+            out.append((ended + 300, {"from": "other-session-1", "event": "evt-other-1", "in_reply_to": "", "text": "a message from another agent"}))
+        at = ended + (UNHEARD_SLOW_MS if "unheard-slow" in SCENARIO else UNHEARD_LATE_MS if "unheard-late" in SCENARIO else UNHEARD_NOTICE_MS)
+        stamp = ended + UNHEARD_WINDOW_MS if "unheard-edge" in SCENARIO else ended + UNHEARD_WINDOW_MS + 100_000 if "unheard-after" in SCENARIO else None
+        reply(at, texts["no_meeting"] if "unheard-wrong-text" in SCENARIO else texts["notice"], 1, key="unheard-no-key" not in SCENARIO, stamp=stamp)
+        if "unheard-two" in SCENARIO:
+            reply(at + 1000, texts["notice"], 2)
+        # unheard-duplicate: the hub delivers the notice again (a lost acknowledgement): same event.
+        if "unheard-duplicate" in SCENARIO:
+            reply(at + 1000, texts["notice"], 1)
+    return sorted(out, key=lambda m: m[0])
+
+
+def unheard_probe(args):
+    """ghost-wispr agent-probe in the unheard-notice cases. With no arguments it prints its usage and
+    exits 2, as the real one does before it reads a setting; unheard-old and unheard-answer are
+    releases whose agent-probe cannot listen (usage_old). Else it registers as probe-session and
+    prints each message it gets (unheard_messages) as a received line, with its arrival on
+    CLOCK_MONOTONIC (at_mono_ns) and, when it listens, the event it replies to (in_reply_to): when
+    it listens (--listen), until its input ends; when it answers (--reply), only the first, which it
+    answers (probe-replies.log) before it ends. As the real one does, it ends when its --wait has
+    passed (120 s without it), on the fake's clock: listening, with 0; answering, with 1.
+    unheard-probe-dies: it ends with an error once the step's message has gone out."""
+    import threading
+    texts = unheard_texts()
+    old = "unheard-old" in SCENARIO or "unheard-answer" in SCENARIO
+    listen = "--listen" in args
+    if not args or (listen and old) or (not listen and "--reply" not in args):
+        sys.stderr.write((texts["usage_old"] if old else texts["usage"]) + "\n")
+        return 2
+    voice = db_row("voice_envoy_session_id")
+    print(json.dumps({"step": "registered", "at": iso(now_ms()), "at_mono_ns": mono_ns(), "session": "probe-session"}), flush=True)
+    # While the test session registers, after the step's precondition and before its restart, a
+    # person holds a meeting on the Jabra: unheard-person one that has ended since, person-1, no test
+    # session; unheard-person-live one that still records.
+    if "unheard-person" in SCENARIO:
+        def person(sessions):
+            start = now_ms()
+            segment = {"speaker": 0, "text": "a person", "start_time": 0, "end_time": 0, "timestamp": iso(start)}
+            sessions.append({"id": "person-1", "started_at": iso(start), "ends_at": start,
+                             "segments": [segment, dict(segment)], "test": False})
+        sessions_state(person)
+    if "unheard-person-live" in SCENARIO:
+        write("paused", "0\n")
+        write("active-session", "person-1\n")
+    ended = []
+    if listen:
+        def drain():
+            for _ in sys.stdin:
+                pass
+            # The step ended the agent by closing its input, as it must, not by a signal.
+            log_to("probe-input.log", "ended")
+            ended.append(True)
+        threading.Thread(target=drain, daemon=True).start()
+    printed = 0
+    wait_s = int(args[args.index("--wait") + 1]) if "--wait" in args else 120
+    deadline = now_ms() + wait_s * 1000
+    while now_ms() < deadline and not ended:
+        sent = json.loads(read("unheard-sent.json") or "{}")
+        if sent and "unheard-probe-dies" in SCENARIO:
+            sys.stderr.write("agent-probe: envoy: the connection to the hub ended\n")
+            return 1
+        due = unheard_messages(texts, voice, sent)
+        while printed < len(due) and due[printed][0] <= now_ms():
+            at, fields = due[printed]
+            stamp = fields.pop("_stamp", at)
+            line = {"step": "received", "at": iso(stamp), "at_mono_ns": stamp * 1_000_000}
+            line.update(fields)
+            if not listen:
+                line.pop("in_reply_to", None)
+            print(json.dumps(line), flush=True)
+            printed += 1
+            if not listen:
+                log_to("probe-replies.log", fields["event"])
+                return 0
+        time.sleep(0.02)
+    return 0 if ended or listen else 1
 
 
 # ---- recordings ----
@@ -2557,6 +2789,8 @@ def curl_proxy(url):
 def curl(args):
     method, url, output, write_out, config, headers, fail, connect_to, body, data = "GET", "", None, None, None, [], False, None, None, None
     max_time = None
+    # Each --data-urlencode field as curl was given it, and the client certificate and key.
+    form, tls = [], {}
     i = 0
     while i < len(args):
         a = args[i]
@@ -2584,6 +2818,19 @@ def curl(args):
             i += 2
         elif a == "--connect-to":
             connect_to = args[i + 1]
+            i += 2
+        elif a in ("--cert", "--key"):
+            # The Pi's own client certificate, which signs the token exchange in.
+            tls[a] = args[i + 1]
+            i += 2
+        elif a in ("--data", "--data-urlencode"):
+            body = args[i + 1]
+            if a == "--data-urlencode":
+                form.append(body)
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = None
             i += 2
         elif a == "--data-binary":
             # The request body, from a file as @FILE names it; data is that body as JSON, when it is.
@@ -2640,7 +2887,9 @@ def curl(args):
         else:
             sys.stdout.write(text)
         if write_out:
-            sys.stdout.write("%d" % code)
+            # curl writes the format as it is given, with %{http_code} filled in: the token exchange
+            # asks for a newline before the code, so that the answer and the code read apart.
+            sys.stdout.write(write_out.replace("\\n", "\n").replace("%{http_code}", "%d" % code))
         return 0
 
     if url in ("https://api.deepgram.com/", "https://agent.deepgram.com/", "https://api.openai.com/"):
@@ -2769,6 +3018,8 @@ def curl(args):
                     or data.get("in_reply_to"):
                 return served(400, {"error": "the send names no test session, no voice or no message of its own"})
             write("envoy-send", json.dumps(data))
+            if "unheard" in SCENARIO:
+                return served(200, unheard_send(data))
             if "send-refused" in SCENARIO:
                 return served(500, {"error": "the hub lost the message"})
             # A refusal names the state, and no recipient state: that is the body the unit's own
@@ -2806,6 +3057,8 @@ def curl(args):
                 return served(200, {"session_id": session, "state": "live", "title": "Ghost Wispr"})
             return served(404, {"error": "not found"})
         return served(404, {"error": "not found"})
+    if url.startswith(("https://sts.example/", "https://iam.example/", "https://www.googleapis.com/drive/v3/")):
+        return google_api(method, url, authorization, answer, form, tls, data)
     if not url.startswith(("http://127.0.0.1:8080", "ws://127.0.0.1:8080")):
         return refuse_connection()
     if not running():
@@ -2829,7 +3082,12 @@ def curl(args):
         if service.get("no_listener_build"):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]
-        status = {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""}
+        active = "session-0" if "session-active" in SCENARIO else read("active-session").strip()
+        # unheard-timeout: the unit's silence timeout ends the meeting once it holds the step's
+        # message, while capture still runs.
+        if "unheard-timeout" in SCENARIO and read("unheard-held.json"):
+            active = ""
+        status = {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": active, "active_session_started_at": ""}
         # no-listener-ready: a build from before /api/status said whether the listener is ready.
         if "no-listener-ready" not in SCENARIO:
             status["listener_ready"] = listener_ready()
@@ -2862,6 +3120,11 @@ def curl(args):
             status["listener_ready"] = True
             return answer(200, status)
         return answer(200, status)
+    if method == "GET" and path == "/api/config" and "unheard" in SCENARIO:
+        # The unit's Drive sync, as /api/config shows it (internal/server, configGDriveResponse):
+        # on, with a folder and the Pi's own identity; off with unheard-no-sync.
+        return answer(200, {"gdrive": {"folder_id": "drive-root-1", "has_credentials": True,
+                                       "sync_enabled": "unheard-no-sync" not in SCENARIO}})
     if method == "GET" and path == "/api/openapi.json":
         # POST /api/resume's parameters, as the unit's OpenAPI document lists them; none in a build
         # without test sessions (no-test-sessions).
@@ -2953,6 +3216,9 @@ def curl(args):
             # driver read the record after it (Sol's sixth review of #274).
             if not read("delivery-paused-at"):
                 write("delivery-paused-at", "%d\n" % t)
+                # unheard-creds-lost: from the step's pause on, its user cannot read the Pi's identity.
+                if "unheard-creds-lost" in SCENARIO:
+                    os.chmod(os.path.join(os.environ["GHOST_WISPR_DEPLOY_DIR"], "google-credentials.json"), 0)
                 if "pause-foreign-settled" in SCENARIO:
                     emit(kind="timing", due=t + 300, event="delivery_settled", session_id="session-1", exchanges="1", complete=True)
                 elif "no-settled" not in SCENARIO:
@@ -2972,6 +3238,8 @@ def curl(args):
         set_level("closed")
         return answer(204, "")
     if method == "GET" and path.endswith("/voice-record"):
+        if "unheard" in SCENARIO:
+            return answer(200, unheard_record(path.split("/")[3]))
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
                 return answer(503, {"error": "record temporarily unavailable"})
@@ -3234,6 +3502,10 @@ def end_echo_session():
                     os.remove(spath("active-session"))
 
     sessions_state(end)
+    # The meeting that holds the unheard-notice step's message has ended: the end queues its notice.
+    held = json.loads(read("unheard-held.json") or "{}")
+    if held and not read("unheard-ended-at").strip():
+        write("unheard-ended-at", "%d\n" % t)
 
 
 def seeded():
@@ -3301,6 +3573,13 @@ def echo_api(method, path, body, answer):
             return answer(200, "null")
         if "audit-omit-owned" in SCENARIO and read("write-session-kind"):
             listed = [s for s in listed if s["id"] != "session-1"]
+        # unheard-resumed: right after the step's listing that follows its pause, capture runs
+        # again and words open a meeting that is not the step's, which the next listing shows.
+        if "unheard-resumed" in SCENARIO and read("unheard-ended-at").strip() and not read("unheard-resumed"):
+            write("unheard-resumed", "1\n")
+            write("span", "plain\n")
+            set_level("recording")
+            hear("someone else starts a meeting".split())
         return answer(200, listed)
     session_id = path.rsplit("/", 1)[1]
     if method == "GET":
@@ -3311,9 +3590,37 @@ def echo_api(method, path, body, answer):
                 segments = list(s["segments"])
                 if "slow-session-end" in SCENARIO and status == "ended":
                     segments.append({"text": "final delayed transcript"})
-                return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status, "test_session": s.get("test", False)}, "segments": segments})
+                # A meeting the unit kept is synced to Drive, which records its folder, once its
+                # summary is made; a test session and one the unit discarded as short are never
+                # synced. unheard-summary-failed: the summary failed, and no sync of it runs (the
+                # unit's sweep would sync it later); unheard-summary-syncing: the summary failed and
+                # the sweep syncs it now (SYNCING), so its folder comes late, as in
+                # unheard-folder-late. unheard-folder-late: the sync records the folder
+                # UNHEARD_FOLDER_LATE_MS after the first read of the ended meeting, the cleanup's;
+                # unheard-folder-never: never, though the unit syncs.
+                # unheard-session-unreadable: after the step's pause the unit cannot read it.
+                if "unheard-session-unreadable" in SCENARIO and read("delivery-paused-at").strip():
+                    return answer(500, {"error": "get session: the database is locked"})
+                syncing = "unheard-summary-syncing" in SCENARIO
+                summary = "failed" if SCENARIO & {"unheard-summary-failed", "unheard-summary-syncing"} \
+                    else "completed" if status == "ended" else "pending"
+                folder = "folder-" + s["id"] if status == "ended" and not s.get("test") and (summary == "completed" or syncing) \
+                    and not SCENARIO & {"unheard-no-sync", "unheard-folder-never"} else ""
+                if SCENARIO & {"unheard-folder-late", "unheard-summary-syncing"} and folder:
+                    if not read("folder-late-first").strip():
+                        write("folder-late-first", "%d\n" % t)
+                    if t < int(read("folder-late-first")) + UNHEARD_FOLDER_LATE_MS:
+                        folder = ""
+                sync = "SYNCED" if folder else "SYNCING" if syncing and status == "ended" else "PENDING"
+                return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
+                                                "test_session": s.get("test", False), "gdrive_folder_id": folder,
+                                                "summary_status": summary, "sync_state": sync},
+                                    "segments": segments})
         return answer(404, {"error": "get session: not found"})
     if method == "DELETE":
+        # unheard-delete-refused: the unit keeps every session a DELETE names.
+        if "unheard-delete-refused" in SCENARIO:
+            return answer(500, {"error": "delete session: the database is locked"})
         def delete(sessions):
             for s in sessions:
                 if s["id"] == session_id:
@@ -3330,6 +3637,61 @@ def echo_api(method, path, body, answer):
         code = sessions_state(delete) if os.path.exists(spath("sessions.json")) else 404
         return answer(code, {409: {"error": "cannot delete active session"}, 404: {"error": "get session: not found"}}.get(code, ""))
     return answer(405, {"error": "method not allowed"})
+
+
+# The Pi's own Google identity as deploy/pi/provision.sh writes it (new_case writes the same).
+GOOGLE_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ghost-wispr/providers/ghost-wispr"
+
+
+def google_api(method, url, authorization, answer, form, tls, data):
+    """The Pi's own Google identity and Drive, which the unheard-notice step signs in with before any
+    change and deletes a meeting's folder with at its end: the token exchange of its certificate,
+    the impersonation of the unit's service account, and the delete. The exchange must carry the
+    fields Google's STS takes for an mTLS workload identity, with the device certificate as the
+    subject token and as the client certificate; the impersonation must ask for the Drive scope
+    alone, for 10 minutes. A delete that carries no impersonated token is no delete by the Pi.
+    unheard-token-refused: the exchange refuses the certificate. unheard-token-expired: Drive takes
+    the first token as expired (401), and the next impersonation mints another. drive-refuses: Drive
+    keeps the folder, which the cleanup must report; unheard-folder-gone: Drive has no such folder
+    any more (404). Each exchange and impersonation goes into google-mints.log."""
+    federated, drive = "federated-not-a-secret", "drive-not-a-secret"
+    here = os.path.dirname(os.path.abspath(__file__))
+    certificate, key = os.path.join(here, "device.crt"), os.path.join(here, "device.key")
+    if url.startswith("https://sts.example/"):
+        log_to("google-mints.log", "sts")
+        if "unheard-token-refused" in SCENARIO:
+            return answer(400, {"error": "invalid_grant", "error_description": "the certificate is not trusted"})
+        with open(certificate) as f:
+            der = "".join(line.strip() for line in f if line.strip() and not line.startswith("-----"))
+        want = ["audience=" + GOOGLE_AUDIENCE, "grant_type=urn:ietf:params:oauth:grant-type:token-exchange",
+                "requested_token_type=urn:ietf:params:oauth:token-type:access_token",
+                "scope=https://www.googleapis.com/auth/cloud-platform",
+                "subject_token_type=urn:ietf:params:oauth:token-type:mtls",
+                "subject_token=" + json.dumps([der], separators=(",", ":"))]
+        if sorted(form) != sorted(want) or tls.get("--cert") != certificate or tls.get("--key") != key:
+            return answer(400, {"error": "invalid_request", "error_description": "the exchange is not the Pi's certificate's"})
+        return answer(200, {"access_token": federated, "token_type": "Bearer"})
+    if url.startswith("https://iam.example/"):
+        if authorization != "Bearer %s" % federated:
+            return answer(401, {"error": {"code": 401, "message": "no federated token"}})
+        if data != {"scope": ["https://www.googleapis.com/auth/drive.file"], "lifetime": "600s"} \
+                or tls.get("--cert") != certificate or tls.get("--key") != key:
+            return answer(400, {"error": {"code": 400, "message": "the impersonation asks for more than Drive's file scope"}})
+        minted = sum(1 for line in read("google-mints.log").splitlines() if line == "iam")
+        log_to("google-mints.log", "iam")
+        return answer(200, {"accessToken": drive if minted == 0 else "%s-%d" % (drive, minted + 1), "expireTime": "2027-01-01T00:00:00Z"})
+    if not (authorization or "").startswith("Bearer %s" % drive):
+        return answer(401, {"error": {"code": 401, "message": "no Drive token of the Pi"}})
+    if "unheard-token-expired" in SCENARIO and authorization == "Bearer %s" % drive:
+        return answer(401, {"error": {"code": 401, "message": "the token expired"}})
+    if method != "DELETE":
+        return answer(405, {"error": {"code": 405, "message": "method not allowed"}})
+    if "drive-refuses" in SCENARIO:
+        return answer(403, {"error": {"code": 403, "message": "the folder is not the caller's"}})
+    if "unheard-folder-gone" in SCENARIO:
+        return answer(404, {"error": {"code": 404, "message": "file not found"}})
+    log_to("drive-deleted.log", url.split("/files/", 1)[1].split("?", 1)[0])
+    return answer(204, "")
 
 
 JABRA_PLAYBACK = ("Jabra Speak2 75 at usb-xhci-hcd.0-1.2, full speed : USB Audio\n\nPlayback:\n  Status: Stop\n  Interface 1\n"
@@ -3797,6 +4159,20 @@ JSON
     jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
     mv -- "$dir/writes-unicode.json" "$dir/writes.json"
   fi
+  # The unheard-notice step signs in to Drive as the Pi to delete a meeting's folder: the unit's
+  # credentials, the certificate config they name, and the device certificate the run made once
+  # (run_unheard_notice_cases), as deploy/pi/provision.sh writes them on the Pi.
+  if [[ ${3:-} == *unheard* ]]; then
+    jq -n --arg config "$dir/deploy/certificate_config.json" '{type: "external_account",
+      audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ghost-wispr/providers/ghost-wispr",
+      subject_token_type: "urn:ietf:params:oauth:token-type:mtls", token_url: "https://sts.example/v1/token",
+      service_account_impersonation_url: "https://iam.example/v1/projects/-/serviceAccounts/ghost-wispr@example.invalid:generateAccessToken",
+      credential_source: {certificate: {certificate_config_location: $config}}}' >"$dir/deploy/google-credentials.json"
+    jq -n --arg certificate "$root/bin/device.crt" --arg key "$root/bin/device.key" \
+      '{cert_configs: {workload: {cert_path: $certificate, key_path: $key}}}' >"$dir/deploy/certificate_config.json"
+    # unheard-creds-unreadable: the identity file is there, and the step's user cannot read it.
+    [[ ${3:-} != *unheard-creds-unreadable* ]] || chmod 000 "$dir/deploy/google-credentials.json"
+  fi
   python3 -c 'import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 connection.execute("PRAGMA journal_mode=WAL")
@@ -3883,15 +4259,22 @@ driver_env() {
 # does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
 # --event-timeout is under 4 s, since each of the driver's waits for the fake has that long:
 # listener-cpu-slow's 3 s is 750 real ms at 0.25.
+# unheard-notice keeps more: its waits for the fake are 240 s (60 real), and its one bound on the
+# fake's pace is the 120 s window after the pause, which holds unheard-slow's notice, 70 s after the
+# pause, by 50 s (12.5 real) beyond the step's reads of /api/status that place the pause, and ends 80 s
+# (20 real) before unheard-late's, at 200 s (UNHEARD_SLOW_MS, UNHEARD_LATE_MS). But unheard-long runs
+# at 1: each gap of its speech is the driver's 30 s wait plus aplay's start, timed against 30 s and
+# 60 s bounds, and on a busy machine that start alone outlasted the 30 s margin at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
   case " $* " in
     *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step reach "* | \
-      *" --step write-acts "*) ;;
+      *" --step write-acts "* | *" --step unheard-notice "*) ;;
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
+  [[ $scenario != *,unheard-long,* ]] || case_scale[$name]=1
   [[ " $* " != *" --event-timeout "[0-3]" "* ]] || case_scale[$name]=1
 }
 
@@ -8093,7 +8476,7 @@ for name in cancel-capture-gap cancel-no-audible cancel-leak-in-queue-no-audible
     || check_failed "$name: its output shows a next answer timed against its chime, though the case falls back to first_audio"
 done
 # A run that counts no chime case tested none of the chime path, and never passes. When every chime
-# case overran, that is the machine's load (a devbox at a load average near 2000 does it), and the
+# case overran, that is the machine's load (a development machine far past its cores does it), and the
 # run says so; when one ran with no overrun and still did not count, that is a defect, and it says so.
 if ((chime_cases == 0)); then
   if ((${#chime_uncounted[@]} > 0)); then
@@ -8112,6 +8495,482 @@ printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
 ((first_audio_cases > 0)) \
   || check_failed "0 good cancels decided against the answer's first_audio, not even cancel-no-audible-exact-start, whose answers its fake places after their first_audio: the first_audio path was not tested"
 printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
+}
+
+# ---- unheard-notice ----
+
+# unheard-notice (c-unheard-pi), with no person at the Pi: the step's meeting on the loopback, the
+# test Envoy session's message, the pause through the API, and the one end-of-meeting notice the test
+# Envoy session must get within 120 s of it. Every case runs with nothing on the driver's stdin, so a
+# question to a person would end it. unheard runs the whole scenario and must pass, as must
+# unheard-slow, whose notice comes 70 s after the pause; unheard-long, whose meeting runs long enough
+# for the speech to play again; unheard-stranger, in which another session also sends the test
+# session a message, which is no reply of the voice; unheard-short, whose meeting the unit discards as
+# short, and unheard-no-sync, a unit that syncs nothing to Drive, neither of which has a Drive folder
+# to delete; and unheard-resumed, in which a meeting that is not the step's starts after the pause,
+# which the cleanup leaves. Each other case is a unit the step must not pass, and together they are
+# its controls. unheard-silent is a release whose agent-probe listens and whose unit sends no notice,
+# as the live unit is until the notice is released: the step must fail with "no reply", the plan's
+# control that the step reads a notice the unit really sent. unheard-old is a release from before
+# both: its agent-probe cannot listen, so the step answers instead, and it must fail the same way.
+# unheard-answer is a unit that sends the notice but whose agent-probe cannot listen: that probe ends
+# at its first message, so the step cannot count replies and is UNKNOWN, never a pass. Two notices,
+# the notice of a message that came with no meeting, a reply while the meeting records, a notice
+# later than the window (unheard-late, whose test agent prints it too late for the step to read, and
+# unheard-after, which it reads stamped past the window's end), and a message from the voice that
+# replies to nothing fail it; a wake (also beside two replies), a message the meeting does not hold,
+# a test session, a meeting the silence timeout ends before the pause, a message stamped where the
+# step's reads cannot place it against the window's end, a test agent that dies or does not say what
+# a message replies to, and a hub that names no event id leave it UNKNOWN. A unit in use at the start
+# (unheard-busy, unheard-not-paused) is UNKNOWN before any change. A Drive that keeps the folder, an
+# identity file the step cannot read, a unit that keeps a session the step made
+# (unheard-delete-refused) and a restore that cannot put the .env back (unheard-env-blocked) fail it.
+# The step's waits for the fake (the agent's registration, the meeting, the held row, the pause, /ws)
+# are 240 s, 60 s real at 0.25. The fakes' process starts do not shrink with the time scale, and on
+# a busy machine the fake agent-probe alone can take most of 15 s real to register, which 60 s (the
+# driver's own default) would leave it. No case needs a wait to run out but unheard-not-held's wait
+# for the held row, so the longer wait costs a passing case nothing.
+readonly unheard_args='--step unheard-notice --speech @speech.wav --event-timeout 240 --answer-timeout 60'
+readonly unheard_scenarios=(silent old answer two wrong-text early late slow long other stranger no-key not-held
+  wake probe-dies no-event-id test-session short no-sync timeout edge edge-other after resumed creds-unreadable
+  delete-refused env-blocked person person-live token-refused token-expired folder-gone folder-late folder-never
+  session-unreadable summary-failed summary-syncing duplicate term)
+
+run_unheard_notice_cases() {
+  local scenario
+  if [[ -z $list_cases ]]; then
+    # The texts of the unit's own source that the fakes meet (unheard_texts in the fake Pi): the
+    # two notices, and agent-probe's usage, whose first line alone is a release's without --listen.
+    # A tree whose unit sends no notice yet has no internal/storage/unheard_notices.go: the fakes
+    # then use two texts of the test's own, one with the driver's clause and one without, and the
+    # check of the clause against the unit's own notice (check_unheard_notice_cases) waits for the
+    # file. A file without either text fails the run.
+    python3 - "$repo_root" >"$root/bin/unheard-texts.json" 2>"$root/bin/unheard-texts.err" <<'PY' \
+      || check_failed "unheard-notice: cannot read the notices or agent-probe's usage from the source: $(tr '\n' ' ' <"$root/bin/unheard-texts.err")"
+import json, os, re, sys
+
+def const(path, name):
+    with open(os.path.join(sys.argv[1], path)) as f:
+        source = f.read()
+    found = re.search(r'const %s = ((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)' % name, source)
+    if not found:
+        sys.exit("no string const %s in %s" % (name, path))
+    return "".join(json.loads(part) for part in re.findall(r'"(?:[^"\\]|\\.)*"', found.group(1)))
+
+notices = "internal/storage/unheard_notices.go"
+if os.path.exists(os.path.join(sys.argv[1], notices)):
+    texts = {"notice": const(notices, "unheardNoticeText"), "no_meeting": const(notices, "NoMeetingNotice"), "source": notices}
+else:
+    texts = {"notice": "Nobody asked for this message before the meeting ended, so nobody heard it.",
+             "no_meeting": "No meeting is recording on this recorder, so nobody heard this message", "source": "test"}
+usage = const("cmd/ghost-wispr/agent_probe.go", "agentProbeUsage")
+texts.update(usage=usage, usage_old=usage.split("\n")[0])
+print(json.dumps(texts))
+PY
+    if [[ ! -s $root/bin/device.crt ]]; then
+      # The Pi's own certificate, which the step reads with openssl to sign in to Drive as the unit.
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=ghost-wispr \
+        -keyout "$root/bin/device.key" -out "$root/bin/device.crt" 2>"$root/bin/openssl.err" \
+        || check_failed "unheard-notice: openssl made no device certificate: $(tr '\n' ' ' <"$root/bin/openssl.err")"
+    fi
+  fi
+  # shellcheck disable=SC2086 # The arguments are words.
+  launch unheard unheard '' -- $unheard_args
+  for scenario in "${unheard_scenarios[@]}"; do
+    # shellcheck disable=SC2086
+    launch "unheard-$scenario" "unheard,unheard-$scenario" '' -- $unheard_args
+  done
+  # shellcheck disable=SC2086
+  launch unheard-drive-refuses unheard,drive-refuses '' -- $unheard_args
+  # The identity becomes unreadable at the pause, and Drive takes the token minted before as
+  # expired, so the cleanup must mint one it cannot.
+  # shellcheck disable=SC2086
+  launch unheard-creds-lost unheard,unheard-token-expired,unheard-creds-lost '' -- $unheard_args
+  # A wake and two replies: the wake leaves it UNKNOWN before the two replies can fail it.
+  # shellcheck disable=SC2086
+  launch unheard-wake-two unheard,unheard-wake,unheard-two '' -- $unheard_args
+  # A unit in use: a meeting records, or capture runs (its saved state resumes at a start).
+  # shellcheck disable=SC2086
+  launch unheard-busy unheard,session-active '' -- $unheard_args
+  initial_saved[unheard-not-paused]=0
+  # shellcheck disable=SC2086
+  launch unheard-not-paused unheard '' -- $unheard_args
+  # With --unit the step does not run: it runs against the release after the merge.
+  # shellcheck disable=SC2086
+  launch unheard-unit unheard '' -- $unheard_args --unit ghost-wispr-branch.service
+}
+
+# expect_unheard_deleted NAME SESSION FOLDER: the step deleted its meeting SESSION on the unit and,
+# when FOLDER is not -, its Drive folder FOLDER, and no other session and no other folder: the
+# meeting recorded before the step is still there, so a cleanup that deleted everything fails. Then
+# the restore put the unit back as the step found it (expect_restored).
+expect_unheard_deleted() {
+  local dir="$root/$1" left
+  [[ $(paste -sd ' ' "$dir/state/deleted.log" 2>/dev/null) == "$2" ]] \
+    || check_failed "$1: the step deleted the sessions \"$(paste -sd ' ' "$dir/state/deleted.log" 2>/dev/null)\", want $2"
+  if [[ $3 == - ]]; then
+    [[ ! -s $dir/state/drive-deleted.log ]] \
+      || check_failed "$1: the step deleted the Drive folders $(paste -sd ' ' "$dir/state/drive-deleted.log"), want none"
+  else
+    [[ $(paste -sd ' ' "$dir/state/drive-deleted.log" 2>/dev/null) == "$3" ]] \
+      || check_failed "$1: the step deleted the Drive folders \"$(paste -sd ' ' "$dir/state/drive-deleted.log" 2>/dev/null)\", want $3"
+  fi
+  left=$(python3 -c 'import json, sys; print(" ".join(s["id"] for s in json.load(open(sys.argv[1]))))' "$dir/state/sessions.json" 2>&1)
+  [[ $left == earlier-1 ]] || check_failed "$1: the unit's sessions are \"$left\", want earlier-1, the meeting before the step"
+  expect_restored "$1"
+}
+
+# expect_unheard_posts NAME: every POST of the step to the unit and to the hub, in order: one plain
+# resume of the unit, with no test_session, which starts its meeting as the power button does; the
+# message to the hub; the pause that ends the meeting; and the restore's pause.
+expect_unheard_posts() {
+  local posts
+  posts=$(grep -E '^POST http://(127\.0\.0\.1:8080|envoy\.example:9020)/' "$root/$1/state/curl.log" 2>/dev/null | paste -sd '|')
+  [[ $posts == 'POST http://127.0.0.1:8080/api/resume|POST http://envoy.example:9020/v1/messages/send|POST http://127.0.0.1:8080/api/pause|POST http://127.0.0.1:8080/api/pause' ]] \
+    || check_failed "$1: the step sent [$posts], want a plain resume, the message to the hub, a pause and the restore's pause"
+}
+
+check_unheard_notice_cases() {
+  local texts notice no_meeting message clause probe_run flag name words dir first_cleanup first_restore gaps
+  local n_plays play_gaps pause_gap gap
+  texts="$root/bin/unheard-texts.json"
+  notice=$(jq -r '.notice // empty' "$texts" 2>/dev/null)
+  no_meeting=$(jq -r '.no_meeting // empty' "$texts" 2>/dev/null)
+  message=$(sed -n "s/^readonly unheard_message='\(.*\)'\$/\1/p" "$driver")
+  clause=$(sed -n "s/^readonly unheard_clause='\(.*\)'\$/\1/p" "$driver")
+  # The clause the step looks for is in the end-of-meeting notice and not in the other: a clause
+  # in both, or in neither, would make the wrong-text case pass or the pass case fail. Checked
+  # against the unit's own texts when the tree has them, and else against the test's.
+  [[ -n $notice && -n $no_meeting && -n $message && -n $clause ]] \
+    || check_failed "unheard-notice: the notices ($texts) or the driver's message and clause could not be read"
+  [[ $notice == *"$clause"* && $no_meeting != *"$clause"* ]] \
+    || check_failed "unheard-notice: the driver's clause \"$clause\" is not in the end-of-meeting notice alone: \"$notice\", \"$no_meeting\""
+  if [[ $(jq -r '.source // empty' "$texts" 2>/dev/null) == test ]]; then
+    printf 'NOTE: unheard-notice: the tree has no internal/storage/unheard_notices.go, so the driver'"'"'s clause was checked against the test'"'"'s own notices, not the unit'"'"'s\n'
+  fi
+
+  expect_rc unheard 0
+  expect_line unheard 'PASS: unheard-notice: the test Envoy session registered with the hub as probe-session'
+  expect_line unheard 'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true'
+  expect_line unheard 'PASS: capture: resumed on the loopback in '
+  expect_line unheard 'PASS: unheard-notice: loopback: the speech opened recorder session echo-1, which is no test session'
+  expect_line unheard 'PASS: unheard-notice: the test Envoy session sent the voice a message of '
+  expect_line unheard 'which the hub took as event evt-unheard-1 (state connected, recipient state live)'
+  expect_line unheard 'PASS: unheard-notice: recorder session echo-1 holds the message unheard: 1 held reply rows'
+  expect_line unheard 'NOTE: unheard-notice: loopback: the speech played '
+  expect_line unheard 'PASS: unheard-notice: loopback: paused capture (POST /api/pause), which ends recorder session echo-1: /api/status placed the pause within '
+  expect_line unheard 'NOTE: unheard-notice: the test Envoy session got 1 messages: 1 from the voice, 1 of them replies to its message (0 before the pause, 1 within 120 s after it, 0 the step cannot place against the window'"'"'s end, 0 later), 0 other messages from the voice, and 0 from other sessions'
+  expect_line unheard 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message within 120 s of the pause, from the voice, '
+  expect_line unheard "with the end-of-meeting notice (${#notice} characters), and no other message from the voice"
+  expect_line unheard 'PASS: unheard-notice: cleanup: deleted recorder session echo-1 on the unit'
+  expect_line unheard "PASS: unheard-notice: cleanup: deleted the Drive folder folder-echo-1 of recorder session echo-1 with the Pi's own Google identity"
+  expect_line unheard "PASS: precondition: signed in to Drive as the Pi, the identity that deletes the step's meeting's folder at the end"
+  # The step ends its test agent by closing the agent's input, which no child of the driver holds.
+  [[ $(cat "$root/unheard/state/probe-input.log" 2>/dev/null) == ended ]] \
+    || check_failed "unheard: the test agent's input never ended: a child of the driver kept the step's end of its pipe open"
+  expect_line unheard 'PASS: unheard-notice: cleanup: the unit lists none of the 1 recorder sessions the step made'
+  expect_line unheard 'PASS: restore: .env is byte for byte as before (cmp): '
+  expect_line unheard 'PASS: restore: /api/status reads paused'
+  expect_no_line unheard 'PERSON:'
+  expect_unheard_deleted unheard echo-1 folder-echo-1
+  expect_unheard_posts unheard
+  expect_builds unheard release -
+  # The cleanup deletes the meeting and its Drive folder before the restore restarts the unit, which
+  # could cut the meeting's sync short.
+  first_cleanup=$(grep -n -m 1 -F 'unheard-notice: cleanup: deleted recorder session' "$root/unheard/out" | cut -d: -f1)
+  first_restore=$(grep -n -m 1 '^PASS: restore: ' "$root/unheard/out" | cut -d: -f1)
+  if [[ -z $first_cleanup || -z $first_restore ]] || ((first_cleanup > first_restore)); then
+    check_failed "unheard: the cleanup's first delete (line ${first_cleanup:-none}) does not come before the restore (line ${first_restore:-none})"
+  fi
+  # Each play of the speech went into the loopback's microphone side, and nowhere else.
+  if [[ ! -s $root/unheard/state/aplay.log ]] || grep -qv '^plughw:CARD=Loopback,DEV=1 .*/speech\.wav$' "$root/unheard/state/aplay.log"; then
+    check_failed "unheard: the step played [$(paste -sd '|' "$root/unheard/state/aplay.log" 2>/dev/null)], want the speech into plughw:CARD=Loopback,DEV=1 alone"
+  fi
+  # The fake test agent reads its arguments only for --listen and --reply, so the rest are checked
+  # here: a step that dropped --print would lose each message's text on the Pi, where the real agent
+  # prints it only then, and one that dropped --tell-to could not start a listening agent at all.
+  probe_run=$(grep -F ' agent-probe --' "$root/unheard/state/builds.log" 2>/dev/null)
+  # The fake test agent ends when its --wait runs out, as the real one does (120 s without it), so
+  # that a passing unheard case shows the wait outlasts the step.
+  for flag in '--envoy http://envoy.example:9020' '--listen' '--tell-to pi-session-1' '--print'; do
+    [[ $probe_run == *"$flag"* ]] \
+      || check_failed "unheard: the driver ran the test Envoy session as [${probe_run:-nothing}], without $flag"
+  done
+  # Counts, never words: no line holds the meeting's words, the message's or either notice's.
+  for name in unheard unheard-silent unheard-old unheard-answer unheard-two unheard-wrong-text unheard-other unheard-stranger; do
+    for words in "$notice" "$no_meeting" "$message" 'acceptance test speech' 'replies to nothing' 'another agent'; do
+      [[ -n $words ]] && expect_no_line "$name" "$words"
+    done
+  done
+  # The meeting runs on past a gap of the speech: it plays again into the loopback, starting at least
+  # 30 s (meeting_speech_gap_s) and less than 60 s after the play before it ended, and the pause comes
+  # less than 90 s after the last play ended, far inside the Pi's 300 s silence timeout. The pause's
+  # bound is longer, since the pause follows the driver's reads that find the held row, its read of
+  # /api/status and its POST, which a gap does not hold.
+  expect_rc unheard-long 0
+  expect_line unheard-long 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  dir="$root/unheard-long/state"
+  gaps=$(python3 - "$dir" <<'PY'
+import os, sys
+state = sys.argv[1]
+def at(name):
+    with open(os.path.join(state, name)) as f:
+        return int(f.read())
+n = at("aplays")
+paused = at("delivery-paused-at")
+gaps = [at("aplay-start.%d" % i) - at("aplay-end.%d" % (i - 1)) for i in range(2, n + 1)]
+print("%d|%s|%d" % (n, " ".join(map(str, gaps)), paused - at("aplay-end.%d" % n)))
+PY
+  )
+  IFS='|' read -r n_plays play_gaps pause_gap <<<"$gaps"
+  if ! [[ $n_plays =~ ^[0-9]+$ ]] || ((n_plays < 2)); then
+    check_failed "unheard-long: the speech played ${n_plays:-no} times ($gaps), want it again during the meeting"
+  else
+    for gap in $play_gaps; do
+      ((gap >= 30000)) \
+        || check_failed "unheard-long: a play of the speech began $gap ms after the one before ended, want 30000 ms or more"
+      ((gap < 60000)) \
+        || check_failed "unheard-long: a play of the speech began $gap ms after the one before ended, want less than 60000 ms"
+    done
+    ((pause_gap < 90000)) || check_failed "unheard-long: the pause came $pause_gap ms after the last play of the speech ended, want less than 90000 ms"
+    expect_line unheard-long "NOTE: unheard-notice: loopback: the speech played $((n_plays - 1)) more times, each 30 s after the one before ended, and failed 0 times"
+  fi
+  expect_unheard_deleted unheard-long echo-1 folder-echo-1
+
+  # The plan's control: a release whose unit sends no notice. Its agent-probe listens, so the step
+  # counts every message, and none comes: the step must fail, and tell that apart from a pass.
+  expect_rc unheard-silent 1
+  expect_line unheard-silent 'NOTE: unheard-notice: the test Envoy session got 0 messages: 0 from the voice, 0 of them replies to its message'
+  expect_line unheard-silent 'FAIL: unheard-notice: the test Envoy session got no reply to its message within 120 s of the pause, though the meeting held it: the unit sent no end-of-meeting notice'
+  expect_no_line unheard-silent 'PASS: unheard-notice: the test Envoy session got exactly one reply'
+  expect_no_line unheard-silent "this unit's agent-probe cannot listen"
+  expect_unheard_deleted unheard-silent echo-1 folder-echo-1
+  probe_run=$(grep -F ' agent-probe --' "$root/unheard-silent/state/builds.log" 2>/dev/null)
+  [[ $probe_run == *'--listen'* && $probe_run != *'--reply '* ]] \
+    || check_failed "unheard-silent: the driver ran the test Envoy session as [${probe_run:-nothing}], not listening (--listen, no --reply)"
+  # A release from before both: its agent-probe cannot listen, so the step runs it in answer mode,
+  # and it sends no notice: the step must fail the same way.
+  expect_rc unheard-old 1
+  expect_line unheard-old "NOTE: unheard-notice: this unit's agent-probe cannot listen (its usage names no --listen)"
+  expect_line unheard-old 'FAIL: unheard-notice: the test Envoy session got no reply to its message within 120 s of the pause, though the meeting held it: the unit sent no end-of-meeting notice'
+  expect_no_line unheard-old 'PASS: unheard-notice: the test Envoy session got exactly one reply'
+  expect_unheard_deleted unheard-old echo-1 folder-echo-1
+  probe_run=$(grep -F ' agent-probe --' "$root/unheard-old/state/builds.log" 2>/dev/null)
+  [[ $probe_run == *'--reply '* && $probe_run != *'--listen'* ]] \
+    || check_failed "unheard-old: the driver ran the test Envoy session as [${probe_run:-nothing}], not in answer mode (--reply, no --listen)"
+  # A notice that an agent-probe in answer mode gets: it ends there, so the step cannot count.
+  expect_rc unheard-answer 2
+  expect_line unheard-answer 'UNKNOWN: unheard-notice: the test Envoy session got a message from the voice, '
+  expect_line unheard-answer "of ${#notice} characters; this unit's agent-probe ends at its first message"
+  [[ $(cat "$root/unheard-answer/state/probe-replies.log" 2>/dev/null) == evt-voice-1 ]] \
+    || check_failed "unheard-answer: the test agent answered $(tr '\n' ' ' <"$root/unheard-answer/state/probe-replies.log" 2>/dev/null), want the voice's notice evt-voice-1"
+
+  expect_rc unheard-two 1
+  expect_line unheard-two 'FAIL: unheard-notice: the test Envoy session got 2 replies to its message within 120 s of the pause, want exactly one'
+  expect_rc unheard-wrong-text 1
+  expect_line unheard-wrong-text "is of ${#no_meeting} characters and is not the end-of-meeting notice (internal/storage, unheard_notices.go)"
+  expect_rc unheard-early 1
+  expect_line unheard-early 'FAIL: unheard-notice: the voice replied to the message 1 times before the meeting ended'
+  expect_line unheard-early '(1 before the pause, 0 within 120 s after it,'
+  # A notice 200 s after the pause came after the step ended: no reply within its window.
+  expect_rc unheard-late 1
+  expect_line unheard-late 'FAIL: unheard-notice: the test Envoy session got no reply to its message within 120 s of the pause'
+  # A notice 70 s after the pause is inside the window: the step waits for more of it than that.
+  expect_rc unheard-slow 0
+  expect_line unheard-slow 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message within 120 s of the pause'
+  expect_rc unheard-other 1
+  expect_line unheard-other 'FAIL: unheard-notice: the voice sent the test Envoy session 1 messages that reply to nothing it sent'
+  # Another session's message is no reply of the voice's: counted, and not judged.
+  expect_rc unheard-stranger 0
+  expect_line unheard-stranger '0 other messages from the voice, and 1 from other sessions'
+  expect_rc unheard-no-key 2
+  expect_line unheard-no-key 'UNKNOWN: unheard-notice: 1 messages from the voice carry no in_reply_to'
+  expect_rc unheard-not-held 2
+  expect_line unheard-not-held "UNKNOWN: unheard-notice: recorder session echo-1's voice record holds no unheard copy of the message 240 s after the hub took it"
+  expect_rc unheard-wake 2
+  expect_line unheard-wake 'UNKNOWN: unheard-notice: /ws gave 1 voice_wake events from before the meeting began to the window'"'"'s end'
+  expect_rc unheard-probe-dies 2
+  expect_line unheard-probe-dies 'UNKNOWN: unheard-notice: the test Envoy session ended before the window did, so a reply could have gone unseen'
+  # A wake comes first: whatever else the window held, the step judges nothing.
+  expect_rc unheard-wake-two 2
+  expect_line unheard-wake-two 'UNKNOWN: unheard-notice: /ws gave 1 voice_wake events from before the meeting began to the window'"'"'s end'
+  expect_no_line unheard-wake-two 'want exactly one'
+  # The unit's silence timeout ends the meeting before the step's pause, and its notice comes then:
+  # the step must not count it early against a unit that did right. Its cleanup pauses capture,
+  # which still runs.
+  expect_rc unheard-timeout 2
+  expect_line unheard-timeout 'UNKNOWN: unheard-notice: loopback: recorder session echo-1 ended before the step paused (/api/status reads paused false, with no active session)'
+  expect_no_line unheard-timeout 'before the meeting ended; its end-of-meeting notice must come after the end'
+  expect_line unheard-timeout "PASS: unheard-notice: cleanup: capture paused (POST /api/pause), which ends the step's meeting"
+  # Placed by the arrival the test agent stamps: at the window's end the step cannot say whether it
+  # came inside, and 100 s past it, it came later.
+  expect_rc unheard-edge 2
+  expect_line unheard-edge '(0 before the pause, 0 within 120 s after it, 1 the step cannot place against the window'"'"'s end, 0 later), 0 other messages from the voice'
+  expect_line unheard-edge 'UNKNOWN: unheard-notice: 1 messages from the voice arrived when the step'"'"'s reads cannot place them against the window'"'"'s end'
+  expect_rc unheard-edge-other 2
+  expect_line unheard-edge-other '(0 before the pause, 1 within 120 s after it, 0 the step cannot place against the window'"'"'s end, 0 later), 1 other messages from the voice'
+  expect_line unheard-edge-other 'UNKNOWN: unheard-notice: 1 messages from the voice arrived when the step'"'"'s reads cannot place them against the window'"'"'s end'
+  expect_rc unheard-after 1
+  expect_line unheard-after '(0 before the pause, 0 within 120 s after it, 0 the step cannot place against the window'"'"'s end, 1 later)'
+  expect_line unheard-after 'FAIL: unheard-notice: the test Envoy session got no reply to its message within 120 s of the pause'
+  # A meeting that starts after the step's pause is not the step's: the cleanup leaves it, and
+  # deletes the step's own.
+  expect_rc unheard-resumed 0
+  expect_line unheard-resumed 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-resumed "NOTE: unheard-notice: cleanup: left session echo-2 on the unit: it started during the step, after the step's meeting ended"
+  expect_line unheard-resumed 'PASS: unheard-notice: cleanup: deleted recorder session echo-1 on the unit'
+  expect_no_line unheard-resumed 'deleted recorder session echo-2'
+  [[ $(paste -sd ' ' "$root/unheard-resumed/state/deleted.log" 2>/dev/null) == echo-1 ]] \
+    || check_failed "unheard-resumed: the step deleted the sessions \"$(paste -sd ' ' "$root/unheard-resumed/state/deleted.log" 2>/dev/null)\", want echo-1 alone"
+  # The Pi's identity file is there and unreadable: the step cannot sign in to Drive as the Pi, so
+  # it could not delete its meeting's folder, and it refuses before any change. From the pause on
+  # (unheard-creds-lost), with the token minted before taken as expired: the cleanup keeps the
+  # session, which names the folder, and fails. (Root reads any file, so under root neither can be
+  # unreadable, and each case says so instead.)
+  if [[ $(id -u) == 0 ]]; then
+    printf 'NOTE: unheard-creds-unreadable, unheard-creds-lost: this run is root, which reads any file: the cases tested nothing\n'
+  else
+    expect_rc unheard-creds-unreadable 1
+    expect_line unheard-creds-unreadable "REFUSED: cannot sign in to Drive as the Pi with its own Google identity ("
+    expect_line unheard-creds-unreadable "cannot read the unit's Google credentials at "
+    expect_untouched unheard-creds-unreadable
+    expect_rc unheard-creds-lost 1
+    expect_line unheard-creds-lost 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+    expect_line unheard-creds-lost "FAIL: unheard-notice: cleanup: the Drive folder folder-echo-1 of recorder session echo-1 is still there: cannot read the unit's Google credentials at "
+    expect_line unheard-creds-lost 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+    expect_line unheard-creds-lost 'FAIL: unheard-notice: cleanup: the unit still lists the recorder sessions echo-1 the step made'
+    [[ ! -s $root/unheard-creds-lost/state/drive-deleted.log && ! -s $root/unheard-creds-lost/state/deleted.log ]] \
+      || check_failed "unheard-creds-lost: the step deleted [$(paste -sd ' ' "$root/unheard-creds-lost/state/deleted.log" "$root/unheard-creds-lost/state/drive-deleted.log" 2>/dev/null)], want nothing"
+    expect_restored unheard-creds-lost
+  fi
+  # A person's meeting on the Jabra between the precondition and the restart is no meeting of the
+  # step's: ended, the step names it and leaves it; still recording, the step leaves it recording
+  # and changes nothing (UNKNOWN).
+  expect_rc unheard-person 0
+  expect_line unheard-person "NOTE: unheard-notice: cleanup: left session person-1 on the unit: it started during the step, before the step's resume on the loopback, so it is no meeting of the step's"
+  [[ $(paste -sd ' ' "$root/unheard-person/state/deleted.log" 2>/dev/null) == echo-1 ]] \
+    || check_failed "unheard-person: the step deleted the sessions \"$(paste -sd ' ' "$root/unheard-person/state/deleted.log" 2>/dev/null)\", want echo-1 alone"
+  [[ $(python3 -c 'import json, sys; print(" ".join(s["id"] for s in json.load(open(sys.argv[1]))))' "$root/unheard-person/state/sessions.json" 2>&1) == 'earlier-1 person-1' ]] \
+    || check_failed "unheard-person: the unit's sessions are not earlier-1 and person-1"
+  expect_restored unheard-person
+  expect_rc unheard-person-live 2
+  expect_line unheard-person-live "UNKNOWN: unheard-notice: capture runs (/api/status reads paused false, with person-1 active session): a meeting began after the step's precondition, and the step leaves it; the driver changed nothing"
+  expect_units_kept unheard-person-live
+  ! grep -q '^POST http://127.0.0.1:8080' "$root/unheard-person-live/state/curl.log" 2>/dev/null \
+    || check_failed "unheard-person-live: the step sent the unit $(grep '^POST http://127.0.0.1:8080' "$root/unheard-person-live/state/curl.log" | tr '\n' ' ')"
+  [[ ! -s $root/unheard-person-live/state/deleted.log ]] || check_failed 'unheard-person-live: the step deleted a session'
+  # Drive: the exchange refuses the Pi's certificate, before any change; Drive takes the first
+  # token as expired, and the cleanup mints another; the folder is gone already (404); the sync
+  # records the folder late, and the cleanup waits for it; never, and the cleanup keeps the session;
+  # the unit cannot read the session, and the cleanup keeps it; its summary failed, so no folder is
+  # waited for.
+  expect_rc unheard-token-refused 1
+  expect_line unheard-token-refused 'REFUSED: cannot sign in to Drive as the Pi with its own Google identity ('
+  expect_line unheard-token-refused 'the security token exchange answered 400: the certificate is not trusted'
+  expect_untouched unheard-token-refused
+  expect_rc unheard-token-expired 0
+  expect_unheard_deleted unheard-token-expired echo-1 folder-echo-1
+  [[ $(grep -c '^iam$' "$root/unheard-token-expired/state/google-mints.log" 2>/dev/null) == 2 ]] \
+    || check_failed "unheard-token-expired: the step minted $(grep -c '^iam$' "$root/unheard-token-expired/state/google-mints.log" 2>/dev/null) Drive tokens, want 2"
+  expect_rc unheard-folder-gone 0
+  expect_line unheard-folder-gone "PASS: unheard-notice: cleanup: deleted the Drive folder folder-echo-1 of recorder session echo-1"
+  expect_unheard_deleted unheard-folder-gone echo-1 -
+  expect_rc unheard-folder-late 0
+  expect_unheard_deleted unheard-folder-late echo-1 folder-echo-1
+  (($(grep -c '^echo-1 ended$' "$root/unheard-folder-late/state/session-reads.log" 2>/dev/null) >= 2)) \
+    || check_failed 'unheard-folder-late: the cleanup read the ended meeting once, so it waited for no folder'
+  expect_rc unheard-folder-never 1
+  expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: recorder session echo-1 named no Drive folder within 120 s'
+  expect_line unheard-folder-never 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+  # A kept session is deleted after its folder, by hand: no line tells a reader to delete it alone.
+  expect_no_line unheard-folder-never 'delete each by hand'
+  [[ ! -s $root/unheard-folder-never/state/deleted.log ]] || check_failed 'unheard-folder-never: the step deleted the session whose folder it never learned'
+  expect_rc unheard-session-unreadable 1
+  expect_line unheard-session-unreadable 'FAIL: unheard-notice: cleanup: cannot read recorder session echo-1 (GET /api/sessions/echo-1)'
+  expect_line unheard-session-unreadable 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit'
+  [[ ! -s $root/unheard-session-unreadable/state/deleted.log ]] || check_failed 'unheard-session-unreadable: the step deleted a session it could not read'
+  expect_rc unheard-summary-failed 0
+  expect_line unheard-summary-failed 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder:'
+  expect_no_line unheard-summary-failed 'named no Drive folder within'
+  expect_unheard_deleted unheard-summary-failed echo-1 -
+  # The summary failed, but the unit's sweep syncs the meeting now: the cleanup waits for its folder.
+  expect_rc unheard-summary-syncing 0
+  expect_unheard_deleted unheard-summary-syncing echo-1 folder-echo-1
+  expect_no_line unheard-summary-syncing 'names no Drive folder:'
+  # The driver is stopped with SIGTERM while its meeting records: the exit pauses the meeting,
+  # deletes it and its Drive folder, and restores the unit.
+  expect_rc unheard-term 143
+  expect_line unheard-term 'NOTE: interrupted by TERM'
+  expect_line unheard-term "PASS: unheard-notice: cleanup: capture paused (POST /api/pause), which ends the step's meeting"
+  expect_unheard_deleted unheard-term echo-1 folder-echo-1
+  expect_no_line unheard-term 'PASS: unheard-notice: the test Envoy session got exactly one reply'
+  # The exit ends the test agent by closing its input, also on this path, where the TERM ends the
+  # subshell that started it.
+  [[ $(cat "$root/unheard-term/state/probe-input.log" 2>/dev/null) == ended ]] \
+    || check_failed "unheard-term: the test agent's input never ended: a child of the driver kept the step's end of its pipe open"
+  # The hub delivers the notice twice (a lost acknowledgement): one message, which passes.
+  expect_rc unheard-duplicate 0
+  expect_line unheard-duplicate 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-duplicate 'NOTE: unheard-notice: the test Envoy session got 1 messages (1 more lines repeat a message it got)'
+  expect_rc unheard-no-event-id 2
+  expect_line unheard-no-event-id 'UNKNOWN: unheard-notice: the hub took the message and named no event id'
+  # The unit opened a test session: no meeting for the step, which deletes that session too, since
+  # only its own speech reaches the loopback; a test session has no Drive folder.
+  expect_rc unheard-test-session 2
+  expect_line unheard-test-session 'UNKNOWN: unheard-notice: loopback: the unit opened test session echo-1 after a plain resume'
+  expect_line unheard-test-session "NOTE: unheard-notice: cleanup: recorder session echo-1 started on the loopback during the step, which never took it for its meeting: the step's own, deleted here"
+  expect_unheard_deleted unheard-test-session echo-1 -
+  # Whatever the verdict, the cleanup deletes the meeting on the unit and its Drive folder, and the
+  # restore puts the unit back.
+  for name in unheard-two unheard-wrong-text unheard-early unheard-late unheard-slow unheard-other unheard-stranger \
+    unheard-no-key unheard-not-held unheard-wake unheard-probe-dies unheard-no-event-id unheard-wake-two unheard-timeout \
+    unheard-edge unheard-edge-other unheard-after; do
+    expect_line "$name" 'PASS: unheard-notice: cleanup: the unit lists none of the 1 recorder sessions the step made'
+    expect_unheard_deleted "$name" echo-1 folder-echo-1
+  done
+  # A meeting the unit discarded as short is never synced, nor is any meeting of a unit that syncs
+  # nothing to Drive (/api/config): the step deletes it and waits for no Drive folder, which a
+  # cleanup that waited would miss for 120 s and then fail.
+  expect_rc unheard-short 0
+  expect_line unheard-short 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder: the unit discarded it as short'
+  expect_unheard_deleted unheard-short echo-1 -
+  expect_rc unheard-no-sync 0
+  expect_line unheard-no-sync 'NOTE: unheard-notice: cleanup: recorder session echo-1 names no Drive folder:'
+  expect_no_line unheard-no-sync 'named no Drive folder within'
+  expect_unheard_deleted unheard-no-sync echo-1 -
+  # Drive keeps the folder: the notice passed, and the cleanup fails, keeping the session that names
+  # the folder.
+  expect_rc unheard-drive-refuses 1
+  expect_line unheard-drive-refuses 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-drive-refuses 'FAIL: unheard-notice: cleanup: the Drive folder folder-echo-1 of recorder session echo-1 is still there'
+  expect_line unheard-drive-refuses 'FAIL: unheard-notice: cleanup: kept recorder session echo-1 on the unit, which names its Drive folder'
+  [[ ! -s $root/unheard-drive-refuses/state/drive-deleted.log && ! -s $root/unheard-drive-refuses/state/deleted.log ]] \
+    || check_failed 'unheard-drive-refuses: a session or a folder was deleted'
+  # The unit keeps the session the step made: the notice passed, and the run fails, naming it.
+  expect_rc unheard-delete-refused 1
+  expect_line unheard-delete-refused 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-delete-refused 'FAIL: unheard-notice: cleanup: DELETE /api/sessions/echo-1 answered 500'
+  expect_line unheard-delete-refused 'FAIL: unheard-notice: cleanup: the unit still lists the recorder sessions echo-1 the step made'
+  expect_restored unheard-delete-refused
+  # The restore cannot put the .env back: the notice passed and the meeting is gone, and the run
+  # fails, keeping the saved copy of the .env.
+  expect_rc unheard-env-blocked 1
+  expect_line unheard-env-blocked 'PASS: unheard-notice: the test Envoy session got exactly one reply to its message'
+  expect_line unheard-env-blocked 'PASS: unheard-notice: cleanup: deleted recorder session echo-1 on the unit'
+  expect_line unheard-env-blocked 'FAIL: restore: could not put the saved copy back as '
+  expect_line unheard-env-blocked 'NOTE: the saved copy of '
+  # A unit in use at the start: UNKNOWN before any change.
+  expect_rc unheard-busy 2
+  expect_line unheard-busy 'UNKNOWN: unheard-notice: a session is active: session-0; the driver changed nothing'
+  expect_untouched unheard-busy
+  expect_rc unheard-not-paused 2
+  expect_line unheard-not-paused 'UNKNOWN: unheard-notice: the unit is not paused: pause it first, outside a meeting; the driver changed nothing'
+  expect_units_kept unheard-not-paused
+  expect_nothing_sent unheard-not-paused
+  # With --unit: UNKNOWN before any change.
+  expect_rc unheard-unit 2
+  expect_line unheard-unit 'UNKNOWN: unheard-notice with --unit: this step does not run on a pull request'"'"'s build'
+  expect_untouched unheard-unit
 }
 
 # ---- the run ----
@@ -8133,11 +8992,14 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # Part 3 holds the write-acts section, at 0.25 but for audit-keep-slow (pi_pace), and the delivery
 # section, #274's exchange and late-answer record cases and the wake-text cases, at the Pi's pace
 # (pi_pace), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
-# at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21).
+# at once: once writes ran at once, the part took 146 s at 5, green, on a busy development machine
+# (2026-12-21).
+# Part 4 holds the unheard-notice section too, whose cases each wait through the step's 120 s window
+# after the pause, 30 s real at 0.25, and compute almost nothing; unheard-long, at the Pi's pace
+# (pi_pace), waits through it and its 100 s meeting in real time, about 4 minutes.
 # GW_TEST_JOBS overrides either.
-readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state)
-readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state')
+readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state unheard-notice)
+readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state unheard-notice')
 readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \

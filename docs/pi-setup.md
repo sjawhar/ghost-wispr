@@ -2466,6 +2466,36 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    reports success there reports success whatever it reads, so it is blind: the step prints
    `UNKNOWN` naming it, makes none of its real reads, and exits 2.
 
+   `unheard-notice` checks that the voice tells an agent when a meeting ends before anyone heard
+   its message. It needs no person at the Pi and no rig microphone: run it as `bash
+   accept-voice.sh --step unheard-notice --speech speech.wav`, where `speech.wav` is a few seconds
+   of synthesized speech with no wake word ("This is a test recording, and it is deleted when the
+   test ends."). Start it with the unit paused and no meeting; a unit in use makes the result
+   `UNKNOWN`, also when a person's meeting still records at the step's restart, and the step leaves
+   that meeting as it is; a person's meeting that ended before the restart it names and leaves.
+   When the unit syncs meetings to Drive, the step first signs in to Drive as the Pi, with the Pi's
+   own Google identity, and refuses if it cannot, since it could not delete its
+   meeting's folder. The step opens a test Envoy session (`ghost-wispr agent-probe --listen`),
+   puts the microphone and the speaker on the loopback with the voice on, and starts a meeting
+   with a plain `POST /api/resume`, the call the power button makes, so the meeting is no test
+   session. It plays `speech.wav` into the loopback, and again 30 s after each play ends. The test
+   session sends the voice one message that nobody asks for, and the meeting must hold it. Then
+   `POST /api/pause`, which the power button also calls, ends the meeting; a meeting that ended
+   before, as the unit's 300 s silence timeout ends a quiet one, makes the result `UNKNOWN`.
+   Within 120 s of the pause the test session must get exactly one reply to its message, from the
+   voice, with the end-of-meeting notice, and no other message from the voice; a reply before the
+   pause fails. The step prints counts and lengths, never words, and a wake while it runs makes
+   the result `UNKNOWN`. On every exit it deletes each session it made, by id, in Drive with the
+   Pi's own Google identity and then on the unit. A session whose Drive folder it cannot delete it
+   keeps, since the session names the folder, and the run fails. It leaves a meeting that starts
+   after its pause. Then it restores the unit as in point 4. The step's meeting is an ordinary one
+   while it lasts: the unit summarizes it with its LLM provider and tells the Envoy hub that it
+   ended and that its summary is ready, which the cleanup cannot take back, so the speech holds
+   nothing private. Against a release whose unit sends no notice the step must fail with "no
+   reply": that is its control. On a release whose `agent-probe` cannot listen, the step has the
+   test session answer instead: no message is then also a `FAIL`, and a message is `UNKNOWN`,
+   since that test session ends at its first message.
+
    `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
    which each play that sound once on the speaker as the unit plays it and return once the
    speaker's stream has closed. A second of quiet separates the two calibration windows;
