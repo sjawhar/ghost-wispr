@@ -801,7 +801,8 @@ func (f *fakeLoopTools) release(id string, r tools.Result) {
 	ch <- r
 }
 
-func (f *fakeLoopTools) Sending() bool { return false }
+func (f *fakeLoopTools) Sending() bool      { return false }
+func (*fakeLoopTools) ForgetSession(string) {}
 
 func (f *fakeLoopTools) Cancel(id string) {
 	f.mu.Lock()

@@ -380,6 +380,8 @@ func TestACallThatWaitsStartsOnceAfterADeletion(t *testing.T) {
 		synctest.Wait()
 		if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].SessionID != "sess-1" {
 			t.Errorf("the calls %+v ran, want one, of sess-1", runs)
+		} else if runs[0].Heard != "" || !runs[0].HeardFrom.IsZero() || !runs[0].HeardTo.IsZero() {
+			t.Errorf("the queued call kept deleted speech: %q", runs[0].Heard)
 		}
 		if rows := rec.rows("call"); len(rows) != 2 {
 			t.Errorf("the record holds the call rows %+v, want the call's and the duplicate's", rows)

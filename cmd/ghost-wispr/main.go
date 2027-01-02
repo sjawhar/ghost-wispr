@@ -1169,9 +1169,8 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
-	store.SetVoiceRecordErased(func(sessionID string) {
-		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
-	})
+	var voiceHooks voiceLink
+	wireVoiceSegmentDeletion(store, &voiceHooks, hub.BroadcastVoiceEvent)
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 
@@ -1198,7 +1197,6 @@ func main() {
 	// The meeting voice, once it runs, drops what an ended session still
 	// holds and forgets a deleted session. The voice link is wired to the
 	// capture gate below, before anything can close it.
-	var voiceHooks voiceLink
 	sessionsForgotten := wireVoiceSessionHooks(manager, &voiceHooks)
 
 	// exitCode is the recorder's exit status, set when it stops on a fault
@@ -1498,7 +1496,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		pollSummaryBatch:   pollSummaryBatch,
 	})
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
-	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
 
 	// A refinement that cannot use the model a "Delete text" was recorded
 	// under publishes nothing and says so here, until the session refines.

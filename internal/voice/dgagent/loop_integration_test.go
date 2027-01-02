@@ -86,8 +86,9 @@ func (s *integrationTools) Run(ctx context.Context, c tools.Call) tools.Result {
 		return tools.Result{Status: tools.StatusCancelled}
 	}
 }
-func (*integrationTools) Sending() bool { return false }
-func (*integrationTools) Cancel(string) {}
+func (*integrationTools) Sending() bool        { return false }
+func (*integrationTools) Cancel(string)        {}
+func (*integrationTools) ForgetSession(string) {}
 
 type integrationVoice struct {
 	*dgagent.Agent

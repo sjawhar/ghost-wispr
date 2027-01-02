@@ -51,17 +51,21 @@ func unanswered(ctx context.Context, err error) bool {
 // that files it, until dropFiling or endFiling.
 func (s *Set) filedAlready(ctx context.Context, c *Call, issue issueKey, claim bool) (told Result, ok bool) {
 	for {
-		s.mu.Lock()
+		s.projectMu.Lock()
+		if ctx.Err() != nil {
+			s.projectMu.Unlock()
+			return Result{Status: StatusCancelled}, true
+		}
 		f := s.filings[issue]
 		if f == nil {
 			if claim {
 				c.filing = &filing{issue: issue, done: make(chan struct{})}
 				s.filings[issue] = c.filing
 			}
-			s.mu.Unlock()
+			s.projectMu.Unlock()
 			return Result{}, false
 		}
-		s.mu.Unlock()
+		s.projectMu.Unlock()
 		select {
 		case <-f.done:
 		case <-ctx.Done():
@@ -76,9 +80,11 @@ func (s *Set) filedAlready(ctx context.Context, c *Call, issue issueKey, claim b
 			s.mu.Unlock()
 			return alreadyFiled(f), true
 		}
+		s.projectMu.Lock()
 		if s.filings[issue] == f {
 			delete(s.filings, issue)
 		}
+		s.projectMu.Unlock()
 		s.mu.Unlock()
 	}
 }
@@ -101,9 +107,11 @@ func (s *Set) endFiling(c *Call, result Result) Result {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.projectMu.Lock()
+	defer s.projectMu.Unlock()
 	c.filing.act, c.filing.created, c.filing.unanswered = c.act, c.created, c.unanswered
 	close(c.filing.done)
-	if result.Status != StatusOK {
+	if result.Status != StatusOK || s.filings[c.filing.issue] != c.filing {
 		return result
 	}
 	for issue, f := range s.filings {

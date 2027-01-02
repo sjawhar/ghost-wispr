@@ -17,7 +17,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/engines"
@@ -538,18 +538,11 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// wireVoiceSegmentDeletion makes the voice forget its recent transcript after
-// a segment delete or cut, which may have removed words it holds.
-func wireVoiceSegmentDeletion(hooks *server.ControlHooks, link *voiceLink) {
-	for _, hook := range []*func(context.Context, string, int64, int) error{&hooks.DeleteSegment, &hooks.DeleteSegmentText} {
-		deleteSegment := *hook
-		if deleteSegment == nil {
-			continue
-		}
-		*hook = func(ctx context.Context, sessionID string, segmentID int64, revision int) error {
-			err := deleteSegment(ctx, sessionID, segmentID, revision)
-			link.SegmentsDeleted(sessionID)
-			return err
-		}
-	}
+// wireVoiceSegmentDeletion forgets words in each affected recording when a
+// segment erasure commits, before any follow-on summary or audio work.
+func wireVoiceSegmentDeletion(store *storage.SQLiteStore, link *voiceLink, broadcast func(string, string)) {
+	store.SetVoiceRecordErased(func(sessionID string) {
+		link.SegmentsDeleted(sessionID)
+		broadcast("voice_record_erased", sessionID)
+	})
 }
