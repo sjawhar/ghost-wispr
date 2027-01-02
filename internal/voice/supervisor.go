@@ -275,8 +275,10 @@ type Loop struct {
 	// each with the timer that writes it (settleSaidLocked). It can be all that
 	// holds one whose conversation is gone.
 	settling map[*loopExchange]loopTimer
-	// deleting counts the deletes under way of each recorder session (HoldCalls).
+	// deleting counts the deletes under way of each recorder session (HoldCalls), and
+	// gone has those that are deleted: the recorder can name one until its end is done.
 	deleting map[string]int
+	gone     map[string]bool
 	// starting has the functions that the loop started and that have not ended: each
 	// closes its channel as it begins (tools.Call.Begun).
 	starting map[chan struct{}]struct{}
@@ -628,7 +630,7 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 		cutNotes: map[loopSession]map[*loopFragment]*cutNote{}, tellings: map[exchangeKey]*tellings{},
-		settling: map[*loopExchange]loopTimer{}, deleting: map[string]int{}, starting: map[chan struct{}]struct{}{},
+		settling: map[*loopExchange]loopTimer{}, deleting: map[string]int{}, gone: map[string]bool{}, starting: map[chan struct{}]struct{}{},
 		consent: &consentEvent{},
 	}
 	l.gs.idle = make(chan struct{})
@@ -832,20 +834,15 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
 	defer l.unlock()
+	for _, id := range sessionIDs {
+		l.gone[id] = true
+	}
 	l.dropOwedLocked(sessionIDs...)
 	l.recent = nil
 	if slices.Contains(sessionIDs, l.savedFor) {
 		l.saved, l.savedFor = nil, ""
 	}
 	l.forgetWaitingLocked(sessionIDs...)
-	for w := l.wake; w != nil; w = w.next {
-		if slices.Contains(sessionIDs, w.saving) {
-			w.saving = ""
-		}
-	}
-	if ex := l.ex; ex != nil && slices.Contains(sessionIDs, ex.saving) {
-		ex.saving = ""
-	}
 	if ex := l.ex; ex != nil && ex.apart && slices.Contains(sessionIDs, ex.sessionID) {
 		l.giveBackLocked(ex)
 	}
@@ -2878,6 +2875,9 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		l.bindLocked(ex) // a start the loop was not told of yet, or the end of the session failed (takeStartsLocked)
 		l.lendLocked(ex, now)
 	}
+	if ex.talk != nil {
+		l.settleEndedLocked(ex.talk)
+	}
 	if ex.working && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
 	}
@@ -2895,7 +2895,7 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 	if ex.unheld != nil {
 		wait += now.Sub(ex.unheld.saidTo(now)) - ex.unheld.before // the voice did no work as its call was held
 	}
-	if working && !ex.bound && (l.startComing() || ex.saving != "") {
+	if working && !ex.bound && (l.startComing() || l.lenderLocked(ex) != "") {
 		// Its recording starts as the end or the start under way is done: its voice's
 		// work waits for that, however long it takes, and counts from it. If none starts,
 		// it gets the one that ended.
@@ -2938,18 +2938,12 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		return
 	}
 	// Its session settles as it ends: the start it waited for, if settled by
-	// now, else the one that was ending at its wake, else none, until that start
-	// settles if words said in it wait (takeStartsLocked).
+	// now, else none, until that start settles if words said in it wait
+	// (takeStartsLocked). But if a session was ending at its wake, a start can still
+	// follow that end: it waits for it while its conversation is open (checkTalk).
 	l.bindLocked(ex)
-	if !ex.bound && ex.saving != "" {
-		l.endInSavingLocked(ex)
-	}
-	if !ex.bound {
-		if len(ex.unsent) > 0 {
-			l.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))
-		}
-		ex.noCalls = true
-		l.settleLocked(ex, "")
+	if ex.saving == "" || ex.talk == nil || ex.talk.closing {
+		l.endUnboundLocked(ex)
 	}
 	ex.ended, ex.endedAt = true, l.now()
 	if ex.timer != nil {
@@ -3003,9 +2997,6 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 // exchange, can close: a kept session once idle for loopIdleClose, a session
 // an exchange every loopCheckEvery up to its cap.
 func (l *Loop) armTalkLocked(tk *talk) {
-	if tk.timer != nil {
-		tk.timer.Stop()
-	}
 	d := loopCheckEvery
 	if tk.keeps && !tk.ending {
 		if idle := tk.idleSince.Add(loopIdleClose).Sub(l.now()); idle > 0 {
@@ -3013,6 +3004,14 @@ func (l *Loop) armTalkLocked(tk *talk) {
 		}
 	} else if left := tk.idleSince.Add(loopExchangeCap).Sub(l.now()); left < d {
 		d = max(left, 0)
+	}
+	l.checkInLocked(tk, d)
+}
+
+// checkInLocked checks tk after d.
+func (l *Loop) checkInLocked(tk *talk, d time.Duration) {
+	if tk.timer != nil {
+		tk.timer.Stop()
 	}
 	tk.timer = l.after(d, weakly(tk, l.checkTalk))
 }
@@ -3039,8 +3038,11 @@ func (l *Loop) checkTalk(tk *talk) {
 	if l.closed || tk.closing || tk.inExchange {
 		return
 	}
+	l.settleEndedLocked(tk)
 	if l.awaitsLocked(tk) {
-		tk.idleSince = l.now() // the cap counts from the end of the delete that holds its call
+		tk.idleSince = l.now() // the cap counts from the end of the wait
+		l.checkInLocked(tk, loopCheckEvery)
+		return
 	}
 	since := l.now().Sub(tk.idleSince)
 	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
@@ -3057,10 +3059,13 @@ func (l *Loop) checkTalk(tk *talk) {
 	}
 }
 
-// awaitsLocked reports whether tk has to stay open: a call in it waits for a delete of its
-// recording, which can fail.
+// awaitsLocked reports whether tk has to stay open for what waits in it: a call for a delete
+// of its recording, which can fail, or an exchange that ended in the save of a recording for
+// its own (endExchangeLocked), with its calls.
 func (l *Loop) awaitsLocked(tk *talk) bool {
-	return slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return len(ex.waiting) > 0 && l.deleting[ex.sessionID] > 0 })
+	return slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool {
+		return ex.ended && !ex.bound || len(ex.waiting) > 0 && (ex.ended || l.deleting[ex.sessionID] > 0)
+	})
 }
 
 // closeHow says how a conversation closes.
@@ -3105,6 +3110,12 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	}
 	if ex := l.ex; ex != nil && ex.talk == tk {
 		l.endExchangeLocked(ex, how.reason)
+	}
+	for _, ex := range tk.exchanges {
+		if !ex.bound {
+			l.takeStartsLocked()
+			l.endUnboundLocked(ex)
+		}
 	}
 	status := how.pending // of a call that has no result
 	if how.refusal != "" {
@@ -3429,6 +3440,12 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 // is under way, c waits for the end of that (HoldCalls).
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
+	if ex.deleted {
+		if !c.cancelled {
+			l.refuseDeletedLocked(c)
+		}
+		return
+	}
 	if l.deleting[ex.sessionID] > 0 {
 		ex.unheldNow().hold(l.now())
 		ex.waiting = append(ex.waiting, c)
@@ -3744,11 +3761,14 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 }
 
 // takeSessionLocked is settleLocked without the calls. Of the words of an
-// exchange that ended before its session started, it records those that wait or
-// are not decided yet. What the room heard then is in no record, and can end an
-// answer that waits only while the loop has ex's conversation (endHeardLocked).
+// exchange that ended with no session, it records those that wait or are not
+// decided yet. What the room heard then is in no record, and can end an answer
+// that waits only while the loop has ex's conversation (endHeardLocked). Of one
+// that waited on for its session (endExchangeLocked), it records everything.
 func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
+	wasBound := ex.bound
 	ex.bound, ex.sessionID = true, sessionID
+	ex.deleted = ex.deleted || l.gone[sessionID]
 	if sessionID != "" {
 		l.numbers[sessionID]++
 		ex.n = l.numbers[sessionID]
@@ -3775,7 +3795,7 @@ func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 	for i := range rows {
 		l.rowLocked(ex, &rows[i].item, rows[i].row)
 	}
-	if ex.ended {
+	if ex.ended && wasBound {
 		for _, said := range ex.said {
 			waits, _ := said.waits()
 			said.unrecorded = !waits && said.status != storage.VoiceDeliveryPending

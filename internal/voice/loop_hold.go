@@ -623,16 +623,22 @@ func (l *Loop) ownExchangeLocked(w *waitingWake) *loopExchange {
 // has started for w and w was perhaps in time for that one. The end of that recording
 // does not end ex.
 func (l *Loop) borrowLocked(ex *loopExchange, w *waitingWake) {
-	if from := w.from; !ex.bound && w.late != late && !from.deleted && (from.talk == nil || !from.talk.noRows) {
-		ex.apart = true
-		l.settleLocked(ex, from.sessionID)
+	from := w.from
+	if ex.bound || w.late == late || from.deleted || from.talk != nil && from.talk.noRows {
+		return
 	}
+	if !from.bound { // it waits too
+		ex.saving = cmp.Or(ex.saving, from.saving)
+		return
+	}
+	ex.apart = true
+	l.settleLocked(ex, from.sessionID)
 }
 
 // lendLocked lends ex, which waits for a start, the session that was ending at its wake, once
 // that end is done and no start has been on its way for wordsStart: the final of the wake
 // can have no words, or none that end a sentence, and a start can fail. If one comes later,
-// ex gets that.
+// and ex is still open, ex gets that.
 func (l *Loop) lendLocked(ex *loopExchange, now time.Time) {
 	if ex.bound || ex.saving == "" || l.sessionNow() == ex.saving || l.startComing() {
 		return
@@ -640,9 +646,34 @@ func (l *Loop) lendLocked(ex *loopExchange, now time.Time) {
 	if ex.savedAt.IsZero() {
 		ex.savedAt = now
 	}
-	if !now.Before(ex.savedAt.Add(wordsStart)) {
+	switch {
+	case now.Before(ex.savedAt.Add(wordsStart)):
+	case ex.ended:
+		l.endUnboundLocked(ex)
+	case l.lenderLocked(ex) != "":
 		ex.apart = true
 		l.settleLocked(ex, ex.saving)
+	}
+}
+
+// lenderLocked is the session that was ending at the wake of ex, "" if none was or if it is
+// deleted.
+func (l *Loop) lenderLocked(ex *loopExchange) string {
+	if l.gone[ex.saving] {
+		return ""
+	}
+	return ex.saving
+}
+
+// settleEndedLocked looks again for the session of each exchange of tk that ended as it
+// waited for one: the start that follows the end under way, or if none comes, the session
+// that ended. The calls that waited for it then run.
+func (l *Loop) settleEndedLocked(tk *talk) {
+	for _, ex := range tk.exchanges {
+		if ex.ended && (!ex.bound || len(ex.waiting) > 0) {
+			l.bindLocked(ex)
+			l.lendLocked(ex, l.now())
+		}
 	}
 }
 
@@ -659,6 +690,23 @@ func (l *Loop) closeAfterWaitLocked(tk *talk, how closeHow) {
 	} else {
 		l.armTalkLocked(tk)
 	}
+}
+
+// endUnboundLocked settles ex, which ends or has ended, if no start came for it: it gets the
+// session that was ending at its wake, or none.
+func (l *Loop) endUnboundLocked(ex *loopExchange) {
+	if ex.bound {
+		return
+	}
+	if l.lenderLocked(ex) != "" {
+		l.endInSavingLocked(ex)
+		return
+	}
+	if len(ex.unsent) > 0 {
+		l.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))
+	}
+	ex.noCalls = true
+	l.settleLocked(ex, "")
 }
 
 // endInSavingLocked gives ex, which ends with no start, the session that was ending at its

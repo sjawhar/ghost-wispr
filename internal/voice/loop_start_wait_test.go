@@ -258,46 +258,128 @@ func inRecords(t *testing.T, r *loopRig, kind, words string) []string {
 	return in
 }
 
-// TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds fails if the exchange of a question
-// that waits for the next session ends while the save runs on, and the question is in no
-// record, or a call that its voice makes after that is refused: the session that ends gets
-// both, as if its recording had not closed. If a pause closes the conversation as a call
-// waits, the function does not run, and the record has the question and the call, refused.
-func TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds(t *testing.T) {
+// TestAQuestionThatEndsInTheSaveWaitsForItsSession fails if the exchange of a question that
+// waits for the next session ends while the save runs on, and the question, its answer and a
+// call that its voice makes after that do not all go to the next session once that starts.
+// If none starts, they go to the one that ended, as if its recording had not closed, or if
+// that is deleted, nowhere. If a pause closes the conversation as a call waits, the function
+// does not run, and the record has the question and the call, refused.
+func TestAQuestionThatEndsInTheSaveWaitsForItsSession(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
-		for _, pause := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/a pause closes it %v", lc.name, pause), func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			pause, starts  bool
+			deleted, later bool   // the session that ends is deleted in the save, or once the next has started
+			in             string // the session that gets it all, "" for none
+		}{
+			{name: "the next one starts", starts: true, in: "sess-2"},
+			{name: "the next one starts, and the old one is deleted in the save", starts: true, deleted: true, in: "sess-2"},
+			{name: "the next one starts, and then the old one is deleted", starts: true, later: true, in: "sess-2"},
+			{name: "none starts", in: "sess-1"},
+			{name: "none starts, and the old one is deleted in the save", deleted: true},
+			{name: "a pause closes it", pause: true, in: "sess-1"},
+		} {
+			t.Run(lc.name+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					r, _, c := askAfterTheClose(t, lc.keeps)
-					if pause {
-						c.call(t, "c2", time.Time{})
-						passSeconds(r, 2)
-						r.l.Stop("capture paused")
-					} else {
+					r, s, c := askAfterTheClose(t, lc.keeps)
+					if !tc.pause {
+						c.say(t, "All is well.")
 						c.setPending(0)
-						passSeconds(r, 15)
+						passSeconds(r, 20)
 						if r.exchangeWith("what is next?") != nil {
 							t.Fatal("control: the question's exchange did not end in the save")
 						}
-						if !lc.keeps { // its conversation closed with the exchange
-							wantHeard(t, r, []string{"sess-1: Wispr, what is happening?", "sess-1: Wispr, what is next?"})
-							return
-						}
-						c.call(t, "c2", time.Time{})
-						wantRun(t, r, c, "c2", "sess-1")
+					}
+					c.call(t, "c2", time.Time{})
+					passSeconds(r, 2)
+					if runs := r.tools.runsNow(); len(runs) > 0 {
+						t.Fatalf("the functions %+v ran in the save", runs)
+					}
+					if tc.pause {
+						r.l.Stop("capture paused")
+					}
+					if tc.deleted {
+						r.l.SessionsDeleted([]string{"sess-1"})
+					}
+					s.done()
+					r.endSession()
+					if tc.starts {
+						r.startSession("sess-2")
+					}
+					if tc.later {
+						r.l.SessionsDeleted([]string{"sess-1"})
 					}
 					passSeconds(r, 5)
-					if runs := r.tools.runsNow(); pause && len(runs) > 0 {
-						t.Fatalf("the functions %+v ran after the pause", runs)
+					switch {
+					case tc.pause:
+						if calls := r.rec.rows("call"); len(calls) != 1 || calls[0].SessionID != "sess-1" || calls[0].Status != string(tools.StatusRefused) {
+							t.Errorf("the record has the calls %+v, want c2's for sess-1, refused", calls)
+						}
+						fallthrough
+					case tc.in == "":
+						if runs := r.tools.runsNow(); len(runs) > 0 {
+							t.Errorf("the functions %+v ran, want none", runs)
+						}
+					default:
+						wantRun(t, r, c, "c2", tc.in)
+						if in := inRecords(t, r, "said", "All is well."); !slices.Equal(in, []string{tc.in}) {
+							t.Errorf("the answer is in the records of %q, want %s only", in, tc.in)
+						}
 					}
-					wantHeard(t, r, []string{"sess-1: Wispr, what is happening?", "sess-1: Wispr, what is next?"})
-					calls := r.rec.rows("call")
-					if len(calls) != 1 || calls[0].SessionID != "sess-1" || pause && calls[0].Status != string(tools.StatusRefused) {
-						t.Errorf("the record has the calls %+v, want c2's for sess-1, refused if a pause closed it", calls)
+					if in := strings.Join(inRecords(t, r, "heard", "what is next?"), " "); in != tc.in {
+						t.Errorf("the question is in the records of %q, want %q", in, tc.in)
 					}
 				})
 			})
+		}
+	}
+}
+
+// TestNoFunctionRunsForASessionDeletedInItsSave fails if a function runs for a session that
+// was deleted while its save ran on, on a wake that the loop hears only after that: one said
+// after the recording closed, which gets that session if no other starts, or one said before.
+func TestNoFunctionRunsForASessionDeletedInItsSave(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, after := range []bool{true, false} {
+			for _, deleted := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/said after the close %v/deleted %v", lc.name, after, deleted), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						s := &endingSessions{}
+						r := bubbleRig(t, lc.keeps, s.wire)
+						c := r.wake("what is happening?")
+						passSeconds(r, 15)
+						s.close()
+						if deleted {
+							r.l.SessionsDeleted([]string{"sess-1"})
+						}
+						if after {
+							passSeconds(r, 1)
+						}
+						r.hear("Wispr, what is next?", true) // its words end 0.2 s before
+						if after || deleted || !lc.keeps {
+							c = r.waitOpen()
+						}
+						c.setPending(1)
+						c.call(t, "c2", time.Time{})
+						passSeconds(r, 1)
+						s.done()
+						r.endSession()
+						passSeconds(r, 5)
+						if !deleted {
+							wantRun(t, r, c, "c2", "sess-1")
+							return
+						}
+						if runs := r.tools.runsNow(); len(runs) > 0 {
+							t.Errorf("the functions %+v ran for a deleted session", runs)
+						}
+						if in := inRecords(t, r, "heard", "what is next?"); len(in) > 0 {
+							t.Errorf("the question is in the records of %q, want none", in)
+						}
+					})
+				})
+			}
 		}
 	}
 }
@@ -518,6 +600,30 @@ func TestAQuestionThatWaitedIsAnsweredBeforeTheNextRecording(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestTheEndOfARecordingEndsAnExchangeThatIsNotBoundYet fails if the loop is told of the end
+// of a recording before its start, in a voice that keeps its session, and the exchange that
+// waited for that start, or its conversation, stays open as a call waits in it. The next
+// question would join it, in the record of the recording before.
+func TestTheEndOfARecordingEndsAnExchangeThatIsNotBoundYet(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, true, nil)
+		r.endSession()
+		c := r.wake("what is happening?")
+		c.call(t, "c1", time.Time{})
+		r.setSession("sess-2")
+		r.endSession()
+		synctest.Wait()
+		if !c.isClosed() {
+			t.Error("the conversation is still open")
+		}
+		r.startSession("sess-3")
+		r.wake("what is next?")
+		passSeconds(r, 30)
+		wantHeard(t, r, []string{"sess-2: Wispr, what is happening?", "sess-3: Wispr, what is next?"})
+	})
 }
 
 // TestAQuestionAfterOneThatWaitedOpensAtOnce fails if a question in the next recording waits
