@@ -60,13 +60,15 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 
 // resummarizeUnder makes the summary claim started, with preset if one is
 // named and with one the summarizer picks if not, and publishes it once
-// stored (publish). It reads the text after the start, each segment after
-// its speaker's label (storage's CanonicalizeForSummaryAt), as every summary
-// does. While it runs, and if it fails, the session keeps its title and its
-// last good summary (failSummary). Each write is made under claim, so once a
-// newer start took the summary, or a segment deletion changed the text,
-// this run stores nothing (storage's UpdateSummary, FailSummary). A run that
-// stored neither puts the summary back to pending (endSummaryAttempt).
+// stored (publish, which in the unit also indexes the session's text:
+// searchIndexer.indexAfter). It reads the text after the start, each
+// segment after its speaker's label (storage's CanonicalizeForSummaryAt), as
+// every summary does. While it runs, and if it fails, the session keeps its
+// title and its last good summary (failSummary). Each write is made under
+// claim, so once a newer start took the summary, or a segment deletion
+// changed the text, this run stores nothing (storage's UpdateSummary,
+// FailSummary). A run that stored neither puts the summary back to pending
+// (endSummaryAttempt).
 func resummarizeUnder(ctx context.Context, store *storage.SQLiteStore, summarizer presetSummarizer, hub summaryBroadcaster, publish func(sessionID string), claim storage.SummaryClaim, preset string) error {
 	sessionID := claim.SessionID()
 	stored := false // endSummaryAttempt has nothing to release once the summary or its failure is stored
@@ -174,14 +176,15 @@ func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, s
 }
 
 // summarizeClaimed makes the summary claim started, and publishes it once
-// stored (publish). It reads the text after the start. A session with no
-// words gets an empty completed summary (completeEmptySummary). Otherwise it
-// announces on hub that the summary runs, then the summary stored, or the
-// title and summary the session keeps with why it failed (failSummary), so
-// the page shows each with no reload. Each write is made under claim, as the
-// summary of the transcript revision read with the text, so once a newer
-// start took the summary, or a deletion changed the text, it stores nothing.
-// A run that stored neither puts the summary back to pending
+// stored (publish, which in the unit also indexes the session's text:
+// searchIndexer.indexAfter). It reads the text after the start. A session
+// with no words gets an empty completed summary (completeEmptySummary).
+// Otherwise it announces on hub that the summary runs, then the summary
+// stored, or the title and summary the session keeps with why it failed
+// (failSummary), so the page shows each with no reload. Each write is made
+// under claim, as the summary of the transcript revision read with the text,
+// so once a newer start took the summary, or a deletion changed the text, it
+// stores nothing. A run that stored neither puts the summary back to pending
 // (endSummaryAttempt).
 func summarizeClaimed(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), claim storage.SummaryClaim) {
 	id := claim.SessionID()

@@ -1268,6 +1268,12 @@ func main() {
 	envoyCredential := newEnvoyCredential(&cfg, store, appLogger)
 	envoyEvents := &envoyPublishing{store: store, manager: manager, warnings: warningRegistry, hubClient: envoyPublishHTTP(envoyCredential)}
 	publishSummaryReady := envoyEvents.publishSummaryReady
+	if indexer != nil {
+		// Every summary writer of this package is handed it: each summary
+		// or failure one stores then also starts an index of the session's
+		// text (searchIndexer.indexAfter).
+		publishSummaryReady = indexer.indexAfter(publishSummaryReady)
+	}
 	submitSummaryBatch := newSummaryBatchSubmitter(store, hub, summaries, cfgStore, publishSummaryReady)
 	pollSummaryBatch := newSummaryBatchPoller(store, hub, summaries, cfgStore, publishSummaryReady)
 
