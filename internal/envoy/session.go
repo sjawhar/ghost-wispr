@@ -678,10 +678,12 @@ func (s *Session) flushResume() {
 // whatever the types inside it: a frame is JSON the hub built, and a person's
 // words are a string inside it. It gives its body where every step down to it
 // is the type the hub sends, from the event it names, or from the payload
-// itself where it names none; else the summary the hub rendered beside it,
-// which is all an event with no body has; else no words, which the hub does
-// not send, as its envelope schema refuses an empty payload_summary. A payload
-// that is no JSON object is a sender's own text, and stays as it came.
+// itself where it names none; else, for a person's answer to an ask, the
+// answer the event carries (askAnswered); else the summary the hub rendered
+// beside it, which is all an event with no words has; else no words, which
+// the hub does not send, as its envelope schema refuses an empty
+// payload_summary. A payload that is no JSON object is a sender's own text,
+// and stays as it came.
 //
 // A body Dispatch cut at its limit says so in the words it gives, because the
 // frame that carried the flag is gone. The listener's own client reads the
@@ -721,7 +723,77 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		}
 		return body, true
 	}
+	if _, answer := askAnswered(event); strings.TrimSpace(answer) != "" {
+		return answer, true
+	}
 	return summary, true
+}
+
+// dispatchAskID is the ask a person's answer in a payload of Dispatch's
+// answers (askAnswered), read as dispatchText reads the payload: from the
+// event it names, or from the payload itself where it names none. It is
+// empty for any other payload.
+func dispatchAskID(source, payload string) string {
+	if source != "dispatch" || !frameShaped(payload) {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return ""
+	}
+	event, named := frameEvent(fields)
+	if !named {
+		event = json.RawMessage(payload)
+	}
+	askID, _ := askAnswered(event)
+	return askID
+}
+
+// askAnswered reads a person's answer to an ask, an ask.answered event of
+// Dispatch's, which Dispatch sends the ask's author as an event it follows:
+// the id of the ask the event's payload carries, and the answer in
+// Dispatch's one line (its model.AskAnswer.Line), the labels chosen with ", "
+// between them, then " - " and the typed text, either half alone where the
+// other is empty. The summary beside the event holds that line cut at 120
+// runes, and is cut again at 160, with nothing added to show either cut, so
+// the words come from the answer itself. Any other event gives neither, and
+// an answer whose fields are not the types the hub sends gives no line.
+func askAnswered(event json.RawMessage) (askID, line string) {
+	var carried struct {
+		Type    json.RawMessage `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	var kind string
+	if json.Unmarshal(event, &carried) != nil || json.Unmarshal(carried.Type, &kind) != nil || kind != "ask.answered" {
+		return "", ""
+	}
+	var ask struct {
+		ID     json.RawMessage `json:"id"`
+		Answer json.RawMessage `json:"answer"`
+	}
+	if json.Unmarshal(carried.Payload, &ask) != nil || json.Unmarshal(ask.ID, &askID) != nil {
+		return "", ""
+	}
+	var answer *struct {
+		Selected []string `json:"selected"`
+		Text     *string  `json:"text"`
+	}
+	if json.Unmarshal(ask.Answer, &answer) != nil || answer == nil {
+		return askID, ""
+	}
+	selected := strings.Join(answer.Selected, ", ")
+	written := ""
+	if answer.Text != nil {
+		written = *answer.Text
+	}
+	switch {
+	case written == "":
+		return askID, selected
+	case selected == "":
+		return askID, written
+	default:
+		return askID, selected + " - " + written
+	}
 }
 
 // dispatchFrame reads a payload of Dispatch's: the delivery it names, nil
@@ -880,6 +952,12 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 		message.Text = text
 	}
 	message.Dispatch, message.Followed = dispatchFrame(envelope.Source, envelope.Payload)
+	// A person's answer answers the ask: Dispatch names the ask as the
+	// envelope's in_reply_to, and where an envelope names nothing there, the
+	// ask its event carries is the one it answers.
+	if message.InReplyTo == "" {
+		message.InReplyTo = dispatchAskID(envelope.Source, envelope.Payload)
+	}
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID
 	}
