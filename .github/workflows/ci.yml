@@ -3,23 +3,65 @@ name: CI
 on:
   push:
     branches: [main]
+  # A draft runs only the short jobs: Web, the trace reader and the Slice 3 driver. Marking it ready
+  # (ready_for_review) runs every job on its head. A draft cannot merge, so the jobs it skips hold
+  # nothing back: the ready head runs them before the merge. To test a draft's head in full, mark it
+  # ready, or run the command on GitHub's runners with the Heavy workflow.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels the CI run of its older commit, queued or running: that run
-# only holds runners that other runs wait for. Every other run (a push to main) has a group of its
-# own, so it is never cancelled and never waits for another run. One group for those runs would
-# not do even without cancel-in-progress: GitHub cancels a run that waits in a group when a third
-# run arrives in it. The groups begin with ci-, so no other workflow's run is in them.
+# A new push to a ready pull request cancels the CI run of its older commit, queued or running:
+# that run only holds runners that other runs wait for. Every other run has a group of its own, its
+# run id, so it is never cancelled and cancels nothing: a push to main, and a draft's run. A draft's
+# run holds only short jobs, and a group of its own keeps it from cancelling the run that marking
+# the draft ready starts in the same second. One group for main's runs would not do even without
+# cancel-in-progress: GitHub cancels a run that waits in a group when a third run arrives in it.
+# The groups begin with ci-, so no other workflow's run is in them.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
 
 jobs:
+  # Whether a pull request can change a result of the deploy scripts' tests (deploy-tests and
+  # slice3-acceptance). Those tests run the scripts of deploy/ and the workflows of .github/; they
+  # read go.mod, go.sum, docs/pi-setup.md, the root's other files and testdata; and they build two
+  # Go programs (deploy/pi/journalrecords, deploy/pi/testdata/check-key), which import only
+  # internal/logging and internal/pikey. So a pull request whose every file is elsewhere in cmd/ or
+  # internal/, or in web/, deploy/inbox/, .opencode/, README.md, CONCEPTS.md or docs/ but
+  # docs/pi-setup.md, runs neither: no test of theirs reads those files. A renamed file counts at its
+  # old path too. A run of main runs them all, and so does a run in which this job fails.
+  changes:
+    name: What the pull request changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      deploy: ${{ steps.filter.outputs.other == 'true' || steps.filter.outputs.inputs == 'true' }}
+    steps:
+      # With predicate-quantifier every, a file is in a filter when it matches each of its patterns.
+      - id: filter
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          predicate-quantifier: every
+          filters: |
+            other:
+              - '**'
+              - '!{cmd,internal,web}/**'
+              - '!deploy/inbox/**'
+              - '!.opencode/**'
+              - '!{README,CONCEPTS}.md'
+              - '!docs/**'
+            inputs:
+              - '{internal/logging/**,internal/pikey/**,**/testdata/**,docs/pi-setup.md}'
+
   go:
     name: Go
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -137,6 +179,8 @@ jobs:
 
   slice3-acceptance:
     name: Slice 3 acceptance driver
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.deploy == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -168,6 +212,11 @@ jobs:
   # once.
   deploy-tests:
     name: Deploy script tests (${{ matrix.part }})
+    needs: changes
+    # A draft runs none of them: see pull_request under on:.
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft &&
+      (needs.changes.result != 'success' || needs.changes.outputs.deploy == 'true'))) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
