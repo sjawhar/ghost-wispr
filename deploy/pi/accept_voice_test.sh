@@ -533,6 +533,12 @@ def systemctl(args):
         if "seal-retry" in SCENARIO and running():
             seal_stop()
         stop()
+        if "seal-term-stopped" in SCENARIO and not os.path.exists(spath("seal-term-sent")) and seal_holds() > 0:
+            # seal-term-stopped: the step's first stop with its hold in ends with SIGTERM to the
+            # driver that ran it, once the unit stopped: the driver's exit runs with the unit
+            # stopped and the hold in.
+            write("seal-term-sent", "%d\n" % os.getppid())
+            os.kill(os.getppid(), signal.SIGTERM)
         return 0
     if verb == "restart":
         if "earlier-timing" in SCENARIO and running():
@@ -9575,14 +9581,16 @@ check_agent_join_cases() {
 # run after it finds the hold the killed one left, drops it with the unit stopped, names the killed
 # run's meetings and deletes them with its own, and passes. seal-sigpipe closes the driver's output
 # once its hold is in, as a Ctrl-C that ends the tee the output goes through does: the driver's next
-# write finds no reader, and its exit still drops the hold and puts the unit back. The
+# write finds no reader, and its exit still drops the hold and puts the unit back. seal-term-stopped
+# sends the driver SIGTERM once its first stop with the hold in has stopped the unit: its exit drops
+# the hold, starts the unit again, deletes the step's meetings through it, and puts the .env back. The
 # step's waits for the fake are the driver's 60 s, as in agent-join, and real, as these cases run at
 # the Pi's pace (pi_pace); a case whose step waits for a wait line or a recovery line that never
 # comes waits all of them.
 readonly seal_args='--step seal-retry --speech @speech.wav --event-timeout 60 --answer-timeout 60'
 readonly seal_scenarios=(no-roster no-hold running-cut stop-before-hook out-of-order lost retry-twice retry-fails
   owes-completed twice-refined no-recovery-line env-restore-fails delete-refused other-refining busy-at-stop
-  restarted control-retried no-retry no-completion-line)
+  restarted control-retried no-retry no-completion-line term-stopped)
 run_seal_retry_cases() {
   local scenario
   device_certificate seal-retry
@@ -9844,6 +9852,20 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   calls=$(seal_unit_calls seal-sigpipe)
   [[ $calls == 'restart stop start' ]] \
     || check_failed "seal-sigpipe: the fake systemctl's restarts, stops and starts were: ${calls:-none}; want the restart onto the loopback and the restore's stop and start"
+  # SIGTERM once the step's stop has stopped the unit, with the hold in: the exit drops the hold,
+  # starts the unit again so that the cleanup deletes the step's meetings through it, and then the
+  # restore puts the .env back and restarts it (the checks below).
+  expect_rc seal-term-stopped 143
+  [[ -s $root/seal-term-stopped/state/seal-term-sent ]] \
+    || check_failed 'seal-term-stopped: the fake sent the driver no SIGTERM at its stop, so the case shows nothing'
+  expect_exact_line seal-term-stopped 'NOTE: interrupted by TERM; restoring the unit'
+  expect_line seal-term-stopped 'PASS: seal-retry: cleanup: dropped the hold (accept_voice_seal_retry_hold); '
+  expect_exact_line seal-term-stopped "PASS: seal-retry: cleanup: started ghost-wispr.service again, which the step's stop had left stopped"
+  calls=$(seal_unit_calls seal-term-stopped)
+  [[ $calls == 'restart stop start stop start' ]] \
+    || check_failed "seal-term-stopped: the fake systemctl's restarts, stops and starts were: ${calls:-none}; want the restart onto the loopback, the step's stop, the cleanup's start and the restore's stop and start"
+  [[ $(sort "$root/seal-term-stopped/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2' ]] \
+    || check_failed "seal-term-stopped: the step deleted $(tr '\n' ' ' <"$root/seal-term-stopped/state/deleted.log" 2>/dev/null), want echo-1 and echo-2"
   # seal_triggers' control: a database with the hold in it reads 1, so a 0 below is a count.
   control_db="$root/seal-control.db"
   python3 - "$control_db" "$repo_root/deploy/pi/seal-hold.sql" <<'PY' || check_failed 'seal-retry: cannot put the hold in a control database'
@@ -9904,13 +9926,13 @@ PY
 # almost nothing. In part 3, 5 at a time beside write-acts and delivery, it made that part's job take
 # 18 minutes on CI, against about 3 without it (2027-01-02).
 # Part 6 holds the seal-retry section alone, at the Pi's pace (pi_pace), and runs voice_part_jobs[5]
-# of its cases at once, all 23 of them: each waits on the fake's refinements and restarts, six wait
+# of its cases at once, all 24 of them: each waits on the fake's refinements and restarts, six wait
 # 60 s for a line that never comes, and each computes little beside its driver's reads of the
 # journal.
 # GW_TEST_JOBS overrides any of them.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join seal-retry)
 readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state' 'agent-join' 'seal-retry')
-readonly voice_part_jobs=('' 9 5 '' 10 23)
+readonly voice_part_jobs=('' 9 5 '' 10 24)
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
