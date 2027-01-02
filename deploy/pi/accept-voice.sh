@@ -7682,8 +7682,11 @@ seal_restart() {
   status_json=$(api_status) || unknown "$step: $1: cannot read $api/api/status before the stop, so the step stops nothing"
   jq -e '.paused == true and (.active_session_id // "") == ""' >/dev/null <<<"$status_json" \
     || unknown "$step: $1: $unit is not paused with no active session before the stop (paused $(jq -r '.paused' <<<"$status_json"), session $(jq -r '.active_session_id // "none"' <<<"$status_json")): someone uses it, so the step stops nothing"
-  service stop || fail "$step: $1: systemctl --user stop $unit failed"
+  # Marked before the stop: a TERM that comes while systemctl stops the unit runs the exit's trap as
+  # soon as the stop returns, before the next line, and that exit must start the unit again. A start
+  # of a unit that runs already does nothing.
   seal_unit_stopped=true
+  service stop || fail "$step: $1: systemctl --user stop $unit failed"
   holds=$(seal_db "$database" off 2>"$work_dir/seal-db.err") \
     || fail "$step: $1: cannot drop the hold in $database while $unit is stopped: $(seal_db_says)"
   [[ $holds == 0 ]] || fail "$step: $1: $database still holds $holds triggers named $seal_hold_name after the drop"

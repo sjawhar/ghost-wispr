@@ -9674,11 +9674,15 @@ EOF
   launch seal-killed seal-retry,seal-killed '' -- $seal_args --runs 1
   # seal-sigpipe's driver: the driver's output through a reader that stops reading, and closes the
   # pipe, at the line that says the step's hold is in; the driver's stderr goes to a file of the case.
+  # python3 sets SIGPIPE back to its default for the driver: a test started by a process that ignores
+  # it (as a CI runner may) passes that on, and bash can trap no signal it was started ignoring, so
+  # its writes would fail and the driver run on to its end, which is not the case this one tests.
   {
     printf '#!/usr/bin/env bash\n'
     printf 'driver=%q\n' "$driver"
     cat <<'EOF'
-bash "$driver" "$@" </dev/null 2>"$GW_FAKE_STATE/driver-stderr" | {
+python3 -c 'import os, signal, sys; signal.signal(signal.SIGPIPE, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+  bash "$driver" "$@" </dev/null 2>"$GW_FAKE_STATE/driver-stderr" | {
   while IFS= read -r line; do
     printf '%s\n' "$line"
     [[ $line != *': the hold is in '* ]] || break
@@ -9859,7 +9863,7 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_exact_line seal-delete-refused "$proven_one"
   expect_exact_line seal-delete-refused 'FAIL: seal-retry: cleanup: the unit still lists the meetings echo-1 the step recorded; delete each by hand: curl --request DELETE http://127.0.0.1:8080/api/sessions/ID'
   [[ $(sort "$root/seal-delete-refused/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == echo-2 ]] \
-    || check_failed "seal-delete-refused: the step deleted $(tr '\n' ' ' <"$root/seal-delete-refused/state/deleted.log" 2>/dev/null), want echo-2 alone"
+    || check_failed "seal-delete-refused: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-delete-refused/state/deleted.log"), want echo-2 alone"
   # A run killed while it stopped the unit, with its hold in and the .env on the loopback: the next
   # run refuses that .env; once it is put back by hand, the run after drops the hold with the unit
   # stopped, says so, and passes.
@@ -9867,7 +9871,9 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   [[ $(cat "$root/seal-killed/state/seal-stop-held" 2>/dev/null) == 1 ]] \
     || check_failed "seal-killed: the database held $(cat "$root/seal-killed/state/seal-stop-held" 2>/dev/null || printf 'an unread count of') holds when the first run was killed, want 1"
   expect_line seal-killed 'TEST: seal-killed: killed the first run (status 137) while its stop held, with 1 holds in the database'
-  expect_line seal-killed 'already routes sound to the loopback (GHOST_WISPR_MIC_DEVICE=Loopback): an earlier run was not restored'
+  # The refusal names each loopback line of the .env, the microphone's and the speaker's.
+  expect_line seal-killed 'already routes sound to the loopback (GHOST_WISPR_MIC_DEVICE=Loopback'
+  expect_line seal-killed 'GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1): an earlier run was not restored'
   expect_exact_line seal-killed 'TEST: seal-killed: the run after the kill ended with status 1'
   expect_line seal-killed 'holds the hold accept_voice_seal_retry_hold, which an earlier run of this step left when it was killed before its exit dropped it; the step stops ghost-wispr.service, drops it, and starts ghost-wispr.service again'
   expect_line seal-killed 'PASS: seal-retry: the hold an earlier run left: stopped ghost-wispr.service, dropped the hold ('
@@ -9875,9 +9881,9 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   # The killed run's meetings, the ordinary end and its run, are named and deleted with this run's.
   expect_exact_line seal-killed 'NOTE: seal-retry: the earlier run left the recorder sessions echo-1 echo-2, which its test agent joined; this run deletes each, on the unit and on Drive'
   [[ $(sort "$root/seal-killed/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2 echo-3 echo-4' ]] \
-    || check_failed "seal-killed: the step deleted $(tr '\n' ' ' <"$root/seal-killed/state/deleted.log" 2>/dev/null), want the killed run's echo-1 and echo-2 and its own echo-3 and echo-4"
+    || check_failed "seal-killed: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed/state/deleted.log"), want the killed run's echo-1 and echo-2 and its own echo-3 and echo-4"
   [[ $(sort "$root/seal-killed/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2 folder-echo-3 folder-echo-4' ]] \
-    || check_failed "seal-killed: the step deleted the Drive folders $(tr '\n' ' ' <"$root/seal-killed/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 to folder-echo-4"
+    || check_failed "seal-killed: the step deleted the Drive folders $(tr '\n' ' ' 2>/dev/null <"$root/seal-killed/state/drive-deleted.log"), want folder-echo-1 to folder-echo-4"
   # A write to an output with no reader: the driver exits through its cleanup, which drops the hold
   # and puts the unit back (the checks below), and ends with SIGPIPE's status.
   expect_rc seal-sigpipe 141
@@ -9895,7 +9901,7 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   expect_exact_line seal-sync-cut 'PASS: seal-retry: control: an ordinary end: recorder session echo-1 names its Drive folder, before the next stop'
   expect_exact_line seal-sync-cut 'PASS: seal-retry: run 1 of 1: recorder session echo-2 names its Drive folder, before the next stop'
   [[ $(sort "$root/seal-sync-cut/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2' ]] \
-    || check_failed "seal-sync-cut: the step deleted the Drive folders $(tr '\n' ' ' <"$root/seal-sync-cut/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 and folder-echo-2"
+    || check_failed "seal-sync-cut: the step deleted the Drive folders $(tr '\n' ' ' 2>/dev/null <"$root/seal-sync-cut/state/drive-deleted.log"), want folder-echo-1 and folder-echo-2"
   [[ -s $root/seal-sync-cut/state/seal-folder-absent.log ]] \
     || check_failed 'seal-sync-cut: no read of a meeting found its folder not yet recorded, so the case shows nothing'
   [[ ! -s $root/seal-sync-cut/state/seal-sync-cut.log ]] \
@@ -9910,7 +9916,7 @@ print(*sqlite3.connect(sys.argv[1]).execute("SELECT count(*), count(*) - count(l
   [[ $calls == 'restart stop start stop start' ]] \
     || check_failed "seal-term-stopped: the fake systemctl's restarts, stops and starts were: ${calls:-none}; want the restart onto the loopback, the step's stop, the cleanup's start and the restore's stop and start"
   [[ $(sort "$root/seal-term-stopped/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1 echo-2' ]] \
-    || check_failed "seal-term-stopped: the step deleted $(tr '\n' ' ' <"$root/seal-term-stopped/state/deleted.log" 2>/dev/null), want echo-1 and echo-2"
+    || check_failed "seal-term-stopped: the step deleted $(tr '\n' ' ' 2>/dev/null <"$root/seal-term-stopped/state/deleted.log"), want echo-1 and echo-2"
   # seal_triggers' control: a database with the hold in it reads 1, so a 0 below is a count.
   control_db="$root/seal-control.db"
   python3 - "$control_db" "$repo_root/deploy/pi/seal-hold.sql" <<'PY' || check_failed 'seal-retry: cannot put the hold in a control database'
