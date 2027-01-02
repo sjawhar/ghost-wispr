@@ -1,7 +1,9 @@
 package audio
 
 import (
+	"fmt"
 	"math"
+	"os"
 	"sync"
 	"time"
 )
@@ -276,6 +278,7 @@ func NewCaptureClock(rate int) *CaptureClock {
 func (c *CaptureClock) Start(at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cctrace("Start %d", at.UnixNano())
 	c.start, c.startedBy, c.read = at, at, 0
 	c.looked, c.count, c.began, c.ended = true, 0, at, at
 	c.hasUpper, c.hasLower, c.waiting, c.pinned, c.risen = false, false, false, false, 0
@@ -297,6 +300,7 @@ func (c *CaptureClock) Start(at time.Time) {
 func (c *CaptureClock) Started(at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cctrace("Started %d", at.UnixNano())
 	if at.After(c.startedBy) {
 		c.startedBy = at
 	}
@@ -307,6 +311,7 @@ func (c *CaptureClock) Started(at time.Time) {
 func (c *CaptureClock) Look(began time.Time, available int, ended time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cctrace("Look %d %d %d", began.UnixNano(), available, ended.UnixNano())
 	counted := c.read + available
 	switch {
 	case !c.looked:
@@ -664,6 +669,7 @@ func (c *CaptureClock) predict(n int) (time.Time, bool) {
 func (c *CaptureClock) Took(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cctrace("Took %d", n)
 	c.read += n
 }
 
@@ -703,6 +709,7 @@ func (c *CaptureClock) Stamp() time.Time {
 		c.learnt.LateRun, c.learnt.Loss = c.lateLongest, c.overlap
 	}
 	c.stamped, c.stampedAt = at, f
+	cctrace("Stamp %d", at.UnixNano())
 	return at
 }
 
@@ -812,4 +819,10 @@ func (h *upperHull) leastSlopeTo(x, y float64) (float64, bool) {
 		}
 	}
 	return slope(lo), true
+}
+
+func cctrace(format string, a ...any) {
+	if os.Getenv("CCTRACE") != "" {
+		fmt.Fprintf(os.Stderr, "CCT "+format+"\n", a...)
+	}
 }
