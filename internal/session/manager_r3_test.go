@@ -58,7 +58,7 @@ func (r *r3RecordingIndexer) IndexSessionAtGeneration(_ context.Context, session
 		close(r.entered)
 		<-r.release
 	}
-	err := r.store.StoreEmbeddingAtGeneration(sessionID, 0, []float32{1}, "h", "m", generation)
+	err := r.store.StoreEmbeddingAtText(sessionID, 0, []float32{1}, "h", "m", storage.IndexedText{Transcript: transcript, Generation: generation})
 	if r.done != nil {
 		close(r.done)
 	}

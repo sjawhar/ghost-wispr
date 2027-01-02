@@ -3660,9 +3660,26 @@ func (s *SQLiteStore) StoreEmbedding(sessionID string, chunkIndex int, vector []
 	return nil
 }
 
-// StoreEmbeddingAtGeneration writes a chunk only while the transcript
-// generation that produced it remains current.
-func (s *SQLiteStore) StoreEmbeddingAtGeneration(sessionID string, chunkIndex int, vector []float32, textHash, model string, generation int) error {
+// IndexedText is the text an index run of a session's search chunks cut them
+// from: the session's canonical transcript, and the transcript generation
+// read with it (GetCanonicalTranscriptWithGeneration, Canonicalize,
+// CanonicalizeForSummaryAt). The run writes and removes chunks only while
+// both are still the session's (StoreEmbeddingAtText,
+// DeleteEmbeddingChunksAtOrAfterText). So once the text changes (a
+// refinement published, a segment deletion) or a deletion moves the
+// generation, the run leaves no chunk, however late it ends, and the chunks
+// are the ones the run of the session's text as it now is writes. A run of
+// text the session still has writes on, whatever summary started since: a
+// summary of the same text, a Resummarize, changes nothing it indexes.
+type IndexedText struct {
+	Transcript string
+	Generation int
+}
+
+// StoreEmbeddingAtText writes chunk chunkIndex of text, the text an index
+// run read, only while the session still has that text at that generation
+// (IndexedText). Otherwise it writes nothing and returns sql.ErrNoRows.
+func (s *SQLiteStore) StoreEmbeddingAtText(sessionID string, chunkIndex int, vector []float32, textHash, model string, text IndexedText) error {
 	buf := new(bytes.Buffer)
 	if err := binary.Write(buf, binary.LittleEndian, vector); err != nil {
 		return fmt.Errorf("serialize embedding vector: %w", err)
@@ -3670,10 +3687,10 @@ func (s *SQLiteStore) StoreEmbeddingAtGeneration(sessionID string, chunkIndex in
 	res, err := s.db.Exec(`
 		INSERT INTO embeddings(session_id, chunk_index, embedding, text_hash, model)
 		SELECT ?, ?, ?, ?, ?
-		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ?)
+		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ? AND canonical_transcript = ?)
 		ON CONFLICT(session_id, chunk_index)
 		DO UPDATE SET embedding = excluded.embedding, text_hash = excluded.text_hash, model = excluded.model, created_at = CURRENT_TIMESTAMP`,
-		sessionID, chunkIndex, buf.Bytes(), textHash, model, sessionID, generation)
+		sessionID, chunkIndex, buf.Bytes(), textHash, model, sessionID, text.Generation, text.Transcript)
 	if err != nil {
 		return fmt.Errorf("store embedding for session %s chunk %d: %w", sessionID, chunkIndex, err)
 	}
@@ -3687,14 +3704,15 @@ func (s *SQLiteStore) StoreEmbeddingAtGeneration(sessionID string, chunkIndex in
 	return nil
 }
 
-// DeleteEmbeddingChunksAtOrAfterGeneration removes stale trailing chunks only
-// while the indexer's transcript generation remains current.
-func (s *SQLiteStore) DeleteEmbeddingChunksAtOrAfterGeneration(sessionID string, chunkIndex, generation int) error {
+// DeleteEmbeddingChunksAtOrAfterText removes the session's chunks from
+// chunkIndex on, the ones past the end of text, only while the session still
+// has that text at that generation (IndexedText).
+func (s *SQLiteStore) DeleteEmbeddingChunksAtOrAfterText(sessionID string, chunkIndex int, text IndexedText) error {
 	_, err := s.db.Exec(`
 		DELETE FROM embeddings
 		WHERE session_id = ? AND chunk_index >= ?
-		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ?)`,
-		sessionID, chunkIndex, sessionID, generation)
+		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND deletion_generation = ? AND canonical_transcript = ?)`,
+		sessionID, chunkIndex, sessionID, text.Generation, text.Transcript)
 	if err != nil {
 		return fmt.Errorf("delete trailing embeddings for session %s: %w", sessionID, err)
 	}

@@ -86,12 +86,8 @@ func TestIndexerOnSessionEnd(t *testing.T) {
 	indexer := NewIndexer(client, store, 500)
 
 	sessionID := "indexer-session-1"
-	if err := store.CreateSession(sessionID, time.Now().UTC()); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-
-	transcript := makeTranscript(700)
-	generation, err := store.DeletionGeneration(sessionID)
+	endedSession(t, store, sessionID, makeTranscript(700))
+	transcript, _, generation, err := store.GetCanonicalTranscriptWithGeneration(sessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,11 +140,11 @@ func TestBackfillMissing(t *testing.T) {
 		}
 	}
 
-	generation, err := store.DeletionGeneration(indexedID)
+	transcript, _, generation, err := store.GetCanonicalTranscriptWithGeneration(indexedID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := indexer.IndexSessionAtGeneration(context.Background(), indexedID, "hello world from "+indexedID, generation); err != nil {
+	if err := indexer.IndexSessionAtGeneration(context.Background(), indexedID, transcript, generation); err != nil {
 		t.Fatalf("pre-index indexed session: %v", err)
 	}
 
@@ -193,12 +189,8 @@ func TestIndexerReembedsWhenModelChanges(t *testing.T) {
 	indexer := NewIndexer(client, store, 500)
 
 	sessionID := "indexer-session-model-change"
-	if err := store.CreateSession(sessionID, time.Now().UTC()); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-
-	transcript := makeTranscript(100)
-	generation, err := store.DeletionGeneration(sessionID)
+	endedSession(t, store, sessionID, makeTranscript(100))
+	transcript, _, generation, err := store.GetCanonicalTranscriptWithGeneration(sessionID)
 	if err != nil {
 		t.Fatal(err)
 	}

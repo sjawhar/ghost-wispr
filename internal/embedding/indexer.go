@@ -25,8 +25,8 @@ const (
 type StoredEmbedding = storage.StoredEmbedding
 
 type EmbeddingStore interface {
-	StoreEmbeddingAtGeneration(sessionID string, chunkIndex int, vector []float32, textHash, model string, generation int) error
-	DeleteEmbeddingChunksAtOrAfterGeneration(sessionID string, chunkIndex, generation int) error
+	StoreEmbeddingAtText(sessionID string, chunkIndex int, vector []float32, textHash, model string, text storage.IndexedText) error
+	DeleteEmbeddingChunksAtOrAfterText(sessionID string, chunkIndex int, text storage.IndexedText) error
 	// GetEmbeddings reads one session's stored chunks, for each index of it;
 	// GetAllEmbeddings reads every session's, once a backfill (unfinished).
 	GetEmbeddings(sessionID string) ([]StoredEmbedding, error)
@@ -92,8 +92,11 @@ func SplitIntoChunks(text string, chunkSize int) []string {
 	return chunks
 }
 
-// IndexSessionAtGeneration indexes only while generation still names the
-// transcript the caller read.
+// IndexSessionAtGeneration indexes transcript, the session's canonical
+// transcript as the caller read it with transcript generation generation. It
+// writes only while the session still has that text at that generation
+// (storage.IndexedText): a run of text the session no longer has leaves no
+// chunk, even one that ends after the run of its newer text.
 func (i *Indexer) IndexSessionAtGeneration(ctx context.Context, sessionID, transcript string, generation int) error {
 	return i.indexSession(ctx, sessionID, transcript, generation)
 }
@@ -122,7 +125,8 @@ func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string
 	}
 
 	// Chunks past the transcript's end go first, so none outlives a failure.
-	if err := i.store.DeleteEmbeddingChunksAtOrAfterGeneration(sessionID, len(chunks), generation); err != nil {
+	text := storage.IndexedText{Transcript: transcript, Generation: generation}
+	if err := i.store.DeleteEmbeddingChunksAtOrAfterText(sessionID, len(chunks), text); err != nil {
 		return err
 	}
 	for idx, chunk := range chunks {
@@ -141,7 +145,7 @@ func (i *Indexer) indexSession(ctx context.Context, sessionID, transcript string
 		if len(vectors) != 1 {
 			return fmt.Errorf("embed returned %d vectors for chunk %d", len(vectors), idx)
 		}
-		if err := i.store.StoreEmbeddingAtGeneration(sessionID, idx, vectors[0], h, i.model, generation); err != nil {
+		if err := i.store.StoreEmbeddingAtText(sessionID, idx, vectors[0], h, i.model, text); err != nil {
 			return fmt.Errorf("store embedding chunk %d: %w", idx, err)
 		}
 	}

@@ -73,17 +73,15 @@ func TestIndexingASessionReadsOnlyItsEmbeddings(t *testing.T) {
 	endedSession(t, store.SQLiteStore, "other", "hello from another")
 	client := &countingClient{}
 	idx := NewIndexer(client, store, 5)
-	_, _, generation, err := store.GetCanonicalTranscriptWithGeneration("other")
+	transcript, _, generation, err := store.GetCanonicalTranscriptWithGeneration("other")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := idx.IndexSessionAtGeneration(context.Background(), "other", "hello from another", generation); err != nil {
+	if err := idx.IndexSessionAtGeneration(context.Background(), "other", transcript, generation); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateSession("s", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if generation, err = store.DeletionGeneration("s"); err != nil {
+	endedSession(t, store.SQLiteStore, "s", tenWords)
+	if transcript, _, generation, err = store.GetCanonicalTranscriptWithGeneration("s"); err != nil {
 		t.Fatal(err)
 	}
 	store.all.Store(0)
@@ -91,7 +89,7 @@ func TestIndexingASessionReadsOnlyItsEmbeddings(t *testing.T) {
 	client.texts.Store(0)
 
 	for range 2 {
-		if err := idx.IndexSessionAtGeneration(context.Background(), "s", tenWords, generation); err != nil {
+		if err := idx.IndexSessionAtGeneration(context.Background(), "s", transcript, generation); err != nil {
 			t.Fatalf("IndexSessionAtGeneration: %v", err)
 		}
 	}
@@ -125,7 +123,7 @@ func TestBackfillReadsEveryEmbeddingOnce(t *testing.T) {
 	if err := idx.IndexSessionAtGeneration(context.Background(), "partial", transcript, generation); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DeleteEmbeddingChunksAtOrAfterGeneration("partial", 1, generation); err != nil {
+	if err := store.DeleteEmbeddingChunksAtOrAfterText("partial", 1, storage.IndexedText{Transcript: transcript, Generation: generation}); err != nil {
 		t.Fatal(err)
 	}
 	store.all.Store(0)
