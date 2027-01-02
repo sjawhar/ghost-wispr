@@ -1359,6 +1359,78 @@ func TestACallOfAWakeSaidWhileItsMeetingIsSavedHearsItsQuestion(t *testing.T) {
 	}
 }
 
+// TestACallOfAWakeSaidWhileItsMeetingIsSavedIsRefusedForADeletedLineOfTheNext
+// fails if a call of an exchange opened by a wake said while its meeting was
+// saved runs on, is answered done, or starts, once the words of its question
+// are in a deleted line of the next meeting: that meeting's start decided
+// them after the notice of the delete. Such a call heard those words, so it
+// is refused as a call of a deleted line of its own meeting is, with the same
+// journal line. Control: a delete of another line of the next meeting
+// refuses nothing.
+func TestACallOfAWakeSaidWhileItsMeetingIsSavedIsRefusedForADeletedLineOfTheNext(t *testing.T) {
+	runParallel(t)
+	saved := meeting.Placement{Meeting: decided("sess-1"), Before: undecided("sess-1", 5), After: undecided("sess-1", 5)}
+	for _, lc := range lifecycles {
+		for _, d := range []struct {
+			name    string
+			covers  bool
+			running bool // the call runs when the delete comes; else it comes after the start
+		}{
+			{"a call under way, its question's line deleted", true, true},
+			{"a call after the start, its question's line deleted", true, false},
+			{"control: a call under way, another line deleted", false, true},
+			{"control: a call after the start, another line deleted", false, false},
+		} {
+			t.Run(lc.name+", "+d.name, func(t *testing.T) {
+				r := newLoopRig(t, lc.keeps, nil)
+				r.tools.hold = true
+				tr := r.result("Wispr, what is happening?", true)
+				r.heard(tr, &saved)
+				c := r.waitOpen()
+				if d.running {
+					c.call(t, "c1", r.clock.Now())
+					r.tools.waitRun(t)
+				}
+				r.ended("sess-1")
+				r.closed("sess-1")
+				span := meeting.Span{From: tr.Words[1].At.Add(-time.Second), To: tr.Words[1].At.Add(time.Second)}
+				if !d.covers {
+					span = meeting.Span{From: tr.Words[0].At.Add(-time.Hour), To: tr.Words[0].At.Add(-time.Minute)}
+				}
+				r.l.SegmentsDeleted("sess-2", []meeting.Span{span}) // its notice comes before the start's fact
+				r.l.Apply(meeting.Started{Session: "sess-2", Seq: 2, SettledAt: r.clock.Now(), Epochs: []uint64{5}})
+				if !d.running {
+					c.call(t, "c1", r.clock.Now())
+				}
+				if !d.covers {
+					if !d.running {
+						r.tools.waitRun(t)
+					}
+					r.tools.release("c1", okResult)
+					eventually(t, "the call answered", func() bool { return answeredOK(c, "c1") })
+					if r.logged("refused a call") {
+						t.Errorf("the log holds %q, want no refusal", r.logsNow())
+					}
+					return
+				}
+				eventually(t, "the call refused", func() bool { return refusedWith(c, "c1", refusedErased) })
+				if !r.logged("voice: refused a call of exchange 1 of meeting sess-1: " + refusedErased) {
+					t.Errorf("the log holds %q, want the refused call named", r.logsNow())
+				}
+				if d.running {
+					if ctx := r.tools.ctxOf("c1"); ctx == nil || ctx.Err() == nil {
+						t.Error("the refused call runs on")
+					}
+					r.tools.release("c1", okResult)
+				} else if runs := r.tools.runsNow(); len(runs) != 0 {
+					t.Errorf("the refused call ran: %+v", runs)
+				}
+				never(t, "the refused call answered done", 100*time.Millisecond, func() bool { return answeredOK(c, "c1") })
+			})
+		}
+	}
+}
+
 // TestAnEndCutsOnlyItsOwnMeetingsSounds fails if the end of a meeting cuts an
 // answer sound of another meeting, or leaves its own playing.
 func TestAnEndCutsOnlyItsOwnMeetingsSounds(t *testing.T) {

@@ -3439,7 +3439,9 @@ func (l *Loop) startOrRefuseLocked(c *loopCall) {
 	}
 }
 
-// callRefusalLocked is why c is refused, or "" when it runs.
+// callRefusalLocked is why c is refused, or "" when it runs. The words it
+// heard of another meeting do not count, as it does not hear them; a call of
+// a wake said while its meeting was saved hears them all, so all count.
 func (l *Loop) callRefusalLocked(c *loopCall) string {
 	ex := c.ex
 	switch {
@@ -3449,7 +3451,7 @@ func (l *Loop) callRefusalLocked(c *loopCall) string {
 		return refusedUnbound
 	}
 	for _, p := range c.heard {
-		if !l.partOfLocked(ex.meeting, p.owner) {
+		if !ex.savedWake && !l.partOfLocked(ex.meeting, p.owner) {
 			continue
 		}
 		if why := l.dropReasonLocked(p.owner, p.from, p.to); why == refusedErased || why == refusedLost {
