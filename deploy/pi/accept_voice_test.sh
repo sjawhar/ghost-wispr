@@ -1812,7 +1812,8 @@ def send_state_probe():
     """The test Envoy session of the agent-send-state step. It registers, and once the driver's
     message reaches the hub (the fake curl writes envoy-send) the voice tells it that nobody heard
     the message, as the voice tells the sender of a message that arrives with no recording meeting
-    (internal/voice, held.go). It waits for a file, so it waits in real time."""
+    (internal/voice, held.go); a voice that does not run, as under the step's control, tells it
+    nothing. It waits for a file, so it waits in real time."""
     if "send-no-register" in SCENARIO:
         sys.stderr.write("agent-probe: envoy: the hub refused the session\n")
         return 1
@@ -1821,7 +1822,7 @@ def send_state_probe():
     deadline = time.time() + 40
     while time.time() < deadline:
         if read("envoy-send").strip():
-            if "send-no-notice" in SCENARIO:
+            if "send-no-notice" in SCENARIO or not running():
                 return 0
             text = ("A meeting is recording; your message is held."
                     if "send-wrong-notice" in SCENARIO
@@ -2769,7 +2770,14 @@ def curl(args):
                                     "reason": "the session advertises no delivery mode",
                                     "state": "no_receiver"})
             sent = {"event_id": "evt-send-1"}
-            if "send-no-state" not in SCENARIO:
+            if not running():
+                # No process of the voice runs, as while agent-send-state's control has stopped the
+                # unit: it held no subscription when the hub stored the message, which the hub
+                # answers stopped (internal/envoy, SendResult). The voice's close deleted its
+                # registration (internal/envoy, Session.Close), and a session with no registration
+                # is gone; the case pins only that the step names the state it reads.
+                sent.update(state="stopped", recipient_state="gone")
+            elif "send-no-state" not in SCENARIO:
                 if "send-no-receiver" in SCENARIO:
                     sent["state"] = "no_receiver"
                 else:
@@ -2778,8 +2786,10 @@ def curl(args):
             return served(200, sent)
         if path.startswith("v1/registry/"):
             session = path.rsplit("/", 1)[1]
+            # The voice's session is live while its process runs: its close deletes its registration,
+            # and its start registers again. envoy-gone: a voice whose session the hub never holds;
             # hub-all-live: a hub that reports every session id live, whether it holds it or not.
-            if (session == db_row("voice_envoy_session_id") and "envoy-gone" not in SCENARIO) or "hub-all-live" in SCENARIO:
+            if (session == db_row("voice_envoy_session_id") and running() and "envoy-gone" not in SCENARIO) or "hub-all-live" in SCENARIO:
                 return served(200, {"session_id": session, "state": "live", "title": "Ghost Wispr"})
             return served(404, {"error": "not found"})
         return served(404, {"error": "not found"})
@@ -4519,12 +4529,21 @@ check_ask_agent_cases() {
 # voice's notice that nobody heard it. The step changes nothing on the unit, so each case checks
 # that too. send-no-receiver is the check's negative control, the state the hub gives the sender of
 # a message to a voice that registers no delivery mode, as the release before this change does.
+# The control on the release (--control not-live) stops the unit after the check's reads, so that
+# no process of the voice holds its Envoy session, and must print the check's FAIL line naming the
+# state the hub answers; its cases check the stop and start it makes, and that a driver blind to
+# that state passes the check on a hub that answers not live, and does not pass the control.
 # send_state_scenarios: the scenario of each case that runs the step with the fixture of the same
 # name, so that run and check name the same list once.
 readonly send_state_scenarios=(no-receiver recipient-gone no-state refused refused-state no-notice
   wrong-notice other-sender no-register no-session-id)
+# The one line of the driver that judges the state the hub gives the sender, which the state-blind
+# driver makes pass whatever the state.
+# shellcheck disable=SC2016 # The line is the driver's, matched literally.
+readonly send_state_judge='  if [[ $send_state == connected && $send_recipient_state == live ]]; then'
 run_send_state_cases() {
   local send_args="--step agent-send-state --event-timeout 10" scenario
+  local control_args="$send_args --control not-live"
   # shellcheck disable=SC2086
   launch send-state send-state '' -- $send_args
   for scenario in "${send_state_scenarios[@]}"; do
@@ -4552,6 +4571,38 @@ run_send_state_cases() {
   branch_env[send-state-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
   # shellcheck disable=SC2086
   launch send-state-unit send-state '' -- $send_args --unit ghost-wispr-branch.service
+  # The control, where the voice comes back live at the hub after the start, and where it does not.
+  # shellcheck disable=SC2086
+  launch send-state-control send-state '' -- $control_args
+  # shellcheck disable=SC2086
+  launch send-state-control-no-reregister send-state,envoy-gone '' -- $control_args
+  # The control refuses before any change while a meeting records, while the unit records with no
+  # session yet (saved state 0, so a start would resume recording), and with --unit, where the
+  # driver never stops a unit.
+  # shellcheck disable=SC2086
+  launch send-state-control-recording send-state,session-active '' -- $control_args
+  initial_saved[send-state-control-not-paused]=0
+  # shellcheck disable=SC2086
+  launch send-state-control-not-paused send-state '' -- $control_args
+  branch_env[send-state-control-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
+  # shellcheck disable=SC2086
+  launch send-state-control-unit send-state '' -- $control_args --unit ghost-wispr-branch.service
+  # --control takes not-live alone, and runs with agent-send-state alone.
+  launch send-state-control-other-value send-state '' -- --step agent-send-state --control live
+  launch send-state-control-other-step send-state '' -- --step reach --control not-live
+  # The state-blind driver, beside the files the driver reads from its directory: the check on a hub
+  # that answers no_receiver, and the control.
+  mkdir -p "$root/state-blind"
+  cp -- "$repo_root/deploy/pi/pi-lib.sh" "$repo_root/deploy/pi/recording-times.awk" "$root/state-blind/"
+  awk -v line="$send_state_judge" '$0 == line { print "  if true; then"; n++; next } { print } END { exit n != 1 }' \
+    "$driver" >"$root/state-blind/accept-voice.sh" \
+    || check_failed 'the state-blind driver: the driver has no one line that judges the state the hub gives the sender'
+  case_driver[send-state-blind-check]=$root/state-blind/accept-voice.sh
+  case_driver[send-state-blind-control]=$root/state-blind/accept-voice.sh
+  # shellcheck disable=SC2086
+  launch send-state-blind-check send-state,send-no-receiver '' -- $send_args
+  # shellcheck disable=SC2086
+  launch send-state-blind-control send-state '' -- $control_args
 }
 
 # expect_only_send NAME: the step's one POST is its message to the hub; it wrote nothing to the
@@ -4571,6 +4622,43 @@ expect_sent_nothing() {
     return
   fi
   expect_nothing_sent "$1"
+}
+
+# control_passed NAME: NAME, a run of agent-send-state's control, passed it: the driver exited 1 with
+# the check's FAIL line that names the state Envoy gave the sender, and printed no PASS on Envoy's
+# answer and no UNKNOWN. It reads only what the check prints, never the control's own verdict line,
+# and prints nothing: each caller says what it wants of it.
+control_passed() {
+  local out="$root/$1/out"
+  [[ $(cat "$root/$1/rc" 2>/dev/null) == 1 ]] \
+    && grep -Eq '^FAIL: agent-send-state: Envoy answered the sender state [a-z_]+, recipient state [a-z_]+, want connected and live' "$out" \
+    && ! grep -q '^PASS: agent-send-state: Envoy answered' "$out" \
+    && ! grep -q '^UNKNOWN: ' "$out"
+}
+
+# expect_control_units NAME: the control changed the release unit by one stop and, after it, one
+# start alone: after the case's own start, the fake systemctl logged reads (show, is-active) and
+# ghost-wispr.service's stop and then its start, once each; .env is the original and nothing was
+# written into the deploy directory; and the unit runs again, paused, with the saved state 1.
+expect_control_units() {
+  local dir="$root/$1" changes
+  cmp -s -- "$dir/env.original" "$dir/deploy/.env" || check_failed "$1: the control changed .env"
+  changes=$(tail -n +2 "$dir/state/systemctl.log" | grep -Ev '^(show|is-active)( |$)' | paste -sd ' ' -)
+  [[ $(head -n 1 "$dir/state/systemctl.log") == start && $changes == 'stop start' ]] \
+    || check_failed "$1: the control changed the units by [$changes], want ghost-wispr.service's stop and then its start: $(tr '\n' ' ' <"$dir/state/systemctl.log")"
+  if grep -Fq -- "$dir/deploy" "$dir/state/fs.log" 2>/dev/null; then
+    check_failed "$1: the control wrote into the deploy directory: $(grep -F -- "$dir/deploy" "$dir/state/fs.log" | tr '\n' ' ')"
+  fi
+  GW_FAKE_STATE="$dir/state" "$root/bin/systemctl" --user is-active ghost-wispr.service >/dev/null 2>&1 \
+    || check_failed "$1: the service is not running after the control"
+  [[ $(cat "$dir/state/paused" 2>/dev/null) == 1 ]] || check_failed "$1: the service did not start paused after the control"
+  [[ $(saved_row "$dir") == 1 ]] || check_failed "$1: the saved capture state is $(saved_row "$dir"), want 1"
+}
+
+# expect_no_request NAME: the driver stopped before its first request: the fake curl logged none.
+expect_no_request() {
+  [[ ! -s $root/$1/state/curl.log ]] \
+    || check_failed "$1: the driver made a request: $(tr '\n' ' ' <"$root/$1/state/curl.log")"
 }
 
 check_send_state_cases() {
@@ -4663,6 +4751,60 @@ check_send_state_cases() {
   expect_builds send-state-unit branch unit-settings
   expect_only_unit send-state-unit
   expect_only_send send-state-unit
+  # The control: it passes on the check's FAIL line, which names the state the hub answered while
+  # no process of the voice ran; it waits for no notice; and its exit starts the unit and reads it
+  # back as the control found it.
+  control_passed send-state-control \
+    || check_failed "send-state-control: the control did not pass: want exit 1, the FAIL line that names the state Envoy gave the sender, and no PASS on Envoy's answer; output: $(tr '\n' '|' <"$root/send-state-control/out")"
+  expect_exact_line send-state-control 'FAIL: agent-send-state: Envoy answered the sender state stopped, recipient state gone, want connected and live: no process of the voice held its Envoy subscription when the hub stored the message'
+  expect_line send-state-control 'NOTE: agent-send-state: control not-live: ghost-wispr.service is stopped (is-active reads inactive, main process 0), so no process of the voice holds its Envoy session pi-session-1'
+  expect_line send-state-control 'NOTE: agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while ghost-wispr.service was stopped, so the step reads that state: the control passes'
+  expect_no_line send-state-control 'the voice told the test Envoy session'
+  expect_exact_line send-state-control 'PASS: restore: ghost-wispr.service started again, and /api/status reads paused'
+  expect_line send-state-control 'PASS: restore: capture is paused again, as the control found it (/api/status capture_state), with the saved state 1 (capture_paused in '
+  expect_exact_line send-state-control "PASS: restore: the voice's Envoy session pi-session-1 is live again in /v1/registry"
+  expect_no_line send-state-control 'FAIL: restore:'
+  expect_only_send send-state-control
+  expect_builds send-state-control release -
+  expect_control_units send-state-control
+  # A voice that does not come back live at the hub after the start: the restore says so and fails,
+  # and the control's own reading still passes.
+  control_passed send-state-control-no-reregister \
+    || check_failed "send-state-control-no-reregister: the control's reading did not pass; output: $(tr '\n' '|' <"$root/send-state-control-no-reregister/out")"
+  expect_line send-state-control-no-reregister "FAIL: restore: the voice's Envoy session pi-session-1 is not live in /v1/registry within 10 s of the start: 404"
+  expect_control_units send-state-control-no-reregister
+  # The control's refusals come before any change, and the meeting's before any request to the hub.
+  expect_rc send-state-control-recording 1
+  expect_exact_line send-state-control-recording 'REFUSED: a session is active: session-0; run the step outside a meeting'
+  expect_sent_nothing send-state-control-recording
+  expect_rc send-state-control-not-paused 1
+  expect_exact_line send-state-control-not-paused 'REFUSED: agent-send-state: control not-live: the unit is not paused; the control stops and starts ghost-wispr.service, so pause it first, outside a meeting'
+  expect_sent_nothing send-state-control-not-paused
+  expect_rc send-state-control-unit 2
+  expect_exact_line send-state-control-unit 'UNKNOWN: agent-send-state --control not-live with --unit: the control stops and starts the unit, and with --unit the driver never does; run it on the release, without --unit. The driver changed nothing'
+  expect_rc send-state-control-other-value 1
+  expect_exact_line send-state-control-other-value 'accept-voice.sh: --control takes not-live, not live'
+  expect_rc send-state-control-other-step 1
+  expect_exact_line send-state-control-other-step 'accept-voice.sh: --control not-live runs with --step agent-send-state alone, not --step reach'
+  for name in send-state-control-unit send-state-control-other-value send-state-control-other-step; do
+    expect_no_request "$name"
+  done
+  for name in send-state-control-recording send-state-control-not-paused send-state-control-unit \
+    send-state-control-other-value send-state-control-other-step; do
+    expect_units_kept "$name"
+  done
+  # The state-blind driver passes the check on a hub that answers no_receiver, so the check's own
+  # run does not show that the step reads Envoy's state. Under the control it passes Envoy's answer
+  # too, and the control must not pass it.
+  expect_rc send-state-blind-check 0
+  expect_line send-state-blind-check 'PASS: agent-send-state: Envoy answered the sender state no_receiver, recipient state'
+  expect_line send-state-blind-check 'PASS: agent-send-state: the voice told the test Envoy session that nobody heard the message'
+  expect_line send-state-blind-control 'PASS: agent-send-state: Envoy answered the sender state stopped, recipient state gone'
+  ! control_passed send-state-blind-control \
+    || check_failed "send-state-blind-control: the control passed a driver that ignores the state Envoy gives the sender, so it cannot fail for the reason the check could be blind"
+  expect_rc send-state-blind-control 2
+  expect_line send-state-blind-control "UNKNOWN: agent-send-state: control not-live: the step passed Envoy's answer (state stopped, recipient state gone) while ghost-wispr.service was stopped"
+  expect_control_units send-state-blind-control
 }
 
 run_write_acts_cases() {
