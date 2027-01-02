@@ -1381,6 +1381,11 @@ Envoy reads present no token, on HTTP or on NATS.
 # Run backend tests (cmd/ghost-wispr embeds the web build, so run `make build` first)
 go test ./...
 
+# The tests of some packages put their temporary directories in /dev/shm when it is a usable memory
+# filesystem. Where /dev/shm counts against a container's memory limit, keep them on disk: with
+# GHOST_WISPR_TEST_TMP_ON_DISK=1 they stay in GOTMPDIR, else TMPDIR, else /tmp
+GHOST_WISPR_TEST_TMP_ON_DISK=1 go test ./...
+
 # The build with the paused listener, as CI and the release build it: fetch sherpa-onnx's static
 # libraries and its model (checked against pinned sha256s), then build and test with -tags kws
 deploy/sherpa/fetch.sh
