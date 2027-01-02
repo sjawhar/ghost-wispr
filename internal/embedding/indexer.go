@@ -243,10 +243,11 @@ func (i *Indexer) BackfillMissing(ctx context.Context) error {
 }
 
 // unfinished are the sessions with stored chunks that do not cover their
-// transcript: a chunk missing or of other text, or one past its end. An
-// index a refused call stopped part way leaves one, as does a re-index that
-// failed. The model is not compared: a session whose chunks a former model
-// embedded is embedded again when it is next indexed, as before.
+// transcript: a chunk missing or of other text, or one past its end, as the
+// chunks of a session whose text now has no words are. An index a refused
+// call stopped part way leaves one, as does a re-index that failed. The
+// model is not compared: a session whose chunks a former model embedded is
+// embedded again when it is next indexed, as before.
 func (i *Indexer) unfinished() ([]string, error) {
 	all, err := i.store.GetAllEmbeddings()
 	if err != nil {
@@ -274,11 +275,9 @@ func (i *Indexer) unfinished() ([]string, error) {
 }
 
 // covers says whether stored, chunk index → text hash, holds chunks and no
-// more. An empty transcript has nothing to index.
+// more. A transcript with no words has no chunks, so any stored chunk is
+// past its end.
 func covers(stored map[int]string, chunks []string) bool {
-	if len(chunks) == 0 {
-		return true
-	}
 	if len(stored) != len(chunks) {
 		return false
 	}

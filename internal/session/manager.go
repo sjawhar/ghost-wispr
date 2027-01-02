@@ -1968,12 +1968,16 @@ func (m *Manager) SetRefinementWaitTimeout(timeout time.Duration) {
 	m.refinementWait = timeout
 }
 
+// triggerEmbeddingIndexAtGeneration indexes transcript, the session's text
+// at generation as the summary read it, in the manager's background. A
+// transcript with no words is indexed too: its index removes the chunks of
+// the text the session had.
 func (m *Manager) triggerEmbeddingIndexAtGeneration(sessionID, transcript string, generation int) {
 	m.mu.Lock()
 	indexer := m.indexer
 	m.mu.Unlock()
 
-	if indexer == nil || strings.TrimSpace(transcript) == "" {
+	if indexer == nil {
 		return
 	}
 

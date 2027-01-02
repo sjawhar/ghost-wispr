@@ -246,3 +246,35 @@ func TestAnIndexOfATextWithNoWordsRemovesTheSessionsChunks(t *testing.T) {
 		})
 	}
 }
+
+// TestABackfillRemovesTheChunksOfASessionWhoseTextHasNoWords fails if a
+// backfill leaves the chunks of a session whose text now has no words: the
+// chunks it has stored do not cover that text, which has none. In the
+// control the session keeps the text its chunks were cut from, and keeps
+// them.
+func TestABackfillRemovesTheChunksOfASessionWhoseTextHasNoWords(t *testing.T) {
+	const older = "alpha bravo charlie delta echo"
+	for _, tc := range []struct {
+		name, now string
+		want      map[int]string
+	}{
+		{"control: the session keeps its text", older, rereadChunksOf(older)},
+		{"the session's text has no words", "", map[int]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, generation := rereadStore(t, older)
+			indexer := NewIndexer(&gateClient{}, store, rereadChunkWords)
+			indexStoredText(t, store, indexer, older, generation)
+			if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 's'`, tc.now); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := indexer.BackfillMissing(context.Background()); err != nil {
+				t.Fatalf("the backfill returned %v; want nil", err)
+			}
+			if got := rereadStoredChunks(t, store); !maps.Equal(got, tc.want) {
+				t.Fatalf("after the backfill the session, whose text is %q, has chunks %v; want %v", tc.now, got, tc.want)
+			}
+		})
+	}
+}
