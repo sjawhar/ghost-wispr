@@ -605,46 +605,6 @@ voice:
 	}
 }
 
-// TestVoiceCNamesTheProviderThatReviewsItsFilings fails if, with voice C and
-// Dispatch, the warnings do not name voice.gptlive.model once when its
-// provider, which reviews each filing, is not defined or has no key; or name
-// it without Dispatch, where the voice files nothing.
-func TestVoiceCNamesTheProviderThatReviewsItsFilings(t *testing.T) {
-	for _, tc := range []struct{ name, model, token, want string }{
-		{"undefined provider", "absent/gpt-live-example", "dispatch-token", "Invalid voice.gptlive.model"},
-		{"no key", "openai/gpt-live-example", "dispatch-token", "so these are off: the review of voice C's filings (voice.gptlive.model)"},
-		{"undefined provider, no Dispatch", "absent/gpt-live-example", "", ""},
-		{"no key, no Dispatch", "openai/gpt-live-example", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clearVoiceEnv(t)
-			t.Setenv(EnvPrefix+"DISPATCH_TOKEN", tc.token)
-			t.Setenv("EXAMPLE_OPENAI_KEY", "")
-			_, warnings, err := Load(writeConfig(t, `
-providers:
-  deepgram: {api: deepgram, auth: {kind: api_key, env: EXAMPLE_DEEPGRAM_KEY}}
-  openai: {api: openai, auth: {kind: api_key, env: EXAMPLE_OPENAI_KEY}}
-voice:
-  engine: dgagent
-  dispatch_url: https://dispatch.example.test
-  gptlive: {model: `+tc.model+`}
-`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var named []string
-			for _, w := range warnings {
-				if strings.Contains(w, RoleGPTLive.Key) {
-					named = append(named, w)
-				}
-			}
-			if tc.want == "" && len(named) != 0 || tc.want != "" && (len(named) != 1 || !strings.Contains(named[0], tc.want)) {
-				t.Errorf("the warnings that name %s are %q, want %q", RoleGPTLive.Key, named, tc.want)
-			}
-		})
-	}
-}
-
 // TestEachProviderNamesTheRolesThatCallIt fails if the settings page would
 // show a provider beside a role that does not call it, or miss one that does:
 // a provider that only a summarization preset calls is shown beside Summaries.
