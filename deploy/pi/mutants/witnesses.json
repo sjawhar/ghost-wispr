@@ -1,0 +1,177 @@
+{
+ "marker-read-500": {
+  "case": "# Witness: the negative control's marker read is logged and then answers 500.\nsetup marker-read-500\nrun_driver --runs 1 --window 2\nwant_rc 2\nwant_line \"^UNKNOWN: negative control: the driver's marker read of a range of 20270102100000 answered 500\\$\"\n[[ $(sends \"$join_text\") == 1 ]] || fail \"the agents got join requests after the marker read failed ($(sends \"$join_text\") sends)\"\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "M39_marker_read_status_not_checked"
+  ],
+  "tell": false
+ },
+ "probe-read-500": {
+  "case": "# Witness: the control's read as the test Envoy session is logged and then answers 500.\nsetup probe-read-500\nrun_driver --runs 1 --window 2\nwant_rc 1\nwant_line '^FAIL: control: the read of a range of 20270102100000 as [0-9a-f-]{36} answered 500; the check stops$'\n[[ $(sends \"$join_text\") == 0 ]] || fail 'an agent got a join request after the control read failed'\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "M38_control_read_status_not_checked"
+  ],
+  "tell": false
+ },
+ "skill-substring": {
+  "case": "# Witness: an agent session lists a skill whose name holds ghost-wispr, not the ghost-wispr skill.\nsetup skill-substring\nrun_driver --runs 1 --window 2\nwant_rc 1\nwant_line \"^FAIL: precondition: ${ids[5]} does not list the ghost-wispr skill in omp skill list\\$\"\nwant_line '^REFUSED: .*precondition'\n[[ $(sends \"$join_text\") == 0 ]] || fail 'an agent got a join request'\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "M16b_p2_skill_match_unanchored"
+  ],
+  "tell": false
+ },
+ "slow-reads": {
+  "case": "# Witness: each read of the list and of the journal takes longer than the window, and the control\n# session shows in the list from the second read after its request: the negative control must read\n# once more after the window's end.\nsetup control-joins slow-reads\nrun_driver --runs 1 --window 2\nwant_rc 1\nwant_line \"^FAIL: negative control: $control, which lacks the skill, was in the list\"\n[[ $(sends \"$join_text\") == 1 ]] || fail \"the agents got join requests after the negative control failed ($(sends \"$join_text\") sends)\"\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "M46_negctl_looks_once",
+   "M46b_negctl_no_read_after_window"
+  ],
+  "tell": false
+ },
+ "tell-never-leaves": {
+  "case": "# Witness: the agent joins on the request and does not leave on the leave request.\nsetup idle tell-never-leaves\nrun_tell --window 2\nwant_rc 1\nnew_session\nwant_line \"^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to $new\"\nwant_line \"^FAIL: tell_agent: ${ids[0]} is still in the list of agents that listen 2 s after the leave request\\$\"\nunit_put_back\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "M34_tell_leave_not_judged"
+  ],
+  "tell": true
+ },
+ "tts-not-wav": {
+  "case": "# Witness: the speech synthesizer prints something that is not a WAV file.\nsetup idle\nprintf '#!/bin/sh\\nprintf \"not a wav file\"\\n' >\"$work/badtts\"\nchmod +x \"$work/badtts\"\nrc=0\nmkdir -p -- \"$work/tmp\"\nTMPDIR=\"$work/tmp\" PATH=\"$bin:$PATH\" GHOST_WISPR_PI_ENV=\"$repo/deploy/pi/test-pi.env\" GHOST_WISPR_TAILSCALE_SOCKET=\"$TEST_SOCKET\" \\\n  GHOST_WISPR_JOIN_POLL_S=0.1 GHOST_WISPR_JOIN_TTS=\"$work/badtts --stdout\" GHOST_WISPR_JOIN_FILLER_S=1 \\\n  timeout 600 bash \"$repo/deploy/pi/accept-agent-join.sh\" --tell-agent \"${ids[0]}\" --window 2 >\"$work/out\" 2>&1 </dev/null || rc=$?\nwant_rc 2\nwant_line '^UNKNOWN: tell_agent: the speech synthesizer .* printed no WAV file for the ask clip$'\ncmp -s -- \"$work/env.before\" \"$deploy/.env\" || fail 'the run changed .env'\n[[ -z $(python3 \"$FAKE\" read | jq -r '.systemctl | join(\" \")') ]] || fail 'the unit was restarted'\n",
+  "fake": [
+   [
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n",
+    "    if \"agent-joins-late\" in flags:\n        agents[ids[7]][\"behaviour\"][\"delay\"] = 1.5\n    if \"tell-never-leaves\" in flags:\n        agents[ids[0]][\"behaviour\"][\"leaves\"] = False\n    if \"skill-substring\" in flags:\n        agents[ids[5]][\"skill_name\"] = \"ghost-wispr-old\"\n"
+   ],
+   [
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n",
+    "                if not has(s, \"no-log\"):\n                    log_read(s, q.get(\"reader\", \"\"), sid, int(q.get(\"since\", \"0\")), int(q.get(\"until\", \"0\")), now)\n                marker_reader = q.get(\"reader\", \"\").startswith(\"accept-agent-join-marker-\")\n                if has(s, \"marker-read-500\") and marker_reader:\n                    return 500, {\"error\": \"get segments\"}\n                if has(s, \"probe-read-500\") and not marker_reader and q.get(\"reader\", \"\") not in s[\"agents\"]:\n                    return 500, {\"error\": \"get segments\"}\n"
+   ],
+   [
+    "            print(\"ghost-wispr\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n",
+    "            print(a.get(\"skill_name\", \"ghost-wispr\") + \"\\tUse when asked to join, listen to or leave a meeting that Ghost Wispr records.\")\n"
+   ],
+   [
+    "            if rest == \"/joined-agents\":\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n",
+    "            if rest == \"/joined-agents\":\n                if has(s, \"slow-reads\"):\n                    time.sleep(2.5)\n                if has(s, \"no-route\"):\n                    return 404, {\"error\": \"not found\"}\n"
+   ],
+   [
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n",
+    "        s[\"journal_reads\"] = s.get(\"journal_reads\", 0) + 1\n        if has(s, \"slow-reads\"):\n            time.sleep(2.5)\n"
+   ]
+  ],
+  "mutants": [
+   "L04b_tts_wav_check_skipped"
+  ],
+  "tell": false
+ }
+}

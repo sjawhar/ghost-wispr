@@ -1,0 +1,518 @@
+{
+ "L01_request_clip_not_played": [
+  [
+   "      PLAY) play ask ;;\n",
+   "      PLAY) say played --arg clip ask --argjson ms 0 ;;\n"
+  ]
+ ],
+ "L02b_not_listed_verdict_dropped": [
+  [
+   "    check_failed \"tell_agent: $tell is not in the list of agents that listen to $meeting within $window s of the request\"\n",
+   "    note \"tell_agent: $tell is not in the list of agents that listen to $meeting within $window s of the request\"\n"
+  ]
+ ],
+ "L03_filler_not_played": [
+  [
+   "  elif (($? > 128)); then\n    play filler\n",
+   "  elif (($? > 128)); then\n    :\n"
+  ]
+ ],
+ "L04b_tts_wav_check_skipped": [
+  [
+   "  [[ $(head -c 4 \"$work/$1.wav\") == RIFF && $(head -c 12 \"$work/$1.wav\" | tail -c 4) == WAVE ]] \\\n    || unknown \"tell_agent: the speech synthesizer",
+   "  true \\\n    || unknown \"tell_agent: the speech synthesizer"
+  ]
+ ],
+ "L04c_tts_command_not_required": [
+  [
+   "[[ -z $tell ]] || needed+=(\"${tts_command[0]}\")\n",
+   ":\n"
+  ]
+ ],
+ "L05a_env_not_restored": [
+  [
+   "  if replace_env <\"$saved\" && cmp -s -- \"$saved\" \"$env_file\"; then\n",
+   "  if true; then\n"
+  ]
+ ],
+ "L05b_term_exit_skips_cleanup": [
+  [
+   "  done\n  stop_loopback\n  rm -rf -- \"$work\"\n",
+   "  done\n  rm -rf -- \"$work\"\n"
+  ]
+ ],
+ "L05c_kill_eof_skips_cleanup": [
+  [
+   "  else\n    break\n  fi\ndone\nexit 0\n",
+   "  else\n    trap - EXIT\n    exit 0\n  fi\ndone\nexit 0\n"
+  ]
+ ],
+ "L05d_unit_not_started": [
+  [
+   "  if service start; then\n",
+   "  if true; then\n"
+  ]
+ ],
+ "L06_cleanup_fail_not_failing": [
+  [
+   "  [[ $loop_failed == false ]] || failed=true\n",
+   "  :\n"
+  ]
+ ],
+ "L07a_session_not_deleted": [
+  [
+   "    if delete_session \"$id\"; then\n",
+   "    if true; then\n"
+  ]
+ ],
+ "L07b_left_sessions_not_checked": [
+  [
+   "      ! grep -Fxq -- \"$id\" <<<\"$after\" || left+=(\"$id\")\n",
+   "      :\n"
+  ]
+ ],
+ "L07c_deletes_earlier_sessions": [
+  [
+   "      [[ -z $id ]] || grep -Fxq -- \"$id\" <<<\"$before\" || ids+=(\"$id\")\n",
+   "      [[ -z $id ]] || ids+=(\"$id\")\n"
+  ]
+ ],
+ "L07d_drive_folder_not_deleted": [
+  [
+   "    elif drive_delete \"$folder\"; then\n",
+   "    elif true; then\n"
+  ]
+ ],
+ "L08_listed_before_not_detected": [
+  [
+   "  ! listening \"$tell\" \\\n    || unknown \"tell_agent: $tell is in the list of agents that listen to $meeting before the driver played its request",
+   "  true \\\n    || unknown \"tell_agent: $tell is in the list of agents that listen to $meeting before the driver played its request"
+  ]
+ ],
+ "L09a_active_session_not_refused": [
+  [
+   "[[ -z $active ]] || unchanged \"the unit records $active: the run starts only while the unit records no session\"\n",
+   ":\n"
+  ]
+ ],
+ "L09b_capture_on_not_refused": [
+  [
+   "[[ $capture == paused || $capture == listening ]] \\\n  || unchanged \"capture is",
+   "true \\\n  || unchanged \"capture is"
+  ]
+ ],
+ "L10_speaker_not_on_loopback": [
+  [
+   "  printf '%s\\n' \"$mic\" \"$speaker\"\n",
+   "  printf '%s\\n' \"$mic\"\n"
+  ]
+ ],
+ "L11_no_pause_in_cleanup": [
+  [
+   "      if api_post /api/pause; then\n",
+   "      if true; then\n"
+  ]
+ ],
+ "M01_run_joined_ignores_list": [
+  [
+   "    if [[ -z ${joined_at[$session]} ]] && listening \"$session\"; then\n",
+   "    if [[ -z ${joined_at[$session]} ]]; then\n"
+  ]
+ ],
+ "M02_run_read_any_reader": [
+  [
+   "        if [[ $reader == \"$session\" && $rsession == \"$meeting\" ]]; then\n",
+   "        if [[ $rsession == \"$meeting\" ]]; then\n"
+  ]
+ ],
+ "M03_run_read_any_meeting": [
+  [
+   "        if [[ $reader == \"$session\" && $rsession == \"$meeting\" ]]; then\n",
+   "        if [[ $reader == \"$session\" ]]; then\n"
+  ]
+ ],
+ "M04_run_leave_ignores_list": [
+  [
+   "    if listening \"$session\"; then\n      pending=$((pending + 1))\n",
+   "    if false; then\n      pending=$((pending + 1))\n"
+  ]
+ ],
+ "M05a_list_keeps_left_rows": [
+  [
+   ".[] | select(.left_at == null) | .agent | tostring",
+   ".[] | .agent | tostring"
+  ]
+ ],
+ "M05b_run_joined_counts_any_row": [
+  [
+   "    if [[ -z ${joined_at[$session]} ]] && listening \"$session\"; then\n",
+   "    if [[ -z ${joined_at[$session]} ]] && jq -e --arg a \"$session\" 'any(.[]; .agent == $a)' <<<\"$http_body\" >/dev/null; then\n"
+  ]
+ ],
+ "M06_control_list_wait_always_true": [
+  [
+   "\n  listening \"$probe_session\"\n}\n",
+   "\n  true\n}\n"
+  ]
+ ],
+ "M07_control_log_wait_always_true": [
+  [
+   "  grep -Fxq -- \"$probe_session\"$'\\t'\"$meeting\" \"$work/reads\"\n",
+   "  true\n"
+  ]
+ ],
+ "M08_control_leave_wait_always_true": [
+  [
+   "  ! listening \"$probe_session\"\n",
+   "  true\n"
+  ]
+ ],
+ "M09_negctl_list_ignored": [
+  [
+   "    listening \"$control\" && joined=true\n",
+   "    :\n"
+  ]
+ ],
+ "M10_negctl_log_ignored": [
+  [
+   "      [[ $reader == \"$control\" ]] && read=true\n",
+   "      :\n"
+  ]
+ ],
+ "M11_negctl_marker_not_required": [
+  [
+   "  [[ $marked == true ]] \\\n    || unknown \"negative control: the unit's journal since the join request shows no read by the driver's marker $marker, so the read of the journal saw nothing of the window\"\n",
+   "  :\n"
+  ]
+ ],
+ "M12_p1_missing_host_passes": [
+  [
+   "    precondition_fails \"$2 prints no GHOST_WISPR_HOST\"\n",
+   "    pass \"precondition: $2 prints GHOST_WISPR_HOST\"\n"
+  ]
+ ],
+ "M13_p1_other_host_passes": [
+  [
+   "  elif [[ $value != \"$unit_address\" ]]; then\n",
+   "  elif false; then\n"
+  ]
+ ],
+ "M14_p2_pin_not_checked": [
+  [
+   "  if [[ $current != \"$catalog_pin\" ]]; then\n",
+   "  if false; then\n"
+  ]
+ ],
+ "M15_p2_start_after_pin_not_checked": [
+  [
+   "  elif ((started >= pinned_ms)); then\n",
+   "  elif true; then\n"
+  ]
+ ],
+ "M16_p2_skill_not_checked": [
+  [
+   "  if grep -Eq \"^$skill([[:space:]]|\\$)\" <<<\"$value\"; then\n",
+   "  if true; then\n"
+  ]
+ ],
+ "M16b_p2_skill_match_unanchored": [
+  [
+   "  if grep -Eq \"^$skill([[:space:]]|\\$)\" <<<\"$value\"; then\n",
+   "  if grep -Eq \"$skill\" <<<\"$value\"; then\n"
+  ]
+ ],
+ "M17_p2_control_skill_not_checked": [
+  [
+   "  ! grep -Eq \"^$skill([[:space:]]|\\$)\" <<<\"$value\" \\\n",
+   "  true \\\n"
+  ]
+ ],
+ "M18_p3_release_not_checked": [
+  [
+   "  if git -C \"$repo_root\" merge-base --is-ancestor \"$driver_rev\" \"$unit_rev\"; then\n",
+   "  if true; then\n"
+  ]
+ ],
+ "M19_p4_list_route_not_checked": [
+  [
+   "    precondition_fails \"$list_error\"\n",
+   "    pass \"precondition: the list answers\"\n"
+  ]
+ ],
+ "M19b_p4_recording_not_checked": [
+  [
+   "  [[ -n $recording ]] || refuse 'the unit records no meeting",
+   "  true || refuse 'the unit records no meeting"
+  ]
+ ],
+ "M19c_p4_test_session_not_refused": [
+  [
+   "  [[ $test_flag == false ]] \\\n    || refuse \"the unit records $recording, a test session",
+   "  true \\\n    || refuse \"the unit records $recording, a test session"
+  ]
+ ],
+ "M20_no_refusal_after_failed_precondition": [
+  [
+   "[[ $precondition_failed == false ]] || refuse 'a precondition failed",
+   "true || refuse 'a precondition failed"
+  ]
+ ],
+ "M21_same_meeting_not_checked": [
+  [
+   "same_meeting() {\n  read_status\n",
+   "same_meeting() {\n  return 0\n  read_status\n"
+  ]
+ ],
+ "M22_driver_changes_not_checked": [
+  [
+   "  [[ -z $(git -C \"$repo_root\" status --porcelain --untracked-files=no -- deploy/pi 2>/dev/null) ]] \\\n",
+   "  true \\\n"
+  ]
+ ],
+ "M22b_revisions_line_wrong_driver": [
+  [
+   "  printf 'REVISIONS: driver %s unit %s\\n' \"$driver_rev\" \"$unit_rev\"\n",
+   "  printf 'REVISIONS: driver %s unit %s\\n' \"$unit_rev\" \"$unit_rev\"\n"
+  ]
+ ],
+ "M23_reviewer_not_refused": [
+  [
+   "  if jq -e '([.title // \"\"] + (.roles // [])) | map(test(\"reviewer\"; \"i\")) | any' >/dev/null <<<\"$record\"; then\n",
+   "  if false; then\n"
+  ]
+ ],
+ "M24_not_live_not_refused": [
+  [
+   "  [[ $(jq -r '.state // \"\"' <<<\"$record\") == live ]] \\\n",
+   "  true \\\n"
+  ]
+ ],
+ "M25_no_delivery_not_refused": [
+  [
+   "    *) refuse \"agent session $1 advertises neither steer nor aside (${capabilities:-nothing}), so Dispatch cannot send it a request\" ;;\n",
+   "    *) delivery[$1]=steer ;;\n"
+  ]
+ ],
+ "M25b_aside_only_gets_steer": [
+  [
+   "    *' aside '*) delivery[$1]=aside ;;\n",
+   "    *' aside '*) delivery[$1]=steer ;;\n"
+  ]
+ ],
+ "M26_already_listening_not_refused": [
+  [
+   "  ! listening \"$session\" || refuse",
+   "  true || refuse"
+  ]
+ ],
+ "M27_agents_total_not_checked": [
+  [
+   "  ((${#agents[@]} == groups_wanted * per_group)) \\\n",
+   "  true \\\n"
+  ]
+ ],
+ "M28_agents_per_group_not_checked": [
+  [
+   "    ((count == per_group)) || refuse",
+   "    true || refuse"
+  ]
+ ],
+ "M29_group_count_not_checked": [
+  [
+   "  ((count == groups_wanted)) || refuse",
+   "  true || refuse"
+  ]
+ ],
+ "M30_repeated_agent_not_refused": [
+  [
+   "    [[ -z ${group_of[$session]+set} ]] || refuse \"the agents file names agent session $session twice\"\n",
+   "    true || refuse \"the agents file names agent session $session twice\"\n"
+  ]
+ ],
+ "M31_dispatch_send_failure_ignored": [
+  [
+   "    || unknown \"Dispatch did not send agent session $1 \\\"$2\\\": $(tail -n 1 \"$work/send.err\")\"\n",
+   "    || true\n"
+  ]
+ ],
+ "M32_finish_fail_exits_0": [
+  [
+   "    printf 'RESULT: FAIL (driver %s, unit %s)\\n' \"$driver_rev\" \"$unit_rev\"\n    exit 1\n",
+   "    printf 'RESULT: FAIL (driver %s, unit %s)\\n' \"$driver_rev\" \"$unit_rev\"\n    exit 0\n"
+  ]
+ ],
+ "M33_clock_read_in_subshell": [
+  [
+   "  pi_now\n  control_since=$pi_now_s\n",
+   "  control_since=$(pi_now; printf '%s' \"$pi_now_s\")\n"
+  ]
+ ],
+ "M34_tell_leave_not_judged": [
+  [
+   "  ! listening \"$tell\"\n}\n",
+   "  true\n}\n"
+  ]
+ ],
+ "M36_tell_list_always_true": [
+  [
+   "\n  listening \"$tell\"\n}\n",
+   "\n  true\n}\n"
+  ]
+ ],
+ "M38_control_read_status_not_checked": [
+  [
+   "  [[ $code == 200 ]] || fail \"control: the read of a range of $meeting as $probe_session answered $code; the check stops\"\n",
+   "  true || fail \"control: the read of a range of $meeting as $probe_session answered $code; the check stops\"\n"
+  ]
+ ],
+ "M39_marker_read_status_not_checked": [
+  [
+   "  [[ $code == 200 ]] || unknown \"negative control: the driver's marker read of a range of $meeting answered $code\"\n",
+   "  true || unknown \"negative control: the driver's marker read of a range of $meeting answered $code\"\n"
+  ]
+ ],
+ "M40_run_reads_counted_since_control": [
+  [
+   "  journal_reads \"$run_since\" >\"$work/reads\"\n",
+   "  journal_reads \"$control_since\" >\"$work/reads\"\n"
+  ]
+ ],
+ "M43_control_list_failure_does_not_stop": [
+  [
+   "    || fail \"control: the test Envoy session $probe_session sent the voice JOIN and is not in the list",
+   "    || check_failed \"control: the test Envoy session $probe_session sent the voice JOIN and is not in the list"
+  ]
+ ],
+ "M44_negctl_list_failure_does_not_stop": [
+  [
+   "    fail \"negative control: $control, which lacks the skill, was in the list",
+   "    check_failed \"negative control: $control, which lacks the skill, was in the list"
+  ]
+ ],
+ "M45_runs_count_ignored": [
+  [
+   "for ((run = 1; run <= runs; run++)); do\n",
+   "for ((run = 1; run <= 1; run++)); do\n"
+  ]
+ ],
+ "M46_negctl_looks_once": [
+  [
+   "    [[ $last == false ]] || break\n    sleep \"$poll_s\"\n",
+   "    break\n    sleep \"$poll_s\"\n"
+  ]
+ ],
+ "M46b_negctl_no_read_after_window": [
+  [
+   "    ((SECONDS < deadline)) || last=true\n",
+   "    ((SECONDS < deadline)) || break\n"
+  ]
+ ],
+ "M47_journal_failure_ignored_on_pi": [
+  [
+   "((codes[0] == 0)) || exit \"${codes[0]}\"\n",
+   "true\n"
+  ]
+ ],
+ "M49_unknown_not_on_out_fd": [
+  [
+   "  printf 'UNKNOWN: %s\\n' \"$*\" >&\"$out_fd\"\n  exit 2\n",
+   "  printf 'UNKNOWN: %s\\n' \"$*\"\n  exit 2\n"
+  ]
+ ],
+ "M51_no_leave_when_driver_stops": [
+  [
+   "  for session in \"${!asked[@]}\"; do\n",
+   "  for session in; do\n"
+  ]
+ ],
+ "N01_open_session_no_limit": [
+  [
+   "  ((SECONDS < deadline)) \\\n    || failed \"the unit opened no recorder session",
+   "  true \\\n    || failed \"the unit opened no recorder session"
+  ]
+ ],
+ "N02a_voice_off_not_checked": [
+  [
+   "if [[ -n $voice_off ]]; then\n",
+   "if false; then\n"
+  ]
+ ],
+ "N02b_voice_not_built_is_a_fail": [
+  [
+   "  [[ $voice_off != *'not in this build'* ]] || error \"this build refuses the voice: $voice_off\"\n",
+   "  :\n"
+  ]
+ ],
+ "N03a_first_restart_paused_not_checked": [
+  [
+   "jq -e '.paused == true' >/dev/null 2>&1 <<<\"$status_json\" || failed \"$unit did not start paused\"",
+   "true || failed \"$unit did not start paused\""
+  ]
+ ],
+ "N03b_cleanup_restart_paused_not_checked": [
+  [
+   "  if wait_answer \"$restart_s\" && jq -e '.paused == true' >/dev/null 2>&1 <<<\"$status_json\"; then\n",
+   "  if wait_answer \"$restart_s\"; then\n"
+  ]
+ ],
+ "N04_pause_only_with_a_session": [
+  [
+   "    if jq -e '.paused == false' >/dev/null 2>&1 <<<\"$status_json\"; then\n",
+   "    if [[ -n $(field '.active_session_id // \"\" | strings') ]]; then\n"
+  ]
+ ],
+ "N05_capture_state_not_written_back": [
+  [
+   "  elif value=$(capture_state_in \"$db\" \"$saved_state\" 2>/dev/null) && [[ $value == \"$saved_state\" ]]; then\n",
+   "  elif value=$saved_state; then\n"
+  ]
+ ],
+ "N06_listening_refused": [
+  [
+   "[[ $capture == paused || $capture == listening ]] \\\n",
+   "[[ $capture == paused ]] \\\n"
+  ]
+ ],
+ "N07_any_saved_state_accepted": [
+  [
+   "[[ $saved_state == 1 || $saved_state == 2 ]] \\\n  || unchanged",
+   "true \\\n  || unchanged"
+  ]
+ ],
+ "N08_never_synced_session_waited_on": [
+  [
+   "    [[ -z $never ]] || return 0\n",
+   "    :\n"
+  ]
+ ],
+ "N09_loopback_not_checked": [
+  [
+   "grep -q '^card [0-9]*: Loopback ' <<<\"$cards\" \\\n",
+   "true \\\n"
+  ]
+ ],
+ "N10_pi_commands_not_checked": [
+  [
+   "  command -v \"$command\" >/dev/null || unchanged \"the Pi has no $command\"\n",
+   "  :\n"
+  ]
+ ],
+ "N11_mic_left_on_loopback_not_checked": [
+  [
+   "  elif grep -Fqx -- \"$mic\" <<<\"$environment\" && ! grep -Eq \"^[[:space:]]*(export[[:space:]]+)?$mic\\$\" \"$saved\"; then\n",
+   "  elif false; then\n"
+  ]
+ ],
+ "N12_filler_not_repeated_before_session": [
+  [
+   "  if ((SECONDS - spoke >= filler_s)); then\n    play filler\n",
+   "  if false; then\n    play filler\n"
+  ]
+ ],
+ "N14_pi_fail_reported_as_unknown": [
+  [
+   "    fail) fail \"tell_agent: on the Pi, $(jq -r '.error' <<<\"$loop_json\")\" ;;\n",
+   "    fail) unknown \"tell_agent: on the Pi, $(jq -r '.error' <<<\"$loop_json\")\" ;;\n"
+  ]
+ ]
+}
