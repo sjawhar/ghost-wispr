@@ -224,7 +224,8 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 // if, once the fact says no meeting stores the exchange's words, it or a later
 // call runs or is recorded instead of being refused, or the journal does not
 // say that the exchange's timing lines name no session. It also fails if a
-// call that the voice withdrew while it waited runs once the session starts.
+// call that the voice withdrew while it waited runs once the session starts,
+// or has no row, cancelled, in that session.
 func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -293,6 +294,16 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 				t.Errorf("call %q ran, want c2 alone: the voice withdrew c1", call.ID)
 			}
 			never(t, "a second call ran", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 1 })
+			cancelled := func() (n int) {
+				for _, row := range r.rec.rows("call") {
+					if row.SessionID == "sess-2" && row.Status == string(tools.StatusCancelled) {
+						n++
+					}
+				}
+				return n
+			}
+			eventually(t, "the withdrawn call's row, cancelled, in sess-2", func() bool { return cancelled() == 1 })
+			never(t, "a second cancelled row", 100*time.Millisecond, func() bool { return cancelled() > 1 })
 		})
 	}
 }

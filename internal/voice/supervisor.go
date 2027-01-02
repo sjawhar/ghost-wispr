@@ -3812,7 +3812,10 @@ func (l *Loop) startWaitingLocked(ex *loopExchange) {
 	waiting := ex.waiting
 	ex.waiting = nil
 	for _, c := range waiting {
-		if !c.settled {
+		// A call the voice withdrew while it waited gets its row, cancelled,
+		// and does not run (startCallLocked); any other settled call was
+		// answered.
+		if !c.settled || c.cancelled {
 			l.startOrRefuseLocked(c)
 		}
 	}
