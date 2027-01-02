@@ -161,7 +161,7 @@ const tellWatch = `{"agent":"watcher","text":"Stop the watch."}`
 
 // TestAMessageGoesOutWithNoYes fails if a message the voice sends, with no
 // word of Sami's after it and the voice saying nothing first, does not
-// reach the agent and come back to the voice as done (INFRA-10431).
+// reach the agent and come back to the voice as done.
 func TestAMessageGoesOutWithNoYes(t *testing.T) {
 	s := newStandIn()
 	conv, _ := testCall(t, testFunctions(t, s))
@@ -353,7 +353,7 @@ func TestUndoLeavesOutReads(t *testing.T) {
 	s.mu.Lock()
 	s.beforeRead = func(string) { <-release }
 	s.mu.Unlock()
-	conv.call("c2", "dispatch_api", `{"method":"get","path":"/api/v1/people"}`)
+	conv.call("c2", "dispatch_api", `{"method":"get","path":"/api/v2/users"}`)
 	conv.call("c3", "undo", `{}`)
 	if r := conv.answer(t, "c3"); r.Status != tools.StatusOK {
 		t.Errorf("undo = %+v, want the comment taken back", r)

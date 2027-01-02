@@ -203,6 +203,7 @@ func (f *Functions) watchReplies(id string, to Agent) {
 	ticker := time.NewTicker(f.cfg.ReplyPoll)
 	defer ticker.Stop()
 	end := time.After(f.cfg.ReplyWatch)
+	failure := ""
 	for {
 		select {
 		case <-f.ctx.Done():
@@ -215,8 +216,13 @@ func (f *Functions) watchReplies(id string, to Agent) {
 		replies, err := f.cfg.Dispatch.Replies(ctx, id)
 		cancel()
 		if err != nil {
+			if err.Error() != failure {
+				failure = err.Error()
+				f.logf("phone: cannot read the replies to message %s, and goes on trying: %v", id, err)
+			}
 			continue
 		}
+		failure = ""
 		for _, r := range replies {
 			f.mu.Lock()
 			seen := f.seen[r.ID]

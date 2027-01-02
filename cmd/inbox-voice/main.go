@@ -1,7 +1,7 @@
 // Command inbox-voice is Ghost Wispr's voice on a phone, for one person's
-// agents (INFRA-10431): a page served behind tailscale serve, a voice
-// (Deepgram's Voice Agent or GPT-Live), the function set's Dispatch reads
-// and the functions of internal/voice/phone, which act as that person.
+// agents: a page served behind tailscale serve, a voice (Deepgram's Voice
+// Agent or GPT-Live), the function set's Dispatch reads and the functions of
+// internal/voice/phone, which act as that person.
 //
 // What the voice is told and can do, its engine and its models are the voice
 // section of its configuration (GHOST_WISPR_CONFIG, such as
@@ -143,10 +143,12 @@ func run() error {
 	dispatchURL, token := cfg.Voice.DispatchURL, cfg.DispatchToken
 	d := phone.NewDispatch(dispatchURL, token, nil)
 	d.Assignee = cmp.Or(strings.TrimSpace(os.Getenv("INBOX_ASSIGNEE")), "me")
+	d.UserAgent = "inbox-voice/" + revision
 	records, err := dispatch.NewClient(dispatchURL, token, nil)
 	if err != nil {
 		return err
 	}
+	records.UserAgent = d.UserAgent
 	signIn := providers.New(cfg, providers.Options{})
 	var projectKeys atomic.Value
 	review := func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {

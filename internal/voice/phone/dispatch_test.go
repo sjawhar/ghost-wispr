@@ -1,0 +1,353 @@
+package phone
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+)
+
+// dispatchAt is a client of a Dispatch that answers with serve.
+func dispatchAt(t *testing.T, serve http.HandlerFunc) *Dispatch {
+	t.Helper()
+	srv := httptest.NewServer(serve)
+	t.Cleanup(srv.Close)
+	return NewDispatch(srv.URL, "token", nil)
+}
+
+// answerOf is the answer of production recorded in testdata/name, its personal
+// data replaced.
+func answerOf(t *testing.T, name string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer map[string]any
+	if err := json.Unmarshal(data, &answer); err != nil {
+		t.Fatal(err)
+	}
+	return answer
+}
+
+// TestAListIsWholeOrAnError fails if a list that lacks its rows, or that ends
+// before its total, is read as a short list. The control: the same answer as
+// it was given is read in full.
+func TestAListIsWholeOrAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		answer     map[string]any
+		rows       int
+		read       func(*Dispatch) (int, error)
+	}{
+		{"agents", "/api/v2/agents", answerOf(t, "agents.json"), 2, func(d *Dispatch) (int, error) {
+			rows, err := d.Agents(t.Context())
+			return len(rows), err
+		}},
+		{"inbox", "/api/v2/me/inbox", answerOf(t, "inbox.json"), 6, func(d *Dispatch) (int, error) {
+			rows, err := d.Inbox(t.Context())
+			return len(rows), err
+		}},
+		{"routes", "/api/v2", answerOf(t, "routes.json"), 1, func(d *Dispatch) (int, error) {
+			f := NewFunctions(&FunctionsConfig{Dispatch: d, Logf: t.Logf})
+			defer f.Close()
+			r := f.dispatchRoutes(t.Context(), &tools.Call{Args: json.RawMessage(`{"query":"everyone who has signed in"}`)})
+			if r.Status != tools.StatusOK {
+				return 0, fmt.Errorf("dispatch_routes: %+v", r)
+			}
+			return strings.Count(r.Output, `"/api/v2/users"`), nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := tc.answer
+			d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					refuse(w, http.StatusNotFound, "NO_ROUTE")
+					return
+				}
+				if r.URL.Query().Get("offset") != "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": answer["total"]})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(answer)
+			})
+			if rows, err := tc.read(d); err != nil || rows != tc.rows {
+				t.Fatalf("control: %d rows and %v, want %d", rows, err, tc.rows)
+			}
+			items := answer["items"].([]any)
+			answer["total"] = len(items) + 1
+			if rows, err := tc.read(d); err == nil {
+				t.Errorf("a list that ends before its total gave %d rows and no error", rows)
+			}
+			answer["total"] = len(items)
+			delete(answer, "items")
+			if rows, err := tc.read(d); err == nil {
+				t.Errorf("an answer without its list gave %d rows and no error", rows)
+			}
+		})
+	}
+}
+
+// TestEveryAgentIsRead fails if an agent on a later page is left out, or if
+// the agents do not come in the order of when they were last seen.
+func TestEveryAgentIsRead(t *testing.T) {
+	agents := []Agent{{SessionID: "a", LastSeen: 1}, {SessionID: "b", LastSeen: 3}, {SessionID: "c", LastSeen: 2}, {SessionID: "d", LastSeen: 3}}
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		offset := 0
+		_, _ = fmt.Sscan(r.URL.Query().Get("offset"), &offset)
+		if r.URL.Path != "/api/v2/agents" || r.URL.Query().Get("limit") != "200" {
+			refuse(w, http.StatusNotFound, "NO_ROUTE")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": agents[offset:min(offset+2, len(agents))], "total": len(agents)})
+	})
+	got, err := d.Agents(t.Context())
+	var order []string
+	for _, a := range got {
+		order = append(order, a.SessionID)
+	}
+	if err != nil || !slices.Equal(order, []string{"b", "d", "c", "a"}) {
+		t.Errorf("agents = %q, %v, want b, d, c and a", order, err)
+	}
+}
+
+// TestTheInboxGivesTheMostUrgentFirst fails if the Inbox holds a thread or an
+// ask whose turn is an agent's, if it asks for another person's, or if an ask
+// does not stand by the priority that its issue resolves to, and then by its
+// latest activity. The ask that Dispatch gives last inherits the most urgent
+// priority. Nor may an ask without its thread pass for one that nobody replied
+// to, or an entry without its ask for no entry.
+func TestTheInboxGivesTheMostUrgentFirst(t *testing.T) {
+	answer := answerOf(t, "inbox.json")
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); r.URL.Path != "/api/v2/me/inbox" || q.Get("waiting_on") != "lee@example.test" || !slices.Equal(q["type"], []string{"question", "decision", "approval"}) {
+			t.Errorf("asked for %s", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(answer)
+	})
+	d.Assignee = "lee@example.test"
+	got, err := d.Inbox(t.Context())
+	var order []string
+	for i := range got {
+		order = append(order, got[i].ID)
+	}
+	if want := []string{"inherits-0", "own-1", "own-1-older", "own-3", "none", "none-on-a-document"}; err != nil || !slices.Equal(order, want) {
+		t.Fatalf("inbox = %q, %v, want %q", order, err, want)
+	}
+	if got[0].Title() != "Broken latch" || len(got[3].Thread.Replies) != 2 || len(got[5].Approval.Docs()) != 2 || got[5].EditedAt == nil {
+		t.Errorf("inbox = %+v, want each ask with its title, replies, documents and last edit", got)
+	}
+	first := answer["items"].([]any)[0].(map[string]any)
+	delete(first["ask"].(map[string]any), "thread")
+	if got, err := d.Inbox(t.Context()); err == nil {
+		t.Errorf("an ask without its thread gave %+v and no error", got)
+	}
+	delete(first, "ask")
+	if got, err := d.Inbox(t.Context()); err == nil {
+		t.Errorf("an entry without its ask gave %+v and no error", got)
+	}
+}
+
+// TestARefusedInboxIsNotAnEmptyOne fails if the voice, whose token may not
+// read the Inbox, is told that no ask waits.
+func TestARefusedInboxIsNotAnEmptyOne(t *testing.T) {
+	f := NewFunctions(&FunctionsConfig{Logf: t.Logf, Dispatch: dispatchAt(t, func(w http.ResponseWriter, _ *http.Request) {
+		refuse(w, http.StatusForbidden, "OAUTH_SCOPE_REQUIRED")
+	})})
+	defer f.Close()
+	if r := f.inbox(t.Context(), &tools.Call{}); r.Status == tools.StatusOK || !strings.Contains(r.Output, "OAUTH_SCOPE_REQUIRED") || strings.Contains(r.Output, `"count"`) {
+		t.Errorf("inbox = %+v, want the refusal", r)
+	}
+}
+
+// TestAnAskComesWithItsThread fails if an ask is read without the replies or
+// the answer in its thread, or if an answer without them passes for an ask that
+// nobody replied to.
+func TestAnAskComesWithItsThread(t *testing.T) {
+	answer := answerOf(t, "ask.json")
+	answer["thread"].(map[string]any)["replies"] = []any{map[string]any{"author": map[string]any{"kind": "session", "id": "s"}, "body": "Why?"}}
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/asks/ask-1" || r.URL.Query().Get("include") != "thread" {
+			refuse(w, http.StatusNotFound, "NO_ROUTE")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(answer)
+	})
+	a, err := d.ReadAsk(t.Context(), "ask-1")
+	if err != nil || a.ID != answer["id"] || a.Title() != "text 18" || len(a.Options) != 2 || a.Answer == nil || *a.Answer.At != "2026-12-23T09:50:56.428838Z" ||
+		len(a.Thread.Replies) != 1 || a.Thread.Replies[0].Body != "Why?" {
+		t.Fatalf("ask = %+v, %v", a, err)
+	}
+	for _, member := range []string{"thread", "id"} {
+		delete(answer, member)
+		if a, err := d.ReadAsk(t.Context(), "ask-1"); err == nil {
+			t.Errorf("an answer without its %s gave %+v and no error", member, a)
+		}
+	}
+}
+
+// TestTheRepliesToAMessageAreRead fails if an agent's reply is left out, or if
+// an answer without the replies passes for a message that nobody replied to.
+func TestTheRepliesToAMessageAreRead(t *testing.T) {
+	answer := answerOf(t, "comment.json")
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/comments/msg-1" {
+			refuse(w, http.StatusNotFound, "NO_ROUTE")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(answer)
+	})
+	replies, err := d.Replies(t.Context(), "msg-1")
+	if err != nil || len(replies) != 2 || replies[0].Body != "text 9" || replies[0].Author.Origin.SessionTitle != "text 8" {
+		t.Fatalf("replies = %+v, %v, want the two of the recorded thread", replies, err)
+	}
+	answer["replies"] = []any{}
+	if replies, err := d.Replies(t.Context(), "msg-1"); err != nil || len(replies) != 0 {
+		t.Errorf("control: a message with no reply gave %+v, %v", replies, err)
+	}
+	delete(answer, "replies")
+	if replies, err := d.Replies(t.Context(), "msg-1"); err == nil {
+		t.Errorf("an answer without its replies gave %+v and no error", replies)
+	}
+}
+
+// TestAVersionWithoutItsTextIsAnError fails if an answer that holds no text
+// passes for an empty document, whose every line the voice would call removed.
+func TestAVersionWithoutItsTextIsAnError(t *testing.T) {
+	answer := `{"number":2,"markdown":"Ship it."}`
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/artifacts/doc-1/versions/2" {
+			refuse(w, http.StatusNotFound, "NO_ROUTE")
+			return
+		}
+		_, _ = io.WriteString(w, answer)
+	})
+	if text, err := d.VersionText(t.Context(), "doc-1", 2); err != nil || text != "Ship it." {
+		t.Fatalf("version 2 = %q, %v", text, err)
+	}
+	answer = `{"number":2}`
+	if text, err := d.VersionText(t.Context(), "doc-1", 2); err == nil {
+		t.Errorf("an answer without its text gave %q and no error", text)
+	}
+}
+
+// TestTheLatestAttemptSaysWhatBecameOfAMessage fails if the state of a message
+// is not that of its last delivery attempt, in either form of the list: an entry
+// for each attempt, or one for each recipient with its attempts.
+func TestTheLatestAttemptSaysWhatBecameOfAMessage(t *testing.T) {
+	const attempts = `{"attempt":2,"state":"queued","error":null},{"attempt":1,"state":"failed","error":"no such session"}`
+	for _, deliveries := range []string{attempts, `{"id":"d1","target":"session:s","attempts":[` + attempts + `]}`} {
+		d := dispatchAt(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"id":"msg-1","body":"Stop.","deliveries":[`+deliveries+`]}`)
+		})
+		if sent, err := d.SendToAgent(t.Context(), "s", "Stop.", "steer", ""); err != nil || sent != (MessageSent{ID: "msg-1", State: "queued"}) {
+			t.Errorf("deliveries %s: sent = %+v, %v, want msg-1 queued", deliveries, sent, err)
+		}
+	}
+}
+
+// TestTheRequestsNameTheProgram fails if Dispatch's request log cannot tell
+// the phone voice's calls from another program's.
+func TestTheRequestsNameTheProgram(t *testing.T) {
+	var agent string
+	d := dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		agent = r.UserAgent()
+		_, _ = io.WriteString(w, `{}`)
+	})
+	d.UserAgent = "inbox-voice/abc1234"
+	if _, err := d.API(t.Context(), http.MethodGet, "/api/v2/me", nil); err != nil || agent != d.UserAgent {
+		t.Errorf("User-Agent = %q, %v, want %q", agent, err, d.UserAgent)
+	}
+}
+
+// TestRepliesThatCannotBeReadAreLogged fails if nothing says that the replies
+// to a message cannot be read, if each try says so again, or if the watch ends
+// there: a reply that can be read later still reaches the voice.
+func TestRepliesThatCannotBeReadAreLogged(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	var mu sync.Mutex
+	var logged []string
+	f.logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}
+	tries := 0
+	s.mu.Lock()
+	s.noReplies = func() { tries++ }
+	s.replies = []ConversationReply{{ID: "r1", Author: &Author{Kind: "session"}, Body: "The watch is stopped."}}
+	s.mu.Unlock()
+	notes := make(chan *Note, 4)
+	defer f.Listen(func(n *Note) bool { notes <- n; return true })()
+	call(t, f, "ask_agent", `{"agent":"Watcher","text":"Is the watch stopped?"}`)
+	waitFor(t, "three tries", func() bool { s.mu.Lock(); defer s.mu.Unlock(); return tries >= 3 })
+	mu.Lock()
+	if len(logged) != 1 || !strings.Contains(logged[0], "410") || !strings.Contains(logged[0], "msg-1") {
+		t.Errorf("logged %q, want one line that names the message and the refusal", logged)
+	}
+	mu.Unlock()
+	s.mu.Lock()
+	s.noReplies = nil
+	s.mu.Unlock()
+	waitFor(t, "the reply", func() bool {
+		select {
+		case n := <-notes:
+			return n.Kind == "agent_reply" && n.Text == "The watch is stopped."
+		default:
+			return false
+		}
+	})
+}
+
+// TestARefusalIsToldOnce fails if the voice is given a refusal a second time
+// as "the whole answer" when it holds only the members of every refusal, or if
+// it is not given the members that say more.
+func TestARefusalIsToldOnce(t *testing.T) {
+	const message = "The parent issue is done, so this one cannot go back to in progress before somebody opens the parent."
+	for _, tc := range []struct {
+		more  string
+		whole bool
+	}{{"", false}, {`,"issues":[{"key":"WORK-1","title":"The latch that does not work, and the door that it belongs to, in the front hall of the house"}]`, true}} {
+		s := newStandIn()
+		s.fail = func(w http.ResponseWriter, _ *http.Request) bool {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprintf(w, `{"type":"https://dispatch.example/docs/refusals#PARENT_STATUS_CONFLICT","title":"Conflict","status":409,"detail":%q,"code":"PARENT_STATUS_CONFLICT","error":%q%s}`, message, message, tc.more)
+			return true
+		}
+		r := call(t, testFunctions(t, s), "dispatch_api", `{"method":"PATCH","path":"/api/v2/issues/WORK-7","body":{"status":"in_progress"}}`)
+		if r.Status != tools.StatusRefused || !strings.Contains(r.Output, message) || strings.Contains(r.Output, "The whole answer") != tc.whole || strings.Contains(r.Output, "WORK-1") != tc.whole {
+			t.Errorf("refusal with %q = %+v, want the whole answer: %v", tc.more, r, tc.whole)
+		}
+	}
+}
+
+// TestDispatchAPIKeepsToTheServedAddresses fails if the voice can call an
+// address that Dispatch no longer serves, or is not told where to find the
+// right one. The control: an address under /api/v2 is called.
+func TestDispatchAPIKeepsToTheServedAddresses(t *testing.T) {
+	var asked []string
+	f := NewFunctions(&FunctionsConfig{Logf: t.Logf, Dispatch: dispatchAt(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		_, _ = io.WriteString(w, `{}`)
+	})})
+	defer f.Close()
+	for _, path := range []string{"/api/v1/issues/WORK-7", "/api/v2/../v1/issues/WORK-7", "/api/v20/issues", "/healthz"} {
+		r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"` + path + `"}`)})
+		if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "dispatch_routes") || len(asked) != 0 {
+			t.Errorf("%s = %+v and asked for %q, want it refused", path, r, asked)
+		}
+	}
+	if r := f.dispatchAPI(t.Context(), &tools.Call{Args: json.RawMessage(`{"method":"GET","path":"/api/v2/issues/WORK-7"}`)}); r.Status != tools.StatusOK || !slices.Equal(asked, []string{"/api/v2/issues/WORK-7"}) {
+		t.Errorf("control: %+v, asked for %q", r, asked)
+	}
+}

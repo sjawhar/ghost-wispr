@@ -131,11 +131,11 @@ func TestBothWritersFileOnceOnYesAndUndoThatIssue(t *testing.T) {
 		got := d.took()
 		var closed []string
 		for _, write := range got {
-			if strings.HasSuffix(write.Path, "/status-change") && write.Body["status"] == "done" {
+			if write.Method == http.MethodPatch && write.Body["status"] == "done" {
 				closed = append(closed, write.Path)
 			}
 		}
-		if !slices.Equal(closed, []string{"/issues/WORK-7/status-change"}) {
+		if !slices.Equal(closed, []string{"/issues/WORK-7"}) {
 			t.Fatalf("closed %q, want exactly the issue filed", closed)
 		}
 	})

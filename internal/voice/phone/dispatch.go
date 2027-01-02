@@ -2,6 +2,7 @@ package phone
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -141,22 +142,25 @@ func (a *Ask) AuthorSession() string {
 // idempotencyKey is the context key of a write's Idempotency-Key.
 type idempotencyKey struct{}
 
-// WithIdempotencyKey makes every POST under ctx carry key, so a write sent
-// again after a lost answer is made once.
+// WithIdempotencyKey makes every write under ctx but a delete carry key, so a
+// write sent again after a lost answer is made once.
 func WithIdempotencyKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, idempotencyKey{}, key)
 }
 
 // Dispatch is the phone voice's Dispatch client. It acts with Sami's own
-// token, which holds the person and approve scopes: a person's credential
-// names no actor (routes.json: "a personal token holding the person scope -
-// is that person and names nothing").
+// token, which holds the person and approve scopes. Dispatch takes such a
+// token as the person for the Inbox, an answer, and an edit or a deletion of a
+// post. It refuses a new comment or issue that names no session in actor (400
+// ACTOR_KIND), and this client names none.
 type Dispatch struct {
 	base   string
 	token  string
 	client *http.Client
-	// Assignee is the Inbox read's ?assignee=: "me" for the token's person.
+	// Assignee is whose Inbox is read: "me" for the token's person.
 	Assignee string
+	// UserAgent is the program's name in Dispatch's request log.
+	UserAgent string
 }
 
 // NewDispatch returns a client for the server at base with token. A nil
@@ -298,10 +302,13 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	if d.token != "" {
 		req.Header.Set("Authorization", "Bearer "+d.token)
 	}
+	if d.UserAgent != "" {
+		req.Header.Set("User-Agent", d.UserAgent)
+	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if method == http.MethodPost || method == http.MethodPatch {
+	if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
 		key, _ := ctx.Value(idempotencyKey{}).(string)
 		if key == "" {
 			key = uuid.NewString()
@@ -333,7 +340,7 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 // answerError reads a refusal's code and message, as Dispatch and GitHub
 // shape them ({"code","error"}, {"error":{"code","message"}}, {"message"}).
 func answerError(method, route string, status int, data []byte) error {
-	e := &HTTPError{Method: method, Route: route, Status: status, Body: cut(string(data), 1500)}
+	e := &HTTPError{Method: method, Route: route, Status: status, Body: cut(string(beyondProblem(data)), 1500)}
 	var flat struct {
 		Code    string          `json:"code"`
 		Error   json.RawMessage `json:"error"`
@@ -366,52 +373,113 @@ func answerError(method, route string, status int, data []byte) error {
 	return e
 }
 
-// Inbox reads the open asks that wait on the assignee, in Dispatch's Inbox
-// order: an ask whose turn is a person's (waiting_on human).
+// beyondProblem is a refusal of Dispatch without the members that repeat its
+// status and its error, so that what is left over says more than they do.
+func beyondProblem(data []byte) []byte {
+	var problem map[string]json.RawMessage
+	if json.Unmarshal(data, &problem) != nil || problem["detail"] == nil {
+		return data
+	}
+	for _, repeated := range []string{"type", "title", "status"} {
+		delete(problem, repeated)
+	}
+	if bytes.Equal(problem["detail"], problem["error"]) {
+		delete(problem, "detail")
+	}
+	rest, err := json.Marshal(problem)
+	if err != nil {
+		return data
+	}
+	return rest
+}
+
+// reader reads Dispatch's pages for route, its errors naming route alone.
+func (d *Dispatch) reader(route string) func(context.Context, string, any) error {
+	return func(ctx context.Context, path string, into any) error {
+		return d.call(ctx, http.MethodGet, route, path, nil, into)
+	}
+}
+
+// Inbox reads the open asks that wait on the assignee and whose turn is a
+// person's (waiting_on human), each with its thread: those of the most urgent
+// issues first, and of one urgency the latest active first.
 func (d *Dispatch) Inbox(ctx context.Context) ([]Ask, error) {
-	var rows []Ask
-	if err := d.call(ctx, http.MethodGet, "inbox", "/api/v1/inbox?assignee="+url.QueryEscape(d.Assignee), nil, &rows); err != nil {
+	type ranked struct {
+		Ask
+		// Priority is the issue's own, else that of the nearest issue above it.
+		Priority *int `json:"resolved_priority"`
+	}
+	type entry struct {
+		Kind string  `json:"kind"`
+		Ask  *ranked `json:"ask"`
+	}
+	path := "/api/v2/me/inbox?type=question&type=decision&type=approval&waiting_on=" + url.QueryEscape(d.Assignee)
+	entries, err := dispatch.ReadList(ctx, path, func(e *entry) string {
+		if e.Ask == nil {
+			return ""
+		}
+		return e.Ask.ID
+	}, d.reader("inbox"))
+	if err != nil {
 		return nil, err
 	}
-	out := rows[:0]
-	for i := range rows {
-		if rows[i].WaitingOn == "human" {
-			out = append(out, rows[i])
+	var asks []*ranked
+	for _, e := range entries {
+		if e.Kind != "ask" {
+			continue
 		}
+		if e.Ask == nil {
+			return nil, errors.New("GET inbox: an entry holds no ask")
+		}
+		if err := e.Ask.whole(); err != nil {
+			return nil, fmt.Errorf("GET inbox: %w", err)
+		}
+		if e.Ask.WaitingOn == "human" {
+			asks = append(asks, e.Ask)
+		}
+	}
+	// Dispatch gives the latest active first, and a stable sort keeps that.
+	slices.SortStableFunc(asks, func(a, b *ranked) int {
+		switch {
+		case a.Priority != nil && b.Priority != nil:
+			return cmp.Compare(*a.Priority, *b.Priority)
+		case a.Priority != nil:
+			return -1
+		case b.Priority != nil:
+			return 1
+		}
+		return 0
+	})
+	out := make([]Ask, 0, len(asks))
+	for _, a := range asks {
+		out = append(out, a.Ask)
 	}
 	return out, nil
 }
 
-// ReadAsk reads one ask with its thread. Dispatch answers {ask, replies, …};
-// an answer that is the ask itself is read too.
+// whole reports the member without which an ask would be read as one that
+// nobody replied to.
+func (a *Ask) whole() error {
+	if a.ID == "" {
+		return errors.New("the answer holds no ask")
+	}
+	if a.Thread == nil || a.Thread.Replies == nil {
+		return errors.New("the answer holds no thread")
+	}
+	return nil
+}
+
+// ReadAsk reads one ask with its thread.
 func (d *Dispatch) ReadAsk(ctx context.Context, id string) (Ask, error) {
 	if !safeID(id) {
 		return Ask{}, errors.New("an ask id is letters, digits and dashes")
 	}
-	var raw json.RawMessage
-	if err := d.call(ctx, http.MethodGet, "ask", "/api/v1/asks/"+id, nil, &raw); err != nil {
+	var a Ask
+	if err := d.call(ctx, http.MethodGet, "ask", "/api/v2/asks/"+id+"?include=thread", nil, &a); err != nil {
 		return Ask{}, err
 	}
-	var envelope struct {
-		Ask     *Ask    `json:"ask"`
-		Replies []Reply `json:"replies"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return Ask{}, fmt.Errorf("GET ask: decode: %w", err)
-	}
-	if envelope.Ask != nil && envelope.Ask.ID != "" {
-		a := *envelope.Ask
-		if len(envelope.Replies) > 0 {
-			a.Thread = &Thread{Replies: envelope.Replies}
-		}
-		return a, nil
-	}
-	var a Ask
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return Ask{}, fmt.Errorf("GET ask: decode: %w", err)
-	}
-	if a.ID == "" {
-		return Ask{}, errors.New("GET ask: the answer holds no ask")
+	if err := a.whole(); err != nil {
+		return Ask{}, fmt.Errorf("GET ask: %w", err)
 	}
 	return a, nil
 }
@@ -422,16 +490,15 @@ func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version i
 		return "", errors.New("a document id and a version are required")
 	}
 	var v struct {
-		Markdown string `json:"markdown"`
-		Content  string `json:"content"`
+		Markdown *string `json:"markdown"`
 	}
-	if err := d.call(ctx, http.MethodGet, "artifact_version", "/api/v1/artifacts/"+artifactID+"/versions/"+strconv.Itoa(version), nil, &v); err != nil {
+	if err := d.call(ctx, http.MethodGet, "artifact_version", "/api/v2/artifacts/"+artifactID+"/versions/"+strconv.Itoa(version), nil, &v); err != nil {
 		return "", err
 	}
-	if v.Markdown != "" {
-		return v.Markdown, nil
+	if v.Markdown == nil {
+		return "", errors.New("GET artifact_version: the answer holds no text")
 	}
-	return v.Content, nil
+	return *v.Markdown, nil
 }
 
 // errNotSent marks a write's error as one from before any request went out.
@@ -446,9 +513,9 @@ var errNoReceipt = errors.New("the answer does not show the write made")
 // as text). expectedEditedAt is the ask's edited_at when it was read to
 // Sami: Dispatch refuses the answer at once if the ask changed since (409
 // ASK_EDITED; a new version of any document an approval holds moves it) or
-// closed (409 ASK_CLOSED). replaces is the time of the answer this one
-// replaces, nil for the first. The answer must come back as the ask,
-// answered with the labels and the text sent; any other answer is
+// closed (409 ASK_ANSWERED or ASK_RESOLVED). replaces is the time of the
+// answer this one replaces, nil for the first. The answer must come back as
+// the ask, answered with the labels and the text sent; any other answer is
 // errNoReceipt.
 func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt, replaces *string) error {
 	if !safeID(askID) {
@@ -457,7 +524,7 @@ func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, 
 	if selected == nil {
 		selected = []string{}
 	}
-	body := map[string]any{"selected": selected, "expected_edited_at": expectedEditedAt}
+	body := map[string]any{"state": "answered", "selected": selected, "expected_edited_at": expectedEditedAt}
 	if replaces != nil {
 		body["expected_answer_at"] = replaces
 	}
@@ -467,13 +534,13 @@ func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, 
 		body["text"] = nil
 	}
 	var got Ask
-	if err := d.call(ctx, http.MethodPost, "answer", "/api/v1/asks/"+askID+"/answer", body, &got); err != nil {
+	if err := d.call(ctx, http.MethodPut, "answer", "/api/v2/asks/"+askID+"/state", body, &got); err != nil {
 		return err
 	}
 	return answered(&got, askID, selected, text)
 }
 
-// answered checks the answer route's receipt: ask askID, answered, with
+// answered checks an answer's receipt: ask askID, answered, with
 // the labels sent and, when it gives the answer's text, the text sent.
 func answered(a *Ask, askID string, selected []string, text string) error {
 	switch {
@@ -501,11 +568,11 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 	if !safeID(askID) {
 		return errors.New("an ask id is letters, digits and dashes")
 	}
-	body := map[string]any{}
+	body := map[string]any{"state": "declined"}
 	if note != "" {
-		body["note"] = note
+		body["reason"] = note
 	}
-	return d.call(ctx, http.MethodPost, "decline", "/api/v1/asks/"+askID+"/decline", body, nil)
+	return d.call(ctx, http.MethodPut, "decline", "/api/v2/asks/"+askID+"/state", body, nil)
 }
 
 // Comment comments on issue key as the token's person, under ask askID or
@@ -527,7 +594,7 @@ func (d *Dispatch) Comment(ctx context.Context, key, body, askID, replyTo string
 		ID   string `json:"id"`
 		Body string `json:"body"`
 	}
-	if err := d.call(ctx, http.MethodPost, "comment", "/api/v1/issues/"+key+"/comments", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "comment", "/api/v2/issues/"+key+"/comments", in, &answer); err != nil {
 		return "", err
 	}
 	switch {
@@ -548,7 +615,7 @@ func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue) (strin
 	var answer struct {
 		Key string `json:"key"`
 	}
-	if err := d.call(ctx, http.MethodPost, "issue", "/api/v1/issues", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "issue", "/api/v2/issues", in, &answer); err != nil {
 		return "", err
 	}
 	if answer.Key == "" {
@@ -557,17 +624,9 @@ func (d *Dispatch) CreateIssue(ctx context.Context, n *dispatch.NewIssue) (strin
 	return answer.Key, nil
 }
 
-// Person is a person in Dispatch.
-type Person struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
-
 // People lists the people in Dispatch.
-func (d *Dispatch) People(ctx context.Context) ([]Person, error) {
-	var people []Person
-	err := d.call(ctx, http.MethodGet, "people", "/api/v1/people", nil, &people)
-	return people, err
+func (d *Dispatch) People(ctx context.Context) ([]dispatch.Person, error) {
+	return dispatch.ReadPeople(ctx, d.reader("people"))
 }
 
 // Agent is an agent session Dispatch lists.
@@ -576,13 +635,17 @@ type Agent struct {
 	Title        string `json:"title"`
 	State        string `json:"state"` // live or unresponsive
 	LastActivity string `json:"last_activity"`
+	LastSeen     int64  `json:"last_seen"` // Unix milliseconds
 }
 
-// Agents are the agent sessions that run now.
+// Agents are the agent sessions that run now, the last seen first. They are
+// read in the order of their ids, which does not change between two pages.
 func (d *Dispatch) Agents(ctx context.Context) ([]Agent, error) {
-	var out []Agent
-	err := d.call(ctx, http.MethodGet, "agents", "/api/v1/agents", nil, &out)
-	return out, err
+	agents, err := dispatch.ReadList(ctx, "/api/v2/agents?limit=200", func(a *Agent) string { return a.SessionID }, d.reader("agents"))
+	slices.SortFunc(agents, func(a, b Agent) int {
+		return cmp.Or(cmp.Compare(b.LastSeen, a.LastSeen), cmp.Compare(a.SessionID, b.SessionID))
+	})
+	return agents, err
 }
 
 // API calls any route of Dispatch's API, path with its query, with body, and
@@ -603,7 +666,7 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 	if !safeID(id) {
 		return fmt.Errorf("%w: a comment id is letters, digits and dashes", errNotSent)
 	}
-	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v1/comments/"+id, nil, nil)
+	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v2/comments/"+id, nil, nil)
 }
 
 // SendToAgent sends a session a message as the token's person, with the
@@ -619,34 +682,36 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 	if inReplyTo != "" {
 		in["in_reply_to"] = inReplyTo
 	}
-	type deliveryOut struct {
+	type attempt struct {
 		Attempt int     `json:"attempt"`
 		State   string  `json:"state"`
 		Error   *string `json:"error"`
 	}
 	var answer struct {
-		ID         string        `json:"id"`
-		Body       string        `json:"body"`
-		Deliveries []deliveryOut `json:"deliveries"`
-		Message    struct {
-			ID         string        `json:"id"`
-			Body       string        `json:"body"`
-			Deliveries []deliveryOut `json:"deliveries"`
-		} `json:"message"`
+		ID   string `json:"id"`
+		Body string `json:"body"`
+		// Dispatch lists each attempt, or each recipient with its attempts.
+		Deliveries []struct {
+			attempt
+			Attempts []attempt `json:"attempts"`
+		} `json:"deliveries"`
 	}
-	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v1/agents/"+session+"/messages", in, &answer); err != nil {
+	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v2/agents/"+session+"/messages", in, &answer); err != nil {
 		return MessageSent{}, err
 	}
 	out := MessageSent{ID: answer.ID}
-	deliveries, sent := answer.Deliveries, answer.Body
-	if out.ID == "" {
-		out.ID, deliveries, sent = answer.Message.ID, answer.Message.Deliveries, answer.Message.Body
-	}
 	switch {
 	case out.ID == "":
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer has no id", errNoReceipt)
-	case sent != "" && sent != body:
+	case answer.Body != "" && answer.Body != body:
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer holds another body than was sent", errNoReceipt)
+	}
+	var deliveries []attempt
+	for _, to := range answer.Deliveries {
+		if to.Attempts == nil {
+			to.Attempts = []attempt{to.attempt}
+		}
+		deliveries = append(deliveries, to.Attempts...)
 	}
 	// The latest attempt is the one the relay settled now.
 	latest := -1
@@ -671,7 +736,7 @@ type MessageSent struct {
 	ID, State, Error string
 }
 
-// ConversationReply is a reply in a message's conversation.
+// ConversationReply is a reply to a message.
 type ConversationReply struct {
 	ID        string  `json:"id"`
 	Author    *Author `json:"author,omitempty"`
@@ -679,24 +744,23 @@ type ConversationReply struct {
 	CreatedAt string  `json:"created_at,omitempty"`
 }
 
-// Replies reads the replies in the conversation of message id that a session
-// wrote.
+// Replies reads the replies in the thread of message id that a session wrote.
 func (d *Dispatch) Replies(ctx context.Context, id string) ([]ConversationReply, error) {
 	if !safeID(id) {
 		return nil, errors.New("a message id is letters, digits and dashes")
 	}
-	var conversation struct {
-		Replies  []ConversationReply `json:"replies"`
-		Messages []ConversationReply `json:"messages"`
+	var message struct {
+		Replies []ConversationReply `json:"replies"`
 	}
-	if err := d.call(ctx, http.MethodGet, "message", "/api/v1/messages/"+id, nil, &conversation); err != nil {
+	if err := d.call(ctx, http.MethodGet, "message", "/api/v2/comments/"+id, nil, &message); err != nil {
 		return nil, err
 	}
-	all := slices.Concat(conversation.Replies, conversation.Messages)
+	if message.Replies == nil {
+		return nil, errors.New("GET message: the answer holds no replies")
+	}
 	var out []ConversationReply
-	for i := range all {
-		r := all[i]
-		if r.ID == id || r.Author == nil || r.Author.Kind != "session" || strings.TrimSpace(r.Body) == "" {
+	for _, r := range message.Replies {
+		if r.Author == nil || r.Author.Kind != "session" || strings.TrimSpace(r.Body) == "" {
 			continue
 		}
 		out = append(out, r)

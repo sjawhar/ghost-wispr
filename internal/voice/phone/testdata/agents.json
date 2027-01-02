@@ -1,0 +1,54 @@
+{
+ "items": [
+  {
+   "session_id": "00000000-0000-7000-8000-000000000001",
+   "title": "text 1",
+   "dir": "text 2",
+   "machine_id": "text 3",
+   "host": "host-1",
+   "roles": [],
+   "capabilities": [
+    "aside",
+    "btw",
+    "steer"
+   ],
+   "last_seen": 1798871320032,
+   "state": "live",
+   "open_asks": 0,
+   "last_activity": null
+  },
+  {
+   "session_id": "00000000-0000-7000-8000-000000000002",
+   "title": "text 4",
+   "dir": "text 5",
+   "machine_id": "text 3",
+   "host": "host-2",
+   "tmux_place": {
+    "socket": "text 6",
+    "server_pid": "text 7",
+    "session_name": "text 8",
+    "window_id": "text 9",
+    "window_index": 1,
+    "window_name": "text 10",
+    "pane_id": "text 11",
+    "pane_index": 3,
+    "layout": "text 12",
+    "zoomed": false
+   },
+   "roles": [],
+   "capabilities": [
+    "aside",
+    "btw",
+    "steer",
+    "shell-input"
+   ],
+   "last_seen": 1798871359107,
+   "state": "live",
+   "open_asks": 0,
+   "last_activity": "2026-12-04T04:16:05.445012Z"
+  }
+ ],
+ "total": 2,
+ "limit": 2,
+ "offset": 0
+}
