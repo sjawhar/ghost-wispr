@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
@@ -44,7 +45,7 @@ func (w *countingWriter) CreateIssue(ctx context.Context, n dispatch.NewIssue) (
 
 // fileCall is a call in meeting-1 in a room that names both projects.
 func fileCall(id, project, title string, exchange int) Call {
-	return Call{ID: id, Name: "file_issue", Args: json.RawMessage(`{"project":"` + project + `","title":"` + title + `"}`), SessionID: "meeting-1", Exchange: exchange, Heard: "Wispr, file it in garden and in kitchen."}
+	return fileIssueCall(id, project, title, exchange, "Wispr, file it in garden and in kitchen.")
 }
 
 // An issue is filed once in a meeting: a later call for the same project and
@@ -374,5 +375,38 @@ func TestAnIssueIsTheSameWhateverItsSpacesAndMarks(t *testing.T) {
 	}
 	if len(writer.issues) != 2 {
 		t.Errorf("the titles %q and %q: %d issues; want two", "?!", "...", len(writer.issues))
+	}
+}
+
+// A write that panics leaves no later call for its issue waiting, and counts as
+// one that Dispatch may have made: the later call files nothing and the room is
+// told to look in Dispatch. The control: the same calls with a write that goes
+// well.
+func TestAWriteThatPanicsLeavesNoCallWaiting(t *testing.T) {
+	for _, panics := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			g := newFiledRig(yesToAll, sameThing)
+			g.m.room("Wispr, the gate squeaks, file it in garden.")
+			g.writer.hooks["The gate squeaks"] = func(context.Context) error {
+				if panics {
+					panic("the write failed")
+				}
+				return nil
+			}
+			recovered := func() (p any) {
+				defer func() { p = recover() }()
+				g.set.Run(context.Background(), g.m.call("call-1", "GARDEN", "The gate squeaks"))
+				return nil
+			}()
+			if (recovered != nil) != panics {
+				t.Fatalf("control: the first call ended with %v; want a panic %v", recovered, panics)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			r := g.set.Run(ctx, g.m.call("call-2", "GARDEN", "The gate squeaks"))
+			if r.Status != StatusRefused || strings.Contains(r.Output, "Tell the room to look for it in Dispatch.") != panics || g.writer.sent != 1 {
+				t.Errorf("panics %v: the second call: %+v after %d writes; want it refused after one", panics, r, g.writer.sent)
+			}
+		})
 	}
 }

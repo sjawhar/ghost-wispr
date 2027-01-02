@@ -267,7 +267,18 @@ func (s *Set) Functions() []Function {
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
 	noteTold := s.telling(&call)
-	result := s.endFiling(&call, s.runCall(ctx, &call))
+	ended := false
+	defer func() {
+		// A call that panics ends its filing too, for the calls that wait for
+		// it. Its write can have reached Dispatch.
+		if !ended {
+			call.unanswered = true
+			s.endFiling(&call, Result{Status: StatusError})
+		}
+	}()
+	result := s.runCall(ctx, &call)
+	ended = true
+	result = s.endFiling(&call, result)
 	if noteTold != nil {
 		noteTold(result)
 	}
