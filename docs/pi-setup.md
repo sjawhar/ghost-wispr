@@ -2348,19 +2348,22 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    The exchange step does not take `--go-ahead`; the `late-answer` and `ask-agent` steps check held
    results.
 
-   The exchange, `late-answer`, `wake-text` and `follow-up` steps resume capture as test spans
-   (`POST /api/resume?test_session=true`, which only a process on the Pi may send), so each session
-   their voice exchanges run in is a test session: the unit never summarizes it, uploads it to Drive
-   or announces it on Envoy. The voice and its tools are the same in a test session, and none of
-   these steps reads a summary. Before it changes anything, each step refuses a build without test
-   sessions (`GET /api/openapi.json` lists no `test_session` on `POST /api/resume`) and lists the
-   unit's sessions. A session of one of the step's voice exchanges that is no test session fails the
-   step at once. On every exit, Ctrl-C included, the step pauses capture and deletes each session of
-   the run: each its exchanges ran in, each `/ws` named, and each the unit lists that it did not list
-   before. It then reads each session again and lists them again. It fails for a session of the step
-   that is no test session, for one with a Drive folder (the API's `DELETE` does not remove the
-   folder, so the line names it: remove it in Drive by hand), and for one that remains. An ordinary
-   session that a person's resume opened during the run it names on a `NOTE` line and leaves.
+   Every step that restarts the unit on the loopback (all but `states`, and `write-acts`, which makes
+   its own test span) resumes capture as a test span (`POST /api/resume?test_session=true`, which
+   only a process on the Pi may send), so each session it opens is a test session: the unit never
+   summarizes it, uploads it to Drive or announces it on Envoy. The voice and its tools are the same
+   in a test session, and no step reads a summary. Before it changes anything, the step refuses a
+   build without test sessions (`GET /api/openapi.json` lists no `test_session` on
+   `POST /api/resume`). A session of one of the step's voice exchanges that is no test session fails
+   the step at once, and a session of an earlier run of the unit fails it before the next restart.
+   Once the unit runs on the loopback, it hears only the step's clips, so each session that starts
+   from then on is the step's. On every exit, Ctrl-C included, the step pauses capture and deletes
+   each: each its exchanges ran in, each `/ws` named, and each the unit lists that it did not list
+   when it first ran on the loopback. It then reads each session again and lists them again. It
+   fails for a session that is no test session, for one with a Drive folder (the API's `DELETE`
+   does not remove the folder, so the line names it: remove it in Drive by hand), and for one that
+   remains. A session that started before the restart, such as a meeting a person opened on the
+   Jabra while the step asked about the rig, it leaves.
 
    The other record checks each run one step:
 
@@ -2423,8 +2426,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Replace the recipient and project with a real person and a scratch project. Each write runs at
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
-4. Whatever the result, and on Ctrl-C, it pauses capture, deletes the sessions of the run (the
-   exchange, `late-answer`, `wake-text` and `follow-up` steps, as in point 3), stops the service,
+4. Whatever the result, and on Ctrl-C, it pauses capture, deletes the sessions of the run (each
+   step that runs on the loopback but `states`, as in point 3), stops the service,
    writes `.env` back byte for byte and the saved capture state it read, starts the service and
    checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through

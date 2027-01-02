@@ -523,6 +523,18 @@ def systemctl(args):
             # The process before the restart, a build that writes the timing log, logs a line as
             # it stops: not a line of the process the run reads.
             append(dict(kind="timing", due=now_ms(), event="wake_heard", session_id=""))
+        # person-before-restart: a person's meeting, on the Jabra, that the first restart's pause ended:
+        # no test session, and not the step's, which the exit must leave.
+        if "person-before-restart" in SCENARIO and not read("person-before-restart"):
+            write("person-before-restart", "1\n")
+            seeded()
+            t = now_ms()
+
+            def person(sessions):
+                segment = {"speaker": 0, "text": "a person", "start_time": 0, "end_time": 0, "timestamp": iso(t)}
+                sessions.append({"id": "person-0", "started_at": iso(t), "ends_at": t, "segments": [segment, dict(segment)], "test": False})
+
+            sessions_state(person)
         # The unit stops, or the other unit, which it conflicts with; then it starts.
         stop()
         return start(unit)
@@ -1263,8 +1275,8 @@ def react(kind, start, end):
             speech("speech-late", end + 800, 1000)
         return
     if kind in ("question", "second"):
-        if "delivery" in SCENARIO and kind == "question":
-            # The exchange step's recording session, which its exchanges run in.
+        if kind == "question":
+            # The recording session the question's exchange runs in.
             voice_session("session-1", start)
         if read("stop-count"):
             # A word of a cancelled answer still plays as the next question goes in: well before its
@@ -1426,7 +1438,8 @@ def react(kind, start, end):
 # -no-answer gives the held question no answer, -spoke-inside answers it inside its exchange too,
 # -first-words writes words of the voice in the nothing-held session, -same-session puts the held
 # question in the nothing-held state's session, -no-exchange opens the first session and never
-# names its exchange, and -person-session ends a person's own session while the step runs.
+# names its exchange, and -person-session ends an ordinary session, as a person's press of the
+# button opens one, while the step runs.
 WAKE_TEXT_STATES = ("nothing-held", "held", "cut")
 
 
@@ -1444,7 +1457,8 @@ def wake_text_react(kind, start, end):
         if n == 1 and "wake-text-dropped" in SCENARIO:
             emit(kind="raw", due=start + 50, text="2026/11/19 10:00:05 voice: journal dropped 3 lines")
         if n == 1 and "wake-text-person-session" in SCENARIO:
-            # A person's own session, ended, which /ws named while the step ran: no test session.
+            # An ordinary session, ended, which /ws named while the step ran, as a person's press of
+            # the button opens one: on the loopback only the step's clips reach it.
             def person(sessions):
                 segment = {"speaker": 0, "text": "a person", "start_time": 0, "end_time": 0, "timestamp": iso(start)}
                 sessions.append({"id": "person-1", "started_at": iso(start), "ends_at": start,
@@ -2891,6 +2905,9 @@ def curl(args):
         log_to("resumes.log", "test" if test else "plain")
         write("span", "test\n" if test else "plain\n")
         set_level("recording")
+        if "resume-words" in SCENARIO:
+            # The unit hears words as it resumes, which open a recording session.
+            voice_session("session-1", now_ms())
         if test and "write-foreign-before-accept" in SCENARIO:
             seeded()
             t = now_ms()
@@ -3940,7 +3957,8 @@ expect_plain_resume() {
     || check_failed "$name: the control's resumes were \"$(sort -u "$dir/resumes.log" 2>/dev/null | tr '\n' ' ')\", want plain ones: the control did not take the test span away"
   [[ $(head -n 1 "$dir/voice-sessions.log" 2>/dev/null) == 'session-1 plain' ]] \
     || check_failed "$name: the voice's first session was \"$(head -n 1 "$dir/voice-sessions.log" 2>/dev/null)\", want the ordinary session-1"
-  expect_exact_line "$name" "FAIL: ${3}recording session session-1 is no test session (GET /api/sessions/session-1): the step's resume was no test span, and the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy"
+  [[ -z ${3:-} ]] \
+    || expect_exact_line "$name" "FAIL: ${3}recording session session-1 is no test session (GET /api/sessions/session-1): the step's resume was no test span, and the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy"
   expect_exact_line "$name" "FAIL: $step: cleanup: session session-1 of the step is no test session, so its words leave the unit: the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy"
   expect_exact_line "$name" "FAIL: $step: cleanup: session session-1 has the Drive folder drive-session-1, so its words left the unit; the API's DELETE does not remove a Drive folder: remove it in Drive by hand"
   expect_exact_line "$name" "NOTE: $step: cleanup: deleted session session-1 from the unit"
@@ -4548,10 +4566,18 @@ run_ask_agent_cases() {
   launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' yes -- $agent_args
   # shellcheck disable=SC2086
   launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
+  # The control of the test-span check: the driver as it resumed before (plain_resume_driver).
+  plain_resume_driver agent-plain-resume
+  # shellcheck disable=SC2086
+  launch agent-plain-resume 'ask-agent,capture-buffer-5000' yes -- $agent_args
 }
 
 check_ask_agent_cases() {
   local scenario
+  # The voice's session was a test session, which the exit deleted; on the driver as it resumed
+  # before, an ordinary one, which fails.
+  expect_test_span agent-pass ask-agent 1
+  expect_plain_resume agent-plain-resume ask-agent
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
     if fake_overran "agent-$scenario"; then
@@ -5632,9 +5658,12 @@ expect_untouched wake-text-no-test-sessions
 expect_rc wake-text-no-exchange 1
 expect_line wake-text-no-exchange 'FAIL: wake-text nothing-held: no voice exchange for the question'
 expect_exact_line wake-text-no-exchange 'PASS: wake-text: cleanup: deleted test session session-1'
-# 28. A person's own session started while the step ran: the step passes, names it, and leaves it.
-expect_rc wake-text-person-session 0
-expect_line wake-text-person-session 'NOTE: wake-text: cleanup: left session person-1 on the unit: it is no test session'
+# 28. An ordinary session started while the step ran, as a person's press of the button opens one:
+# on the loopback only the step's clips reach it, so it is the step's, and its words left the unit.
+# The exit fails, naming it, and deletes it.
+expect_rc wake-text-person-session 1
+expect_exact_line wake-text-person-session 'FAIL: wake-text: cleanup: session person-1 of the step is no test session, so its words leave the unit: the unit summarizes an ordinary session, uploads it to Drive and announces it on Envoy'
+expect_exact_line wake-text-person-session 'NOTE: wake-text: cleanup: deleted session person-1 from the unit'
 for name in wake-text-pass "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no-timing; do
   expect_restored "$name"
   # The step prints no word of the room, of a clip or of an answer, in a verdict or in an error.
@@ -5644,7 +5673,7 @@ for name in wake-text-pass "${wake_text_scenarios[@]/#/wake-text-}" wake-text-no
   # the unit held before the step stays, as does a person's.
   python3 - "$root/$name/state/sessions.json" "$name" <<'PY' || check_failed "$name: the fake holds a session the step opened after its exit, or lost one it must keep: $(jq -c '[.[].id]' "$root/$name/state/sessions.json" 2>/dev/null)"
 import json, sys
-kept = ["earlier-1", "person-1"] if sys.argv[2] == "wake-text-person-session" else ["earlier-1"]
+kept = ["earlier-1"]
 raise SystemExit(0 if [s["id"] for s in json.load(open(sys.argv[1]))] == kept else 1)
 PY
 done
@@ -5686,10 +5715,19 @@ wait
 launch vendor-slow vendor-close,vendor-ss-slow,stop-rounds-20 yes -- $vendor_args --engine gptlive
 wait
 launch vendor-needs pass '' -- --step pause-closes-vendors
+# The control of the test-span check: the driver as it resumed before (plain_resume_driver).
+plain_resume_driver vendor-plain-resume
+# shellcheck disable=SC2086
+launch vendor-plain-resume vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
 }
 
 check_vendor_cases() {
 local name
+# The 40 rounds ran in one test session, which the exit deleted; on the driver as it resumed before,
+# in an ordinary one, which fails.
+expect_test_span vendor-pass pause-closes-vendors 1
+expect_plain_resume vendor-plain-resume pause-closes-vendors
 expect_rc vendor-pass 0
 expect_line vendor-pass 'PASS: pause-closes-vendors gptlive: 20 rounds'
 expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
@@ -5784,6 +5822,9 @@ launch exchange-unnamed-session pass,unnamed-session '' -- --question @question.
 plain_resume_driver exchange-plain-resume
 launch exchange-plain-resume pass '' -- --question @question.wav --event-timeout 10
 launch exchange-no-test-sessions pass,no-test-sessions '' -- --question @question.wav --event-timeout 10
+# A person's meeting on the Jabra that ended as the step first restarted the unit: it is not the
+# step's, so the exit leaves it.
+launch exchange-person-before pass,person-before-restart '' -- --question @question.wav --event-timeout 10
 
 # Refusals: each happens before any change.
 launch session-active session-active '' -- --question @question.wav
@@ -5820,6 +5861,11 @@ launch listener-cpu-late listener-late '' -- "${cpu_args[@]}" --event-timeout 30
 launch listener-cpu-truncated listener-late,status-truncated '' -- "${cpu_args[@]}" --event-timeout 30
 launch listener-cpu-garbage listener-late,status-garbage '' -- "${cpu_args[@]}" --event-timeout 30
 launch listener-cpu-never listener-never '' -- "${cpu_args[@]}" --event-timeout 10
+# The unit hears words as it resumes (resume-words): a test session, which the exit deletes; on the
+# driver as it resumed before (plain_resume_driver), an ordinary one, which fails.
+launch listener-cpu-resume-words pass,resume-words '' -- "${cpu_args[@]}" --event-timeout 10
+plain_resume_driver listener-cpu-plain-resume
+launch listener-cpu-plain-resume pass,resume-words '' -- "${cpu_args[@]}" --event-timeout 10
 launch listener-cpu-no-field no-listener-ready '' -- "${cpu_args[@]}" --event-timeout 10
 # A listener not ready by the deadline whose answer, 4 s late, says ready: the read the wait makes
 # with 3 s left gives up at the deadline, and a late answer would count for nothing.
@@ -5881,6 +5927,9 @@ launch echo-needs pass '' -- --step measure-echo --engine gptlive --script x
 # 400 ms); no person; a journal the driver cannot read; a loud room; a rig microphone that is not
 # connected.
 launch wake pass yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+# The control of the test-span check: the driver as it resumed before (plain_resume_driver).
+plain_resume_driver wake-plain-resume
+launch wake-plain-resume pass yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-lag arecord-lag yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-overrun arecord-overrun yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 # A pass whose arecord lands its second and third writes 33 ms after the clock reads that set them
@@ -6177,6 +6226,10 @@ run_cancel_cases() {
 readonly cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
 # shellcheck disable=SC2086
 launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
+# The control of the test-span check: the driver as it resumed before (plain_resume_driver).
+plain_resume_driver cancel-plain-resume
+# shellcheck disable=SC2086
+launch cancel-plain-resume long,asound,stop-rounds-2 yes -- $cancel_args
 # Exact duplicate output timing lines must still use the stronger chime-relative measurement.
 # shellcheck disable=SC2086
 launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
@@ -6729,6 +6782,14 @@ expect_line exchange-no-test-sessions "REFUSED: this unit's build has no test se
 expect_untouched exchange-no-test-sessions
 [[ ! -e $root/exchange-no-test-sessions/state/resumes.log ]] \
   || check_failed 'exchange-no-test-sessions: the driver resumed capture before it read test-session support'
+# A person's meeting that ended as the step first restarted the unit is not the step's: the exit
+# deletes the step's test session and leaves the meeting.
+expect_rc exchange-person-before 0
+expect_exact_line exchange-person-before 'PASS: exchange: cleanup: deleted test session session-1'
+expect_no_line exchange-person-before 'person-0'
+[[ $(jq -r '[.[].id] | join(" ")' "$root/exchange-person-before/state/sessions.json" 2>/dev/null) == 'earlier-1 person-0' ]] \
+  || check_failed "exchange-person-before: the fake holds $(jq -c '[.[].id]' "$root/exchange-person-before/state/sessions.json" 2>/dev/null), want the meeting before the step and the person's"
+expect_restored exchange-person-before
 
 expect_rc sigint 130
 expect_line sigint 'interrupted'
@@ -7000,6 +7061,11 @@ expect_untouched states-needs
 
 # listener-cpu.
 expect_rc listener-cpu 0
+# No session opens: the loopback is quiet while the unit records.
+expect_line listener-cpu 'NOTE: listener-cpu: cleanup: the run left no session on the unit to delete'
+expect_rc listener-cpu-resume-words 0
+expect_test_span listener-cpu-resume-words listener-cpu 1
+expect_plain_resume listener-cpu-plain-resume listener-cpu 'listener-cpu: '
 expect_line listener-cpu 'PASS: listener-cpu: quiet: the listener takes '
 expect_line listener-cpu 'PASS: listener-cpu: speech: the listener takes '
 expect_line listener-cpu '2 s each, 4 thread(s))'
@@ -7253,6 +7319,8 @@ expect_builds states-unit-env-loopback branch unit-settings
 
 # wake-sound.
 expect_rc wake 0
+expect_test_span wake wake-sound 1
+expect_plain_resume wake-plain-resume wake-sound
 expect_line wake 'PASS: rig microphone: the room peaks at -62.0 dB'
 expect_line wake 'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart'
 expect_line wake 'PASS: wake-sound: no call passed 400 ms'
@@ -7516,6 +7584,10 @@ check_cancel_cases() {
 # arecord's header, as a loaded machine can, the step reads UNKNOWN before it prints them (each
 # such case read so with arecord-hold-200 and sampler-late-100 added, 2026-11-29).
 expect_load_case cancel
+# The answers ran in one test session, which the exit deleted; on the driver as it resumed before,
+# in an ordinary one, which fails.
+expect_test_span cancel playback-cancel 1
+expect_plain_resume cancel-plain-resume playback-cancel
 expect_line cancel 'PASS: playback-cancel: the poller sees the speaker'\''s stream run at '
 # Each stop is a POST /api/pause during the answer, and capture resumes after it; no clip stops it.
 # The fake plays the start sound at each resume, a sound at the rig after the stop that the step
