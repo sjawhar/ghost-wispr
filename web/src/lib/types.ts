@@ -159,6 +159,14 @@ export interface VoiceEvent extends BaseEvent {
   session_id: string
 }
 
+// The agents that a session's page lists changed: an agent joined, left, was
+// named or was unbound, or the meeting ended and ended its joins. It carries
+// the id of the page's session and nothing else; the page reads its list again.
+export interface JoinedAgentsEvent extends BaseEvent {
+  type: 'joined_agents_updated'
+  session_id: string
+}
+
 export type WebSocketEvent =
   | LiveTranscriptEvent
   | LiveTranscriptInterimEvent
@@ -170,6 +178,7 @@ export type WebSocketEvent =
   | ComponentStatusEvent
   | SessionDeletedEvent
   | VoiceEvent
+  | JoinedAgentsEvent
 
 export interface Segment {
   // Set only after the recorder persists the segment. Live segments cannot be deleted.

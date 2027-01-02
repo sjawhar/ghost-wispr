@@ -34,7 +34,7 @@ func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *Contr
 			return
 		}
 		agents := []JoinedAgent{}
-		if controls.JoinedAgents == nil {
+		if controls == nil || controls.JoinedAgents == nil {
 			// A page with no hook lists nobody, which reads as a meeting
 			// nobody listened to; the unit always sets the hook, so no hook
 			// is a fault, as a read the store could not make is.

@@ -83,12 +83,13 @@ const registryReadWait = 15 * time.Second
 // about an agent asks nothing about it: it waits for that read's answer
 // while the read is out, and else lists what the read left. So the page
 // reads ask Envoy about one agent at most once a minute, however many
-// readers load however many pages, and Envoy's part of what a page shows
-// (a title, or the end of the join of an agent Envoy reports gone) comes
-// from a read that began at most this long before the page was read. The
-// table itself is read at each page read. A round's read of an agent
-// (readAgent) is the round's own, as R3 needs, and is neither limited nor
-// counted here.
+// readers load however many pages. While Envoy answers, Envoy's part of what
+// a page shows (a title, or the end of the join of an agent Envoy reports
+// gone) comes from a read that began at most this long before the page was
+// read; a read that failed counts as a read, and the page then shows what the
+// last answer that came left. The table itself is read at each page read. A
+// round's read of an agent (readAgent) is the round's own, as R3 needs, and
+// is neither limited nor counted here.
 const listedReadEvery = time.Minute
 
 // listedRead is the page reads' registry read of one agent (listedReadsOf):
@@ -431,9 +432,14 @@ type JoinedAgents struct {
 	wakes map[string]*agentWake
 	// listed is, for each agent a page read asked Envoy about in the last
 	// listedReadEvery, that read (listedReadsOf). An entry goes at the first
-	// page read after that time has passed and its read has ended, so an
-	// agent no page lists any more costs no memory.
+	// page read after that time has passed and its read has ended: after
+	// each page read the map holds no agent whose read began a minute or
+	// more before it and has ended, whatever number of agents once joined.
 	listed map[string]*listedRead
+	// listedWaiting counts the page reads that wait for a registry read of
+	// listed (waitListed). Nothing decides on it; a test reads it to know
+	// that each of its readers waits.
+	listedWaiting int
 	// sweepRetry is the one armed retry of a sweep and check whose read or
 	// write failed (retryWakeJoined).
 	sweepRetry interface{ Stop() bool }
@@ -1241,16 +1247,30 @@ func obligationsOf(a *storage.JoinedAgent) []pointer {
 // A list it cannot read is an error, never an empty list.
 func (r *JoinedAgents) Listed(ctx context.Context, sessionID string) ([]storage.JoinedAgent, error) {
 	for _, done := range r.listedReadsOf(r.listedAgents(sessionID)) {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
+		r.waitListed(ctx, done)
 	}
 	// A join the sweep ended is owed its last pointer, which is the end's
 	// own send: the agent's round sends it, and an agent owed nothing gets no
 	// round.
 	r.wakeJoined()
 	return r.cfg.Store.JoinedAgentsOf(sessionID)
+}
+
+// waitListed waits for done, the end of a page read's registry read, or for
+// ctx to end, and counts itself in listedWaiting while it waits.
+func (r *JoinedAgents) waitListed(ctx context.Context, done <-chan struct{}) {
+	r.wmu.Lock()
+	r.listedWaiting++
+	r.wmu.Unlock()
+	defer func() {
+		r.wmu.Lock()
+		r.listedWaiting--
+		r.wmu.Unlock()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // listedAgents ends each join whose meeting is over and is the agents a read

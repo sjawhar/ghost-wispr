@@ -204,6 +204,10 @@ type SQLiteStore struct {
 	// It holds no session until that recovery runs.
 	startRetriesMu sync.Mutex
 	startRetries   []string
+	// joinedChanged is told the pages whose list of agents a write changed
+	// (SetJoinedAgentsChanged).
+	joinedChangedMu sync.RWMutex
+	joinedChanged   func(string)
 }
 
 func syncStatusFromState(syncState string) string {

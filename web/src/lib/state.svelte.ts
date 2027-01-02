@@ -129,9 +129,9 @@ export function setConnected(connected: boolean): void {
       invalidateVoiceRecord(sessionID)
       void loadVoiceRecord(sessionID)
     }
-    // The unit sends no event for a join or a leave, so a page that stayed
-    // connected keeps the list it read: a reconnection is where it can notice
-    // the joins and leaves it missed.
+    // A page hears of each join, leave and meeting end by the event
+    // joined_agents_updated; while it was disconnected it heard none, so each
+    // list it read is read again.
     for (const sessionID of joinedAgentReads.keys()) {
       void loadJoinedAgents(sessionID)
     }
@@ -466,6 +466,13 @@ export function applyEvent(event: WebSocketEvent): void {
       invalidateVoiceRecord(event.session_id)
       if (voiceRecordReads.has(event.session_id)) {
         void loadVoiceRecord(event.session_id)
+      }
+      return
+    // An agent joined or left, or the meeting ended: a session whose list of
+    // agents this tab read reads it again.
+    case 'joined_agents_updated':
+      if (joinedAgentReads.has(event.session_id)) {
+        void loadJoinedAgents(event.session_id)
       }
       return
     default:

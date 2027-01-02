@@ -1147,6 +1147,11 @@ func main() {
 	store.SetVoiceRecordErased(func(sessionID string) {
 		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
 	})
+	// An open page of a meeting reads its agents again when one joins or
+	// leaves, or the meeting ends (R2).
+	store.SetJoinedAgentsChanged(func(sessionID string) {
+		hub.BroadcastVoiceEvent("joined_agents_updated", sessionID)
+	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 

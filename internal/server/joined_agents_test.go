@@ -183,7 +183,9 @@ func TestJoinedAgentsGiveADiscardedSessionNoPage(t *testing.T) {
 // TestJoinedAgentsSayAReadTheUnitCouldNotMake fails if a list the unit could
 // not read is served as a page with no agent: a reader would then take a
 // meeting whose agents the unit cannot read for one nobody listened to. A
-// unit with no roster hook is such a read: the unit always sets the hook.
+// unit with no roster hook is such a read: the unit always sets the hook. A
+// server built with no hooks at all (HandlerWithLogger takes nil) answers the
+// same, and does not panic.
 func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
 	for name, pair := range map[string]struct {
 		hooks *ControlHooks
@@ -193,6 +195,7 @@ func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
 			return nil, errors.New("the joined agents of a meeting: database is locked")
 		}}, "database is locked"},
 		"a unit with no roster hook": {&ControlHooks{}, "keeps no roster"},
+		"a server with no hooks":     {nil, "keeps no roster"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rr := serveJoinedAgents(t, joinedStore(), pair.hooks, joinedPage)

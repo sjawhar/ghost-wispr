@@ -137,10 +137,13 @@ func (e *failingRegistry) Lookup(ctx context.Context, id string) (envoy.SessionI
 // another page read's registry read of an agent is still out asks Envoy
 // again, or lists the agent before that read's answer is applied: a limit
 // that only skips the read would show those readers an agent as listening
-// that the answer on its way says has gone. Five readers load the page
-// while the read of agent-1 is held; Envoy reports agent-1 gone with no last
-// registration, so the answer ends its join now (goneAt). Each reader must
-// list agent-1's join ended for "session gone", and Envoy must see one read.
+// that the answer on its way says has gone. The first reader starts the read
+// of agent-1, which Envoy holds; four more readers come only then, and the
+// read is let go only once all five wait for it (listedWaiting), so a reader
+// that skips the read instead of waiting fails the test in every run. Envoy
+// reports agent-1 gone with no last registration, so the answer ends its
+// join now (goneAt). Each reader must list agent-1's join ended for
+// "session gone", and Envoy must see one read.
 func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
 	runParallel(t)
 	rig := newPageRig(t)
@@ -152,10 +155,21 @@ func TestPageReadsWhileAReadIsOutShareItsAnswer(t *testing.T) {
 	lists := make([][]storage.JoinedAgent, readers)
 	errs := make([]error, readers)
 	var pages sync.WaitGroup
-	for i := range readers {
+	read := func(i int) {
 		pages.Go(func() { lists[i], errs[i] = rig.roster.Listed(t.Context(), "sess-1") })
 	}
+	read(0)
 	<-started
+	for i := 1; i < readers; i++ {
+		read(i)
+	}
+	for deadline := time.Now().Add(testWait); rig.roster.listedWaiters() < readers; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(release)
+			pages.Wait()
+			t.Fatalf("while the read of agent-1 was out, %d of %d page reads waited for it; the others did not wait for its answer", rig.roster.listedWaiters(), readers)
+		}
+	}
 	close(release)
 	pages.Wait()
 	rig.settled()
@@ -215,10 +229,18 @@ func TestAReaderWhoLeavesStopsWaitingAndTheReadGoesOn(t *testing.T) {
 	if n := pageReads(rig, before)["agent-1"]; n != 1 {
 		t.Errorf("the reader who came after the one who left had Envoy asked about agent-1 again: %d reads, want 1", n)
 	}
+	found := false
 	for _, a := range rig.listed("sess-1") {
-		if a.Agent == "agent-1" && a.LeaveReason != storage.LeaveSessionGone {
+		if a.Agent != "agent-1" {
+			continue
+		}
+		found = true
+		if a.LeaveReason != storage.LeaveSessionGone {
 			t.Errorf("sess-1 lists agent-1 as %+v, want its join ended for %q by the read the first reader started", a, storage.LeaveSessionGone)
 		}
+	}
+	if !found {
+		t.Error("sess-1 does not list agent-1")
 	}
 }
 
@@ -246,4 +268,58 @@ func (r *JoinedAgents) listedReadsKept() int {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
 	return len(r.listed)
+}
+
+// listedWaiters is how many page reads wait for a registry read now.
+func (r *JoinedAgents) listedWaiters() int {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	return r.listedWaiting
+}
+
+// TestAStopWhileAPageReadIsOutEndsTheReadAndTheWait fails if the roster's
+// stop (shutdown) waits for a page read's registry read that Envoy holds, if
+// the page read still waits for that read after the stop, or if a page read
+// after the stop asks Envoy again: the read runs under the roster's lifetime,
+// which the stop ends, and a roster that stopped starts no read.
+func TestAStopWhileAPageReadIsOutEndsTheReadAndTheWait(t *testing.T) {
+	runParallel(t)
+	rig := newPageRig(t)
+	before := pageReadCounts(rig)
+	started, release := rig.envoy.holdNextLookupOf("agent-1")
+	defer close(release)
+
+	listed := make(chan error, 1)
+	go func() {
+		_, err := rig.roster.Listed(t.Context(), "sess-1")
+		listed <- err
+	}()
+	<-started
+	stopped := make(chan struct{})
+	go func() {
+		rig.roster.shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testWait):
+		t.Fatal("the roster's stop still waits for the page read's held registry read")
+	}
+	select {
+	case err := <-listed:
+		if err != nil {
+			t.Errorf("the page read whose registry read the stop ended: %v, want the list the table holds", err)
+		}
+	case <-time.After(testWait):
+		t.Fatal("the page read still waits for the registry read the stop ended")
+	}
+	if n := pageReads(rig, before)["agent-1"]; n != 1 {
+		t.Fatalf("control: the page read before the stop asked Envoy about agent-1 %d times, want 1", n)
+	}
+	if _, err := rig.roster.Listed(t.Context(), "sess-1"); err != nil {
+		t.Fatalf("a page read after the stop: %v", err)
+	}
+	if n := pageReads(rig, before)["agent-1"]; n != 1 {
+		t.Errorf("a page read after the stop asked Envoy about agent-1 again: %d reads, want 1", n)
+	}
 }

@@ -1007,7 +1007,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/joined-agents": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the agents that listen to a meeting",
-					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent. The unit asks Envoy about each agent still listening at most once a minute for all readers, so what Envoy says of an agent (its title, or that it has gone) may be up to a minute old; the joins and leaves are read at each call.",
+					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent. The unit asks Envoy about each agent still listening, or whose binding to the meeting no read has checked, at most once a minute for all readers. While Envoy answers, what it says of an agent (its title, or that it has gone) is at most a minute old; a read that failed counts toward the minute, and the list then shows the last answer that came. The joins and leaves are read at each call.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{

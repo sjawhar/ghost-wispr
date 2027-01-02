@@ -316,6 +316,7 @@ var voiceEventTypes = map[string]bool{
 	"voice_spoken":           true,
 	"voice_record_updated":   true, // the session's voice record changed
 	"voice_record_erased":    true, // a segment deletion erased words from the voice record
+	"joined_agents_updated":  true, // the agents the session's page lists changed (storage.SetJoinedAgentsChanged)
 }
 
 // BroadcastVoiceEvent tells open pages about the voice: kind is one of

@@ -1912,9 +1912,9 @@ func (w *world) toggleEnvoy() {
 }
 
 // readPage reads the page of a meeting of the world as the server does
-// (Listed): it reads the Envoy session of each agent on it, applies the
-// answers, and checks every agent, and the world waits for the rounds that
-// starts.
+// (Listed): it reads the Envoy session of each agent on it that no page read
+// asked about in the last listedReadEvery, applies the answers, and wakes
+// every agent, and the world waits for the rounds that starts.
 func (w *world) readPage() {
 	if len(w.meetings) == 0 {
 		return
