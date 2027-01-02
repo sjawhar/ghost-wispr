@@ -2504,7 +2504,28 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    message from it, and reads the state Envoy gives that sender. The state must be `connected`
    with the recipient state `live`, and the voice must then tell the test session that nobody
    heard the message. Run it outside a meeting: while one records, the voice holds the message,
-   so the step refuses. `reach` runs its
+   so the step refuses.
+
+   The check's negative control runs on the same release:
+   `bash accept-voice.sh --step agent-send-state --control not-live`. It makes the check's reads,
+   reads the unit again, then stops `ghost-wispr.service`, so that no process of the voice holds
+   its Envoy session, and sends the same message. Envoy then answers something other than the state
+   `connected` with the recipient state `live` (the hub answers `stopped` when no process of the
+   recipient holds its subscription). The control passes only on the check's own line
+   `FAIL: agent-send-state: Envoy answered the sender state ...` that names that state, and it
+   exits 1. A `PASS` on Envoy's answer there means that the step does not read the state, and the
+   control prints `UNKNOWN` and exits 2. The control waits for no notice, as no voice runs to send
+   one. It refuses unless the unit is paused with a saved capture state of 1 or 2, and changes
+   nothing if the unit changed between its reads and the stop. Its exit, also on Ctrl-C, starts
+   the unit again and checks that it reads paused, in the capture state and with the saved capture
+   state it found, and that the voice's Envoy session is live again; each check prints a
+   `restore:` line. Exit 1 also follows a refusal, a usage error or a `FAIL: restore:` line, so read
+   the lines: the control passed only with the state-naming `FAIL` line and every `restore:` line
+   `PASS`.
+   With `--unit` it prints `UNKNOWN` before any change, as the driver never stops a pull request's
+   build.
+
+   `reach` runs its
    control first: the Dispatch, Envoy hub and NATS probes each read the lowest loopback port that
    `ss -ltn` shows nothing listens on, and the registry probe asks the hub for a fresh random
    session id that it does not hold. Each must report the failure, in a `PASS` line. A probe that

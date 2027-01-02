@@ -4,12 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// onDiskVariable is the environment variable the package comment and the
+// README name, which, set to 1, keeps the tests' temporary directories on disk.
+const onDiskVariable = "GHOST_WISPR_TEST_TMP_ON_DISK"
 
 // fakeEnv is an environment chooseTempDir reads and sets, in place of the
 // process's.
@@ -92,6 +98,8 @@ func TestTheTestsTempDirsGoToAUsableMemoryFS(t *testing.T) {
 // other properties: it is the machine's choice. One on another tmpfs than
 // the memory root, small and noexec, is Sol's case in the review of #278 at
 // 3449d7ef, where the removed namespace test assumed such a base was disk.
+// GHOST_WISPR_TEST_TMP_ON_DISK=1 keeps it too, where it is: that setting
+// keeps the directory t.TempDir already uses.
 func TestATempDirAlreadyInMemoryIsKept(t *testing.T) {
 	t.Parallel()
 	smallNoexec := memoryFS{tmpfs: true, free: 64 << 20}
@@ -104,6 +112,7 @@ func TestATempDirAlreadyInMemoryIsKept(t *testing.T) {
 		"TMPDIR in memory, GOTMPDIR not set":       {fakeEnv{"TMPDIR": "/memory/parent"}, map[string]memoryFS{"/memory": usableMemory}, "/memory/parent"},
 		"TMPDIR on another tmpfs, small, noexec":   {fakeEnv{"TMPDIR": "/tmpfs-tmp/run"}, map[string]memoryFS{"/tmpfs-tmp": smallNoexec}, "/tmpfs-tmp/run"},
 		"GOTMPDIR on another tmpfs, ending in '/'": {fakeEnv{"TMPDIR": "/disk/tmp", "GOTMPDIR": "/run/user/1000/"}, map[string]memoryFS{"/run/user/1000": smallNoexec}, "/run/user/1000/"},
+		"TMPDIR in memory, the disk asked for":     {fakeEnv{"TMPDIR": "/memory/parent", onDiskVariable: "1"}, map[string]memoryFS{"/memory": usableMemory}, "/memory/parent"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -211,6 +220,78 @@ func TestAnUnusableMemoryFSKeepsTheDisk(t *testing.T) {
 				t.Fatalf("the environment is %v, want TMPDIR=/disk/tmp alone", start)
 			}
 		})
+	}
+}
+
+// TestTheDiskAskedForLeavesTheMemoryRootAlone fails if, with
+// GHOST_WISPR_TEST_TMP_ON_DISK=1 and a usable memory file system, the tests'
+// temporary directories leave the directory t.TempDir already uses, the
+// environment changes, the choice does not say it was asked, or chooseTempDir
+// probes the memory root, makes a directory in it or removes a stale one from
+// it: where that file system counts against a container's memory, the tests
+// must not write there. Without the setting, or with it set to another value,
+// the same root is probed, its stale directory removed and a directory of the
+// tests' own made there: that shows the test sees each of those.
+func TestTheDiskAskedForLeavesTheMemoryRootAlone(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		env  fakeEnv
+		kept string
+	}{
+		"TMPDIR on disk":   {fakeEnv{"TMPDIR": "/disk/tmp"}, "/disk/tmp"},
+		"GOTMPDIR on disk": {fakeEnv{"TMPDIR": "/disk/tmp", "GOTMPDIR": "/disk/gotmp"}, "/disk/gotmp"},
+		"neither set":      {fakeEnv{}, "/tmp"},
+	} {
+		for _, setting := range []string{"1", "", "0"} {
+			t.Run(fmt.Sprintf("%s, %s=%q", name, onDiskVariable, setting), func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				now := time.Now()
+				stale := memoryTempPrefix + "stale"
+				if err := os.Mkdir(filepath.Join(root, stale), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				old := now.Add(-memoryTempStale - time.Minute)
+				if err := os.Chtimes(filepath.Join(root, stale), old, old); err != nil {
+					t.Fatal(err)
+				}
+				env := maps.Clone(tc.env)
+				if setting != "" {
+					env[onDiskVariable] = setting
+				}
+				before := maps.Clone(env)
+				var probedRoot []string
+				disk := fakeProbe(map[string]memoryFS{root: usableMemory})
+				probe := func(path string) (memoryFS, error) {
+					if path == root || withinDir(root, path) {
+						probedRoot = append(probedRoot, path)
+					}
+					return disk(path)
+				}
+				choice, remove := chooseTempDir(root, probe, env.get, env.set, now)
+				defer remove()
+				made := madeIn(t, root)
+				if setting != "1" {
+					if !choice.memory || len(probedRoot) == 0 || slices.Contains(made, stale) || len(made) != 1 {
+						t.Fatalf("control: the choice is %+v, %s probed at %v, and %v in it; want it probed, %s removed and a directory of the tests' own made", choice, root, probedRoot, made, stale)
+					}
+					return
+				}
+				if choice.memory || choice.dir != tc.kept || !strings.Contains(choice.why, onDiskVariable) {
+					t.Fatalf("the choice is %+v, want %s kept, saying %s asked for it", choice, tc.kept, onDiskVariable)
+				}
+				if len(probedRoot) != 0 {
+					t.Fatalf("it probed the memory root at %v", probedRoot)
+				}
+				if !maps.Equal(env, before) {
+					t.Fatalf("the environment went from %v to %v", before, env)
+				}
+				remove()
+				if left := madeIn(t, root); !slices.Equal(left, []string{stale}) {
+					t.Fatalf("%s holds %v, want %s alone, as it was", root, left, stale)
+				}
+			})
+		}
 	}
 }
 
@@ -323,9 +404,14 @@ func TestTheGuardTakesWhatMkdirTempMakesUnderABaseEndingInASeparator(t *testing.
 // directories when it is not usable, saying why. A read-only tmpfs passes
 // the probe but takes no directory: this test wanted memory there although
 // keeping the disk was right (Sol's review of #278 at e17e20d6). It logs
-// which case the machine is.
+// which case the machine is. With GHOST_WISPR_TEST_TMP_ON_DISK=1 in the
+// environment it is skipped: it writes in the memory file system, which that
+// setting asks the tests to leave alone.
 func TestTheRealMemoryFSIsChosenOnlyWhereUsable(t *testing.T) {
 	t.Parallel()
+	if os.Getenv(onDiskVariable) == "1" {
+		t.Skipf("%s=1: the tests leave %s alone", onDiskVariable, memoryTempRoot)
+	}
 	fs, err := probeMemoryFS(memoryTempRoot)
 	usable := err == nil && fs.tmpfs && fs.exec && fs.free >= memoryTempFree
 	why := fmt.Sprintf("probe: %+v, %v", fs, err)

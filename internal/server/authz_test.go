@@ -999,6 +999,37 @@ func TestTheHourlyCountNamesEveryKindAndSource(t *testing.T) {
 	}
 }
 
+// TestTheCountPutsEachPodRangeInPods fails if AUTH-COUNT counts a request
+// from a Pod range that the subnet routers route to the tailnet as "other",
+// or one from next to those ranges as "pods". 10.16.0.0/12 is the second
+// Pod range of one cluster; the addresses just outside it are the control.
+func TestTheCountPutsEachPodRangeInPods(t *testing.T) {
+	const (
+		pods  = "sources=tailnet:0,loopback:0,10.126.0.64/26:0,pods:1,other:0"
+		other = "sources=tailnet:0,loopback:0,10.126.0.64/26:0,pods:0,other:1"
+	)
+	rig := newAuthzRig(t, testTable(false), testAudience)
+	for _, c := range []struct{ addr, want string }{
+		{"10.1.2.3", pods},
+		{"10.116.0.10", pods},
+		{"10.16.0.10", pods},
+		{"10.17.0.10", pods},
+		{"10.31.255.254", pods},
+		{"10.15.255.254", other},
+		{"10.32.0.1", other},
+	} {
+		rig.get(t, viaServe(c.addr), "/api/status")
+		rig.authz.LogCount()
+		counts := withPrefix(rig.log.messages(t), "AUTH-COUNT")
+		if len(counts) == 0 {
+			t.Fatalf("%s: no AUTH-COUNT line", c.addr)
+		}
+		if got := counts[len(counts)-1]; !strings.HasSuffix(got, " "+c.want) {
+			t.Errorf("a request from %s: %q, want it to end %q", c.addr, got, c.want)
+		}
+	}
+}
+
 // TestTheCountIsLoggedEachPeriodAlsoWithNoRequest fails if the count's loop
 // skips a period with no request, or does not end with its context.
 func TestTheCountIsLoggedEachPeriodAlsoWithNoRequest(t *testing.T) {
