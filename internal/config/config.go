@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -93,10 +94,10 @@ type Voice struct {
 	Engine      string   `yaml:"engine"`       // gptlive or dgagent
 	WakePhrases []string `yaml:"wake_phrases"` // said at the start of a sentence
 	// Instructions are what the voice is told: what it is, and how it works
-	// and speaks. Blank, it is told the engine's own text for a meeting.
+	// and speaks. Blank, they are the meeting's (meeting.yaml).
 	Instructions string `yaml:"instructions,omitempty"`
-	// Tools are the functions the voice has, by name. With none named, it has
-	// every function its program can give it.
+	// Tools are the functions the voice has, by name: by default the
+	// meeting's (meeting.yaml). An empty list leaves it none.
 	Tools []string `yaml:"tools,omitempty"`
 	// Keyterms are words the phone voice's speech-to-text listens for, beside
 	// the names of the agents that run.
@@ -142,6 +143,9 @@ type GPTLive struct {
 	// requests: one of ServiceTiers. priority is Fast mode, at twice the
 	// price; auto follows the OpenAI project's setting.
 	ServiceTier string `yaml:"service_tier"`
+	// BackendInstructions are what the backend model is told; blank,
+	// voice.instructions.
+	BackendInstructions string `yaml:"backend_instructions,omitempty"`
 }
 
 // The values voice.gptlive.reasoning_effort and voice.gptlive.service_tier
@@ -421,7 +425,7 @@ type Config struct {
 }
 
 func defaults() Config {
-	return Config{
+	cfg := Config{
 		DBPath:                "data/ghost-wispr.db",
 		AudioDir:              "data/audio",
 		LogLevel:              "info",
@@ -466,7 +470,17 @@ func defaults() Config {
 		// 80 ms is the target before the link is measured.
 		Call: Call{JitterTargetMS: defaultJitterTargetMS},
 	}
+	if err := yaml.Unmarshal(meetingSetUp, &cfg); err != nil {
+		panic("meeting.yaml: " + err.Error())
+	}
+	return cfg
 }
+
+// meetingSetUp is the voice's set-up for a meeting, the default of the voice
+// section.
+//
+//go:embed meeting.yaml
+var meetingSetUp []byte
 
 // oldDefaultDeepgramBufferSize is deepgram_buffer_size's default before it
 // followed the microphone's rate: 60 s at 16000 Hz, which a settings save
@@ -918,6 +932,9 @@ func validate(cfg *Config) []string {
 	var removedEngine string
 	if cfg.Voice.Engine, removedEngine = NormalizeVoiceEngine(cfg.Voice.Engine); removedEngine != "" {
 		warnings = append(warnings, removedEngine)
+	}
+	if strings.TrimSpace(cfg.Voice.Instructions) == "" {
+		cfg.Voice.Instructions = defaults().Voice.Instructions
 	}
 	if strings.TrimSpace(cfg.BatchTranscription.Model) == "" {
 		cfg.BatchTranscription.Model = cfg.Transcription.Model

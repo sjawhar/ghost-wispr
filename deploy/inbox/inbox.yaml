@@ -13,6 +13,8 @@ voice:
     # than the meeting voice's. In the live calls of 1 January 2027 it did the same tasks as
     # anthropic/claude-sonnet-5-5 and began to speak sooner.
     think_model: open_ai/gpt-6.1-terra
+  gptlive:
+    backend_instructions: ""               # the model behind GPT-Live is told the instructions below too
   dispatch_token_env: SAMI_SPEC_APPROVER   # whom it acts as: the variable that holds their Dispatch token
   keyterms: [Wispr, Dispatch, Inbox, Legion]
   tools:
