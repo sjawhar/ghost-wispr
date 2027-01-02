@@ -581,17 +581,21 @@ func TestAHeldDispatchMessageNobodyHeardIsAnsweredInDispatch(t *testing.T) {
 	})
 
 	t.Run("again later, while Dispatch cannot take it yet", func(t *testing.T) {
+		delivery := "POST /api/v2/deliveries/" + nobodyHeardMessage + ":session:unit-session/replies"
 		for _, tc := range []struct {
 			name   string
 			status int
 			code   string
+			routes []string // the requests of the first try, in order
 		}{
-			{"Dispatch answers 500", http.StatusInternalServerError, ""},
-			{"Dispatch answers 503", http.StatusServiceUnavailable, ""},
-			{"Dispatch answers 429", http.StatusTooManyRequests, ""},
-			{"Dispatch gives no answer", dropConnection, ""},
-			{"the v1 address is gone (410 API_V1_ENDED)", http.StatusGone, "API_V1_ENDED"},
-			{"Dispatch serves no such route (404 NO_ROUTE)", http.StatusNotFound, "NO_ROUTE"},
+			{"Dispatch answers 500", http.StatusInternalServerError, "", []string{aDirectMessage.route}},
+			{"Dispatch answers 503", http.StatusServiceUnavailable, "", []string{aDirectMessage.route}},
+			{"Dispatch answers 429", http.StatusTooManyRequests, "", []string{aDirectMessage.route}},
+			{"Dispatch gives no answer", dropConnection, "", []string{aDirectMessage.route}},
+			// A refusal of the route sends the answer to the delivery's own
+			// route too, which this Dispatch refuses as well.
+			{"the v1 address is gone (410 API_V1_ENDED)", http.StatusGone, "API_V1_ENDED", []string{aDirectMessage.route, delivery}},
+			{"Dispatch serves no such route (404 NO_ROUTE)", http.StatusNotFound, "NO_ROUTE", []string{aDirectMessage.route, delivery}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				d := newReplyingDispatch(t)
@@ -601,7 +605,13 @@ func TestAHeldDispatchMessageNobodyHeardIsAnsweredInDispatch(t *testing.T) {
 				meeting := r.startMeeting(t)
 				r.hold(t, meeting, aDirectMessage.message())
 				r.endMeeting(t)
-				r.requests(t, 1)
+				var routes []string
+				for _, request := range r.requests(t, len(tc.routes)) {
+					routes = append(routes, request.route)
+				}
+				if !reflect.DeepEqual(routes, tc.routes) {
+					t.Fatalf("the unit sent %v, want %v", routes, tc.routes)
+				}
 				waitUntil(t, "the round to keep the notice for a retry", func() bool { return r.clock.Started(noticeRetry) >= 1 })
 				if owed := r.owed(t); len(owed) != 1 {
 					t.Fatalf("after Dispatch did not take the reply the unit owes %+v, want the notice", owed)
