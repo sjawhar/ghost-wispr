@@ -16,13 +16,16 @@
 #     in the list of agents that still listen, and the log must hold a segments read of the meeting
 #     with its session id as the reader; then each gets the leave request, and the list of agents
 #     that still listen must drop it (the page keeps the rows of agents that left);
-#   - the tell_agent mode runs with no person: on a unit that records nothing, it puts the microphone
-#     and the speaker on the Pi's ALSA loopback, starts an ordinary session, plays a synthesized
-#     request to the agent into the loopback, and waits for that agent in the list; it then puts the
-#     unit back (.env, a restart, paused) and deletes the session it started and its Drive folder.
+#   - the tell_agent mode runs with no person: on a unit that records nothing, with capture off, it
+#     puts the microphone and the speaker on the Pi's ALSA loopback, resumes capture, plays a filler
+#     clip until the unit opens an ordinary session on it, plays a synthesized request to the agent
+#     into the loopback, and waits for that agent in the list; it then puts the unit back (a pause,
+#     .env and the saved capture state, a restart, paused) and deletes the session it started and its
+#     Drive folder.
 #
 # The fakes: tailscale runs the Pi's command here, on the socket and login the driver must name;
-# the Pi's curl, sudo, journalctl, systemctl and aplay answer from one state file, as does ghost-wispr
+# the Pi's curl, sudo, journalctl, systemctl and aplay answer from one state file and the unit's
+# database (the capture state the unit saved, as cmd/ghost-wispr/pause_state.go keeps it), as does ghost-wispr
 # agent-probe, which the driver must run with the environment of the unit's main process (a process
 # of this test that holds a database open, which systemctl's restart replaces with one that has the
 # .env's settings); dispatch, gh, the speech synthesizer and each agent session's command answer
@@ -256,10 +259,25 @@ def setup(flags):
         meeting = ""
         sessions.append({"id": "20270102100000", "started_at": iso(now - 900), "test_session": False,
                          "status": "ended", "gdrive_folder_id": "folder-kept"})
+    # capture: the unit's capture state; saved_capture: the one it saved (capture_paused in app_state,
+    # which the bash setup writes; None: no row), which its start reads (cmd/ghost-wispr/pause_state.go).
+    # A meeting records with capture on (0); idle and no-recording: paused (1); listening: the paused
+    # listener (2); capturing: capture on with no session yet; saved-recording: paused, with 0 saved,
+    # so that a restart records.
+    capture, saved_capture = "capturing", "0"
+    if "idle" in flags or "no-recording" in flags:
+        capture, saved_capture = "paused", "1"
+    if "listening" in flags:
+        capture, saved_capture = "listening", "2"
+    if "capturing" in flags:
+        capture, saved_capture = "capturing", "0"
+    if "saved-recording" in flags:
+        saved_capture = "0"
     s = {"scenario": flags, "unit_commit": commit, "meeting": meeting, "voice": str(uuid.uuid4()), "nine": ids,
-         "control": control, "joins": joins, "journal": [], "agents": agents, "sends": [], "catalog": dict(CATALOG, commits=commits),
-         "requests": [], "sessions": sessions, "created": [], "deleted": [], "drive_deleted": [], "systemctl": [],
-         "unit_runs": []}
+         "control": control, "joins": joins, "journal": [], "agents": agents, "sends": [],
+         "catalog": dict(CATALOG, commits=commits), "requests": [], "sessions": sessions, "created": [], "deleted": [],
+         "drive_deleted": [], "systemctl": [], "unit_runs": [], "capture": capture, "saved_capture": saved_capture,
+         "warnings": []}
     with open(STATE, "w") as f:
         json.dump(s, f)
     catalog = dict(CATALOG, pin=PIN)
@@ -285,13 +303,53 @@ def setup(flags):
 
 def end_meeting(s):
     """The unit ends the session it records (a pause or a stop); with drive, its sync then names the
-    session's Drive folder."""
+    session's Drive folder. discarded: the unit discards the session as short, and never syncs it."""
     for x in s["sessions"]:
         if x["id"] == s["meeting"]:
+            if has(s, "discarded"):
+                x["status"] = "discarded"
+                continue
             x["status"] = "ended"
             if has(s, "drive"):
                 x["gdrive_folder_id"] = "folder-" + x["id"]
     s["meeting"] = ""
+
+
+def database():
+    return os.path.join(os.environ["TEST_DEPLOY"], "ghost-wispr.db")
+
+
+def save_capture(value):
+    """The unit saves its capture state, as cmd/ghost-wispr/pause_state.go does: 0 on a resume, 1 on
+    a pause."""
+    import sqlite3
+    c = sqlite3.connect(database(), timeout=10)
+    with c:
+        c.execute("INSERT INTO app_state(key, value) VALUES('capture_paused', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (value,))
+    c.close()
+
+
+def saved_capture():
+    import sqlite3
+    c = sqlite3.connect(database(), timeout=10)
+    row = c.execute("SELECT value FROM app_state WHERE key = 'capture_paused'").fetchone()
+    c.close()
+    return None if row is None else row[0]
+
+
+def open_session(s, now):
+    """The unit opens a session once capture is on and it hears words (session.Manager's claim of a
+    session), with the unit's id: its start time in UTC; a test session in a test span."""
+    sid = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
+    record = {"id": sid, "started_at": iso(now), "test_session": s.get("test_span", False),
+              "status": "active", "gdrive_folder_id": ""}
+    s["sessions"].append(record)
+    s["created"].append(dict(record))
+    s["meeting"] = sid
+    if has(s, "tell-early"):
+        # tell-early: the agent is in the new meeting's list before any request.
+        add_join(s, s["nine"][0], "test agent 0", now)
 
 
 # The seconds the fake takes to answer a read of the list or the journal (control-joins,
@@ -307,20 +365,19 @@ def http(method, url):
     with state() as s:
         s["requests"].append(method + " " + u.path + ("?" + u.query if u.query else ""))
         if method == "POST" and u.path == "/api/resume":
-            # A resume with no session opens one, with the unit's id: its start time in UTC.
-            if not s["meeting"]:
-                sid = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
-                record = {"id": sid, "started_at": iso(now), "test_session": q.get("test_session") == "true",
-                          "status": "active", "gdrive_folder_id": ""}
-                s["sessions"].append(record)
-                s["created"].append(dict(record))
-                s["meeting"] = sid
-                if has(s, "tell-early"):
-                    # tell-early: the agent is in the new meeting's list before any request.
-                    add_join(s, s["nine"][0], "test agent 0", now)
+            # A resume turns capture on and saves it (cmd/ghost-wispr/pause_state.go), and opens no
+            # session: the unit opens one once it hears words (session.Manager.ResumeCapture).
+            s["test_span"] = q.get("test_session") == "true"
+            s["capture"] = "capturing"
+            save_capture("0")
             return 200, {"capture_state": "capturing"}
         if method == "POST" and u.path == "/api/pause":
+            # pause-refused: the unit answers a pause with an error, and keeps capturing.
+            if has(s, "pause-refused"):
+                return 500, {"error": "cannot pause capture"}
             end_meeting(s)
+            s["capture"] = "paused"
+            save_capture("1")
             return 200, {"capture_state": "paused"}
         if method != "GET" and not (method == "DELETE" and u.path.startswith("/api/sessions/")):
             return 405, {"error": "method not allowed"}
@@ -331,8 +388,9 @@ def http(method, url):
             return 200, {"version": "dev", "commit": s["unit_commit"]}
         if u.path == "/api/status":
             active = "" if has(s, "no-recording") or s.get("ended") else s["meeting"]
-            return 200, {"active_session_id": active, "paused": active == "",
-                         "capture_state": "capturing" if active else "paused"}
+            capture = "paused" if s.get("ended") else s["capture"]
+            return 200, {"active_session_id": active, "paused": capture != "capturing", "capture_state": capture,
+                         "warnings": s["warnings"]}
         m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)(/[a-z-]+)?", u.path)
         if m:
             sid, rest = m.group(1), m.group(2) or ""
@@ -697,15 +755,24 @@ def default_signals():
         signal.signal(sig, signal.SIG_DFL)
 
 
+VOICE_OFF = "The meeting voice is off: "
+
+
 def unit_control(action):
     """systemctl --user restart, stop or start of the unit: a stop ends its process and the session it
-    records; a start runs a new main process with the .env's settings in its environment."""
+    records; a start runs a new main process with the .env's settings in its environment, in the
+    capture state the unit saved (1 paused, 2 listening, any other capturing, with no session).
+    second-start-capturing: the unit's second start captures whatever it saved; restart-keeps-env:
+    its second start keeps the first's settings; voice-not-built, voice-off: it starts with the
+    meeting voice off, for a reason."""
     deploy = os.environ["TEST_DEPLOY"]
     mainpid = os.path.join(deploy, "mainpid")
     with state() as s:
         s["systemctl"].append(action)
         if action in ("restart", "stop"):
             end_meeting(s)
+        previous = s["unit_runs"][-1]["env"] if s["unit_runs"] else None
+        keeps_env = action == "start" and has(s, "restart-keeps-env") and previous is not None
     if action in ("restart", "stop"):
         with open(mainpid) as f:
             pid = int(f.read().strip() or "0")
@@ -715,7 +782,7 @@ def unit_control(action):
         with open(mainpid, "w") as f:
             f.write("0\n")
     if action in ("restart", "start"):
-        settings = env_settings(os.path.join(deploy, ".env"))
+        settings = previous if keeps_env else env_settings(os.path.join(deploy, ".env"))
         env = dict(settings, PATH=os.environ["PATH"], TEST_STATE=STATE, FAKE=os.environ["FAKE"], GHOST_WISPR_UNIT_MARK="unit")
         # systemd starts the unit with each signal at its default, whatever its caller ignores (the
         # Pi-side cleanup ignores HUP, INT and TERM).
@@ -726,8 +793,17 @@ def unit_control(action):
             f.write("%d\n" % p.pid)
         with open(mainpid, "w") as f:
             f.write("%d\n" % p.pid)
+        capture = {"1": "paused", "2": "listening"}.get(saved_capture(), "capturing")
         with state() as s:
             s["unit_runs"].append({"env": settings, "at": time.time()})
+            if action == "start" and has(s, "second-start-capturing"):
+                capture = "capturing"
+            s["capture"] = capture
+            s["warnings"] = []
+            if has(s, "voice-not-built"):
+                s["warnings"] = [VOICE_OFF + 'voice.engine "piper" is not in this build; use "gptlive" or "dgagent"']
+            elif has(s, "voice-off"):
+                s["warnings"] = [VOICE_OFF + "no OpenAI API key"]
     return 0
 
 
@@ -755,9 +831,12 @@ LOOPBACK_IN = "plughw:CARD=Loopback,DEV=1"
 def aplay(args):
     """The Pi's aplay: -l lists the sound cards, the ALSA loopback among them unless no-loopback; -q -D
     DEVICE FILE plays a WAV file. A clip played into the microphone's side of the loopback while the
-    unit's microphone is the loopback and it records a meeting is heard: "Wispr, ask TITLE to join
-    this meeting" has the voice ask the agent of that title, which joins and shows from the list's
-    second read after (tell-ignored: it never joins; tell-slow: it joins 2.5 s later)."""
+    unit's microphone is the loopback and capture is on is heard: the unit opens a session on it if it
+    records none (no-session-opens: it never does), and in a meeting "Whisper, ask TITLE to join this
+    meeting" has the voice ask the agent of that title, which joins and shows from the list's second
+    read after (tell-ignored: it never joins; tell-slow: it joins 2.5 s later). The wake matcher takes
+    "Whisper" before a comma or a request word (internal/wake/transcript), and Deepgram writes the
+    name so; the spelling "Wispr" is not what a voice says."""
     with state() as s:
         loopback = not has(s, "no-loopback")
     if args == ["-l"]:
@@ -784,9 +863,12 @@ def aplay(args):
     now = time.time()
     with state() as s:
         runs = s["unit_runs"]
-        heard = bool(runs) and runs[-1]["env"].get("GHOST_WISPR_MIC_DEVICE") == "Loopback" and s["meeting"]
-        m = re.fullmatch(r"Wispr, ask (.+) to join this meeting", text)
-        if heard and m and not has(s, "tell-ignored"):
+        heard = bool(runs) and runs[-1]["env"].get("GHOST_WISPR_MIC_DEVICE") == "Loopback" \
+            and s["capture"] == "capturing"
+        if heard and not s["meeting"] and not has(s, "no-session-opens"):
+            open_session(s, now)
+        m = re.fullmatch(r"Whisper, ask (.+) to join this meeting", text)
+        if heard and s["meeting"] and m and not has(s, "tell-ignored"):
             for sid, a in s["agents"].items():
                 if a["title"] == m.group(1):
                     add_join(s, sid, a["title"], now + (2.5 if has(s, "tell-slow") else 0), 2)
@@ -854,7 +936,8 @@ if [[ $* == 'date +%s' && -e $TEST_LOG/clock-fails ]]; then
   echo 'fake tailscale: the connection dropped' >&2
   exit 255
 fi
-PATH="$TEST_PIBIN:$PATH" GHOST_WISPR_DEPLOY_DIR="$TEST_DEPLOY" bash -c "$*" | tee -a "$TEST_LOG/wire"
+# TEST_PI_PATH, when set, is the Pi's whole PATH.
+PATH="${TEST_PI_PATH:-$TEST_PIBIN:$PATH}" GHOST_WISPR_DEPLOY_DIR="$TEST_DEPLOY" bash -c "$*" | tee -a "$TEST_LOG/wire"
 exit "${PIPESTATUS[0]}"
 EOF
 
@@ -941,7 +1024,8 @@ EOF
   mapfile -t ids <"$TEST_IDS"
   control=${ids[9]}
   voice=$(python3 "$FAKE" read | jq -r .voice)
-  python3 - "$deploy/ghost-wispr.db" "$voice" <<'PY'
+  saved_capture=$(python3 "$FAKE" read | jq -r '.saved_capture // ""')
+  python3 - "$deploy/ghost-wispr.db" "$voice" "$saved_capture" <<'PY'
 import sqlite3
 import sys
 
@@ -949,6 +1033,9 @@ c = sqlite3.connect(sys.argv[1])
 c.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
 c.execute("INSERT INTO app_state(key, value) VALUES('voice_envoy_session_id', ?) "
           "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sys.argv[2],))
+c.execute("DELETE FROM app_state WHERE key = 'capture_paused'")
+if sys.argv[3]:
+    c.execute("INSERT INTO app_state(key, value) VALUES('capture_paused', ?)", (sys.argv[3],))
 c.commit()
 PY
   : >"$work/out"
@@ -1333,10 +1420,12 @@ want_line '^UNKNOWN: .*driver revision'
 
 # ---- tell_agent ----
 
-# tell_agent runs with no person: on a unit that records nothing, the driver puts the microphone and
-# the speaker on the Pi's ALSA loopback, starts an ordinary session, plays its synthesized request
-# into the loopback, and puts the unit back after: .env byte for byte, the unit restarted and paused,
-# and the sessions it started deleted with their Drive folders, and no other.
+# tell_agent runs with no person: on a unit that records nothing, with capture off, the driver puts
+# the microphone and the speaker on the Pi's ALSA loopback, resumes capture, plays a filler clip
+# until the unit opens an ordinary session on it, plays its synthesized request into the loopback,
+# and puts the unit back after: capture paused, .env byte for byte and the saved capture state as
+# found, the unit restarted and paused, and the sessions it started deleted with their Drive folders,
+# and no other.
 
 # run_tell ARGS...: the driver in tell_agent mode for the first agent session, with the fake speech
 # synthesizer and a filler clip each second; no input, as no person is there. The scratch of the
@@ -1346,8 +1435,10 @@ run_tell() {
   mkdir -p -- "$work/tmp"
   TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi.env" GHOST_WISPR_TAILSCALE_SOCKET="$TEST_SOCKET" \
     GHOST_WISPR_JOIN_POLL_S=0.1 GHOST_WISPR_JOIN_TTS="$bin/tts --stdout" GHOST_WISPR_JOIN_FILLER_S=1 \
+    GHOST_WISPR_JOIN_OPEN_S="${tell_open_s:-300}" \
     timeout 600 bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" "$@" >"$work/out" 2>&1 </dev/null || rc=$?
 }
+tell_open_s=
 # fake [-c] JQ: the fake's state through the jq filter JQ.
 fake() { python3 "$FAKE" read | jq -r "$@"; }
 # new_session: the session the run started (the fake's record of each resume), in new.
@@ -1355,9 +1446,20 @@ new_session() {
   new=$(fake '.created | map(.id) | join(" ")')
   [[ $new =~ ^[0-9]{14}$ ]] || fail "the run started not one session but: ${new:-none}"
 }
-# unit_put_back: .env is byte for byte as before, in its mode; the unit was restarted on the loopback
-# and then stopped and started on the .env as before, and it reads paused with no session; the session
-# the run started is gone, and the earlier one is still listed.
+# saved_capture: the capture state the unit saved (capture_paused in its database), or missing.
+saved_capture() {
+  python3 - "$deploy/ghost-wispr.db" <<'PY'
+import sqlite3
+import sys
+
+row = sqlite3.connect(sys.argv[1]).execute("SELECT value FROM app_state WHERE key = 'capture_paused'").fetchone()
+print("missing" if row is None else row[0])
+PY
+}
+# unit_put_back [SAVED]: .env is byte for byte as before, in its mode; the unit was restarted on the
+# loopback and then stopped and started on the .env as before, with the capture state SAVED (1 unless
+# given) saved again, and its capture is off with no session; the session the run started is gone,
+# and the earlier one is still listed.
 unit_put_back() {
   cmp -s -- "$work/env.before" "$deploy/.env" || fail ".env is not as before: $(diff -- "$work/env.before" "$deploy/.env" | tr '\n' ' ')"
   [[ $(stat -c %a -- "$deploy/.env") == 600 ]] || fail ".env has the mode $(stat -c %a -- "$deploy/.env"), not 600"
@@ -1367,9 +1469,22 @@ unit_put_back() {
   [[ $(fake '.unit_runs[1].env | [.GHOST_WISPR_MIC_DEVICE, .GHOST_WISPR_SPEAKER_DEVICE] | join(" ")') == 'USB plughw:CARD=USB,DEV=0' ]] \
     || fail "the unit runs again with $(fake -c '.unit_runs[1].env')"
   [[ -z $(fake '.meeting') ]] || fail "the unit still records $(fake '.meeting')"
+  [[ $(saved_capture) == "${1:-1}" ]] || fail "the unit saved the capture state $(saved_capture), want ${1:-1}"
+  [[ $(fake '.capture') != capturing ]] || fail 'the unit captures after the run'
   [[ $(fake '.sessions | map(.id) | join(" ")') == 20270102100000 ]] || fail "the unit lists $(fake '.sessions | map(.id) | join(" ")')"
   [[ $(fake '.drive_deleted | index("folder-kept") // "none"') == none ]] || fail "the run deleted the Drive folder of the earlier session"
 }
+# changed_nothing: the run stopped before any change on the Pi.
+changed_nothing() {
+  no_line '^(PASS|FAIL): loopback'
+  cmp -s -- "$work/env.before" "$deploy/.env" || fail 'the run changed .env'
+  [[ -z $(fake '.systemctl | join(" ")') ]] || fail "the unit was asked to $(fake '.systemctl | join(", ")')"
+  [[ ! -e $TEST_LOG/aplay ]] || fail 'the loopback played a clip'
+  [[ $(fake '[.requests[] | select(startswith("GET ") | not)] | length') == 0 ]] || fail "the run sent $(fake -c '[.requests[] | select(startswith("GET ") | not)]')"
+  [[ $(fake '.sends | length') == 0 ]] || fail 'the run sent an agent a request'
+}
+# resumes: the POST /api/resume requests the run sent, one a line.
+resumes() { fake '.requests[] | select(startswith("POST /api/resume"))'; }
 
 # A run with no person passes. A driver that passes stops waiting once the agent is listed, so the
 # window of 60 s costs only a slow machine's time.
@@ -1382,8 +1497,8 @@ want_line "^REVISIONS: driver $driver_rev unit $release_rev\$"
 want_line '^MODE: loopback'
 no_line '^PERSON: '
 # Counts and times, never the clip's words.
-no_line 'Wispr, ask'
-want_line "^PASS: loopback: the unit runs with its microphone and speaker on the ALSA loopback, and it records $new, which a plain POST /api/resume started\$"
+no_line 'Whisper, ask'
+want_line "^PASS: loopback: the unit runs with its microphone and speaker on the ALSA loopback, and it records $new, which it opened on the filler after a plain POST /api/resume\$"
 want_line "^PASS: tell_agent: played the request to ${ids[0]} into the loopback"
 want_line "^PASS: tell_agent: ${ids[0]} is in the list of agents that listen to $new, [0-9]+ s after the request played\$"
 want_line "^PASS: tell_agent: ${ids[0]} left the list of agents that listen, [0-9]+ s after the leave request\$"
@@ -1392,15 +1507,19 @@ want_line "^PASS: loopback: cleanup: capture paused \(POST /api/pause\), which e
 want_line "^PASS: loopback: cleanup: deleted session $new on the unit\$"
 want_line "^PASS: loopback: cleanup: deleted the Drive folder folder-$new of session $new with the Pi's own Google identity\$"
 want_line '^PASS: loopback: cleanup: .env is byte for byte as before \(cmp\)'
-want_line '^PASS: loopback: cleanup: /api/status reads paused with no session'
+want_line '^PASS: loopback: cleanup: the saved capture state is 1 again \(capture_paused in .*ghost-wispr\.db\)$'
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
 want_line "^RESULT: PASS \(driver $driver_rev, unit $release_rev\)\$"
 unit_put_back
 [[ $(fake '.created[0].test_session') == false ]] || fail 'the run started a test session, not an ordinary one'
+[[ $(resumes) == 'POST /api/resume' ]] || fail "the run sent $(resumes | tr '\n' ' ')"
 [[ $(fake '.deleted | join(" ")') == "$new" && $(fake '.drive_deleted | join(" ")') == "folder-$new" ]] \
   || fail "the run deleted the sessions $(fake '.deleted | join(" ")') and the folders $(fake '.drive_deleted | join(" ")')"
-[[ $(grep -c 'Wispr' "$TEST_LOG/aplay") == 1 && $(grep -Fxc 'Wispr, ask test agent 0 to join this meeting' "$TEST_LOG/aplay") == 1 ]] \
-  || fail "the loopback played $(grep -c 'Wispr' "$TEST_LOG/aplay") clips that say Wispr, want the request once"
-(($(grep -vc 'Wispr' "$TEST_LOG/aplay") >= 1)) || fail 'the loopback played no filler clip'
+# The request says the name as the wake matcher hears it, once, after the filler opened the session.
+[[ $(grep -c 'Whisper' "$TEST_LOG/aplay") == 1 && $(grep -Fxc 'Whisper, ask test agent 0 to join this meeting' "$TEST_LOG/aplay") == 1 ]] \
+  || fail "the loopback played $(grep -c 'Whisper' "$TEST_LOG/aplay") clips that say Whisper, want the request once"
+(($(grep -vc 'Whisper' "$TEST_LOG/aplay") >= 1)) || fail 'the loopback played no filler clip'
+[[ $(head -n 1 "$TEST_LOG/aplay") != *Whisper* ]] || fail 'the loopback played the request before the filler opened a session'
 [[ $(sends "$join_text") == 0 && $(sends_to "$leave_text" "${ids[0]}") == 1 ]] \
   || fail 'tell_agent sent a join request, or not one leave request'
 
@@ -1410,12 +1529,159 @@ setup
 run_tell --window 2
 want_rc 2
 want_line '^UNKNOWN: tell_agent: on the Pi, the unit records 20270102100000: .*; the driver changed nothing$'
-no_line '^(PASS|FAIL): loopback'
-cmp -s -- "$work/env.before" "$deploy/.env" || fail 'the run changed .env'
-[[ -z $(fake '.systemctl | join(" ")') ]] || fail "the unit was asked to $(fake '.systemctl | join(", ")')"
-[[ ! -e $TEST_LOG/aplay ]] || fail 'the loopback played a clip'
-[[ $(fake '[.requests[] | select(startswith("GET ") | not)] | length') == 0 ]] || fail "the run sent $(fake -c '[.requests[] | select(startswith("GET ") | not)]')"
-[[ $(fake '.sends | length') == 0 ]] || fail 'the run sent an agent a request'
+changed_nothing
+
+# Capture on with no session, the ALSA loopback not loaded, a Pi with no aplay, and a saved capture
+# state on which a restart records: each stops the run as UNKNOWN before any change.
+name='tell_agent, capture on'
+setup idle capturing
+run_tell --window 2
+want_rc 2
+want_line '^UNKNOWN: tell_agent: on the Pi, capture is capturing, not paused or listening: the run starts only while capture is off; the driver changed nothing$'
+changed_nothing
+
+name='tell_agent, no loopback'
+setup idle no-loopback
+run_tell --window 2
+want_rc 2
+want_line '^UNKNOWN: tell_agent: on the Pi, the ALSA loopback is not loaded: run sudo modprobe snd-aloop \(docs/pi-setup.md, "Inject speech for acceptance"\); the driver changed nothing$'
+changed_nothing
+
+name='tell_agent, no aplay'
+setup idle
+# The Pi's PATH: each program the fakes and this machine give, the first of each name, but aplay.
+rm -rf -- "$work/pi-path"
+mkdir -p -- "$work/pi-path"
+python3 - "$work/pi-path" "$pibin:$bin:$PATH" <<'PY'
+import os
+import sys
+
+out = sys.argv[1]
+for d in sys.argv[2].split(":"):
+    if not os.path.isdir(d):
+        continue
+    for n in sorted(os.listdir(d)):
+        p = os.path.join(d, n)
+        if n != "aplay" and not os.path.lexists(os.path.join(out, n)) and os.path.isfile(p) and os.access(p, os.X_OK):
+            os.symlink(p, os.path.join(out, n))
+PY
+[[ ! -e $work/pi-path/aplay && $(readlink -- "$work/pi-path/curl") == "$pibin/curl" ]] || fail 'the Pi PATH without aplay is not as built'
+export TEST_PI_PATH=$work/pi-path
+run_tell --window 2
+unset TEST_PI_PATH
+want_rc 2
+want_line '^UNKNOWN: tell_agent: on the Pi, the Pi has no aplay; the driver changed nothing$'
+changed_nothing
+
+name='tell_agent, saved capture state records'
+setup idle saved-recording
+run_tell --window 2
+want_rc 2
+want_line '^UNKNOWN: tell_agent: on the Pi, the saved capture state is 0, not 1 or 2: a restart would resume recording, so the run could not end paused; the driver changed nothing$'
+changed_nothing
+[[ $(saved_capture) == 0 ]] || fail "the run changed the saved capture state to $(saved_capture)"
+
+# The paused listener is capture off too: the run passes, and puts the saved state 2 back, though
+# the pause saved 1.
+name='tell_agent, listening'
+setup idle listening
+run_tell --window 60
+want_rc 0
+new_session
+want_line '^PASS: loopback: cleanup: the saved capture state is 2 again \(capture_paused in .*\)$'
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+want_line '^RESULT: PASS'
+unit_put_back 2
+[[ $(fake '.capture') == listening ]] || fail "the unit's capture is $(fake '.capture') after the run, want listening"
+
+# A session the unit discarded as short is never synced, so no Drive folder is a NOTE.
+name='tell_agent, discarded session'
+setup idle drive discarded
+run_tell --window 60
+want_rc 0
+new_session
+want_line "^NOTE: loopback: cleanup: session $new is a session the unit discarded as short, which the unit never syncs to Drive, so the run deleted no Drive folder\$"
+no_line '^FAIL'
+want_line '^RESULT: PASS'
+[[ $(fake '.deleted | join(" ")') == "$new" && -z $(fake '.drive_deleted | join(" ")') ]] \
+  || fail "the run deleted the sessions $(fake '.deleted | join(" ")') and the folders $(fake '.drive_deleted | join(" ")')"
+unit_put_back
+
+# The unit turns capture on, but opens no session on the filler: a FAIL once the open wait ends, and
+# the cleanup pauses capture, though no session records, so that the restart reads paused.
+name='tell_agent, no session opens'
+setup idle no-session-opens
+tell_open_s=20
+run_tell --window 2
+tell_open_s=''
+want_rc 1
+want_line '^FAIL: tell_agent: on the Pi, the unit opened no recorder session within 20 s of the run playing the filler into the loopback$'
+no_line '^PASS: loopback: the unit runs'
+want_line '^PASS: loopback: cleanup: capture paused \(POST /api/pause\)$'
+want_line '^PASS: loopback: cleanup: the saved capture state is 1 again '
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+[[ -z $(fake '.created | map(.id) | join(" ")') ]] || fail "the unit opened $(fake '.created | map(.id) | join(" ")')"
+[[ $(resumes) == 'POST /api/resume' ]] || fail "the run sent $(resumes | tr '\n' ' ')"
+# The filler played again as the run waited, and the request never.
+(($(grep -vc 'Whisper' "$TEST_LOG/aplay") >= 2)) || fail "the loopback played the filler $(grep -vc 'Whisper' "$TEST_LOG/aplay") times, want it again as the run waited"
+! grep -q 'Whisper' "$TEST_LOG/aplay" || fail 'the loopback played the request with no session'
+[[ $(sends "$join_text") == 0 && $(sends "$leave_text") == 0 ]] || fail 'the run sent an agent a request'
+unit_put_back
+
+# A pause the unit refuses is a FAIL; the saved capture state written back while the unit is stopped
+# still has it start paused.
+name='tell_agent, the pause refused'
+setup idle no-session-opens pause-refused
+tell_open_s=5
+run_tell --window 2
+tell_open_s=''
+want_rc 1
+want_line '^FAIL: tell_agent: on the Pi, the unit opened no recorder session within 5 s'
+want_line '^FAIL: loopback: cleanup: POST /api/pause failed; the saved capture state written back below still makes the next start paused$'
+want_line '^PASS: loopback: cleanup: the saved capture state is 1 again '
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+unit_put_back
+
+# The meeting voice off after the restart: a build without its engine is UNKNOWN, any other reason a
+# FAIL that names it; neither resumes capture.
+name='tell_agent, voice not in this build'
+setup idle voice-not-built
+run_tell --window 2
+want_rc 2
+want_line '^UNKNOWN: tell_agent: on the Pi, this build refuses the voice: voice.engine "piper" is not in this build; use "gptlive" or "dgagent"$'
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+[[ -z $(resumes) ]] || fail 'the run resumed capture with the voice off'
+unit_put_back
+
+name='tell_agent, voice off'
+setup idle voice-off
+run_tell --window 2
+want_rc 1
+want_line '^FAIL: tell_agent: on the Pi, the meeting voice is off: no OpenAI API key$'
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+[[ -z $(resumes) ]] || fail 'the run resumed capture with the voice off'
+unit_put_back
+
+# A unit that starts capturing after the cleanup's restart, whatever it saved: a FAIL that shows it.
+name='tell_agent, not paused after the restart'
+setup idle second-start-capturing
+run_tell --window 60
+want_rc 1
+new_session
+want_line '^PASS: loopback: cleanup: the saved capture state is 1 again '
+want_line '^FAIL: loopback: cleanup: /api/status does not read paused after the restart: .*"capture_state":"capturing"'
+want_line '^RESULT: FAIL'
+
+# A unit that runs on the loopback's microphone after the cleanup's restart: that is the one FAIL.
+name='tell_agent, still on the loopback'
+setup idle restart-keeps-env
+run_tell --window 60
+want_rc 1
+new_session
+want_line '^FAIL: loopback: cleanup: ghost-wispr.service still runs with GHOST_WISPR_MIC_DEVICE=Loopback, which the saved .env does not set$'
+[[ $(grep -c '^FAIL' "$work/out") == 1 ]] || fail "the run printed $(grep -c '^FAIL' "$work/out") FAIL lines, want the microphone's alone"
+want_line '^PASS: loopback: cleanup: /api/status reads paused after the restart$'
+want_line '^RESULT: FAIL'
 
 # A run whose trap cannot put .env back fails.
 name='tell_agent, .env not put back'
@@ -1457,7 +1723,7 @@ run_tell --window 2
 want_rc 2
 new_session
 want_line "^UNKNOWN: tell_agent: ${ids[0]} is in the list of agents that listen to $new before the driver played its request"
-[[ $(cat -- "$TEST_LOG/aplay" 2>/dev/null | grep -c 'Wispr') == 0 ]] || fail 'the loopback played the request'
+[[ $(cat -- "$TEST_LOG/aplay" 2>/dev/null | grep -c 'Whisper') == 0 ]] || fail 'the loopback played the request'
 [[ $(sends "$leave_text") == 0 ]] || fail 'tell_agent sent a leave request to an agent it did not ask'
 unit_put_back
 
@@ -1472,10 +1738,10 @@ TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi
   bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 300 >"$work/out" 2>&1 </dev/null &
 pid=$!
 for _ in $(seq 1200); do
-  grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null && break
+  grep -q 'Whisper' "$TEST_LOG/aplay" 2>/dev/null && break
   sleep 0.1
 done
-grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
+grep -q 'Whisper' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
 kill -TERM "$pid"
 wait "$pid" || rc=$?
 want_rc 130
@@ -1492,10 +1758,10 @@ TMPDIR="$work/tmp" PATH="$bin:$PATH" GHOST_WISPR_PI_ENV="$repo/deploy/pi/test-pi
   bash "$repo/deploy/pi/accept-agent-join.sh" --tell-agent "${ids[0]}" --window 300 >"$work/out" 2>&1 </dev/null &
 pid=$!
 for _ in $(seq 1200); do
-  grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null && break
+  grep -q 'Whisper' "$TEST_LOG/aplay" 2>/dev/null && break
   sleep 0.1
 done
-grep -q 'Wispr' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
+grep -q 'Whisper' "$TEST_LOG/aplay" 2>/dev/null || fail 'the loopback played no request within 120 s'
 kill -KILL "$pid"
 wait "$pid" || :
 for _ in $(seq 1200); do
