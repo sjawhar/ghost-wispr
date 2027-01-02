@@ -243,8 +243,15 @@ func TestTheVoiceClosesAsAWakeWaits(t *testing.T) {
 					passSeconds(r, 3)
 					r.hear("Wispr, what is next?", true)
 					passSeconds(r, 1)
+					r.hear("And for", false)
+					r.hear("And for tomor", false)
 					r.hear("And for tomorrow?", true)
 					passSeconds(r, 1)
+					r.l.mu.Lock()
+					if kept := len(r.l.wake.heard); kept != 2 {
+						t.Errorf("the wake keeps %d results, want itself and the final one, which replaces its interim ones", kept)
+					}
+					r.l.mu.Unlock()
 					if len(r.voice.opened) > 0 || r.exchangeWith("what is next?") != nil {
 						t.Fatal("control: the wake did not wait")
 					}
@@ -313,6 +320,9 @@ func TestAHoldPutsOffTheEndOfItsExchange(t *testing.T) {
 						}
 						if !held {
 							return
+						}
+						if c.muted() != end.told {
+							t.Errorf("the voice is muted %v, want %v: after its recording's end it hears the room no more", c.muted(), end.told)
 						}
 						release()
 						passSeconds(r, 1)
@@ -937,6 +947,9 @@ func TestOneVoiceHearsAWaitingWake(t *testing.T) {
 					}
 					r.hear("Wispr, what is next?", true)
 					play(question, 25)
+					if !c.muted() || !slices.Contains(r.notesNow(), EventWakeHeard+":sess-2") {
+						t.Errorf("as the wake waits, the voice of the held call is muted %v, and the page was told %v; want it muted, and the wake told", c.muted(), r.notesNow())
+					}
 					if deleted {
 						r.l.SessionsDeleted([]string{"sess-1"})
 					}
@@ -1006,6 +1019,123 @@ func TestALongWaitKeepsTheSoundOfTheQuestion(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAWakeWaitsAtMost13SecondsForALateVoice fails if a wake that waited for a delete that
+// failed waits longer than that after the last word of the voice that the delete made late.
+// It waits for the quiet that ends any exchange (ExchangeQuietWait), for what a check can
+// have seen later without the hold, and for the next two checks (loopCheckEvery each). If
+// it waited less than the quiet, the voice could still speak.
+func TestAWakeWaitsAtMost13SecondsForALateVoice(t *testing.T) {
+	runParallel(t)
+	const most, step = ExchangeQuietWait + 3*loopCheckEvery, 100 * time.Millisecond
+	for _, lc := range lifecycles {
+		for _, after := range []time.Duration{0, step, 5 * step, 9 * step} {
+			t.Run(fmt.Sprintf("%s/the answer comes %v after a check", lc.name, after), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, c, release := heldWake(t, lc.keeps, true, nil)
+					passSeconds(r, 15) // without the hold, the exchange can be over at the wake, or not
+					r.hear("Wispr, what is next?", true)
+					passSeconds(r, 3)
+					release()
+					synctest.Wait()
+					r.clock.Advance(after)
+					synctest.Wait()
+					answerNow(c, "All is well.")
+					synctest.Wait()
+					waited := time.Duration(0)
+					for r.exchangeWith("what is next?") == nil && waited <= 2*most {
+						r.clock.Advance(step)
+						synctest.Wait()
+						waited += step
+					}
+					if waited < ExchangeQuietWait || waited > most {
+						t.Errorf("the question had a voice %v after the answer, want %v to %v", waited, ExchangeQuietWait, most)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAQuestionAfterTheEndOfItsRecordingHearsNoMore fails if the voice of a question hears
+// the room after the recording of the question ended, which was while it waited for a
+// delete. The voice still gets the question, and can answer it. If a later wake waits too,
+// the room's audio goes on: that is its question.
+func TestAQuestionAfterTheEndOfItsRecordingHearsNoMore(t *testing.T) {
+	runParallel(t)
+	for _, later := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a later wake waits %v", later), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, c, release := heldWake(t, false, true, nil)
+				defer release()
+				r.hear("Wispr, what is next?", true)
+				passSeconds(r, 1)
+				r.setSession("")
+				r.l.SessionEnded("sess-2")
+				if later {
+					r.hear("Wispr, and then?", true)
+				}
+				passSeconds(r, 1)
+				c.endEvents() // no delete holds the question any more: it gets its own exchange
+				synctest.Wait()
+				if r.exchangeWith("what is next?") == nil || r.exchangeWith("and then?") != nil {
+					t.Fatal("control: the question has no exchange of its own")
+				}
+				r.tap.mu.Lock()
+				defer r.tap.mu.Unlock()
+				if open := r.tap.out != nil; open != later {
+					t.Errorf("the room's audio goes on %v, want %v", open, later)
+				}
+			})
+		})
+	}
+}
+
+// TestADeleteEndsTheExchangeThatItHeldOpen fails if an exchange whose recording ended as a
+// delete held its call stays open once that delete succeeded: no answer can come then, and
+// a wake would meet an exchange that is over.
+func TestADeleteEndsTheExchangeThatItHeldOpen(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		r, _, release := heldWake(t, true, false, nil)
+		defer release()
+		passSeconds(r, 3)
+		r.l.SessionEnded("sess-1")
+		passSeconds(r, 1)
+		if !r.exchangeOpen() {
+			t.Fatal("control: the exchange of the held call ended with its recording")
+		}
+		r.l.SessionsDeleted([]string{"sess-1"})
+		synctest.Wait()
+		if r.exchangeOpen() {
+			t.Error("the exchange is still open after the delete succeeded")
+		}
+	})
+}
+
+// TestAWakeCutsTheAnswerSoundOnceItsExchangeOpens fails if the sound of a late answer plays
+// on over the question of a wake that waited for a delete: each other wake cuts it as its
+// exchange opens.
+func TestAWakeCutsTheAnswerSoundOnceItsExchangeOpens(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		r, _, release := heldWake(t, false, true, nil)
+		defer release()
+		r.hear("Wispr, what is next?", true)
+		synctest.Wait()
+		cut := false
+		r.l.mu.Lock()
+		r.l.sounds[&loopSound{cancel: func() { cut = true }, sessionID: "sess-2", answer: true}] = struct{}{}
+		r.l.mu.Unlock()
+		r.l.SessionsDeleted([]string{"sess-1"})
+		synctest.Wait()
+		r.l.mu.Lock()
+		defer r.l.mu.Unlock()
+		if !cut {
+			t.Error("the answer sound plays on as the question's exchange opens")
+		}
+	})
 }
 
 // TestTwoWakesWaitEachForItsOwnPlace fails if two wakes that wait for one delete to end
