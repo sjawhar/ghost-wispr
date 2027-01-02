@@ -32,7 +32,7 @@ func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *Contr
 			return
 		}
 		for _, id := range sessions {
-			of, err := controls.JoinedAgents(id)
+			of, err := controls.JoinedAgents(r.Context(), id)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list the agents of the meeting: %v", err))
 				return

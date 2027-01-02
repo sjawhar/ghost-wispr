@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -41,7 +42,7 @@ func joinedStore() *apiStoreStub {
 
 // joinedHooks lists, for each recorder session, the agents by names for it.
 func joinedHooks(by map[string][]JoinedAgent) *ControlHooks {
-	return &ControlHooks{JoinedAgents: func(sessionID string) ([]JoinedAgent, error) { return by[sessionID], nil }}
+	return &ControlHooks{JoinedAgents: func(_ context.Context, sessionID string) ([]JoinedAgent, error) { return by[sessionID], nil }}
 }
 
 // serveJoinedAgents serves GET /api/sessions/{sessionID}/joined-agents with
@@ -160,7 +161,7 @@ func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
 		hooks *ControlHooks
 		says  string
 	}{
-		"a store the unit could not read": {&ControlHooks{JoinedAgents: func(string) ([]JoinedAgent, error) {
+		"a store the unit could not read": {&ControlHooks{JoinedAgents: func(context.Context, string) ([]JoinedAgent, error) {
 			return nil, errors.New("the joined agents of a meeting: database is locked")
 		}}, "database is locked"},
 		"a unit with no roster hook": {&ControlHooks{}, "keeps no roster"},
@@ -171,6 +172,40 @@ func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
 				t.Fatalf("the page answered %d %s, want 500 saying %q", rr.Code, rr.Body, pair.says)
 			}
 		})
+	}
+}
+
+// joinedRequestKey marks the context of the one request
+// TestJoinedAgentsReadUnderTheRequestsContext sends.
+type joinedRequestKey struct{}
+
+// TestJoinedAgentsReadUnderTheRequestsContext fails if the route reads a
+// page's agents under any context but the request's own (r.Context()): the
+// read asks Envoy about each agent still listening, for up to 15 s, and a
+// reader who closed the page must not keep those reads running. Each session
+// of a merged page is read under it.
+func TestJoinedAgentsReadUnderTheRequestsContext(t *testing.T) {
+	var read []string
+	hooks := &ControlHooks{JoinedAgents: func(ctx context.Context, sessionID string) ([]JoinedAgent, error) {
+		if ctx.Value(joinedRequestKey{}) != "this request" {
+			return nil, errors.New("read under a context that is not the request's")
+		}
+		read = append(read, sessionID)
+		return nil, nil
+	}}
+	h, err := piHandler(testStaticFS(t), NewHub(), joinedStore(), hooks, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+joinedPage+"/joined-agents", nil)
+	req = req.WithContext(context.WithValue(req.Context(), joinedRequestKey{}, "this request"))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("the page answered %d %s, want 200", rr.Code, rr.Body)
+	}
+	if want := []string{joinedPage, joinedSource}; !slices.Equal(read, want) {
+		t.Fatalf("the route read %v under the request's context, want %v", read, want)
 	}
 }
 
