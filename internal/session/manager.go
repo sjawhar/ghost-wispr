@@ -475,10 +475,7 @@ func (m *Manager) flushBuffer() error {
 // close. It must be called with m.mu held; it reads the recorder and the live
 // stream, which never take m.mu.
 func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []transcribe.Word) {
-	if m.recorder == nil {
-		return words, nil
-	}
-	since, closed := m.recorder.SinceClose()
+	since, closed := m.sinceCloseLocked()
 	if !closed {
 		return words, nil
 	}
@@ -491,12 +488,29 @@ func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []t
 		if m.stream != nil {
 			ago = max(captured-word.CapturedStart, 0)
 		}
-		if ago <= since {
+		if capturedAfterClose(ago, since) {
 			return words[:i], words[i:]
 		}
 	}
 	return words, nil
 }
+
+// sinceCloseLocked is how much audio the recorder has taken since the current
+// recording closed, and true; false while it is open, or with no recorder.
+func (m *Manager) sinceCloseLocked() (time.Duration, bool) {
+	if m.recorder == nil {
+		return 0, false
+	}
+	return m.recorder.SinceClose()
+}
+
+// capturedAfterClose reports whether a word captured ago, before now, came after a
+// recording that closed since audio ago (sinceCloseLocked): a word captured as it
+// closed is not in it. flushBuffer splits words by it (splitAtCloseLocked), and
+// SessionMark names the session of a word by it. That one has the word's time and not its
+// place in the stream, so it can take a word captured just after the close, by less than
+// one read of the microphone, for one before it.
+func capturedAfterClose(ago, since time.Duration) bool { return ago <= since }
 
 func (m *Manager) ForceEndSession(ctx context.Context) error {
 	// Flush any buffered words before ending — is_final=true words not yet persisted.
@@ -1323,17 +1337,48 @@ type settledStart struct {
 // far more than can start during one exchange, which lasts minutes at most.
 const startIDsKept = 64
 
-// SessionMark is the settled session now (SettledSession) and the count of
-// settled session starts, read together: an exchange that opens with no
-// settled session reads them at its open, and its session is the start after
-// that count (SessionOfStart), the one under way or the next to begin.
-func (m *Manager) SessionMark() (sessionID string, starts uint64) {
+// SessionMark is the session of a word captured at spoken (zero: now), once its
+// start has settled, and the count of settled session starts, read together: an
+// exchange that opens with no settled session reads them at its open, and its
+// session is the start after that count (SessionOfStart), the one under way or the
+// next to begin. That is the settled session now (SettledSession), but while it
+// ends: a word captured after its recording closed is not in that recording, and
+// waits for the next session, which the end opens with it (flushBuffer,
+// openWaitingSession). So the mark names no session for it, as during a start. A
+// word captured before the close stays in the ending session. It is the split that
+// flushBuffer makes of the words themselves (splitAtCloseLocked): not while capture
+// is paused, and without a live stream every word counts as captured now.
+func (m *Manager) SessionMark(spoken time.Time) (sessionID string, starts uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessionStarts > 0 {
 		return "", m.sessionSeq
 	}
+	if m.endingSession && !m.capturePaused {
+		var ago time.Duration
+		if m.stream != nil && !spoken.IsZero() {
+			ago = max(time.Since(spoken), 0)
+		}
+		if since, closed := m.sinceCloseLocked(); closed && capturedAfterClose(ago, since) {
+			return "", m.sessionSeq
+		}
+	}
 	return m.currentSessionID, m.sessionSeq
+}
+
+// Starting reports whether a session start is under way, or will follow: an end
+// is under way, after which the words said since its recording closed open the
+// next session (openWaitingSession), or that end has cleared the session and is
+// about to flush them. Words that came after it open one only at the end of their
+// sentence, and do not count. An exchange of the voice whose words wait for the next start
+// (SessionMark) waits for it only while this holds: an end that failed leaves its
+// session current, and words that no end keeps start no session. While capture
+// is paused, buffered words open none.
+func (m *Manager) Starting() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	waiting := m.endsRunning > 0 && m.currentSessionID == "" && m.buffer.Len() > 0 && !m.capturePaused
+	return m.sessionStarts > 0 || m.endingSession || waiting
 }
 
 // SessionOfStart is the id of the settled session start with sequence number

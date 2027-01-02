@@ -738,10 +738,14 @@ func (c *fakeTalk) audioClosed() bool {
 }
 
 // fakeLoopTools is the function set the loop calls. Each Run answers ok at
-// once, unless hold is set: then it waits for release or its context.
+// once, unless hold is set: then it waits for release or its context. With pause,
+// Run begins only once that is closed, as it does when its goroutine gets no CPU.
+// With silent, it does not say that it has begun (tools.Call.Begun).
 type fakeLoopTools struct {
 	mu       sync.Mutex
 	hold     bool
+	silent   bool
+	pause    chan struct{}
 	results  map[string]chan tools.Result
 	runs     []tools.Call
 	ran      chan tools.Call
@@ -767,6 +771,9 @@ func (f *fakeLoopTools) Functions() []tools.Function {
 
 //nolint:gocritic // hugeParam: Tools.Run's contract passes the call by value.
 func (f *fakeLoopTools) Run(ctx context.Context, c tools.Call) tools.Result {
+	if f.pause != nil {
+		<-f.pause
+	}
 	f.mu.Lock()
 	f.runs = append(f.runs, c)
 	f.ctxs[c.ID] = ctx
@@ -777,6 +784,9 @@ func (f *fakeLoopTools) Run(ctx context.Context, c tools.Call) tools.Result {
 		f.results[c.ID] = ch
 	}
 	f.mu.Unlock()
+	if c.Begun != nil && !f.silent {
+		c.Begun()
+	}
 	f.ran <- c
 	if !hold {
 		return tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK}
@@ -1040,7 +1050,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
 		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
-		SessionMark: func() (string, uint64) {
+		SessionMark: func(time.Time) (string, uint64) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			return r.session, r.seq

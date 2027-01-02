@@ -295,6 +295,32 @@ func TestTapReplayStartsNoEarlierThanAsked(t *testing.T) {
 	}
 }
 
+// TestTapSaysWhatAStreamHadNotGiven fails if Unsent is not what the microphone wrote and the
+// closed stream had not given: the rest of a buffer that the tap still paces, and the frames
+// that nobody took.
+func TestTapSaysWhatAStreamHadNotGiven(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	tap.SetRate(TapRate)
+	frames := tap.Open(0)
+	if _, err := tap.Write(pcmBytes(TapRate/4, 0)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(100 * time.Millisecond) // five frames are due
+	for range 3 {
+		<-frames
+	}
+	tap.Open(0)
+	if got, want := tap.Unsent(), 190*time.Millisecond; got != want {
+		t.Errorf("after 60 ms of 250 were taken, Unsent = %v, want %v", got, want)
+	}
+	tap.Open(0)
+	if got := tap.Unsent(); got != 0 {
+		t.Errorf("after a stream with no audio, Unsent = %v, want 0", got)
+	}
+}
+
 // TestTapResetEmptiesTheRing fails if audio from before a gate closing can
 // be replayed after it.
 func TestTapResetEmptiesTheRing(t *testing.T) {

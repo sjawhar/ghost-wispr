@@ -564,7 +564,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
 		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
-		SessionMark: func() (string, uint64) {
+		SessionMark: func(time.Time) (string, uint64) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			return r.session, r.seq

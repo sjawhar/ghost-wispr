@@ -484,7 +484,7 @@ func (s *replaySessions) settled() string {
 	return s.current
 }
 
-func (s *replaySessions) mark() (string, uint64) {
+func (s *replaySessions) mark(time.Time) (string, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current, s.starts

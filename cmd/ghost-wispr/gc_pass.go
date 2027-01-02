@@ -290,12 +290,10 @@ func (s forgettingGCStore) DeleteEndedSessionAndSources(id, audioPath, audioDir 
 // deletionNoticeGCStore is the store the app's GC passes delete through:
 // once the age policy has deleted a session and those merged into it, it
 // tells every connected web client (Hub.BroadcastSessionDeleted), as
-// DELETE /api/sessions/{id} does, and onDeleted, the meeting voice, with
-// every deleted id.
+// DELETE /api/sessions/{id} does.
 type deletionNoticeGCStore struct {
 	*storage.SQLiteStore
-	hub       *server.Hub
-	onDeleted func(sessionIDs []string)
+	hub *server.Hub
 }
 
 func (s deletionNoticeGCStore) DeleteEndedSessionAndSources(id, audioPath, audioDir string) ([]string, bool, error) {
@@ -311,9 +309,6 @@ func (s deletionNoticeGCStore) DeleteEndedSessionAndSources(id, audioPath, audio
 			}
 		}
 		s.hub.BroadcastSessionDeleted(id, sources)
-	}
-	if s.onDeleted != nil {
-		s.onDeleted(deletedIDs)
 	}
 	return deletedIDs, deleted, err
 }

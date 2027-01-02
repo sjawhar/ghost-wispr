@@ -92,6 +92,15 @@ func (r *heldRecorder) eraseReplies() {
 	}
 	r.items = slices.DeleteFunc(r.items, func(item storage.VoiceItem) bool { return item.Kind == "reply" })
 }
+
+// eraseSession erases the rows of session, as the store does when it deletes one,
+// before it tells the loop.
+func (r *heldRecorder) eraseSession(session string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.items = slices.DeleteFunc(r.items, func(item storage.VoiceItem) bool { return item.SessionID == session })
+}
+
 func (r *heldRecorder) ClearHeld(session string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

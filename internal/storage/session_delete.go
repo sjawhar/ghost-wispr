@@ -62,8 +62,15 @@ const sessionsDeletedUnsweptKey = "sessions_deleted_unswept_v2"
 // write-ahead log and the pre-migration backup, as a segment deletion does
 // (eraseAfterSessionDeletion), and writes the journal line of each session
 // row it removed (logSessionsDeleted), which says what went; the caller
-// writes the line that says who asked (LogSessionDeletedBy).
+// writes the line that says who asked (LogSessionDeletedBy). The voice starts no
+// function for them from before the delete, and is told of it as it commits
+// (SetSessionDeleteHooks).
 func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
+	release, err := s.holdForDelete(id)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", fmt.Errorf("begin deleting session %s: %w", id, err)
@@ -190,8 +197,48 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 		return "", fmt.Errorf("commit deleting session %s: %w", id, err)
 	}
 	logSessionsDeleted(deleted)
+	s.tellSessionsDeleted(deletedIDs)
 	s.eraseAfterSessionDeletion(owed, earlierOwed, deletedIDs)
 	return audioPath, nil
+}
+
+// SetSessionDeleteHooks installs what the voice does in each delete of a session
+// and those merged into it. hold gets their ids before the delete's transaction,
+// and release is called as the delete returns. deleted gets the deleted ids right
+// after the commit: the erase from the log and the backup follows, and can take
+// seconds. Both get the same ids, as a merge always makes a new session, and so adds
+// none to one that exists.
+func (s *SQLiteStore) SetSessionDeleteHooks(hold func(ids []string) (release func()), deleted func(ids []string)) {
+	s.voiceMu.Lock()
+	defer s.voiceMu.Unlock()
+	s.holdSessions, s.sessionsDeleted = hold, deleted
+}
+
+// holdForDelete calls the hold of SetSessionDeleteHooks, if one is set, for session id
+// and those merged into it. No transaction may be open: it reads which are merged into
+// it through the store's one connection, which the transaction would have.
+func (s *SQLiteStore) holdForDelete(id string) (release func(), err error) {
+	s.voiceMu.RLock()
+	hold := s.holdSessions
+	s.voiceMu.RUnlock()
+	if hold == nil {
+		return func() {}, nil
+	}
+	sourceIDs, err := s.SourceSessionIDs(id)
+	if err != nil {
+		return nil, fmt.Errorf("hold session %s for its delete: %w", id, err)
+	}
+	return hold(append([]string{id}, sourceIDs...)), nil
+}
+
+// tellSessionsDeleted calls the deleted of SetSessionDeleteHooks, if one is set.
+func (s *SQLiteStore) tellSessionsDeleted(ids []string) {
+	s.voiceMu.RLock()
+	deleted := s.sessionsDeleted
+	s.voiceMu.RUnlock()
+	if deleted != nil {
+		deleted(ids)
+	}
 }
 
 // rebuildSearchIndex rebuilds the search index (sessions_fts) in tx from the
@@ -412,8 +459,14 @@ func (s *SQLiteStore) eraseAfterSessionDeletion(owed string, earlierOwed bool, s
 // journal line of each session row it removed is written
 // (logSessionsDeleted), as a person's delete writes it. It returns the
 // deleted session IDs so GC can erase each now-redundant raw capture, and
-// name them in the line that says who asked (LogSessionDeletedBy).
+// name them in the line that says who asked (LogSessionDeletedBy). The voice
+// is held and told as in DeleteSession (SetSessionDeleteHooks).
 func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir string) ([]string, bool, error) {
+	release, err := s.holdForDelete(id)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, false, fmt.Errorf("begin deleting session %s and its sources: %w", id, err)
@@ -532,6 +585,7 @@ func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir strin
 		return nil, false, fmt.Errorf("commit GC deletion of session %s and its sources: %w", id, err)
 	}
 	logSessionsDeleted(deleted)
+	s.tellSessionsDeleted(deletedIDs)
 	s.eraseAfterSessionDeletion(owed, earlierOwed, deletedIDs)
 	return deletedIDs, true, nil
 }

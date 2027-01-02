@@ -165,7 +165,7 @@ func TestTheSettledSessionIsNoneWhileItsStartMayMoveIt(t *testing.T) {
 	if id := manager.SettledSession(); id != "" {
 		t.Errorf("while the start is under way SettledSession = %q, want none: the start may move it", id)
 	}
-	if id, starts := manager.SessionMark(); id != "" || starts != 0 {
+	if id, starts := manager.SessionMark(time.Time{}); id != "" || starts != 0 {
 		t.Errorf("while the start is under way SessionMark = (%q, %d), want (\"\", 0): no session and no settled start yet", id, starts)
 	}
 	close(recorder.release)
@@ -175,7 +175,7 @@ func TestTheSettledSessionIsNoneWhileItsStartMayMoveIt(t *testing.T) {
 	if id := manager.SettledSession(); id != free {
 		t.Errorf("once the start is done SettledSession = %q, want %q", id, free)
 	}
-	if id, starts := manager.SessionMark(); id != free || starts != 1 {
+	if id, starts := manager.SessionMark(time.Time{}); id != free || starts != 1 {
 		t.Errorf("once the start is done SessionMark = (%q, %d), want (%q, 1)", id, starts, free)
 	}
 	if id := manager.SessionOfStart(1); id != free {
@@ -244,7 +244,7 @@ func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
 	if at := manager.StartSettledAt(3); !at.IsZero() {
 		t.Errorf("StartSettledAt(3) = %v, want none: no third start", at)
 	}
-	if id, starts := manager.SessionMark(); id != manual || starts != 2 {
+	if id, starts := manager.SessionMark(time.Time{}); id != manual || starts != 2 {
 		t.Errorf("SessionMark = (%q, %d), want (%q, 2)", id, starts, manual)
 	}
 }
@@ -267,7 +267,7 @@ func TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping(t *testing.T) {
 		if err := manager.ensureSessionStarted(base.Add(time.Duration(i) * time.Second)); err != nil {
 			t.Fatalf("start %d: %v", i+1, err)
 		}
-		id, seq := manager.SessionMark()
+		id, seq := manager.SessionMark(time.Time{})
 		if want := seed + i + 1; seq != want {
 			t.Fatalf("start %d settled as number %d, want %d", i+1, seq, want)
 		}

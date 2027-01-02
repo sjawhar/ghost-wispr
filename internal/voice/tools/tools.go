@@ -44,6 +44,16 @@ type Call struct {
 	// does before it tells the voice. It gives an error, not an empty record,
 	// when ctx ends before the read. Unset, wispr_state reads Config.Store.
 	Record func(context.Context) ([]storage.VoiceItem, error)
+
+	// HeardNow, when set, is Heard without the words of each recorder session that is
+	// deleted by now: a call can have words of another session than its own. What sends
+	// Heard out reads it as its last step before the send.
+	HeardNow func() string
+
+	// Begun, when set, takes the word that the function has begun. Run calls it
+	// before any of the function's work. The voice loop then lets a delete of the
+	// recorder session go on, which waits for that word (voice.Loop.HoldCalls).
+	Begun func()
 }
 
 // Status is a function call's outcome.
@@ -224,6 +234,9 @@ func (s *Set) Functions() []Function {
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
+	if call.Begun != nil {
+		call.Begun()
+	}
 	if err := ctx.Err(); err != nil {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]

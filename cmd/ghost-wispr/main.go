@@ -1199,7 +1199,7 @@ func main() {
 	// holds and forgets a deleted session. The voice link is wired to the
 	// capture gate below, before anything can close it.
 	var voiceHooks voiceLink
-	sessionsForgotten := wireVoiceSessionHooks(manager, &voiceHooks)
+	wireVoiceSessionHooks(manager, store, &voiceHooks)
 
 	// exitCode is the recorder's exit status, set when it stops on a fault
 	// (its web server failed), so systemd starts it again. Registered before
@@ -1332,10 +1332,7 @@ func main() {
 		ActiveSession: manager.ActiveSession,
 		// Warnings, DeleteSegment and DeleteSegmentText: wireSegmentDeletion,
 		// below.
-		OnSessionDeleted: func(sessionIDs []string) {
-			sessionsDeletedHook(store, warningRegistry)(sessionIDs)
-			sessionsForgotten(sessionIDs)
-		},
+		OnSessionDeleted: sessionsDeletedHook(store, warningRegistry),
 		OnSessionsMerged: func(sessionIDs []string) {
 			warningRegistry.WithRecordingMismatch(func() {
 				for _, sessionID := range sessionIDs {
@@ -2045,7 +2042,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// the cleanup above, since a retry may restore recordings.
 	recovery.retry(ctx, warningRegistry, deletion.retryRefinement)
 	if cfg.GCEnabled {
-		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
+		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
 	}
 
 	// Create health checker with actual component references. With no Deepgram

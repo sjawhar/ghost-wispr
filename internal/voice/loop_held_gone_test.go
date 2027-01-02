@@ -450,8 +450,8 @@ func TestWhatTheRoomHeardEndsNoAnswerPastItsLimit(t *testing.T) {
 // ends the held results of a session: what was said before a pause reaches no
 // later session. It does so whether the answer's conversation is gone, goes with
 // it, or still closes when the next session starts, also when a line of that
-// session is deleted then. The control: the voice turned off and on, which ends no
-// held result.
+// session, or all of it, is deleted then. The control: the voice turned off and on,
+// which ends no held result.
 func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -468,11 +468,13 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 			gone    bool // before the pause
 			closes  bool // still, at the start
 			deletes bool // and a line of the session is deleted then
+			erases  bool // and the session is deleted then, which ends the control's answer
 		}{
 			{name: "is gone", gone: true},
 			{name: "goes"},
 			{name: "still closes at the start", closes: true},
 			{name: "still closes at a deletion after it", closes: true, deletes: true},
+			{name: "still closes as that session is deleted", closes: true, erases: true},
 		} {
 			for _, lc := range lifecycles {
 				t.Run(fmt.Sprintf("%s/the conversation %s/%s", tc.name, cv.name, lc.name), func(t *testing.T) {
@@ -491,6 +493,12 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 						if cv.deletes {
 							r.l.SegmentsDeleted("sess-1")
 						}
+						if cv.erases {
+							drainRecord(t, r) // the control's answer is in the record
+							r.setSession("")
+							rec.eraseSession("sess-1")
+							r.l.SessionsDeleted([]string{"sess-1"})
+						}
 						close(closes)
 						eventually(t, "the conversation gone", r.noTalks)
 					} else {
@@ -503,6 +511,9 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 					lost := 1
 					if tc.told {
 						want, lost = []string{unboundAnswer}, 0
+					}
+					if tc.told && cv.erases {
+						want = nil
 					}
 					if held := heldTexts(rec); !slices.Equal(held, want) {
 						t.Errorf("the record holds %q, want %q", held, want)

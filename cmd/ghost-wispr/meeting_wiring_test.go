@@ -31,7 +31,7 @@ func TestTheVoiceEndsWithTheRecordersMeeting(t *testing.T) {
 	opened := make(chan context.Context, 1)
 	var link voiceLink
 	manager := &sessionHookHolder{}
-	wireVoiceSessionHooks(manager, &link)
+	wireVoiceSessionHooks(manager, manager, &link)
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), link: &link,
 		live:    func() (voice.Voice, error) { return openingVoice{opened: opened}, nil },
