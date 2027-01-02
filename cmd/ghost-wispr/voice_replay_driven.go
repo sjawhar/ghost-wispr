@@ -28,7 +28,8 @@ func newLoggedVoice(v voice.Voice, log *replayLog) *loggedVoice {
 }
 
 // Open opens the voice's conversation, and passes its events to the loop
-// through the log.
+// through the log. The loop finds the conversation's ways to speak its
+// notice (voice.Sayer, voice.Instructs) as on the unit.
 func (v *loggedVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
 	n := v.log.opened(s.SessionID, v.KeepsSession())
 	c, err := v.Voice.Open(ctx, s)
@@ -37,7 +38,33 @@ func (v *loggedVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversat
 	}
 	logged := &loggedConversation{Conversation: c, log: v.log, n: n, events: make(chan voice.TalkEvent, cap(c.Events()))}
 	go logged.forward()
+	switch inner := c.(type) {
+	case voice.Sayer:
+		return sayingLogged{logged, inner}, nil
+	case voice.Instructs:
+		return instructingLogged{logged, inner}, nil
+	}
 	return logged, nil
+}
+
+// sayingLogged and instructingLogged are a logged conversation with its
+// voice's way to speak the loop's notice: the embedded Conversation alone
+// hides it.
+type (
+	sayingLogged struct {
+		*loggedConversation
+		sayer voice.Sayer
+	}
+	instructingLogged struct {
+		*loggedConversation
+		instructs voice.Instructs
+	}
+)
+
+func (c sayingLogged) Say(ctx context.Context, text string) error { return c.sayer.Say(ctx, text) }
+
+func (c instructingLogged) Instruct(ctx context.Context, text string) error {
+	return c.instructs.Instruct(ctx, text)
 }
 
 // loggedConversation is a conversation whose events pass the speech log on

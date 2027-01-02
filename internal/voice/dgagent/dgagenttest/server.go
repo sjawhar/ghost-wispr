@@ -27,6 +27,7 @@ const (
 	UpdatePrompt         = "UpdatePrompt"
 	InjectUserMessage    = "InjectUserMessage"
 	FunctionCallResponse = "FunctionCallResponse"
+	InjectAgentMessage   = "InjectAgentMessage"
 
 	endpoint = "/v1/agent/converse"
 	// frameBuffer is how many client frames wait for a test to read them:
@@ -359,6 +360,10 @@ func (c *Conn) UserStartedSpeaking() { c.Send(map[string]any{"type": "UserStarte
 
 // AgentAudioDone says the agent's audio of its reply has all been sent.
 func (c *Conn) AgentAudioDone() { c.Send(map[string]any{"type": "AgentAudioDone"}) }
+
+// InjectionRefused says Deepgram did not speak the last InjectAgentMessage,
+// as it does while the room or the agent is mid-turn.
+func (c *Conn) InjectionRefused() { c.Send(map[string]any{"type": "InjectionRefused"}) }
 
 // FunctionCallRequest asks the client to run calls.
 func (c *Conn) FunctionCallRequest(calls ...Call) {

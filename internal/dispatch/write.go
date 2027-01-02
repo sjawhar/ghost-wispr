@@ -122,12 +122,14 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		Assignee json.RawMessage `json:"assignee"`
 		Route    json.RawMessage `json:"route"`
 	}
-	err = c.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
+	held := *c
+	held.http = whenReady(c.http, n.Ready)
+	err = held.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
 	if err != nil {
 		return Created{}, err
 	}
 	if answer.Key == "" {
-		return Created{}, errors.New("dispatch: issue answer has no key")
+		return Created{}, fmt.Errorf("%w: it has no issue key", ErrUnreadable)
 	}
 	created := Created{ID: answer.ID, Key: answer.Key, Link: "dispatch://" + answer.Key}
 	if !bytes.Equal(bytes.TrimSpace(answer.Assignee), []byte("null")) || !bytes.Equal(bytes.TrimSpace(answer.Route), []byte("null")) {
@@ -295,7 +297,7 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 		return fmt.Errorf("%w: read write answer: %w", ErrUnreachable, withoutURL(err))
 	}
 	if err := json.Unmarshal(data, into); err != nil {
-		return errors.New("dispatch: decode write answer")
+		return ErrUnreadable
 	}
 	return nil
 }

@@ -329,7 +329,8 @@ func TestACancelledCallIsNotAnswered(t *testing.T) {
 
 // TestACallCarriesItsExchangesHeardText fails if a call does not carry what
 // the room said in its exchange, from the wake word on, by the call's
-// arrival, with its capture times, and nothing else.
+// arrival, with its capture times, and nothing else; or if its Talk lacks
+// what the room said after it, in its exchange and in later ones.
 func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 	runParallel(t)
 	t.Run("the wake's words arrive 1.5 s after they were said", func(t *testing.T) {
@@ -364,6 +365,61 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			t.Errorf("Heard is %q, want the whole request at once", call.Heard)
 		}
 	})
+	t.Run("words that come after the call", func(t *testing.T) {
+		r := newLoopRig(t, true, nil)
+		c := r.wake("file an issue:")
+		c.call(t, "c1", r.clock.Now())
+		call := r.tools.waitRun(t)
+		talk := func(from int) []string { return talkLines(talkAt(t, &call, from)) }
+		if got, want := talk(1), []string{"1 room: Wispr, file an issue:"}; !slices.Equal(got, want) {
+			t.Errorf("Talk is %q, want %q while nothing more came", got, want)
+		}
+		r.hear("the tap leaks.", true)
+		if got, want := talk(1), []string{"1 room: Wispr, file an issue:", "1 room: the tap leaks."}; !slices.Equal(got, want) || call.Heard != "Wispr, file an issue:" {
+			t.Errorf("Talk is %q and Heard %q, want %q and the later words in Talk alone", got, call.Heard, want)
+		}
+		r.endExchange()
+		if got := talk(2); len(got) != 0 || r.exchangeOpen() {
+			t.Errorf("after the exchange, Talk from the next is %q; want no later one", got)
+		}
+		r.hear("Wispr, no, docs.", true)
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of the exchange that is open now: %q", got, want)
+		}
+		r.endExchange()
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of the later exchange, which has ended: %q", got, want)
+		}
+		r.hear("Wispr, one more thing.", true)
+		if got, want := talk(2), []string{"2 room: Wispr, no, docs.", "3 room: Wispr, one more thing."}; !slices.Equal(got, want) {
+			t.Errorf("Talk from the next exchange is %q, want the words of both later exchanges: %q", got, want)
+		}
+		if got := talk(1); len(got) != 4 || got[1] != "1 room: the tap leaks." {
+			t.Errorf("Talk is %q; want the words of the call's own exchange first", got)
+		}
+	})
+	for _, lc := range lifecycles {
+		t.Run(lc.name+", a later exchange that has ended", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.wake("file an issue:").call(t, "c1", r.clock.Now())
+			call := r.tools.waitRun(t)
+			r.endExchange()
+			r.hear("Wispr, no, docs.", true)
+			if lc.keeps {
+				r.endExchange()
+			} else {
+				later := r.waitOpen()
+				r.endExchange()
+				eventually(t, "the later exchange's session to close", later.isClosed)
+			}
+			if got, want := talkLines(talkAt(t, &call, 2)), []string{"2 room: Wispr, no, docs."}; !slices.Equal(got, want) {
+				t.Errorf("Talk from the next exchange is %q, want the words of the later exchange, which has ended: %q", got, want)
+			}
+			if got := talkLines(talkAt(t, &call, 1)); len(got) != 2 || got[0] != "1 room: Wispr, file an issue:" {
+				t.Errorf("Talk is %q; want the words of the call's own exchange, which has ended, first", got)
+			}
+		})
+	}
 	t.Run("results with no word timings", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		from := r.clock.Now().Add(-2 * time.Second)

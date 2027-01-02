@@ -11,10 +11,17 @@ import (
 )
 
 // liveEngine is the engine's part of GPT-Live's instructions: true of every
-// voice on it, so it follows Config.Instructions in every session.
-const liveEngine = `Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research.
+// voice on it, so it follows Config.Instructions in every session. It says what
+// filing an issue needs only where the backend's routes do.
+func liveEngine(functions []tools.Function) string {
+	filing := ""
+	if slices.Contains(tools.Routing(functions), tools.IssueGuidance) {
+		filing = tools.IssueGuidance + " "
+	}
+	return `Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research.
 
-When a requested Dispatch write or undo has all required information, delegate it without asking for confirmation; do not repeat the content. ` + tools.WriteControlGuidance
+When a requested Dispatch write or undo has all required information, delegate it without asking for confirmation; do not repeat the content. ` + filing + tools.WriteControlGuidance
+}
 
 const (
 	maxSeedMessages = 128

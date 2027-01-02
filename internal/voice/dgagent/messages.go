@@ -82,6 +82,15 @@ type updatePrompt struct {
 	Prompt string `json:"prompt"`
 }
 
+// injectAgentMessage has the agent speak Message as written, with no model
+// wording it; with Behavior "default" Deepgram refuses it while the user or
+// the agent is mid-turn (/docs/voice-agent-inject-agent-message).
+type injectAgentMessage struct {
+	Type     string `json:"type"`
+	Message  string `json:"message"`
+	Behavior string `json:"behavior"`
+}
+
 // injectUserMessage has the agent answer its text as a turn of the user's
 // (/docs/voice-agent-inject-user-message). Deepgram gives the text back as
 // a ConversationText of the user's.

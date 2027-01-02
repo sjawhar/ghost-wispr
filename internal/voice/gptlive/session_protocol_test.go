@@ -155,6 +155,29 @@ func TestContextKeepsFormattingWithinTheConservativeTokenBound(t *testing.T) {
 	}
 }
 
+// TestInstructAppendsToTheSessionsInstructions fails if Instruct sends
+// anything but one session.instructions.append with the text and an explicit
+// null delegation_id, which the session's context takes under Responses
+// delegation.
+func TestInstructAppendsToTheSessionsInstructions(t *testing.T) {
+	gptlive.RunParallel(t)
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+
+	instructs, ok := conversation.(voice.Instructs)
+	if !ok {
+		t.Fatal("the conversation takes no instructions")
+	}
+	const text = "Read the following exactly: <say>Nothing was filed.</say>"
+	if err := instructs.Instruct(context.Background(), text); err != nil {
+		t.Fatalf("Instruct: %v", err)
+	}
+	event := conn.Expect(t, gptlivetest.SessionInstructions)
+	if event.DelegationID != nil || event.Content != text {
+		t.Fatalf("instructions %q, delegation %v; want the text, null", event.Content, event.DelegationID)
+	}
+}
+
 func TestFirstMicrophoneFrameUsesTheLiveSampleRate(t *testing.T) {
 	gptlive.RunParallel(t)
 	fixture := newFixture(t)

@@ -186,7 +186,7 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	if v.r.wrap != nil {
 		conv = v.r.wrap(o)
 	}
-	return &closeReturns{Conversation: conv, done: o.closeDone}, nil
+	return withNotice(&closeReturns{Conversation: conv, done: o.closeDone}, c), nil
 }
 
 // closeReturns closes done once Close has returned: after that, nothing of

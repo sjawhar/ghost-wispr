@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -21,7 +22,7 @@ func TestFileIssueResolvesTheProjectKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, store := &actWriter{}, &actStore{}
-			set := New(&Config{Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
+			set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
 			args, err := json.Marshal(map[string]string{"project": tc.project, "title": "paper bridge", "body": "check it"})
 			if err != nil {
 				t.Fatal(err)
@@ -47,7 +48,7 @@ func TestFileIssueDoesNotGuessUnknownOrAmbiguousProject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, store := &actWriter{}, &actStore{}
-			set := New(&Config{Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
+			set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store, ProjectKeys: func() []string { return tc.keys }})
 			args, err := json.Marshal(map[string]string{"project": tc.project, "title": "title", "body": "body"})
 			if err != nil {
 				t.Fatal(err)
@@ -65,7 +66,7 @@ func TestFileIssueDoesNotGuessUnknownOrAmbiguousProject(t *testing.T) {
 
 func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 	keys := []string{"SMOKE", "INFRA"}
-	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return keys }})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: &actWriter{}, ProjectKeys: func() []string { return keys }})
 	find := func() string {
 		for _, fn := range set.Functions() {
 			if fn.Name == "file_issue" {
@@ -84,7 +85,7 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 }
 
 func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
-	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
 	remaining := map[string]bool{"file_issue": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
 	for _, fn := range set.Functions() {
 		if !remaining[fn.Name] {
@@ -107,5 +108,32 @@ func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("missing write functions: %v", remaining)
+	}
+}
+
+// The review and the write of one call read one snapshot of the project keys:
+// a key added after the review looked files nothing that was not reviewed.
+func TestOneCallReadsTheProjectKeysOnce(t *testing.T) {
+	writer, looks, reviews := &actWriter{}, 0, 0
+	var mu sync.Mutex
+	set := New(&Config{Writer: writer, Store: &actStore{}, ProjectKeys: func() []string {
+		if looks++; looks == 1 {
+			return []string{"KITCHEN"}
+		}
+		return []string{"KITCHEN", "GARDEN"}
+	}, RequestStands: standsToAll, NamesProject: func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
+		mu.Lock() // a call's readings are reviewed side by side
+		defer mu.Unlock()
+		reviews++
+		return ProjectNotNamed, nil
+	}})
+	r := set.Run(context.Background(), fileIssueCall("call-1", "GARDEN", "The gate sticks", 1, "Wispr, file an issue."))
+	if len(writer.issues) != 0 || looks != 1 || !strings.Contains(r.Output, "does not match exactly one current project key") {
+		t.Errorf("%+v, %d writes, %d looks, %d reviews; want no write, one look and the unknown project", r, len(writer.issues), looks, reviews)
+	}
+	// The next call reads the keys again, and its review judges it.
+	set.Run(context.Background(), fileIssueCall("call-2", "GARDEN", "The gate sticks", 1, "Wispr, file an issue."))
+	if looks != 2 || reviews != 1 || len(writer.issues) != 0 {
+		t.Errorf("the next call: %d looks, %d reviews, %d writes; want two looks, one review, no write", looks, reviews, len(writer.issues))
 	}
 }

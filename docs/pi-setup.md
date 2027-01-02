@@ -2300,11 +2300,14 @@ recording is running; nobody has to agree to it. The Pi's release does not hold 
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
-mode the `.env` has: "The release and its deploy set"):
+mode the `.env` has: "The release and its deploy set"), and with the fixture and the two clips, a
+request and a yes, that `--step write-title` reads from a `clips` directory beside the driver:
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
 scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
+ssh ghost-wispr@ghost-wispr "mkdir -- '$d/clips'" &&
+scp deploy/pi/clips/file-title.wav deploy/pi/clips/file-title-yes.wav deploy/pi/clips/file-title.json "ghost-wispr@ghost-wispr:$d/clips/" &&
 printf '%s\n' "$d"
 ```
 
@@ -2354,6 +2357,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    bash accept-voice.sh --step late-answer --question weather.wav --go-ahead go-ahead.wav
    bash accept-voice.sh --step wake-text --question weather.wav --go-ahead go-ahead.wav
    bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
+   bash accept-voice.sh --step write-title --project SMOKE
    ```
 
    `late-answer` asks the web question once. It checks that the answer is held after the exchange
@@ -2410,6 +2414,65 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Replace the recipient and project with a real person and a scratch project. Each write runs at
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
+
+   `write-title` checks that the voice files an issue on one spoken request that names a project and a
+   title and nothing more, without asking for a description. The request clip, `clips/file-title.wav`,
+   says SMOKE, so run the step with `--project SMOKE`. As `write-acts` does, it first files a scratch
+   issue in that project and closes it: a project that Dispatch refuses ends the step `UNKNOWN` before
+   it plays anything.
+
+   The step plays the request, waits for the voice's exchange to end and reads the session's record,
+   where the unit writes what the voice said as the exchange ends. The voice can have asked "Do you mean
+   the SMOKE project?". A right unit does that when the recorder wrote no pause after SMOKE, since the
+   words can then read as one longer name. If the voice asked that and nothing else, the step waits until
+   the voice has been silent for more than 2 s, quotes the question in a `NOTE` line, and plays
+   `clips/file-title-yes.wav`, "Whisper, yes, I do.", which opens a second exchange. It waits for that
+   one to end too. It plays the yes at most once, and answers no other question.
+
+   The record must then hold one `file_issue` row, `ok`, and no second one. The issue, read back from
+   Dispatch, must be the unit's own, hold the spoken title and a description, and have no assignee and
+   no route. These lines say what went wrong:
+
+   - `the voice answered the request and filed no issue (it said "...")`: the voice filed nothing, and
+     what it said is not the question that the step answers. A voice that asks for a description ends
+     here: that is the regression this step is for, and the check has failed.
+   - `the voice asked whether the room means SMOKE, got a yes, and filed no issue`: run the step once
+     more, since the model that reviews the answer can be unsure of a clear yes. If the line comes
+     again, the check has failed.
+   - `the yes opened no voice exchange`: the recorder did not hear the wake word in the yes clip. Run
+     the step once more. If the line comes again, the check has failed: a room's yes would not be heard.
+   - `after the yes the voice asked again whether the room means SMOKE`, and `the session holds N
+     file_issue rows, not one`: the check has failed. So it has when the filed issue is outside SMOKE or
+     does not hold the spoken title.
+   - `the review gave no answer, so nothing went to Dispatch and there is no issue to look for`: before
+     the unit files, it asks `voice.backend_model` whether the room named the project (README, "Meeting
+     voice"), and the model gave no answer. Check that the provider of `voice.gptlive.model` serves that
+     model, then run the step again.
+   - `UNKNOWN: write-title: the session holds no file_issue row and no words of the voice`: the rig, the
+     vendor or the unit failed before the voice answered, so the run says nothing about the filing. Find
+     out which, then run the step again.
+
+   Once the test session is open, and whatever the verdict, a `NOTE: write-title: the voice said` line
+   quotes the voice's words, at most 2,000 characters, and says so where it cuts them; where the record
+   holds none, or cannot be read, a `NOTE` says that. Read it on every run: **if those words ask the room
+   for a description, the run fails the check, even when the step prints only `PASS`**. A `NOTE` that the
+   quoted words may not be all means that the run cannot show this: run it again. No other step's output
+   holds the voice's words, so take the quotations out before you paste a run anywhere outside the Pi.
+
+   The exit of `write-acts` and of `write-title` closes each issue that the session's record says
+   the voice filed, in whatever project, names each one, then deletes the test session. More than
+   one `file_issue` call that the unit carried out is a `FAIL`, whichever line the step ended on, and
+   so are an issue filed outside the run's project, an undo of the filing and an act that no clip played so
+   far asks for, such as an ask. The exit leaves such an act: its `FAIL` line names it and says how to take
+   it back. A call that the unit
+   refused, or cancelled before it sent anything, is a `NOTE` line and no filing. A `FAIL` line names each
+   issue it could not close. It also names each other call that ended without an issue, and says where to
+   look for one, unless the project review gave no answer: nothing went to Dispatch then. For the scratch
+   issue, only an HTTP 4xx other than 408 says that Dispatch made none. After no answer, a 408 or a 5xx,
+   Dispatch can hold it all the same, and a `NOTE` gives its title, to look for in the project. If the exit
+   cannot read the record at the end, it goes by the last one it read, keeps the session and prints how
+   to finish by hand. It first gives a call that is still out about a minute to settle, and ignores
+   Ctrl-C while it does.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2417,9 +2480,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
 5. Each other check runs one step: `bash accept-voice.sh --step NAME ...`; `--help` lists the steps
    and what each needs. `exchange` and `ask-agent` run on GPT-Live, `pause-closes-vendors` on each
-   voice its `--engine` names (both by default), `write-acts` on the one voice its `--engine` names
-   (GPT-Live by default), and `wake-sound` and `playback-cancel` on the voice the unit's settings
-   pick. They need more inputs than the question:
+   voice its `--engine` names (both by default), `write-acts` and `write-title` on the one voice
+   their `--engine` names (GPT-Live by default), and `wake-sound` and `playback-cancel` on the
+   voice the unit's settings pick. They need more inputs than the question:
    - for `wake-sound`, `playback-cancel`, `ask-agent` and `pause-closes-vendors`, a USB microphone
      about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
      steps play through the Jabra, so run them with the room empty. The step asks you to confirm
@@ -2429,8 +2492,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      that question. The step opens its own test agent, checks the message and reply, LED 2 and
      answer sound, then checks an unsolicited message from the test agent;
    - for `write-acts`, a scratch Dispatch project (`--project KEY`) and its JSON fixture of spoken
-     clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
-     fields.
+     clips (`--script FILE`), which may name no other project; `--help` gives the fixture's fields;
+   - for `write-title`, the project its clip names, as its fixture says (`--project SMOKE` for the
+     clip the copy block brings): with another, the step ends `UNKNOWN` before it plays anything.
+     `--script FILE` takes another fixture, for a request clip that names another project; it also gives
+     the path of the yes clip.
 
    `reach` writes nothing on the unit, and `agent-send-state` sends it one message and writes
    nothing; the others restore it as in point 4. `agent-send-state` needs no clip and no rig

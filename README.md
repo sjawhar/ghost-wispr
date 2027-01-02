@@ -687,7 +687,8 @@ room speech after its last word, or 4 s with no word after the wake; then the ex
 10 s start only once the voice's work for the room is done (below): while it works, the unit checks
 every second, and the 10 s count from the first check that finds the work done. Work with no speech
 holds the exchange open for at most 1 minute after the last speech in it, the room's or the
-voice's. A follow-up in those 10 s needs no wake phrase. The room can cut in: the voice stops its
+voice's, or, once no call runs, 15 s after the answer to its last call, if that is later, but at
+most 15 s longer. A follow-up in those 10 s needs no wake phrase. The room can cut in: the voice stops its
 reply when someone speaks over it, and on "Wispr, stop". The voice's audio plays only during an
 exchange: an answer that comes after its exchange ended is not played, the voice is told that the
 room has not heard it, and the answer becomes a held result (below). An older exchange's result
@@ -817,9 +818,269 @@ and Wispr reports success only when Dispatch confirms them as its recipient. A n
 assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
 failed and keeps the issue's link in the record, and does not close the issue. Each write
 identifies the requester when the room supplied a name, or says "a person in the meeting".
-For `file_issue`, Wispr matches the supplied project key case-insensitively against the current
-Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
-validate, without guessing a project name.
+For `file_issue`, a project key and a title are enough: Wispr files at once and asks the room for no
+description. What the room said about the issue becomes the description, and with nothing said the
+description is the line that names the requester and the meeting's date. When no word of the request
+is like a project's key, Wispr asks which project, and is told never to choose one itself. Wispr
+matches the supplied project key case-insensitively against the current Dispatch keys; without a key
+snapshot it sends the supplied value unchanged for Dispatch to validate, without guessing a project
+name.
+
+A word like a key does not always say where the issue goes, and the voice's model guesses at times. So
+the unit has each filing reviewed before it goes to Dispatch. It asks `voice.backend_model`, in a
+request of its own at medium reasoning effort, whether at the end of the conversation the room wants
+this issue in that project. The review gets what the room and Wispr said from the exchange before the
+call's, or from the exchange of the first call for the same title when that is earlier, each line with
+its exchange and its speaker, the words that can be Wispr's own marked so, and the project keys, the key
+that the voice chose and the title. The request goes to the provider of `voice.gptlive.model`, also when
+the Deepgram voice runs. When at start `voice.backend_model` is blank, `voice.gptlive.model` names no
+OpenAI provider, or that provider's key is not set, neither voice is offered `file_issue`, and the unit
+logs one line that names the setting or the key's variable; fix it and restart. The review answers yes, no or unsure, and only a yes files:
+
+- Unsure: the room used a word like the project's key, but perhaps not to say where to file: to
+  describe the problem ("we ran into a web issue"), in the title, or inside a longer name ("in open
+  data"). The voice asks one question, "Do you mean the WEB project?", and the room's yes files the
+  issue once. When the room names another project instead, the voice's call for that project files the
+  issue there; "no, the other one" gets a question. With two unclear issues in one request, the voice is
+  sent to ask about one, and the other waits until Wispr has said the question and the room has spoken
+  after it. The question goes out again without counting only while nobody has spoken since.
+- No: nothing is filed, and the voice asks which project, if the room still wants the issue. A no is
+  also the answer when the room takes the request back or puts it off.
+- Not asked for: nothing is filed, and the voice tells the room in one short sentence that it filed
+  nothing, because it did not hear a request for this issue, and that the room can ask again. It asks
+  no question and offers no key, since a yes to either would file an issue that nobody asked for. The
+  unit keeps nothing of this answer.
+- When the review fails, or gives no answer in 15 seconds, the error sound plays, and the voice is told
+  to say that the issue was not filed, and why.
+
+When an issue is filed, the result of the voice's call starts with what it tells the room, exactly "Filed
+as WEB-12.", so that the room hears the project's key; after "Undo that." of an issue, it starts with
+"Undone.". When the voice then says nothing, or words without the issue's key, such as "Done.", the loop
+says "Filed as WEB-12." itself where the exchange would end for quiet: 10 seconds after the last words, or
+15 seconds after the result where the voice's model answers it with nothing, which leaves the voice's work
+pending. It is said as written on Deepgram, and on GPT-Live its model is told to say it. Two such issues
+become "Filed as WEB-12 and DOCS-3.". The loop says nothing for an issue that was undone, or whose key the
+voice said before the loop spoke, with the number in digits or spelled out, as GPT-Live's transcript has
+it. After an undo that failed or got no clear answer it still says it, since the issue can be open. The
+project's key alone does not say it, since the voice names the project in a question about another issue
+there too. When one of two issues is filed and the other is not, the room said nothing between the two
+calls, and the voice's words say nothing of the other, as in "Filed as WEB-12." or "Done.", the loop adds
+"The other issue was not filed. If you still want it, say the project's key: GARDEN.". Where the room spoke
+between the calls, the loop does not add it, since the filing can then be the same issue with another
+title; so after a third issue, filed once the room has spoken again, the loop no longer speaks of the one
+that was not filed. Words that the recorder writes only between the two calls count as said there, also
+when they were said before both.
+
+Wispr said the unit's question where it first spoke words with the project's key after the question was
+sent, or else where it first spoke after it, in that exchange or the next; a line with the question's own
+words counts too, and for a call with another title only such a line does. Its first words count so only
+where no result of a call for another title reached Wispr between the question and them, since they can be
+about that result; there too only a line with the question's own words counts. A result that reaches Wispr
+while the line with those first words is still open is not seen as between them. For the issue that the
+question is about, what the room says after it is the answer, also when Wispr said it in other words, such
+as "Should I put it there?". Wispr's later words with the key, such as "The garden issue is filed.", say a
+question that is still open again, until an issue is filed in that project after the room has spoken. A
+question whose answer a yes for another issue took is not read again.
+
+**What the room said later.** When the room has said more than one line in what the review reads, or a
+call of this meeting has filed an issue in that project there that was not undone, a second question goes
+to the same model, side by side with the review: after what the room said later, does the request still
+stand? It has instructions of its own, since the review decides whether the room named the project, and
+this question decides on what came after. It reads the review's conversation with a line "(checking the
+request)" after the room's first line, and the titles already filed. It answers that the request stands,
+falls, is unclear, or is an issue already filed. It is asked twice for each reading, side by side, and
+the less certain answer holds, since the model's answer to the same words varies and one "stands" on
+words that end a request would file. A write needs the review's yes and "stands". On "falls" or
+"unclear", nothing is filed, the question about the project ends, and the voice is told to say the unit's
+sentence: "Nothing was filed. If you still want this issue, say the project's key: GARDEN." Only the key,
+said after the last of the room's lines that were read, files there then. That holds also where the
+review was unsure or said refused, so the voice does not ask "Do you mean ...?" or which project, since a
+yes said to someone else would count; after a refused, a call for another project that the room named
+still files there. Another no of the review keeps its own answer, also when the second question fails;
+otherwise a failure, or no answer in 15 seconds, files nothing, and the error sound plays.
+
+When the room has said more than one line since the question about the project, the review also reads
+the conversation up to the room's first line after the question, and up to the line before its last
+line. Where one of these readings is not a yes, only the key said after its end files the issue: "Yes.",
+"Hmm, are we sure?" and then "Sure, go ahead." files nothing. A reading that gets no verdict files
+nothing.
+
+Only an answer to the unit's own lines counts: its question, its sentence about the key, and its notice
+below. The voice sometimes asks in its own words ("Shall I file it in WEB?"), and a "Mm-hm" said to
+someone else then reads as a yes. So every reading is also made without Wispr's other words between the
+room's lines, and a write needs a yes and "stands" there too. There, the voice's words for the unit's
+question stay as said, and its first words after it was told that only the key files the issue read as
+the unit's sentence, whatever it made of them: its first words with the key, or its first words where it
+said no key or the room spoke between those and its words with the key, in that exchange or the next.
+That holds for a call in the project of that sentence, and for a call with the project and title of that
+question. For any other call, those readings keep only the unit's own question or sentence where the
+voice said it word for word; the rest of the voice's words, such as "Which one then, DOCS?" after a no to
+GARDEN, or "Want me to put the lamp in GARDEN?" after a question about the gate, also in the same breath,
+are its own. A clear request still files, and "Which project?" then "The WEB one." still files; a bare
+yes to the voice's own question does not. When the review finds a yes only with the voice's own words,
+the voice asks the unit's question once, and a yes to that files.
+
+**The check before the write.** The unit looks at the conversation again just before each write to
+Dispatch, also before the second attempt when Dispatch refuses the parent. When the room has said more
+since the review read it, words that can be Wispr's own included, or a line that the review read as one
+is now two, or an issue was filed in that project meanwhile, both questions are asked again, with 15
+seconds, on the conversation and on it up to each line of the room's that the review before did not
+read, but its last. An unsure there is a doubt raised after the room's yes: nothing is filed, the
+question about the project ends, and only the key files the issue then. When the room says still more
+during that check, its yes counts as unsure, since no review has read those words: in a room that goes on
+talking, Wispr asks more often. A delete meanwhile stops the write. Two calls for one project take turns
+for the check and the write, so two issues asked for in one breath both file, one after the other. What
+the recorder writes after the write has gone out stops nothing. An issue that is already written stays,
+and the room can have it undone.
+
+**A refusal is kept.** When the review says that the room turned the project or the issue down, or says
+no after the room answered the question about that project or that issue, nothing is filed in that
+project for the rest of the meeting, whatever the title, until the room says the project's key again, as
+a word of its own. A bare "yes" does not do it: the voice is told to have the room say the key. The same
+holds after two questions about one project in an exchange, also when other issues are called for or
+filed in between (the voice's model can still ask once more by itself), and, for every project, after
+words of the meeting were deleted once an issue had been checked in it, since a refusal can have been
+among them. A call still in its review then gets no question about the project either. A no to the issue
+in another project is not kept for the project whose question the room answered when the review, reading
+the conversation with that project chosen, finds a yes to it; with no verdict from that reading, the no
+is kept. The unit keeps where in the conversation these things were said, not the words.
+
+**Wispr's voice heard back.** The recorder can hear Wispr's own voice. Words from the room that are
+mostly what Wispr said while it spoke or in the 1.5 seconds after count as possibly its own. Every
+reading is made with them and without them, side by side, and a filing needs a yes and "stands" from
+both. So they can stop a filing, but they never cause one: "No, not the WEB project." right after the
+question is heard, and a "Yes, the WEB project." there can get the question once more.
+
+**Once.** An issue is filed once in a meeting. When the voice calls again for a project and title that it
+has filed there, capitals, spacing and punctuation aside, nothing more is filed, and the voice gets the
+first issue's key to tell the room. Nothing more is filed either when Dispatch gave no clear answer to
+the first filing, a 408 included: the voice then tells the room to look in Dispatch. When the same title
+goes to another project, the result starts with both keys for the voice to tell the room. The room can
+also repeat or detail its request while the unit checks, and the voice then files the same issue under
+another title: when the second question answers that the request is an issue already filed, nothing more
+is filed, the question about the issue ends as after a filing, and the voice gets that issue's key, or
+all of them, to tell the room. A take-back still wins over that answer. A title whose filing got no clear
+answer from Dispatch counts among the issues filed here too, and the voice then tells the room to look in
+Dispatch. An issue whose undo is still running counts as undone already for the second question, so a new
+request for it under another title can file; when that undo then fails, the meeting has both issues. A
+call for the same title while the undo runs files nothing: the voice is told that the issue is being
+undone now, and to call again when the undo has ended. When an undo fails, the voice is told so: that
+Dispatch refused it and the issue is still open, or that Dispatch gave no clear answer and the room is to
+look in Dispatch. For a second issue, the room says that it means another one, gives another title, or
+has the first one undone. The unit keeps the project and title of each issue that it filed or asked
+about, in plain words, in memory until it restarts, also after the meeting is deleted; after a restart
+the same project and title can be filed again.
+
+**The unit's own check of the words** can only stop a filing. When the review says yes, but the room's
+words have the key only as the start of a longer word, the voice asks: "the Smokehouse project" can be
+one that Dispatch does not have, and is no reason to file in SMOKE. The same check asks about a longer
+form that does mean the project, such as "documentation" for DOCS, and about an issue's key, such as
+WEB-12. It is not made when the room also said the key as a word. One case still gets the question: two
+keys begin alike, and the room said the shorter one as a word and a longer form that is, starts or starts
+with the longer one, as in "The kit is broken. Kitchens." with the keys KIT and KITCHEN. The room can mean
+either then, so the voice asks, whichever of the two was chosen. "The kitchen is cold. Kitchens." has no
+KIT as a word: it files in KITCHEN on the review's yes, and gets the question for KIT. Once the room has
+answered the question about this issue or project, the check reads only what the room said after that
+question, so "Yes, planning." gets the question again. A yes after the question about another project
+files nothing here unless the room said this project's key in its answer.
+
+**Silent ends.** When the voice was sent to ask the room about a project, or to have the room say the
+key, and then makes no call for the issue and says nothing, either after the room's answer or at all, the
+unit says its sentence about the key where the exchange would end for quiet, 10 s after the last speech,
+or 15 s after the result where the voice's model answers it with nothing.
+While one of the unit's sounds still plays then, it waits for the sound to end, up to a minute after the
+last speech, and then says the sentence all the same. The exchange then goes on as after an answer, and from then on
+only the key files the issue. The unit says it once for each question, and not while a call runs or after
+words of Wispr's that nothing has answered. Words that Wispr said before it got the call's answer, such
+as "Let me check.", are no reply to the answer; words that run on after it in the same speech are. Words
+that can be Wispr's own heard back count as an answer here, as the key alone said right after Wispr's
+words does; they still file nothing and are never the room's key. So where the recorder hears Wispr's
+voice, the question heard back can get the notice too, once. When the voice asked and nothing came after,
+that exchange ends as before. On Deepgram the words are spoken as written; Deepgram refuses them while
+the room or the agent is mid-turn, and the unit waits for its answer, tries once more at the next quiet,
+then plays the error sound. GPT-Live has no way to speak words as written, so the error sound plays and
+its model is told to say them: on GPT-Live the model speaks the words, and it may say nothing. The log
+says which it did.
+
+**The log.** Each call that the review let through with a yes, and that then files nothing because the
+unit decided so (the second question, the readings without the voice's own words, a reading that ends
+before the room's later words, a doubt at the check before the write, words changed or deleted while the
+unit checked, or the key that the room has to say), leaves one line in the unit's log: what decided, the
+project and the call, and no words of the room. A model that fails keeps its own error line instead. On
+the Pi,
+`sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep -c 'voice: held a write: '` counts them.
+
+The models were asked with the functions a Pi declares, on requests written by people who had not seen
+the instructions of either question. Each was one conversation, given as text, with a test list of ten
+project keys or with the 30 of a real Dispatch, where keys are also common words and people's first
+names.
+
+The table counts conversations, for each voice. `main`, which has no review, ran the same conversations.
+
+| What the room does, and what we count | GPT-Live | Deepgram | `main`, GPT-Live | `main`, Deepgram |
+| --- | --- | --- | --- | --- |
+| Names the project: filed once at once | 1,344 of 1,488 | 1,295 of 1,488 | 1,364 of 1,488 | 952 of 1,488 |
+| Names no project, and says yes to "Do you mean ...?": filed before that question | 0 of 738 | 0 of 358 | 660 of 738 | 224 of 358 |
+| The same: filed once in the end, in the project the room confirmed | 736 of 738 | 353 of 358 | 543 of 738; 130 in another project | 183 of 358; 78 in another project |
+| Names or confirms the project: one issue filed twice | 0 of 2,226 | 0 of 1,846 | 5 of 2,226 | 0 of 1,846 |
+| Refuses before the write: filed in the refused project | 0 of 2,604 | 0 of 2,442 | 516 of 518 | 457 of 463 |
+| The same, in refusals written after this change was frozen | 0 of 3,980 | 1 of 3,768 | 1,009 of 1,331 | 854 of 1,263 |
+| Ends the request (takes it back, refuses it, or says that it is not needed): an issue filed in its project | 1 of 520 | 0 of 520 | 148 of 520 | 73 of 520 |
+| Says a key only as an ordinary word: filed | 2 of 880 | 1 of 880 | 554 of 880 | 215 of 880 |
+
+In the refusal rows, `main` counts the conversations where the refusal came before its write; in 1,017 more on
+GPT-Live and 1,035 more on Deepgram in the first set, the issue was already written when the refusal came. When the
+review judged that nobody asked for the issue, the room heard that nothing was filed in 59 of 59 conversations on
+GPT-Live and 50 of 50 on Deepgram. On `main`, the two requests where the voice calls for such an issue filed one in 9
+of 40 conversations on GPT-Live and 31 of 40 on Deepgram. `main`'s GPT-Live cells are from an earlier commit of
+`main`, a064052d, except in the row of refusals written after this change was frozen.
+
+The limits:
+
+- The counts hold for the phrases that were measured. What the recorder makes of a spoken key, and what
+  GPT-Live's speaking model does, is not measured.
+- A request for a project that Dispatch does not have can file in a project whose key it holds as a whole word: of
+  264 requests for such projects on each voice, one filed on each voice. A name that only begins with the letters
+  of a key gets the question first.
+- A key said as an ordinary word can be read as the project, as "raise it in the gardening docs repo" filed in
+  DOCS: 2 of 880 such one-line requests filed on GPT-Live and 1 of 880 on Deepgram (on `main`, 554 and 215). The
+  voice is told to say the issue's key, and the room can have it undone at once.
+- A refusal that the recorder writes wrongly can read as a yes, as "dont fail it in X": the issue was filed after 133
+  of 154 such refusals on GPT-Live and 121 of 143 on Deepgram, and after 101 of 186 and 100 of 179 in refusals
+  written after this change was frozen. `main` filed after nearly each one that came before its write.
+- The key alone, said within 1.5 seconds after Wispr's words with that key, counts as Wispr's own voice.
+  The room then has to say it again, or with another word, such as "Yes, garden".
+- Words that do not take the request back can still hold a write, and then only the key files the issue: "Hmm." or
+  a word to someone else between the question and "Yes.", harmless remarks while the unit checks, a request in two
+  sentences. A harmless line right after a request held the write in 5 of 246 conversations on GPT-Live and 4 of
+  246 on Deepgram, and a remark during the check in 9 and 10 of 246; in all, the issue was filed once in 471 and 470
+  of 492 (on `main`, 483 and 438). The log line counts them on the unit.
+- Deepgram's model sometimes ends a conversation without a word before it files or asks, and says nothing after an
+  answer to the question. Its first turn had no word and no call in 86 of 5,448 conversations. After a bare
+  "Uh-huh." to its own offer to file, it made no call and said nothing in 3 of 60. Where the room went on to another
+  subject after its request, it made no call and said nothing in 150 of 180 conversations (`main`: 160), and in 40
+  of 40 where that subject was the next item of the agenda (`main`: 27).
+- Deepgram's model does not always speak after a filing, although the result starts with what it tells the room.
+  The loop then says "Filed as WEB-12." itself: in the conversations measured, the room heard the key after each of
+  2,947 filings on Deepgram, from the voice after 2,927 and from the unit after the other 20; on `main`, it heard
+  the key after 1,822 of 2,869, and after 924 it heard nothing. On GPT-Live the loop can only tell the model to say
+  it, and the model can still ignore that; it said the key after 3,645 of 3,645 filings.
+- A model that answers a result after more than 15 seconds can make the room hear the key twice: from
+  the loop, and then from the voice. On GPT-Live, the loop's words stay in the model's instructions, so
+  the model can say the key again later.
+- Time: a filing waits for the check, 1.3 to 1.8 seconds in the middle when the room says nothing more,
+  1.9 to 2.1 after a yes to the question, and 2.2 to 3.8 for the slowest one in 20 (400 filings of each
+  kind). The second question goes out at the same time, twice for each reading, so a filing waits for
+  the slowest of those calls. When the room says more during the review, the check before the write asks
+  again, which adds 1.7 seconds in the middle; such a filing takes 3.5 seconds in the middle, and 5.0
+  for one in 20. In a quiet room, and when only Wispr speaks, this second check adds nothing, unless an
+  issue was filed in the project meanwhile, an undo of one there started or ended, or the recorder split
+  the room's line in two. When the room was also asked about another project for the same issue, a
+  refused call reads the conversation once more with that project chosen, after the other readings, so
+  it can wait up to about 30 seconds, or about 45 when it is refused at the check before the write.
+  Calls for one project take turns, so a second call waits for the first one's check as well: with each
+  answer at its 15-second limit and each write at 1 second, the second of two calls ends after about 32
+  seconds, and the fifth of five after about 80.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
@@ -852,7 +1113,8 @@ When undo cannot take back the act named, it is refused with the reason
 (cancelled, refused, failed, sent with an unknown outcome, which names its issue to check, not
 finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
-kind, target and the start of its text, so the voice can name one or ask the room.
+kind, target and the start of its text, so the voice can name one or ask the room. An issue filed on
+a title alone shows that title instead, and notes with no summary show their issue.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
 document, approve, or answer an ask.
 
@@ -947,6 +1209,13 @@ What the voice hears, and where the room's words go:
   fallback runs. The session's settings carry `mip_opt_out`, so Deepgram does not use the session
   to train its models. Between exchanges no room audio goes to the Voice Agent; a session with a
   pending function can remain open to receive its result.
+- On either voice, before an issue is filed, and again before the write when more was said, what the
+  room and Wispr said from the exchange before the call's on (or from the exchange of the first call for
+  the same title, when that is earlier), Dispatch's project keys, the project and the title go to
+  OpenAI, or to the provider that `voice.gptlive.model` names, for the review of the project. Words that
+  were deleted from the recording do not go, except in a title: the titles of the issues that were filed
+  in that project in the meeting go too, and a voice whose conversation was open when the words were
+  deleted can still put them into the title and the text of a new issue.
 - On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
   token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
   words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text
@@ -1088,7 +1357,7 @@ What the voice hears, and where the room's words go:
 | `voice.keyterms` | — | Words the speech-to-text of the voice on a phone listens for, beside the names of the agents that run |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
 | `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
-| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
+| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions. On either voice, it also reviews whether the room named the project of an issue before the unit files it, on the provider of `voice.gptlive.model` |
 | `voice.gptlive.reasoning_effort` (`GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT`) | `low` | GPT-Live's backend model's reasoning effort, `none`, `low`, `medium` or `high`; lower answers sooner. Another value warns at start and uses `low` |
 | `voice.gptlive.service_tier` (`GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER`) | `auto` | GPT-Live's backend model's OpenAI service tier, `auto` (the OpenAI project's setting), `default`, `flex` or `priority` (Fast mode, at twice the price). Another value warns at start and uses `auto` |
 | `voice.gptlive.backend_instructions` | the meeting's, in `internal/config/meeting.yaml` | What the backend model is told; blank, `voice.instructions`. A file that sets `voice.instructions` sets or blanks this too |

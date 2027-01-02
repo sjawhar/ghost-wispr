@@ -242,6 +242,9 @@ func TestDecoderRejectsInvalidOutputsAndMissingNullDelegation(t *testing.T) {
 		{"null control", `{"type":"session.thinking.append","delegation_id":null,"content":"context"}`, true},
 		{"omitted delegation", `{"type":"session.thinking.append","content":"context"}`, false},
 		{"non-null delegation", `{"type":"session.thinking.append","delegation_id":"delegation","content":"context"}`, false},
+		{"instructions null control", `{"type":"session.instructions.append","delegation_id":null,"content":"say it"}`, true},
+		{"instructions omitted delegation", `{"type":"session.instructions.append","content":"say it"}`, false},
+		{"instructions non-null delegation", `{"type":"session.instructions.append","delegation_id":"delegation","content":"say it"}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := decodeClientEvent([]byte(tc.raw))

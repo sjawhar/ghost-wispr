@@ -73,7 +73,7 @@ type runnerRig struct {
 func newRunnerRig(t *testing.T) *runnerRig {
 	t.Helper()
 	r := &runnerRig{store: &runnerStore{}, writer: &runnerWriter{writes: make(chan string, 4)}}
-	r.set = New(&Config{Writer: r.writer, Store: r.store})
+	r.set = New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: r.writer, Store: r.store})
 	return r
 }
 
@@ -164,7 +164,7 @@ func (w *sentWriter) Comment(ctx context.Context, _, _ string) (dispatch.Created
 // written (Sol's review of #316, finding 2).
 func TestAWriteCancelledAfterItIsSentReadsUnknown(t *testing.T) {
 	store, writer := &runnerStore{}, &sentWriter{sent: make(chan struct{}, 1)}
-	set := New(&Config{Writer: writer, Store: store})
+	set := New(&Config{RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: writer, Store: store})
 	result := make(chan Result, 1)
 	go func() {
 		result <- set.Run(context.Background(), Call{ID: "one", Name: "comment", Args: json.RawMessage(`{"issue":"LINUX-1622","body":"body"}`), SessionID: "meeting", Exchange: 1})

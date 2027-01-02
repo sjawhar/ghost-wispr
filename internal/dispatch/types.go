@@ -108,6 +108,10 @@ type NewIssue struct {
 	Body    string `json:"body"`
 	Parent  string `json:"parent"`
 	Actor   string `json:"actor"`
+	// Ready, where set, says whether the issue may be filed now. CreateIssue
+	// asks it last of all, when nothing it waits for is left; an error sends
+	// nothing, and CreateIssue's error wraps it.
+	Ready func() error `json:"-"`
 }
 
 // NewAsk is an ask the Pi opens in Dispatch.

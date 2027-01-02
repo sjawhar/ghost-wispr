@@ -1,11 +1,14 @@
 package voice
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"testing"
 	"time"
 	"weak"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers fails if a timer the
@@ -16,8 +19,9 @@ import (
 // or a timer's change makes it scan the heap (INFRA-1027, weakly). The test
 // clock keeps every timer stopped before it ran, as Go's runtime may; the
 // talk's cap, due two minutes after its exchange ended, is one of them. The
-// fake voice keeps each conversation, and the fake function set each talk's
-// act hooks: the test drops them, so that what remains is the loop's.
+// fake voice keeps each conversation, and the fake function set each call and
+// each talk's act hooks: the test drops them, so that what remains is the loop's. A call's
+// Talk, which the function set can keep, does not keep its exchange either.
 func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
@@ -25,14 +29,17 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	const exchanges = 4
 	var exs []weak.Pointer[loopExchange]
 	var talks []weak.Pointer[talk]
+	var said []func(int) tools.Talk
 	for range exchanges {
 		c := r.wake("what is happening?")
+		c.call(t, "c1", r.clock.Now())
+		said = append(said, r.tools.waitRun(t).Talk)
 		r.l.mu.Lock()
 		ex := r.l.ex
 		tk := ex.talk
 		r.l.mu.Unlock()
 		exs, talks = append(exs, weak.Make(ex)), append(talks, weak.Make(tk))
-		r.quiet()
+		r.endExchange()
 		eventually(t, "the exchange's session to close", c.isClosed)
 		eventually(t, "the exchange's talk to be gone", func() bool {
 			r.l.mu.Lock()
@@ -44,6 +51,9 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	if kept < exchanges {
 		t.Fatalf("control: the test clock kept %d stopped timers for %d exchanges", kept, exchanges)
 	}
+	r.tools.mu.Lock()
+	r.tools.runs, r.tools.ctxs = nil, map[string]context.Context{}
+	r.tools.mu.Unlock()
 	n := reachable(r, func() (n int) {
 		for i := range exs {
 			if exs[i].Value() != nil {
@@ -55,6 +65,14 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 		}
 		return n
 	})
+	for i, read := range said {
+		if read == nil {
+			t.Fatalf("the call of exchange %d has no Talk", i+1)
+		}
+		if lines := read(i + 1).Lines; len(lines) == 0 || lines[0] != (tools.Line{Seq: lines[0].Seq, Exchange: i + 1, Speaker: tools.SpeakerRoom, Words: "Wispr, what is happening?"}) {
+			t.Errorf("Talk of ended exchange %d is %+v", i+1, lines)
+		}
+	}
 	if n != 0 {
 		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, kept)
 	}
@@ -300,6 +318,46 @@ func TestAPauseLeavesNoWordSaidWithNoSession(t *testing.T) {
 				t.Errorf("the loop holds %q of the conversation, want some: %v", left, tc.kept)
 			}
 		})
+	}
+}
+
+// A delete reaches the exchanges of the conversations that are left. One that
+// is gone can leave its exchange with the loop, until its late words are written
+// (settling), so the close forgets what the room said in it: the finals, and an
+// interim that no final ended, with its line. The control: until the close, the
+// exchange holds both.
+func TestADeleteLeavesNoWordsOfAGoneConversation(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, true, func(cfg *LoopConfig, r *loopRig) { cfg.Recorder = &heldRecorder{fakeLoopRecorder: r.rec} })
+	c := r.wake("post a note on XYZ-37")
+	c.barrier(t) // wake returns before the loop has the conversation
+	c.toldAtOpen(t)
+	r.hear("about the kestrel", false)
+	kept := func(ex *loopExchange) (words string, line bool) {
+		words, _, _ = ex.heardText()
+		return words, ex.heard != nil
+	}
+	r.l.mu.Lock()
+	words, line := kept(r.l.ex)
+	r.l.mu.Unlock()
+	if words != "Wispr, post a note on XYZ-37 about the kestrel" || !line {
+		t.Fatalf("control: the open exchange holds %q, and the interim's line %v", words, line)
+	}
+	c.setPending(1)
+	r.quietPastWork()
+	sayUndecided(t, c, 741, "Posted")
+	c.endEvents()
+	eventually(t, "the conversation gone", r.noTalks)
+	r.l.SegmentsDeleted("sess-1")
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	if len(r.l.settling) != 1 {
+		t.Fatalf("control: settling keeps %d exchanges of the gone conversation, want 1", len(r.l.settling))
+	}
+	for ex := range r.l.settling {
+		if words, line := kept(ex); words != "" || line {
+			t.Errorf("after the delete the exchange holds %q, and an interim's line %v", words, line)
+		}
 	}
 }
 

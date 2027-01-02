@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -26,17 +27,36 @@ type Function struct {
 
 // Call is one request from a voice to run a Function.
 type Call struct {
-	ID, Name       string
-	Args           json.RawMessage
-	SessionID      string
-	Exchange       int
-	At             time.Time
-	Heard          string
-	HeardFrom      time.Time
-	HeardTo        time.Time
+	ID, Name  string
+	Args      json.RawMessage
+	SessionID string
+	Exchange  int
+	At        time.Time
+	Heard     string
+	HeardFrom time.Time
+	HeardTo   time.Time
+	// Talk is what was said in the call's meeting from exchange from on, up to
+	// now, later exchanges than the call's included. nil: Heard alone.
+	Talk func(from int) Talk
+	// Deleted reports whether words of the call's meeting were deleted since the
+	// call was made: its arguments can hold them. It takes the lock that a delete
+	// takes, so a delete comes before its answer or after it. nil: none was.
+	Deleted        func() bool
 	act            string
 	resolvedPerson string
-	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
+	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct
+	created        dispatch.Created // what runAct made, also when Dispatch did not confirm it
+	unanswered     bool             // Dispatch can have made it: runAct sent it and got no answer
+	filing         *filing          // the issue that this call files (filedAlready)
+	// keys is the one look at the project keys (Config.ProjectKeys) that the
+	// review and admitAct share, once keysRead; review is what reviewProject
+	// judged when it let a file_issue call pass.
+	keys     []string
+	keysRead bool
+	review   *review
+	// reviewed is the review of a file_issue call, also one it held back:
+	// Run logs a held write from it.
+	reviewed *review
 
 	// Record, when set, reads the rows of recorder session SessionID as the
 	// caller would tell them: the voice loop first writes what its exchanges
@@ -70,6 +90,10 @@ type Result struct {
 	// error of its own, or remoteReason of a call to another service; never
 	// text another service answered.
 	reason string
+	// toldKey is the project's key when the voice is to ask the room about
+	// that project (question) or to tell it that only the key files the issue.
+	toldKey  string
+	question bool
 }
 
 // Config supplies the dependencies individual functions need. Logf, when
@@ -85,9 +109,20 @@ type Config struct {
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
-	GitHub      GitHub
-	Clock       func() time.Time
-	Logf        func(format string, args ...any)
+	// NamesProject is asked before file_issue files, and again before the
+	// write when the room has said more: whether the room wants the issue in
+	// the project the voice chose. The voice's own instructions do not keep it
+	// from choosing one. Only ProjectNamed files. With nil no issue is filed.
+	NamesProject func(context.Context, *ProjectQuestion) (ProjectVerdict, error)
+	// RequestStands is asked beside NamesProject when the room said more than
+	// one line in what the review reads, or issues were filed from it
+	// (ProjectQuestion.Filed): whether the request still stands after what
+	// the room said later, which follows the line "(checking the request)".
+	// Only Stands lets a yes file. With nil no issue is filed then.
+	RequestStands func(context.Context, *ProjectQuestion) (StandsVerdict, error)
+	GitHub        GitHub
+	Clock         func() time.Time
+	Logf          func(format string, args ...any)
 }
 
 // Records reads the Dispatch record.
@@ -172,6 +207,14 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
+	// reviews holds, by session, what reviewProject keeps between calls: where
+	// in the meeting refusals and questions were, never the room's words.
+	reviews map[string]*projectState
+	// filings holds, by issue, the call that files or has filed it.
+	filings map[issueKey]*filing
+	// writing holds, by session and project (an issueKey with no title), the
+	// turn to check and write a filing there (takeTurn).
+	writing map[issueKey]chan struct{}
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -182,6 +225,9 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
+		reviews:   make(map[string]*projectState),
+		filings:   make(map[issueKey]*filing),
+		writing:   make(map[issueKey]chan struct{}),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -224,40 +270,104 @@ func (s *Set) Functions() []Function {
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
-	if err := ctx.Err(); err != nil {
+	noteTold := s.telling(&call)
+	ended := false
+	defer func() {
+		// A call that panics ends its filing too, for the calls that wait for
+		// it, and its count (telling), or the room would hear of no later
+		// result. Its write can have reached Dispatch.
+		if !ended {
+			call.unanswered = true
+			result := s.endFiling(&call, Result{Status: StatusError})
+			if noteTold != nil {
+				noteTold(result)
+			}
+		}
+	}()
+	result := s.runCall(ctx, &call)
+	ended = true
+	result = s.endFiling(&call, result)
+	if noteTold != nil {
+		noteTold(result)
+	}
+	r := call.reviewed
+	if r == nil {
+		return result
+	}
+	// A held write logs one line, once its call has ended: the review said
+	// yes on the whole meeting, and the unit then held the write back. The
+	// project is named only by its key: without a list of keys it is the
+	// voice's own text.
+	if r.yes && r.held != "" {
+		project := "(not a key)"
+		if slices.Contains(r.keys, r.key) {
+			project = r.key
+		}
+		s.logf("voice: held a write: %s project %s call %s", r.held, project, r.call)
+	}
+	// What the voice now says about the key is the unit's line.
+	if result.toldKey != "" {
+		now, _ := r.read()
 		s.mu.Lock()
+		s.stateLocked(r.session).toldKeyLocked(result.toldKey, now, !result.question)
+		s.mu.Unlock()
+	}
+	return result
+}
+
+func (s *Set) runCall(ctx context.Context, call *Call) Result {
+	// A store that panics under the lock gives it back: Run then ends the
+	// call's filing under it, and every later call needs it.
+	held := false
+	lock := func() { s.mu.Lock(); held = true }
+	unlock := func() { held = false; s.mu.Unlock() }
+	defer func() {
+		if held {
+			s.mu.Unlock()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		lock()
 		handler, ok := s.handlers[call.Name]
 		if ok && handler.function.Writes {
 			call.act = s.nextAct(call.SessionID)
-			result := s.recordRejected(&call, Result{Status: StatusCancelled})
-			s.mu.Unlock()
+			result := s.recordRejected(call, Result{Status: StatusCancelled})
+			unlock()
 			return result
 		}
-		s.mu.Unlock()
+		unlock()
 		return Result{Status: StatusCancelled}
 	}
 
+	// What a call must wait for before it is admitted, off the lock.
+	var prepare func(context.Context, *Call) Result
+	switch call.Name {
+	case "ask_person":
+		prepare = s.resolveAskPerson
+	case "file_issue":
+		prepare = s.reviewProject
+	}
 	var preparation *Result
-	if call.Name == "ask_person" {
-		s.mu.Lock()
+	if prepare != nil {
+		lock()
 		handler, ok := s.handlers[call.Name]
 		if !ok || handler.run == nil {
-			s.mu.Unlock()
+			unlock()
 			return Result{Status: StatusError}
 		}
 		if s.callInFlightLocked(call.ID) {
-			result := s.refuseDuplicateLocked(&call, handler.function.Writes)
-			s.mu.Unlock()
+			result := s.refuseDuplicateLocked(call, handler.function.Writes)
+			unlock()
 			return result
 		}
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		running := &runningCall{cancel: cancel}
 		s.calls[call.ID] = running
-		s.mu.Unlock()
+		unlock()
 
-		person, result := s.resolveAskPerson(callCtx, &call)
-		s.mu.Lock()
+		result := prepare(callCtx, call)
+		lock()
 		owned := s.calls[call.ID] == running
 		if owned {
 			delete(s.calls, call.ID)
@@ -267,44 +377,42 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		if result.Status != StatusOK {
 			preparation = &result
-		} else {
-			call.resolvedPerson = person
 		}
 	} else {
-		s.mu.Lock()
+		lock()
 	}
 	handler, ok := s.handlers[call.Name]
 	if !ok || handler.run == nil {
-		s.mu.Unlock()
+		unlock()
 		return Result{Status: StatusError}
 	}
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
-		result := s.recordRejected(&call, *preparation)
-		s.mu.Unlock()
+		result := s.recordRejected(call, *preparation)
+		unlock()
 		return result
 	}
 	if s.callInFlightLocked(call.ID) {
-		result := s.refuseDuplicateLocked(&call, handler.function.Writes)
-		s.mu.Unlock()
+		result := s.refuseDuplicateLocked(call, handler.function.Writes)
+		unlock()
 		return result
 	}
 	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
 	}
 	if preparation != nil {
-		result := s.recordRejected(&call, *preparation)
-		s.mu.Unlock()
+		result := s.recordRejected(call, *preparation)
+		unlock()
 		return result
 	}
 	// A Dispatch write or undo is checked, recorded and counted as running
 	// under the lock that allocates its act id, so an undo always finds it.
 	undoes := ""
 	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
-		a, refused, ok := s.admitAct(ctx, &call)
+		a, refused, ok := s.admitAct(ctx, call)
 		if !ok {
-			result := s.recordRejected(&call, refused)
-			s.mu.Unlock()
+			result := s.recordRejected(call, refused)
+			unlock()
 			return result
 		}
 		call.admitted = &a
@@ -315,7 +423,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act, undoes: undoes}
 	s.calls[call.ID] = running
-	s.mu.Unlock()
+	unlock()
 
 	defer func() {
 		cancel()
@@ -325,7 +433,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		s.mu.Unlock()
 	}()
-	result := handler.run(callCtx, &call)
+	result := handler.run(callCtx, call)
 	if callCtx.Err() != nil {
 		return Result{Status: StatusCancelled}
 	}

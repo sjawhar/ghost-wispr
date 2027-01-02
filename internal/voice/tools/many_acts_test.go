@@ -60,7 +60,7 @@ func TestTheRoomCanAskForFiftyActsInOneExchange(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 14, 3, 13, 0, 0, time.UTC)
 	agents := &agentFixture{sendState: envoy.StateLive}
-	set := New(&Config{Records: client, Writer: client, Agents: agents, Store: store, Clock: func() time.Time { return now }})
+	set := New(&Config{Records: client, RequestStands: standsToAll, NamesProject: roomNamedIt, Writer: client, Agents: agents, Store: store, Clock: func() time.Time { return now }})
 	ctx := context.Background()
 	call := func(id, name, args string) Call {
 		return Call{ID: id, Name: name, Args: json.RawMessage(args), SessionID: session, Exchange: 1, At: now}

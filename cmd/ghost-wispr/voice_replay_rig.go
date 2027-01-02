@@ -232,6 +232,7 @@ func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, 
 		c.Agents = agents
 	}
 	held := fixedConfig(*cfg)
+	c.NamesProject, c.RequestStands = projectReview(&held), requestStands(&held)
 	summaries := newSummarizers(summaryClients(&held), nil)
 	summaries.apply(cfg)
 	c.Summarize = summarizeWith(summaries)

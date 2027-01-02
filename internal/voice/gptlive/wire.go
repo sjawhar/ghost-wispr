@@ -11,6 +11,7 @@ const (
 	evInputAudioMute        = "session.input_audio.mute"
 	evInputAudioUnmute      = "session.input_audio.unmute"
 	evThinkingAppend        = "session.thinking.append"
+	evInstructionsAppend    = "session.instructions.append"
 	evDelegationCreated     = "session.delegation.created"
 	evResponseEvent         = "response.event"
 	evResponseCreated       = "response.created"
@@ -96,6 +97,14 @@ type simpleEvent struct {
 }
 
 type thinkingAppend struct {
+	Type         string  `json:"type"`
+	DelegationID *string `json:"delegation_id"`
+	Content      string  `json:"content"`
+}
+
+// instructionsAppend adds to the session's instructions, which the model
+// follows from then on; a null delegation_id makes it the session's own.
+type instructionsAppend struct {
 	Type         string  `json:"type"`
 	DelegationID *string `json:"delegation_id"`
 	Content      string  `json:"content"`

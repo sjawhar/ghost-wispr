@@ -307,6 +307,66 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 	}
 }
 
+// TestFileIssueIsOfferedOnlyWithItsReview fails if, under either voice, the
+// unit offers file_issue while the model that reviews each filing does not
+// resolve or its provider has no key, takes another function with it, or does not log one line that names
+// the setting to fix; or, with the review, takes file_issue or logs at all.
+func TestFileIssueIsOfferedOnlyWithItsReview(t *testing.T) {
+	runParallel(t)
+	const keyEnv = "EXAMPLE_LIVE_KEY"
+	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
+	noFiling := slices.DeleteFunc(slices.Clone(all), func(name string) bool { return name == "file_issue" })
+	for _, engine := range []string{config.VoiceEngineGPTLive, config.VoiceEngineDGAgent} {
+		for _, tc := range []struct {
+			name    string
+			change  func(*config.Config)
+			setting string // what the one line names; "" logs none
+		}{
+			{"the review resolves", func(*config.Config) {}, ""},
+			{"no backend model", func(c *config.Config) { c.Voice.BackendModel = " " }, "voice.backend_model"},
+			{"GPT-Live's provider undefined", func(c *config.Config) { c.Voice.GPTLive.Model = "absent/gpt-live-example" }, "voice.gptlive.model"},
+			{"no key for GPT-Live's provider", func(c *config.Config) { c.ProviderKeys = nil }, keyEnv},
+		} {
+			t.Run(engine+", "+tc.name, func(t *testing.T) {
+				cfg := config.Config{
+					Providers:     map[string]config.Provider{"office-live": {API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}}},
+					ProviderKeys:  map[string]string{keyEnv: "sk-1"},
+					DispatchToken: "dispatch-token",
+					Voice: config.Voice{Engine: engine, BackendModel: "gpt-backend-example", GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"},
+						DispatchURL: "https://dispatch.example.test", EnvoyURL: "https://envoy.example.test"},
+				}
+				tc.change(&cfg)
+				held := fixedConfig(cfg)
+				quiet := slog.New(slog.DiscardHandler)
+				set := voiceFunctions(unitDispatch(&cfg, quiet), voiceStore(t), nil, unitState{engine: func() string { return engine }}, newUnitAgents(&cfg, &envoyLifetime{}, quiet),
+					voiceFunctionOptions{namesProject: projectReview(&held), requestStands: requestStands(&held)})
+				var logged strings.Builder
+				offerFileIssue(set, &held, slog.New(slog.NewTextHandler(&logged, nil)))
+				var got []string
+				for _, f := range set.Functions() {
+					got = append(got, f.Name)
+				}
+				want := all
+				if tc.setting != "" {
+					want = noFiling
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("the unit declares %v, want %v", got, want)
+				}
+				lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+				switch {
+				case tc.setting == "" && logged.Len() != 0:
+					t.Errorf("with the review the unit logs %q, want nothing", logged.String())
+				case tc.setting != "" && (len(lines) != 1 || !strings.Contains(lines[0], tc.setting) || !strings.Contains(lines[0], "files no issues")):
+					t.Errorf("the unit logs %q, want one line that names %s and says the voice files no issues", logged.String(), tc.setting)
+				case strings.Contains(logged.String(), "sk-1") || strings.Contains(logged.String(), "dispatch-token"):
+					t.Errorf("the unit logs a secret: %q", logged.String())
+				}
+			})
+		}
+	}
+}
+
 // TestWisprStateReadsTheCaptureTheLightAndTheEngine fails if wispr_state's
 // view of the unit is not the capture state /api/status reports, the physical
 // recording light and voice.engine.

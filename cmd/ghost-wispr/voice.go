@@ -15,6 +15,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -317,7 +318,82 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 }
 
 type voiceFunctionOptions struct {
-	projectKeys func() []string
+	projectKeys   func() []string
+	namesProject  func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
+	requestStands func(context.Context, *tools.ProjectQuestion) (tools.StandsVerdict, error)
+}
+
+// projectReviewEffort is the reasoning effort of the model that reviews a
+// filing's project: at low it lets more guesses through, and refuses more
+// filings whose project the room named.
+const projectReviewEffort = "medium"
+
+// projectReviewClient is the model that reviews each issue a voice files,
+// whichever voice runs, by the settings saved last: voice.backend_model on
+// GPT-Live's provider.
+func projectReviewClient(store interface{ Get() config.Config }) (llm.Client, error) {
+	cfg := store.Get()
+	model := strings.TrimSpace(cfg.Voice.BackendModel)
+	if model == "" {
+		return nil, errors.New("set voice.backend_model to the model that reviews a filing's project")
+	}
+	ref := cfg.Voice.GPTLive.Model
+	p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, ref)
+	if err != nil {
+		return nil, err
+	}
+	if !signsIn(&cfg, config.RoleGPTLive, ref) {
+		m, _ := cfg.ResolveModel(config.RoleGPTLive, ref)
+		return nil, fmt.Errorf("provider %q signs in with a key from %s, which is not set", m.Provider, m.Config.Auth.Env)
+	}
+	return llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
+}
+
+// projectReview reviews the project of each issue a voice files
+// (projectReviewClient).
+func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+		client, err := projectReviewClient(store)
+		if err != nil {
+			return "", err
+		}
+		return tools.ReviewProject(ctx, client, q)
+	}
+}
+
+// requestStands asks the model that reviews a filing (projectReviewClient)
+// whether its request still stands after what the room said later.
+func requestStands(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.StandsVerdict, error) {
+	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.StandsVerdict, error) {
+		client, err := projectReviewClient(store)
+		if err != nil {
+			return "", err
+		}
+		return tools.CheckRequestStands(ctx, client, q)
+	}
+}
+
+// offerFileIssue takes file_issue from functions, whichever voice runs, when
+// the model that reviews each filing (projectReviewClient) does not resolve
+// at start, or its provider has no key: every filing would fail. It logs the
+// setting to fix, once.
+func offerFileIssue(functions *tools.Set, store interface{ Get() config.Config }, logger *slog.Logger) {
+	var others []string
+	offered := false
+	for _, f := range functions.Functions() {
+		if f.Name == "file_issue" {
+			offered = true
+		} else {
+			others = append(others, f.Name)
+		}
+	}
+	if !offered {
+		return
+	}
+	if _, err := projectReviewClient(store); err != nil {
+		functions.Only(others)
+		logger.Warn("the voice files no issues: the model that reviews each filing, voice.backend_model on the provider of voice.gptlive.model, is not set up; fix it and restart", "error", err)
+	}
 }
 
 // voiceFunctions builds the loop's functions over the unit's dependencies.
@@ -325,7 +401,7 @@ type voiceFunctionOptions struct {
 func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize}
 	if len(options) != 0 {
-		c.ProjectKeys = options[0].projectKeys
+		c.ProjectKeys, c.NamesProject, c.RequestStands = options[0].projectKeys, options[0].namesProject, options[0].requestStands
 	}
 	if agents != nil {
 		c.Agents = agents
