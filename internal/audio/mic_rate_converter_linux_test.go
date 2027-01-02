@@ -39,7 +39,10 @@ const rigPCMEnv = "GHOST_WISPR_TEST_RIG_PCM"
 // sound card it skips: PortAudio's device scan opens every card's devices. A
 // machine with no /proc/asound/cards (no sound driver loaded, as on a CI
 // runner) has no sound card, and the test runs; CI runs it alone, verbose, so
-// its log shows it passed.
+// its log shows it passed. A reader that stalls longer than the card's
+// buffer, as on a busy machine, makes the card overrun and start its count
+// again, and a rise across that restart is not the converter's: a child
+// whose card overran runs again, up to rigRuns times (readRig).
 func TestMicStreamCountsWholePeriodsThroughTheRateConverter(t *testing.T) {
 	if pcm := os.Getenv(rigPCMEnv); pcm != "" {
 		readRigCounts(t, pcm)
@@ -80,15 +83,10 @@ func TestMicStreamCountsWholePeriodsThroughTheRateConverter(t *testing.T) {
 	}{{"rig32", true}, {"rig16", false}} {
 		t.Run(c.pcm, func(t *testing.T) {
 			t.Parallel()
-			child := exec.Command(os.Args[0], "-test.run=^TestMicStreamCountsWholePeriodsThroughTheRateConverter$", "-test.count=1", "-test.v")
-			child.Env = append(os.Environ(), "ALSA_CONFIG_PATH="+conf, rigPCMEnv+"="+c.pcm)
-			out, err := child.CombinedOutput()
-			if err != nil {
-				t.Fatalf("UNKNOWN: the child reading %s failed: %v\n%s", c.pcm, err, out)
-			}
+			out := readRig(t, conf, c.pcm)
 			rises := map[string][]int{}
 			periods := map[string]int{}
-			scanner := bufio.NewScanner(strings.NewReader(string(out)))
+			scanner := bufio.NewScanner(strings.NewReader(out))
 			for scanner.Scan() {
 				f := strings.Fields(scanner.Text())
 				if len(f) == 4 && f[0] == "RIG" && f[2] == "rise" {
@@ -120,6 +118,34 @@ func TestMicStreamCountsWholePeriodsThroughTheRateConverter(t *testing.T) {
 				t.Logf("the %s reader on %s: %d rises, %d not whole %d-frame periods", reader, c.pcm, len(got), partial, period)
 			}
 		})
+	}
+}
+
+// rigOverrun is what the rig's card prints when it overruns (rig_card.c).
+const rigOverrun = "rig card: overrun"
+
+// rigRuns is how many times readRig runs a child whose card overran.
+const rigRuns = 3
+
+// readRig runs a child that reads pcm, the rig's PCM, with both readers, and
+// gives its output. If the card overran, it runs the child again, up to
+// rigRuns times in all.
+func readRig(t *testing.T, conf, pcm string) string {
+	t.Helper()
+	for run := 1; ; run++ {
+		child := exec.Command(os.Args[0], "-test.run=^TestMicStreamCountsWholePeriodsThroughTheRateConverter$", "-test.count=1", "-test.v")
+		child.Env = append(os.Environ(), "ALSA_CONFIG_PATH="+conf, rigPCMEnv+"="+pcm)
+		out, err := child.CombinedOutput()
+		if !strings.Contains(string(out), rigOverrun) {
+			if err != nil {
+				t.Fatalf("UNKNOWN: the child reading %s failed: %v\n%s", pcm, err, out)
+			}
+			return string(out)
+		}
+		if run == rigRuns {
+			t.Fatalf("UNKNOWN: the rig's card %s overran in each of %d runs, so no count ran whole\n%s", pcm, run, out)
+		}
+		t.Logf("the rig's card %s overran in run %d (a reader stalled longer than its buffer); running it again", pcm, run)
 	}
 }
 

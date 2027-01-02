@@ -143,6 +143,16 @@ const (
 // before by more than 1 ms (up to 1.05, 2.01, 4.24 and 6.56 ms on 1, 2, 4 and
 // 8 ms packets): those rows check the steps by the rule for all, a look and
 // 1 ms at a read.
+//
+// On 1 ms packets it also runs with one silent gap of 300 ms 15 s after the
+// start (VirtualCapture.Drop), and checks the buffers before the gap and from
+// the phase's start on (TestMicStreamTimesNoBufferEarlyAfterASilentGap checks
+// the ones just after a gap). The gap makes the bounds allow no rate, even
+// with every lower bound captureCountLagMost earlier, so the range starts
+// again, and so does that widest range. Had the widest range kept what the
+// bounds before the gap narrowed it to, it would allow no rate ever after,
+// the count's lag would never be learned, and the phase ran up to 34.5 ms
+// early and 43.9 ms late (tester round 14, finding 3).
 func TestMicStreamTimesASustainedLateReadByTheRateItLearned(t *testing.T) {
 	if inOwnProcess(t) {
 		return
@@ -153,14 +163,16 @@ func TestMicStreamTimesASustainedLateReadByTheRateItLearned(t *testing.T) {
 			step   int
 			packet time.Duration // VirtualCapture.Packet
 			uneven bool          // looks 10 to 10.3 ms apart, a card that begins up to 10 ms late
+			gap    bool          // one silent gap of 300 ms at 15 s
 		}{
-			{"250 ms periods", clockFrames, 0, false},
-			{"each frame", 1, 0, false},
-			{"250 ms periods a frame apart", unevenStep, 0, false},
-			{"250 ms periods counted in 1 ms packets, looks 10 to 10.3 ms apart", clockFrames, time.Millisecond, true},
-			{"250 ms periods counted in 2 ms packets, looks 10 to 10.3 ms apart", clockFrames, 2 * time.Millisecond, true},
-			{"250 ms periods counted in 4 ms packets, looks 10 to 10.3 ms apart", clockFrames, 4 * time.Millisecond, true},
-			{"250 ms periods counted in 8 ms packets, looks 10 to 10.3 ms apart", clockFrames, 8 * time.Millisecond, true},
+			{"250 ms periods", clockFrames, 0, false, false},
+			{"each frame", 1, 0, false, false},
+			{"250 ms periods a frame apart", unevenStep, 0, false, false},
+			{"250 ms periods counted in 1 ms packets, looks 10 to 10.3 ms apart", clockFrames, time.Millisecond, true, false},
+			{"250 ms periods counted in 2 ms packets, looks 10 to 10.3 ms apart", clockFrames, 2 * time.Millisecond, true, false},
+			{"250 ms periods counted in 4 ms packets, looks 10 to 10.3 ms apart", clockFrames, 4 * time.Millisecond, true, false},
+			{"250 ms periods counted in 8 ms packets, looks 10 to 10.3 ms apart", clockFrames, 8 * time.Millisecond, true, false},
+			{"250 ms periods counted in 1 ms packets, looks 10 to 10.3 ms apart, a 300 ms gap at 15 s", clockFrames, time.Millisecond, true, true},
 		} {
 			t.Run(fmt.Sprintf("%+.0f ppm, %s", ppm, c.name), func(t *testing.T) {
 				capture := stepCapture(clockRate*(1+ppm/1e6), c.step)
@@ -180,7 +192,26 @@ func TestMicStreamTimesASustainedLateReadByTheRateItLearned(t *testing.T) {
 				if math.Abs(ppm) == 100 {
 					learn = clockLearn
 				}
-				w, from, _ := phase(t, mic, capture, learn, span)
+				var event func(k int) time.Duration
+				at, dropped := buffersIn(15*time.Second), false
+				if c.gap {
+					event = func(k int) time.Duration {
+						if k == at {
+							capture.Drop(300 * time.Millisecond)
+							dropped = true
+						}
+						return 0
+					}
+				}
+				w, from, _ := phaseLateWith(t, mic, capture, learn, span, clockPhase, event)
+				if c.gap {
+					if !dropped {
+						t.Fatal("control: the capture dropped no gap")
+					}
+					w.checkRange(0, at+1, clockBound, clockBound)
+					w.check(from)
+					return
+				}
 				w.check(0)
 				if c.packet == 0 {
 					w.checkNoStepBack(from)
