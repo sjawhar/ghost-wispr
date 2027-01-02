@@ -169,7 +169,7 @@ func (s *SQLiteStore) StartSummary(id string, under *RefinementClaim) (SummaryCl
 // starts its attempt after the retry read the session is seen by the
 // summary's start itself.
 func (s *SQLiteStore) StartUnownedSummary(id string, refinementMayBePending bool) (SummaryClaim, error) {
-	extra := ` AND refinement_resume NOT IN (?, ?) AND NOT ` + splicePending
+	extra := ` AND refinement_resume NOT IN (?, ?)` /* mutant: no pending-cut clause */
 	args := []any{refinementResumeSealWait, refinementResumeRestoring}
 	if !refinementMayBePending {
 		extra += ` AND refinement_status NOT IN (?, ?)`
@@ -534,6 +534,20 @@ func (s *SQLiteStore) ClaimRefinement(claim RefinementClaim, audioPath string) (
 	if err == nil {
 		claim.generation, claim.claimed = generation, true
 		return claim, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
+	}
+	// A cut pending refuses an attempt that still holds the refinement: its
+	// own mark goes with the refusal, in this one write.
+	var refused int
+	err = s.db.QueryRow(`UPDATE sessions SET refinement_resume = ''
+		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0
+		  AND refinement_resume IN ('seal_wait', 'restoring') AND `+splicePending+`
+		RETURNING 1`,
+		claim.sessionID, claim.attempt).Scan(&refused)
+	if err == nil {
+		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, ErrSplicePending)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return claim, false, fmt.Errorf("claim refinement of session %s: %w", claim.sessionID, err)
