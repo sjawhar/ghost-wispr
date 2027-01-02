@@ -201,3 +201,18 @@ func (s cutStore) CanonicalizeForSummaryAt(sessionID string) (string, string, st
 	}
 	return s.store.CanonicalizeForSummaryAt(sessionID)
 }
+
+// ReadSession reads session id's row, when the store reads rows
+// (sessionReader); ok is false for a store that reads none. Once the ends
+// are cut it starts no read, and returns errStoreCut.
+func (s cutStore) ReadSession(id string) (sess storage.Session, ok bool, err error) {
+	reader, ok := s.store.(sessionReader)
+	if !ok {
+		return storage.Session{}, false, nil
+	}
+	if err := s.refused(); err != nil {
+		return storage.Session{}, true, err
+	}
+	sess, err = reader.GetSession(id)
+	return sess, true, err
+}

@@ -2180,11 +2180,12 @@ type sessionReader interface {
 // title, summary and preset the session keeps, which an empty write does not
 // change, so an open page shows it completed with no reload. Then it hands
 // it to publisher (PublishSummaryReady, which sends only a summary Envoy does
-// not have). A store that reads no row announces no title.
+// not have). A store that reads no row announces no title, and so does a
+// read the stop's limit refused once it cut the ends (cutStore.ReadSession).
 func (m *Manager) announceEmptySummary(sessionID string, publisher EventPublisher) {
 	var title, summaryText, preset string
-	if reader, ok := m.store.(sessionReader); ok {
-		if sess, err := reader.GetSession(sessionID); err == nil {
+	if sess, ok, err := m.db().ReadSession(sessionID); ok {
+		if err == nil {
 			title, summaryText, preset = sess.Title, sess.Summary, sess.SummaryPreset
 		} else {
 			m.logger.Warn("failed to read the session to announce its empty summary; it is announced with no title", "operation", "generate_summary", "session_id", sessionID, "error", err)

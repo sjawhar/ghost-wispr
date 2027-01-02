@@ -595,3 +595,62 @@ func (s *cutCallStore) DiscardSession(id string) error {
 	s.note("discard session")
 	return s.Store.DiscardSession(id)
 }
+
+// TestAnEmptySummaryAnnouncedOnceTheEndsAreCutReadsNoSession fails if the
+// announcement of an empty summary (announceEmptySummary) starts a read of
+// the session's row once the stop's limit has cut the ends: from then the
+// manager starts no store call (cutStore), as the store closes once the stop
+// returns. The summary is still announced completed, with no title. The
+// control announces it on a manager whose ends are not cut: it reads the row
+// once, and announces the title the session keeps.
+func TestAnEmptySummaryAnnouncedOnceTheEndsAreCutReadsNoSession(t *testing.T) {
+	const id = "20270102050000"
+	for _, cut := range []bool{false, true} {
+		name := "control: the ends are not cut"
+		if cut {
+			name = "the ends are cut"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &rowReadStore{storeMock: newStoreMock()}
+			hub := &hubMock{}
+			manager := NewManager(store, nil, nil, hub, NewDetector(time.Hour), 0)
+			defer manager.detector.OnSpeech()
+			if cut {
+				manager.cutEnds()
+			}
+			manager.announceEmptySummary(id, nil)
+			store.mu.Lock()
+			reads := store.reads
+			store.mu.Unlock()
+			hub.mu.Lock()
+			title, status := hub.latestTitle, hub.latestStatus
+			hub.mu.Unlock()
+			if status != storage.SummaryCompleted {
+				t.Errorf("the summary was announced %q; want %q", status, storage.SummaryCompleted)
+			}
+			if cut {
+				if reads != 0 {
+					t.Errorf("the announcement read the session's row %d times once the ends were cut; want none: no store call starts once the stop's limit has cut the ends", reads)
+				}
+				return
+			}
+			if reads != 1 || title != "Kept title" {
+				t.Errorf("control: the announcement read the session's row %d times, and announced the title %q; want one read, and %q", reads, title, "Kept title")
+			}
+		})
+	}
+}
+
+// rowReadStore is storeMock that reads a session's row (sessionReader), with
+// the title "Kept title", and counts the reads.
+type rowReadStore struct {
+	*storeMock
+	reads int
+}
+
+func (s *rowReadStore) GetSession(id string) (storage.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads++
+	return storage.Session{ID: id, Title: "Kept title"}, nil
+}
