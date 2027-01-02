@@ -16,8 +16,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 )
 
-// New builds the voice cfg names, signed in through set. keyterms are words
-// Deepgram's speech-to-text listens for; GPT-Live takes none.
+// New builds the voice cfg names for a line that is one person's own, such as
+// a phone, signed in through set. keyterms are words Deepgram's speech-to-text
+// listens for; GPT-Live takes none.
 func New(cfg *config.Config, set *providers.Set, keyterms []string) (voice.Voice, error) {
 	switch cfg.Voice.Engine {
 	case config.VoiceEngineGPTLive:
@@ -31,6 +32,7 @@ func New(cfg *config.Config, set *providers.Set, keyterms []string) (voice.Voice
 		if err != nil {
 			return nil, err
 		}
+		c.OpenLine = true
 		return dgagent.New(c)
 	default:
 		return nil, fmt.Errorf("voice.engine %q is neither %s nor %s", cfg.Voice.Engine, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
@@ -39,8 +41,7 @@ func New(cfg *config.Config, set *providers.Set, keyterms []string) (voice.Voice
 
 // GPTLive is voice B's configuration, and the provider it signs in to:
 // GPT-Live on the OpenAI provider voice.gptlive.model names, which hands each
-// turn to voice.backend_model through Responses delegation. Both are told
-// voice.instructions.
+// turn to voice.backend_model through Responses delegation.
 func GPTLive(cfg *config.Config, set *providers.Set) (gptlive.Config, *providers.Provider, error) {
 	backend := strings.TrimSpace(cfg.Voice.BackendModel)
 	if backend == "" {
@@ -53,12 +54,16 @@ func GPTLive(cfg *config.Config, set *providers.Set) (gptlive.Config, *providers
 	if err := p.Ready(); err != nil {
 		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
 	}
+	told := cfg.Voice.GPTLive.BackendInstructions
+	if strings.TrimSpace(told) == "" {
+		told = cfg.Voice.Instructions
+	}
 	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: backend,
 		ReasoningEffort: cfg.Voice.GPTLive.ReasoningEffort, ServiceTier: cfg.Voice.GPTLive.ServiceTier, Token: p.Credential,
-		Instructions: cfg.Voice.Instructions, BackendInstructions: cfg.Voice.Instructions}, p, nil
+		Instructions: cfg.Voice.Instructions, BackendInstructions: told}, p, nil
 }
 
-// Deepgram is voice C's configuration: the key of the Deepgram provider
+// Deepgram is voice C's configuration, in a room: the key of the Deepgram provider
 // voice.dgagent.provider names (Deepgram has no workload identity), and the
 // model voice.dgagent.think_model names.
 func Deepgram(cfg *config.Config, set *providers.Set, keyterms []string) (*dgagent.Config, error) {

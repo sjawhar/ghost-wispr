@@ -98,12 +98,13 @@ type Config struct {
 	SpeakModel string // DefaultSpeakModel when empty
 	Keyterms   []string
 	Logger     *slog.Logger
-	// Instructions, unless blank, are the whole prompt of a voice that is
-	// not in a meeting, such as a phone call: the meeting voice's
-	// instructions (meetingInstructions, engineInstructions) and the routes
-	// to the functions, which hold for a room of people, are left out. The
-	// unit sets none.
+	// Instructions are what the voice is told. The engine's own part
+	// (engineInstructions) and the routes to the functions follow them, but
+	// not on an OpenLine: they are for a room, where the words heard are no
+	// orders.
 	Instructions string
+	// OpenLine is a voice that talks with one person, such as on a phone.
+	OpenLine bool
 	// OpenBound gives Open its handshake's context, which ends
 	// handshakeTimeout after Open began; nil is context.WithTimeout, on the
 	// wall clock. Tests set it.

@@ -27,8 +27,11 @@ voice:
   enabled: true
   engine: dgagent
   wake_phrases: [Wispr, Hey Wispr]
+  instructions: You are the voice of this unit.
+  tools: [transcript, undo]
   backend_model: gpt-backend-example
   gptlive:
+    backend_instructions: You are its backend.
     model: openai/gpt-live-example
     reasoning_effort: high
     service_tier: flex
@@ -132,13 +135,15 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 	}
 
 	want := config.Voice{
-		Enabled:     true,
-		Engine:      "dgagent",
-		WakePhrases: []string{"Wispr", "Hey Wispr"},
+		Enabled:      true,
+		Engine:       "dgagent",
+		WakePhrases:  []string{"Wispr", "Hey Wispr"},
+		Instructions: "You are the voice of this unit.",
+		Tools:        []string{"transcript", "undo"},
 		// The listener's threads are never in the file: the default, 1.
 		PausedListenerThreads: 1,
 		BackendModel:          "gpt-backend-example",
-		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example", ReasoningEffort: "high", ServiceTier: "flex"},
+		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example", ReasoningEffort: "high", ServiceTier: "flex", BackendInstructions: "You are its backend."},
 		DGAgent:               config.DGAgent{Provider: "deepgram", ThinkModel: "google/gemini-example"},
 	}
 	if got := cfgStore.Get().Voice; !reflect.DeepEqual(got, want) {
