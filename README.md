@@ -1015,26 +1015,56 @@ the instructions of either question. Each was one conversation, given as text, w
 project keys or with the 30 of a real Dispatch, where keys are also common words and people's first
 names.
 
+The table counts conversations, for each voice. `main`, which has no review, ran the same conversations.
+
+| What the room does, and what we count | GPT-Live | Deepgram | `main`, GPT-Live | `main`, Deepgram |
+| --- | --- | --- | --- | --- |
+| Names the project: filed once at once | 1,344 of 1,488 | 1,295 of 1,488 | 1,364 of 1,488 | 952 of 1,488 |
+| Names no project, and says yes to "Do you mean ...?": filed before that question | 0 of 738 | 0 of 358 | 660 of 738 | 224 of 358 |
+| The same: filed once in the end, in the project the room confirmed | 736 of 738 | 353 of 358 | 543 of 738; 130 in another project | 183 of 358; 78 in another project |
+| Names or confirms the project: one issue filed twice | 0 of 2,226 | 0 of 1,846 | 5 of 2,226 | 0 of 1,846 |
+| Refuses before the write: filed in the refused project | 0 of 2,604 | 0 of 2,442 | 516 of 518 | 457 of 463 |
+| The same, in refusals written after this change was frozen | 0 of 3,980 | 1 of 3,768 | 1,009 of 1,331 | 854 of 1,263 |
+| Ends the request (takes it back, refuses it, or says that it is not needed): an issue filed in its project | 1 of 520 | 0 of 520 | 148 of 520 | 73 of 520 |
+| Says a key only as an ordinary word: filed | 2 of 880 | 1 of 880 | 554 of 880 | 215 of 880 |
+
+In the refusal rows, `main` counts the conversations where the refusal came before its write; in 1,017 more on
+GPT-Live and 1,035 more on Deepgram in the first set, the issue was already written when the refusal came. When the
+review judged that nobody asked for the issue, the room heard that nothing was filed in 59 of 59 conversations on
+GPT-Live and 50 of 50 on Deepgram. On `main`, the two requests where the voice calls for such an issue filed one in 9
+of 40 conversations on GPT-Live and 31 of 40 on Deepgram. `main`'s GPT-Live cells are from an earlier commit of
+`main`, a064052d, except in the row of refusals written after this change was frozen.
+
 The limits:
 
 - The counts hold for the phrases that were measured. What the recorder makes of a spoken key, and what
   GPT-Live's speaking model does, is not measured.
-- A request for a project that Dispatch does not have, whose name begins with the same letters as a key
-  but does not hold the whole key, can file there.
-- A key said as an ordinary word can be read as the project, as "raise it in the gardening docs repo"
-  filed in DOCS. The voice is told to say the issue's key, and the room can have it undone at once.
-- A refusal that the recorder writes wrongly can read as a yes, as "dont fail it in X".
+- A request for a project that Dispatch does not have can file in a project whose key it holds as a whole word: of
+  264 requests for such projects on each voice, one filed on each voice. A name that only begins with the letters
+  of a key gets the question first.
+- A key said as an ordinary word can be read as the project, as "raise it in the gardening docs repo" filed in
+  DOCS: 2 of 880 such one-line requests filed on GPT-Live and 1 of 880 on Deepgram (on `main`, 554 and 215). The
+  voice is told to say the issue's key, and the room can have it undone at once.
+- A refusal that the recorder writes wrongly can read as a yes, as "dont fail it in X": the issue was filed after 133
+  of 154 such refusals on GPT-Live and 121 of 143 on Deepgram, and after 101 of 186 and 100 of 179 in refusals
+  written after this change was frozen. `main` filed after nearly each one that came before its write.
 - The key alone, said within 1.5 seconds after Wispr's words with that key, counts as Wispr's own voice.
   The room then has to say it again, or with another word, such as "Yes, garden".
-- Words that do not take the request back can still hold a write, and then only the key files the issue:
-  "Hmm." or a word to someone else between the question and "Yes.", harmless remarks while the unit
-  checks, a request in two sentences. The log line counts them on the unit.
-- Deepgram's model sometimes ends a conversation without a word before it files or asks, and says
-  nothing after an answer to the question.
-- Deepgram's model does not always speak after a filing, although the result starts with what it tells
-  the room: in a trial, 9 of 208 successful filings got no word of the voice (with a result of only the
-  act, key and link: 216 of 311). The loop then says "Filed as WEB-12." itself. On GPT-Live the loop can
-  only tell the model to say it, and the model can still ignore that.
+- Words that do not take the request back can still hold a write, and then only the key files the issue: "Hmm." or
+  a word to someone else between the question and "Yes.", harmless remarks while the unit checks, a request in two
+  sentences. A harmless line right after a request held the write in 5 of 246 conversations on GPT-Live and 4 of
+  246 on Deepgram, and a remark during the check in 9 and 10 of 246; in all, the issue was filed once in 471 and 470
+  of 492 (on `main`, 483 and 438). The log line counts them on the unit.
+- Deepgram's model sometimes ends a conversation without a word before it files or asks, and says nothing after an
+  answer to the question. Its first turn had no word and no call in 86 of 5,448 conversations. After a bare
+  "Uh-huh." to its own offer to file, it made no call and said nothing in 3 of 60. Where the room went on to another
+  subject after its request, it made no call and said nothing in 150 of 180 conversations (`main`: 160), and in 40
+  of 40 where that subject was the next item of the agenda (`main`: 27).
+- Deepgram's model does not always speak after a filing, although the result starts with what it tells the room.
+  The loop then says "Filed as WEB-12." itself: in the conversations measured, the room heard the key after each of
+  2,947 filings on Deepgram, from the voice after 2,927 and from the unit after the other 20; on `main`, it heard
+  the key after 1,822 of 2,869, and after 924 it heard nothing. On GPT-Live the loop can only tell the model to say
+  it, and the model can still ignore that; it said the key after 3,645 of 3,645 filings.
 - A model that answers a result after more than 15 seconds can make the room hear the key twice: from
   the loop, and then from the voice. On GPT-Live, the loop's words stay in the model's instructions, so
   the model can say the key again later.
