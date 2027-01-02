@@ -446,6 +446,54 @@ func anyHas(texts []string, words string) bool {
 	return slices.ContainsFunc(texts, func(text string) bool { return strings.Contains(text, words) })
 }
 
+// TestAQuestionAfterALateAnswerIsInTheNextRecording fails if a question that comes when the
+// exchange of a held call would have been over without the delete does not open its own
+// exchange, with its words only, does not run its function once, for the recording that its
+// words start, or is missing from that recording's stored transcript. The order is that of
+// the next test, but the question comes 15 s after the held call, and 3 s after the late
+// answer to it.
+func TestAQuestionAfterALateAnswerIsInTheNextRecording(t *testing.T) {
+	runParallel(t)
+	for _, keeps := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the voice keeps its session %v", keeps), func(t *testing.T) {
+			r := newWordsRig(t, keeps)
+			first, c := r.wake("Wispr, what is happening?") // 0 s
+			r.deleteBegins(first)
+			r.pass(1)
+			c.call(t, "c1")
+			r.pass(10)
+			r.endBegins(first) // 11 s
+			r.pass(2)
+			r.deleteFails() // 13 s
+			c.waitAnswer(t, "c1")
+			c.endSaying(t, c.startSaying(t, "All is well."))
+			r.pass(3)
+			r.hear("Wispr, what is next?") // 16 s
+			r.pass(11)                     // 27 s: the late voice has done nothing for 10 s
+			var own *wordsTalk
+			select {
+			case own = <-r.voice.opened:
+			case <-time.After(testWait):
+				t.Fatal("the question opened no conversation of its own")
+			}
+			r.endEnds() // the next recording starts with the words that waited
+			r.word(r.hooks.ended, "ended").tell()
+			next := r.word(r.hooks.started, "started")
+			next.tell()
+			own.call(t, "c2")
+			own.waitAnswer(t, "c2")
+			r.pass(30)
+			runs := r.functions.ran()
+			if len(runs) != 2 || runs[1].SessionID != next.id || runs[1].Heard != "Wispr, what is next?" {
+				t.Errorf("the functions %+v ran, want c1, and c2 once for %s with the question only", runs, next.id)
+			}
+			if stored := r.stored(next.id); !strings.Contains(stored, "what is next?") {
+				t.Errorf("the stored transcript of the next recording %s is %q, want the question in it", next.id, stored)
+			}
+		})
+	}
+}
+
 // TestAFollowUpAfterTheExchangeIsInTheNextRecordingsTranscript fails if a follow-up with
 // no wake word, which comes more than 10 s after the voice's last answer as the next
 // recording runs, is missing from that recording's stored transcript. The order is:

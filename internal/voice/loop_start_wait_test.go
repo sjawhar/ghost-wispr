@@ -287,6 +287,36 @@ func TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds(t *testing.T) {
 	}
 }
 
+// TestACallAfterTheQuestionsOwnSessionEnded fails if a call that the voice makes only after
+// the session of its question has started and ended goes another way than before sessions
+// took the words said in a save: a voice with a session for each exchange still runs it,
+// for the question's session, and one that keeps its session has closed by then.
+func TestACallAfterTheQuestionsOwnSessionEnded(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, s, c := askAfterTheClose(t, lc.keeps)
+				passSeconds(r, 5)
+				s.done()
+				r.endSession()
+				r.startSession("sess-2")
+				passSeconds(r, 30)
+				r.endSession()
+				synctest.Wait()
+				if lc.keeps {
+					if runs := r.tools.runsNow(); !c.isClosed() || len(runs) > 0 {
+						t.Fatalf("the voice's session is closed %v and the functions %+v ran, want it closed and none", c.isClosed(), runs)
+					}
+					return
+				}
+				c.call(t, "c2", time.Time{})
+				wantRun(t, r, c, "c2", "sess-2")
+			})
+		})
+	}
+}
+
 // TestAQuestionAfterAFailedEndRunsInItsSession fails if a question that waits for the
 // next session after its recording closed does not take the ending session once that
 // end fails: the session is current again, the words said since go to it, and no
