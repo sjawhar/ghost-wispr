@@ -2451,8 +2451,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    of synthesized speech with no wake word ("This is a test recording, and it is deleted when the
    test ends."). Start it with the unit paused and no meeting; a unit in use makes the result
    `UNKNOWN`, also when a person's meeting still records at the step's restart, and the step leaves
-   that meeting as it is; a person's meeting that ended before the restart it names and leaves. When the unit syncs meetings to Drive, the step first signs in to Drive as the Pi,
-   with the Pi's own Google identity, and refuses if it cannot, since it could not delete its
+   that meeting as it is; a person's meeting that ended before the restart it names and leaves.
+   When the unit syncs meetings to Drive, the step first signs in to Drive as the Pi, with the Pi's
+   own Google identity, and refuses if it cannot, since it could not delete its
    meeting's folder. The step opens a test Envoy session (`ghost-wispr agent-probe --listen`),
    puts the microphone and the speaker on the loopback with the voice on, and starts a meeting
    with a plain `POST /api/resume`, the call the power button makes, so the meeting is no test

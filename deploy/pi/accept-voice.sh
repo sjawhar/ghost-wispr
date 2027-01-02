@@ -6488,15 +6488,15 @@ meeting_speech() {
     child=$!
     [[ $stopping == false ]] || break
     wait "$child"
-    child=
     [[ $stopping == false ]] || break
+    child=
     aplay -q -D "$injection_device" "$1" 2>>"$work_dir/meeting-speech.err" &
     child=$!
     [[ $stopping == false ]] || break
     wait "$child"
     code=$?
-    child=
     [[ $stopping == false ]] || break
+    child=
     if ((code == 0)); then
       printf 'played\n' >>"$work_dir/meeting-speech.log"
     else
