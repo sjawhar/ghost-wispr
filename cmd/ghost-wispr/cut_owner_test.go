@@ -509,3 +509,111 @@ func TestARetryALiveCutRefusesLeavesNothingHeld(t *testing.T) {
 		})
 	}
 }
+
+// TestTheStartsRetryMakesNoSummaryWhileALiveCutIsPending fails if the
+// start's automatic retry makes the summary it owes while a deletion's cut
+// of the session's recording is pending, in the run that made the deletion
+// (storage's StartUnownedSummary). A stop cut off a person's Retry
+// refinement, so the start owes the session one automatic retry. Before
+// that retry reaches the session, a person's Retry refines it, and "Delete
+// text and audio" of one line commits, which leaves the summary pending and
+// the cut pending. The retry then cannot claim the refinement, and makes the
+// summary it owes (summarizeOwedAfterRetry) only if no other maker owns it:
+// the deletion does, after its cut. The deletion runner then replaces the
+// recording, marks the cut complete and summarizes, once. The retry makes
+// no summarizer call, and no call after the deletion reads the deleted word.
+func TestTheStartsRetryMakesNoSummaryWhileALiveCutIsPending(t *testing.T) {
+	runParallel(t)
+	const id = "20261120080146"
+	f := newCutFixture(t, id)
+	// A person's Retry refinement waits for the sealed lines; a stop comes.
+	if _, err := f.store.StartRefinement(id, storage.OwesRefinement); err != nil {
+		t.Fatalf("UNKNOWN: the Retry's start: %v", err)
+	}
+	p := f.passes(t, true)
+	if !f.store.StartRetryOwns(id) {
+		t.Fatalf("UNKNOWN: the start's retries %v; the case needs the session's", f.store.StartRetries())
+	}
+	ctx := context.Background()
+	// A person's Retry refines the session before the start's retry
+	// reaches it.
+	p.summarizer.setPhase("person")
+	press, err := p.runner.startRefinement(ctx, id)
+	if err != nil {
+		t.Fatalf("UNKNOWN: the person's Retry start: %v", err)
+	}
+	if err := p.runner.retryRefinement(press, id); err != nil {
+		t.Fatalf("UNKNOWN: the person's Retry: %v", err)
+	}
+	refined, err := f.store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refined.RefinementStatus != storage.RefinementCompleted || resumeOf(t, f.store, id) != "" {
+		t.Fatalf("UNKNOWN: after the person's Retry the refinement is %q and the mark %q; the case needs completed and no mark", refined.RefinementStatus, resumeOf(t, f.store, id))
+	}
+	f.deleteSecret(t)
+	deleted, err := f.store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted.SummaryStatus != storage.SummaryPending {
+		t.Fatalf("UNKNOWN: after the deletion the summary is %q; the case needs it pending", deleted.SummaryStatus)
+	}
+	readBefore := len(p.summarizer.read())
+	// The start's retry reaches the session while the cut is pending.
+	p.startRetry()
+	p.recovery.retries.Wait()
+	afterRetry := resumeOf(t, f.store, id)
+	// The deletion runner after its commit: it replaces the recording,
+	// marks the cut complete and summarizes. It holds the cut's span from
+	// its commit; PendingSplices lists a cut only while its recording is as
+	// before it.
+	spans, err := f.store.PendingSplices(f.dir)
+	if err != nil || len(spans) != 1 {
+		t.Fatalf("UNKNOWN: pending cuts %d (%v); the case needs one", len(spans), err)
+	}
+	if err := os.WriteFile(f.path, f.cut, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.MarkSpliceComplete(&spans[0]); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := f.store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.summarizer.setPhase("deletion")
+	if err := p.runner.summarize(ctx, id, sess.StartedAt); err != nil {
+		t.Fatalf("UNKNOWN: the deletion's summary: %v", err)
+	}
+	joinCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = p.manager.StopBackground(joinCtx)
+	got, err := f.store.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canonical string
+	if err := f.store.DB().QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = ?`, id).Scan(&canonical); err != nil {
+		t.Fatal(err)
+	}
+	secretReads := 0
+	for _, text := range p.summarizer.read()[readBefore:] {
+		if strings.Contains(text, "secret") {
+			secretReads++
+		}
+	}
+	retryCalls, deletionCalls := p.summarizer.count("retry", id), p.summarizer.count("deletion", id)
+	t.Logf("mark after the retry %q; refinement %q, mark %q; summary %q; summarizer calls: person %d, retry %d, deletion %d (%d after the deletion read the deleted word); transcript %q",
+		afterRetry, got.RefinementStatus, resumeOf(t, f.store, id), got.SummaryStatus, p.summarizer.count("person", id), retryCalls, deletionCalls, secretReads, canonical)
+	if retryCalls != 0 || deletionCalls != 1 {
+		t.Errorf("FAULT: the summarizer was called %d times in the retry and %d after the cut; want none in the retry and the deletion's one", retryCalls, deletionCalls)
+	}
+	if secretReads > 0 || strings.Contains(canonical, "secret") {
+		t.Errorf("FAULT: the deleted word is back (transcript %q, %d summarizer calls after the deletion read it)", canonical, secretReads)
+	}
+	if got.SummaryStatus != storage.SummaryCompleted {
+		t.Errorf("FAULT: the summary is %q after the deletion's; want completed", got.SummaryStatus)
+	}
+}

@@ -834,7 +834,7 @@ func (s *SQLiteStore) RefinementWarnings() ([]RefinementWarning, error) {
 		        AND (refinement_status = 'failed' OR refinement_error != '' OR refinement_resume = 'exhausted'))
 		       OR (refinement_status = 'completed' AND refinement_error != ''))
 		  AND refinement_resume IN ('', 'exhausted')
-		  AND status NOT IN ('discarded') /* mutant R10a */ AND test_session = 0
+		  AND status NOT IN ('merged', 'discarded') AND test_session = 0
 		ORDER BY started_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list refinement warnings: %w", err)
