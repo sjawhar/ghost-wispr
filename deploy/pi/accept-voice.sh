@@ -1417,6 +1417,9 @@ subcommand_missing() {
   [[ $1 == 2 ]] && grep -Fq 'usage: ghost-wispr <light-off|light-state>' "$2"
 }
 
+# program_header names this program in Dispatch's request log.
+program_header='User-Agent: ghost-wispr-accept-voice'
+
 # http_get URL [TOKEN]: GET URL, with TOKEN as a bearer token kept off the command line. It sets
 # http_code (000 when nothing answered) and leaves the body in $http_body.
 http_get() {
@@ -1425,7 +1428,7 @@ http_get() {
   : >"$http_body"
   if [[ -n $token ]]; then
     http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
-      --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$url" 2>/dev/null)
+      --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") --header "$program_header" "$url" 2>/dev/null)
   else
     http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' "$url" 2>/dev/null)
   fi
@@ -2643,7 +2646,7 @@ write_request() {
   http_body="$work_dir/write-http.body"
   http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
     --request "$method" --config <(printf 'header = "Authorization: Bearer %s"\n' "$write_token") \
-    --header 'Content-Type: application/json' --data-binary @<(printf '%s' "$body") "$write_dispatch_url$path" 2>/dev/null)
+    --header "$program_header" --header 'Content-Type: application/json' --data-binary @<(printf '%s' "$body") "$write_dispatch_url$path" 2>/dev/null)
   [[ $http_code =~ ^[0-9]{3}$ ]] || http_code=000
   [[ $http_code == 2?? ]]
 }
@@ -3044,6 +3047,19 @@ write_read() {
   [[ $http_code == 200 ]] || unknown "$step: cannot read $1: $(http_says)"
 }
 
+# write_lists_person EMAIL: whether Dispatch's people directory lists EMAIL, on any of its pages.
+write_lists_person() {
+  local page='/api/v2/people?limit=200'
+  while [[ $page == /* ]]; do
+    write_read "$page"
+    if jq -e --arg email "$1" 'any(.items[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' "$http_body" >/dev/null; then
+      return 0
+    fi
+    page=$(jq -r '.next // empty' "$http_body")
+  done
+  return 1
+}
+
 # write_has_text WORDS: whether the text on stdin holds WORDS, in their order and with none between them.
 # Capitals, punctuation and spacing are the voice's to choose.
 write_has_text() {
@@ -3158,9 +3174,7 @@ step_write_acts() {
   write_settings
 
   expected=$(jq -r '.ask.asked_of' "$script")
-  write_read '/api/v2/people?limit=200'
-  jq -e --arg email "$expected" 'any(.items[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' \
-    "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
+  write_lists_person "$expected" || unknown "write-acts: Dispatch's people directory does not list $expected"
 
   write_open_run
   while ((${#queue[@]})); do

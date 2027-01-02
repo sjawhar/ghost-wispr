@@ -2867,6 +2867,9 @@ def curl(args):
         if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
+            # Dispatch's request log names a program by this header alone.
+            if not any(text.lower().startswith("user-agent:") for text in headers):
+                return served(400, {"code": "NO_PROGRAM", "error": "the request names no program"})
             if not path.startswith("api/v2/"):
                 return served(410, {"code": "API_V1_ENDED", "error": "Dispatch does not serve this address"})
 
@@ -2882,7 +2885,7 @@ def curl(args):
             if title_keys:
                 # The write-title step reads back the issue its one request filed, and its exit closes
                 # it. Its scratch issue is served below, with write-acts'.
-                # A path names its issue, a list whose rows it asks for, and a comment where it goes.
+                # The issue is in the path, in a list's query or in a comment's body.
                 named = re.search("^api/v2/(?:issues/|(?:events|artifacts)[?]issue=)([^/?&]+)", path)
                 key = named[1] if named else commented or ""
                 if key in title_keys and method == "GET":
@@ -2937,11 +2940,13 @@ def curl(args):
                 scratch = TITLE_PROJECT + "-1"
                 # Shapes and codes as Dispatch's routes give them: a refusal holds {code, error}, a
                 # create is a 201, a change of an issue's status or of an ask's state a 200.
-                if method == "GET" and path == "api/v2/people?limit=200":
+                people = "api/v2/people?limit=200"
+                if method == "GET" and path == people:
                     if "write-no-people" in SCENARIO:
                         return answer(404, {"code": "NOT_FOUND", "error": "no route"})
-                    return page([{"email": "other@example.invalid", "name": None},
-                                 {"email": "reader@example.invalid", "name": "Reader Person"}])
+                    return answer(200, {"items": [{"email": "other@example.invalid", "name": None}], "total": 2, "next": "/%s&page_token=2" % people})
+                if method == "GET" and path == people + "&page_token=2":
+                    return answer(200, {"items": [{"email": "reader@example.invalid", "name": "Reader Person"}], "total": 2, "next": None})
                 if method == "POST" and path == "api/v2/issues":
                     if "write-refusal" in SCENARIO:
                         return answer(403, {"code": "REFUSED", "error": "refused"})
