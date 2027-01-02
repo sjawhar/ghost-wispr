@@ -184,12 +184,17 @@ Steps:
                       it cannot save valid JSON, it leaves the test session and prints the command to
                       delete it after recovery.
   write-title         one spoken request that names a project and a title and nothing more must file
-                      the issue by itself. The step plays that one clip and no other, so a voice
-                      that answers it with a question instead of filing cannot pass. Needs
-                      --project; --script defaults to clips/file-title.json beside the driver, whose
-                      clip must name that project and a title and say nothing else. It first files
-                      and closes a scratch issue there, as write-acts does. Once the
-                      exchange ends, so that a second call still on its way is counted, it checks
+                      the issue by itself. Needs --project; --script defaults to
+                      clips/file-title.json beside the driver, whose request clip must name that
+                      project and a title and say nothing else. It first files and closes a scratch
+                      issue there, as write-acts does. It plays the request and waits for the
+                      exchange to end. If the voice asked one thing in it, whether the room means
+                      the project ("Do you mean the SMOKE project?"), the step plays the yes clip
+                      once the voice has been silent for more than 2 s, and waits for that exchange
+                      to end too. It plays it once and answers no other question: a voice that asks
+                      for a description and files nothing fails, and so does one that files nothing
+                      after the yes or asks about the project again. Once the last exchange
+                      ended, so that a second call still on its way is counted, it checks
                       that the session's voice record holds one ok file_issue row and no second
                       one, and reads the filed issue back from Dispatch: created by the unit's own
                       Envoy session after the request, holding the spoken title, with no assignee,
@@ -288,11 +293,12 @@ Options:
                       that issue. The undo clip asks to undo the comment. The text values are
                       distinctive words expected in each resulting entity.
                       write-title: the same scratch project, and a fixture of one file_title object
-                      with a clip path and the project and title the clip speaks, read the same way;
-                      --project must be that project. --script
-                      defaults to the fixture shipped beside the driver, clips/file-title.json,
-                      whose clip names a project and a title and says nothing else; a run against
-                      another project needs a clip that names that project.
+                      with the request's clip path, the project and title that clip speaks, and the
+                      path of a clip that wakes the voice and says yes (clip, project, title, yes),
+                      read the same way; --project must be that project. --script defaults to the
+                      fixture shipped beside the driver, clips/file-title.json, whose request clip
+                      names a project and a title and says nothing else; a run against another
+                      project needs a request clip that names that project.
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
 that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, read
@@ -1924,6 +1930,7 @@ write_ask=
 write_session=
 write_filed=()
 write_proven=false
+write_answered=false
 write_record_json=
 declare -A write_asked=() write_checked=()
 write_ours_key=
@@ -2718,13 +2725,14 @@ write_rows_final() {
 }
 
 # write_words_settled: wait, for at most 10 s, until the unit has stored what the voice said in the
-# request's exchange, which it does on a queue of its own and logs once the pause closed the conversation
-# (delivery_settled_of). Without that line, or with one that says a write was lost, the words that
-# write_judge quotes may not be all of them.
+# run's last exchange, the request's or the one that the yes opened, which it does on a queue of its own
+# and logs once the pause closed the conversation (delivery_settled_of). Without that line, or with one
+# that says a write was lost, the words that write_judge quotes may not be all of them.
 write_words_settled() {
-  local deadline settled
+  local deadline settled exchange=1
+  [[ $write_answered != true || -z $(ws_event voice_exchange_started 2) ]] || exchange=2
   deadline=$(($(now_ms) + 10000))
-  while settled=$(delivery_settled_of "$write_session" 1 "$clip_started"); [[ -z $settled ]]; do
+  while settled=$(delivery_settled_of "$write_session" "$exchange" 0); [[ -z $settled ]]; do
     if (($(now_ms) >= deadline)); then
       note "$step: the unit did not log that it stored the voice's words, so the ones quoted may not be all"
       return
@@ -2771,8 +2779,9 @@ write_judge_acts() {
 }
 
 # write_judge: what the session's record, as last read, shows against the step, whichever line the step
-# ended on: a second filing, one that ended in an error, and what write_judge_acts finds. It quotes
-# write-title's voice: a person must read whether it asked for a description.
+# ended on: a second filing, one that ended in an error, a question that the step's yes had answered, and
+# what write_judge_acts finds. It quotes write-title's voice: a person must read whether it asked for a
+# description.
 write_judge() {
   local row result=0 filed words
   filed=$(write_file_rows | grep -c '')
@@ -2788,6 +2797,10 @@ write_judge() {
     result=1
   done < <(write_file_rows)
   write_judge_acts || result=1
+  if [[ $write_answered == true ]] && write_words 2000 2 | write_asks_project any; then
+    printf 'FAIL: %s: after the yes the voice asked again whether the room means %s\n' "$step" "$project"
+    result=1
+  fi
   ((result == 0)) || write_proven=true
   if [[ $step == write-title ]]; then
     words=$(write_words 2000)
@@ -2845,6 +2858,9 @@ write_find_filed() {
         2) write_proven=true ;;
       esac
       printf 'FAIL: %s: %s; it was not closed: check it by hand\n' "$step" "$write_ours_says"
+    elif [[ $(write_says "$row" reason) == 'the project review'* ]]; then
+      # The unit has the project reviewed before it sends Dispatch anything.
+      printf 'FAIL: %s: %s: the review gave no answer, so nothing went to Dispatch and there is no issue to look for\n' "$step" "$says"
     else
       # Dispatch did not answer the call, or the pause cut it off after its request went out.
       printf 'FAIL: %s: %s with no link, so Dispatch may hold an issue this run cannot name: look for one the unit opened in %s at %s\n' \
@@ -3097,7 +3113,8 @@ write_open_run() {
   # Until Dispatch answers, only the title can find the issue: the exit names it.
   write_probe_title=$title
   if ! write_request POST /api/v1/issues "$body"; then
-    # Only a refusal says that Dispatch made none, and a 408 is none: the server gave up waiting.
+    # Only a refusal says that Dispatch made none. A 408 is no refusal: the server gave up waiting, and
+    # can have made the issue.
     [[ $http_code != 4* || $http_code == 408 ]] || write_probe_title=
     unknown "$step: scratch create in project $project refused: $(http_says)"
   fi
@@ -3288,14 +3305,41 @@ write_says() {
   jq -r --arg field "$2" "$write_clean_jq"'.[$field] // "" | clean | .[0:200] | if . == "" then "none" else . end' <<<"$1"
 }
 
-# write_words MOST: what the voice said in the session, or may have said, or holds back, in the order of
-# time, for a line of output, at most MOST characters, with a note of the length where it is cut; nothing
-# when it said nothing.
+# write_words MOST [FROM]: what the voice said in the session, from its exchange FROM on (the first by
+# default), or may have said, or holds back, in the order of time, for a line of output, at most MOST
+# characters, with a note of the length where it is cut; nothing when it said nothing.
 write_words() {
-  jq -r --arg session "$write_session" --argjson most "$1" "$write_clean_jq"'
-    [.[] | select(.session_id == $session) | .said[]?, .uncertain[]?, .held[]? | select(.text | strings | test("\\S"))]
+  jq -r --arg session "$write_session" --argjson most "$1" --argjson from "${2:-1}" "$write_clean_jq"'
+    [.[] | select(.session_id == $session and .exchange >= $from) | .said[]?, .uncertain[]?, .held[]? | select(.text | strings | test("\\S"))]
     | sort_by(.at) | map(.text) | join(" ") | clean
     | if length > $most then .[0:$most] + " [cut here: \(length) characters in all]" else . end' <<<"$write_record_json"
+}
+
+# write_asks_project WHICH: whether the questions among the voice's words on stdin, all of them or any one
+# (WHICH), ask only whether the room means the run's project: "Do you mean the SMOKE project?", or "Do
+# you?" and "Do you mean that project?" where the words name the project. With no question it is false.
+write_asks_project() {
+  python3 -c 'import re, sys
+def plain(text):
+    return " ".join(re.sub(r"[\W_]+", " ", text.casefold()).split())
+which, project, words = {"all": all, "any": any}[sys.argv[1]], plain(sys.argv[2]), sys.stdin.read()
+asks = re.compile(r"\b(do|did) you( mean ((the )?%s|that|this|it)( project)?)?$" % project)
+asked = [asks.search(plain(text)) for text in re.findall(r"[^.!?]*\?", words)]
+raise SystemExit(0 if asked and which(asked) and project in plain(words).split() else 1)
+' "$1" "$project"
+}
+
+# write_voice_quiet: whether the voice has been silent for more than 2 s, by the timing log: each of its
+# speeches that became audible has ended, the last one that long ago. The unit can take words that come up
+# to 1.5 s after its voice for that voice heard back, and a yes that it took so would answer nothing.
+write_voice_quiet() {
+  local now timing
+  now=$(now_ms) # before the log is read, so that a speech it does not show yet makes no silence longer
+  timing=$(timing_events) || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+  jq -e -n --argjson now "$now" '[inputs] as $all | [$all[] | select(.event == "speech_end")] as $ended
+    | ($ended | length) > 0 and $now - ($ended | map(.at) | max) > 2000
+      and ([$all[] | select(.event == "audible" and .input == "voice") | .speech] - ($ended | map(.speech)) == [])' \
+    >/dev/null <<<"$timing"
 }
 
 # write_ours ROW: whether Dispatch says that this unit's own session created the issue ROW links to:
@@ -3339,31 +3383,13 @@ write_check_ours() {
   ((write_ours_created >= row_at)) || unknown "$step: $write_ours_key predates this run's file request"
 }
 
-# write-title: a spoken request that names a project and a title and nothing more must file the
-# issue by itself (INFRA-1027). The step plays that one clip and never a second: a voice can answer
-# this request with a question about the description and file nothing, and a step that answered the
-# question would pass on the second request instead of the first.
-step_write_title() {
-  local fixture_dir clip title key link act status rows second deadline said
-  write_test_sessions
-  [[ -r $script ]] || unknown "write-title: cannot read fixture $script"
-  jq -e '.file_title | type == "object" and
-    ([.clip, .title, .project] | all(type == "string" and length > 0))' \
-    "$script" >/dev/null 2>&1 || unknown 'write-title: invalid fixture'
-  [[ $(jq -r '.file_title.project' "$script") == "$project" ]] \
-    || unknown "write-title: the request clip names the project $(write_says "$(jq -c '.file_title' "$script")" project), not $project"
-  fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-title: cannot locate fixture directory'
-  clip=$(jq -r '.file_title.clip' "$script")
-  [[ $clip == /* ]] || clip="$fixture_dir/$clip"
-  [[ -r $clip ]] || unknown "write-title: cannot read the request clip $clip"
-  title=$(jq -r '.file_title.title' "$script")
-  write_settings
-  write_open_run
-  play_clip request "$clip"
-  deadline=$(($(now_ms) + answer_timeout * 1000))
-  write_open_session "$deadline"
-  pass "write-title: the request opened the recorder session $write_session and a voice exchange"
-
+# write_await_filing DEADLINE_MS: wait until the exchange that the last clip opened has ended and the
+# record holds a file_issue call that the unit carried out, with no act held, or until DEADLINE. It returns
+# 1 once the voice asked the room one thing, whether it means the project, and is silent (write_voice_quiet),
+# unless the step has answered that (write_answered). It reads no question before the exchange ends: the
+# unit stores the voice's words then.
+write_await_filing() {
+  local deadline=$1
   # The voice has until the exchange ends to file, and a second call can still be on its way when
   # the first row settles, so nothing is read before then; on a build that logs no exchange_end the
   # wait ends at the answer deadline.
@@ -3373,16 +3399,69 @@ step_write_title() {
   # file_issue call that the unit carried out and no act is held, or else at the answer deadline.
   while :; do
     write_record
-    rows=$(write_file_rows | grep -c '')
-    if ((rows > 0)) && ! write_rows_held; then break; fi
-    (($(now_ms) < deadline)) || break
+    if write_rows_held; then
+      :
+    elif [[ $write_answered != true ]] && write_words 2000 | write_asks_project all; then
+      # Also where the voice has filed: a room answers what it is asked, and that yes must not file again.
+      ! write_voice_quiet || return 1
+    elif [[ -n $(write_file_rows) ]]; then
+      return 0
+    fi
+    (($(now_ms) < deadline)) || return 0
     sleep 0.2
   done
+}
+
+# write-title: a spoken request that names a project and a title and nothing more must file the issue by
+# itself. The step answers one question and no other, once, with a played yes: whether the room means the
+# project. A recorder that writes the request with no pause after the project's name leaves that open, and a
+# right unit then asks. Any other question, such as one about the description, gets no answer: a voice that
+# needs one to file must not pass.
+step_write_title() {
+  local fixture_dir name path title key link act status rows second deadline said
+  local -A clips
+  write_test_sessions
+  [[ -r $script ]] || unknown "write-title: cannot read fixture $script"
+  jq -e '.file_title | type == "object" and
+    ([.clip, .yes, .title, .project] | all(type == "string" and length > 0))' \
+    "$script" >/dev/null 2>&1 || unknown 'write-title: invalid fixture'
+  [[ $(jq -r '.file_title.project' "$script") == "$project" ]] \
+    || unknown "write-title: the request clip names the project $(write_says "$(jq -c '.file_title' "$script")" project), not $project"
+  fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-title: cannot locate fixture directory'
+  for name in clip yes; do
+    path=$(jq -r --arg name "$name" '.file_title[$name]' "$script")
+    [[ $path == /* ]] || path="$fixture_dir/$path"
+    [[ -r $path ]] || unknown "write-title: cannot read the ${name/clip/request} clip $path"
+    clips[$name]=$path
+  done
+  title=$(jq -r '.file_title.title' "$script")
+  write_settings
+  write_open_run
+  play_clip request "${clips[clip]}"
+  deadline=$(($(now_ms) + answer_timeout * 1000))
+  write_open_session "$deadline"
+  pass "write-title: the request opened the recorder session $write_session and a voice exchange"
+
+  if ! write_await_filing "$deadline"; then
+    note "write-title: the voice asked whether the room means $project (it said \"$(write_words 200)\"): the step answers yes, once"
+    write_answered=true
+    play_clip yes "${clips[yes]}"
+    deadline=$(($(now_ms) + answer_timeout * 1000))
+    write_await_filing "$deadline"
+  fi
+  rows=$(write_file_rows | grep -c '')
   if ((rows == 0)); then
     # This step decides the empty case itself, rather than leaving it to write_row's deadline. A
     # voice that answered the request and filed nothing is the regression the step is written for,
     # and UNKNOWN there would read as "could not see" and end the search. A voice that said nothing
-    # at all answered nothing: that is the rig, the vendor or the unit.
+    # at all answered nothing: that is the rig, the vendor or the unit. After the yes it has answered.
+    if [[ $write_answered == true ]]; then
+      [[ -n $(ws_event voice_exchange_started 2) ]] \
+        || fail "write-title: the voice asked whether the room means $project, and the yes opened no voice exchange, so the voice did not hear it and filed no issue"
+      said=$(write_words 200 2)
+      [[ -z $said ]] || said="\"$said\""
+      fail "write-title: the voice asked whether the room means $project, got a yes, and filed no issue (after the yes it said ${said:-nothing})"
+    fi
     said=$(write_words 200)
     [[ -z $said ]] || fail "write-title: the voice answered the request and filed no issue (it said \"$said\")"
     write_check_refused file_issue

@@ -1225,7 +1225,7 @@ def write_rows():
 
 
 # write-title: the one spoken request of the write-title step, which names a project and a title
-# and nothing else (INFRA-1027). TITLE_ISSUE is the issue the voice's one call files, TITLE_SECOND
+# and nothing else. TITLE_ISSUE is the issue the voice's one call files, TITLE_SECOND
 # and TITLE_THIRD those of a second and a third call, TITLE_ELSEWHERE one filed in another project.
 # title-shipped plays the clip shipped with the driver, so it takes that clip's project and title.
 TITLE_PROJECT = read("title-project").strip() or "ABC"
@@ -1256,8 +1256,10 @@ def write_title_act(start, end):
     again once the first row settled, 13.6 s and 4.6 s after it, so that a count made at that row
     reads one; title-no-end is a build that logs no exchange_end; title-second-held settles its
     second call 8 s after that end. title-late-second's second call comes as the exit pauses capture
-    (POST /api/pause). After it filed, title-asks still asks for a description, title-undone takes the
-    issue back and title-other-act opens an ask that nobody asked for. title-refused-duplicate repeats its
+    (POST /api/pause). title-asks-project asks whether the room means the project, and files nothing
+    until the yes (write_title_yes); title-files-early asks that too, and files without waiting. After it
+    filed, title-asks still asks for a description, title-undone takes the issue back and
+    title-other-act opens an ask that nobody asked for. title-refused-duplicate repeats its
     call's ID, which the unit refuses, and the unit refuses title-refused-only's one call."""
     seeded()
 
@@ -1308,6 +1310,23 @@ def write_title_act(start, end):
         # The voice never answers the request: no speech and no write, which the rig, the vendor or
         # the unit can each cause.
         return
+    if "title-asks-project" in SCENARIO:
+        emit(kind="write-row", due=end + 100, act="file-unclear", row=dict(
+            title_row(5, "file-unclear", end + 100), status="refused",
+            reason="Nothing was filed: it is not clear that the room means the %s project." % TITLE_PROJECT))
+        also = " What should the description say?" if "title-two-questions" in SCENARIO else ""
+        speech("speech-title-project", end + 300, 900,
+               text="I can't tell. Do you mean the **%s** project?%s" % (TITLE_PROJECT, also))
+        if "title-files-early" in SCENARIO:
+            emit(kind="write-row", due=end + 1500, act="file", row=dict(
+                title_row(1, "file", end + 1500), status="ok", link="dispatch://" + TITLE_ISSUE))
+        if "title-speaks-on" in SCENARIO:
+            # The voice still speaks as the exchange ends, and for 3 s after that.
+            speech("speech-title-on", again + 500, 3500)
+        if "title-never-quiet" in SCENARIO:
+            # The voice speaks for longer than the step can take, however slow the machine is.
+            speech("speech-title-on", again + 500, 600000)
+        return
     if "title-question" in SCENARIO:
         # The break and the escape byte are the voice's: the step must quote them on its one line.
         speech("speech-title-question", end + 100, 900,
@@ -1316,6 +1335,11 @@ def write_title_act(start, end):
     emit(kind="write-row", due=end + 100, act="file", row=title_row(1, "file", end + 100))
     if "title-refused-only" in SCENARIO:
         emit(kind="write-row", due=end + 200, act="file", row=UNIT_REFUSED)
+        return
+    if "title-review-error" in SCENARIO:
+        # The model that checks the project gave no answer, so the unit sent Dispatch nothing.
+        emit(kind="write-row", due=end + 200, act="file",
+             row={"status": "error", "link": "", "reason": "the project review failed"})
         return
     if "title-no-project" in SCENARIO:
         # A step that plays the request all the same reads this row: the unit knows no such project either.
@@ -1372,6 +1396,34 @@ def write_title_act(start, end):
          row={"status": "ok", "link": "dispatch://" + TITLE_SECOND})
 
 
+def write_title_yes(start, end):
+    """The step's yes to title-asks-project's question, which wakes the voice and opens the session's
+    second exchange: the voice files then. title-yes-unheard wakes nobody. title-yes-silent,
+    title-yes-nothing, title-asked-twice and title-yes-question file nothing, and the last three say so,
+    ask the same again and ask for a description. title-asked-again asks the same again beside its
+    filing."""
+    write("title-yes-at", "%d\n" % start)
+    if "title-yes-unheard" in SCENARIO:
+        return
+    emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+    emit(kind="timing", due=end + 6000, event="exchange_end", session_id="session-1")
+    same = "Do you mean the %s project?" % TITLE_PROJECT
+    for name, words in (("title-yes-nothing", "I still could not file it."), ("title-asked-twice", same),
+                        ("title-yes-question", "What should the description say?"), ("title-asked-again", "I filed it. " + same)):
+        if name in SCENARIO:
+            speech("speech-title-yes", end + 1000, 900, text=words)
+    if SCENARIO & {"title-yes-silent", "title-yes-nothing", "title-asked-twice", "title-yes-question"}:
+        return
+    first = ("file-again", TITLE_SECOND) if "title-files-early" in SCENARIO else ("file", TITLE_ISSUE)
+    filed = dict(title_row(6, first[0], end + 400), status="ok", link="dispatch://" + first[1])
+    if "title-other-project" in SCENARIO:
+        filed.update(target="OTHER", link="dispatch://" + TITLE_ELSEWHERE)
+    emit(kind="write-row", due=end + 400, act=first[0], row=filed)
+    if "title-files-twice" in SCENARIO:
+        emit(kind="write-row", due=end + 5000, act="file-again", row=dict(
+            title_row(7, "file-again", end + 5000), status="ok", link="dispatch://" + TITLE_SECOND))
+
+
 # How long after a question ends its meeting session starts, at its first final transcript, when the
 # question's exchange is the session's first: late-first-wake and follow-up-late-first-wake send the
 # exchange's voice_wake then, as a build up to 6e44ac48 did.
@@ -1387,6 +1439,9 @@ def react(kind, start, end):
         return
     if "write-title" in SCENARIO and kind == "write-title":
         write_title_act(start, end)
+        return
+    if "write-title" in SCENARIO and kind == "write-title-yes":
+        write_title_yes(start, end)
         return
     if "write-acts" in SCENARIO and kind.startswith("write-"):
         write_act(kind, start, end)
@@ -1951,8 +2006,8 @@ def clip(path):
         elif cid == b"data":
             size = n
         pos += 8 + n + (n & 1)
-    if not words and os.path.basename(path) == "file-title.wav":
-        words = ["write-title"]  # The clip shipped with the driver: speech, with no gwfk chunk.
+    if not words:  # The clips shipped with the driver are speech, with no gwfk chunk.
+        words = {"file-title.wav": ["write-title"], "file-title-yes.wav": ["write-title-yes"]}.get(os.path.basename(path))
     if not words or not rate or not frame or size is None:
         raise ValueError("no gwfk, fmt or data chunk")
     return words, size * 1000 // (rate * frame)
@@ -3210,7 +3265,9 @@ def curl(args):
             # and heard row of the conversation the pause closed, naming its exchanges and whether
             # every delivery write was stored: 300 ms on, or 1,500 ms with pause-split-later, whose
             # said row comes at 1,000 ms, or 5,000 ms with title-asks, whose words come at 4,800 ms;
-            # never with no-settled; incomplete with settled-incomplete. pause-foreign-settled logs an
+            # never with no-settled; incomplete with settled-incomplete. write-title's yes opened a second
+            # exchange in the same conversation; with title-words-late it has its own conversation, whose
+            # words come as title-asks' do. pause-foreign-settled logs an
             # earlier conversation's line for exchange 1 300 ms on, and exchange 2's own once the
             # driver read the record after it (Sol's sixth review of #274).
             if not read("delivery-paused-at"):
@@ -3218,10 +3275,13 @@ def curl(args):
                 if "pause-foreign-settled" in SCENARIO:
                     emit(kind="timing", due=t + 300, event="delivery_settled", session_id="session-1", exchanges="1", complete=True)
                 elif "no-settled" not in SCENARIO:
-                    settle = 1500 if "pause-split-later" in SCENARIO else 5000 if "title-asks" in SCENARIO else 300
+                    settle = 1500 if "pause-split-later" in SCENARIO else 5000 if SCENARIO & {"title-asks", "title-words-late"} else 300
+                    covers = "2" if "write-title" not in SCENARIO else "1,2" if read("title-yes-at") else "1"
+                    if "title-words-late" in SCENARIO:
+                        emit(kind="timing", due=t + 300, event="delivery_settled", session_id="session-1", exchanges="1", complete=True)
+                        covers = "2"
                     emit(kind="timing", due=t + settle, event="delivery_settled", session_id="session-1",
-                         exchanges="1" if "write-title" in SCENARIO else "2",
-                         complete="settled-incomplete" not in SCENARIO)
+                         exchanges=covers, complete="settled-incomplete" not in SCENARIO)
             # pauses.log: each pause from recording, with the status reads since the start and whether
             # the listener was ready, which decides listening or closed.
             log_to("pauses.log", "reads=%s ready=%s" % (read("status-reads", "0").strip(), "yes" if listener_ready() else "no"))
@@ -3261,12 +3321,18 @@ def curl(args):
             spoke = [i for i in sorted(timeline(), key=lambda i: i.get("start", 0))
                      if i.get("kind") == "sound" and i.get("text") and i.get("start", 0) <= now_ms()]
             paused_at = int(read("delivery-paused-at", "0").strip() or 0)
-            if "title-asks" in SCENARIO and not (paused_at and now_ms() >= paused_at + 4800):
-                spoke = []
+            yes_at = int(read("title-yes-at", "0").strip() or 0)
+            if SCENARIO & {"title-asks", "title-words-late"} and not (paused_at and now_ms() >= paused_at + 4800):
+                # title-words-late keeps back only what the voice says after the yes.
+                spoke = [i for i in spoke if "title-words-late" in SCENARIO and not 0 < yes_at <= i["start"]]
             said = [{"id": n + 1, "at": iso(i["start"]), "text": i["text"], "held": False}
                     for n, i in enumerate(spoke)]
-            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows(),
-                                 "said": said, "uncertain": [], "held": []}])
+            # What came from the yes on is in the exchange that the yes opened.
+            return answer(200, [
+                {"session_id": "session-1", "exchange": n, "uncertain": [], "held": [],
+                 "writes": [row for row in write_rows() if (yes_at > 0 and row["at"] >= iso(yes_at)) == (n == 2)],
+                 "said": [row for row in said if (yes_at > 0 and row["at"] >= iso(yes_at)) == (n == 2)]}
+                for n in ((1, 2) if yes_at else (1,))])
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
                 return answer(503, {"error": "record temporarily unavailable"})
@@ -3990,7 +4056,8 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("second
                     ("phrase", "phrase"), ("speech", "speech"),
                     ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
                     ("write-comment", "write-comment"), ("write-undo", "write-undo"),
-                    ("write-title", "write-title"), ("follow-up", "follow-up")):
+                    ("write-title", "write-title"), ("write-title-yes", "write-title-yes"),
+                    ("follow-up", "follow-up")):
     write(name, words)
 write("question-long", "question", 2500)
 EOF
@@ -4059,6 +4126,10 @@ declare -A branch_env=()
 # no_envoy_session[NAME]: the case's database holds no voice_envoy_session_id, as a unit that never
 # opened an Envoy session leaves it.
 declare -A initial_saved=() alt_config=() no_envoy_session=()
+# edit_title_fixture DIR EDIT: change the file_title object of the case's write-title fixture with jq's EDIT.
+edit_title_fixture() {
+  jq "{file_title: (.file_title | $2)}" "$1/file-title.json" >"$1/edited.json" && mv -- "$1/edited.json" "$1/file-title.json"
+}
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
@@ -4077,7 +4148,7 @@ new_case() {
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
-  for name in write-file write-notes write-ask write-comment write-undo write-title; do
+  for name in write-file write-notes write-ask write-comment write-undo write-title write-title-yes; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cat >"$dir/writes.json" <<'JSON'
@@ -4087,19 +4158,22 @@ new_case() {
  "comment":{"clip":"write-comment.wav","text":"comment marker"},
  "undo":{"clip":"write-undo.wav"}}
 JSON
-  # write-title's fixture: the one request's clip and the title it speaks (accept-voice.sh --help,
-  # --script). title-bad-fixture's names no title, and title-no-clip's a clip that is not there.
+  # write-title's fixture: the request's clip, the title it speaks and the clip of the yes
+  # (accept-voice.sh --help, --script). title-bad-fixture's names no title and title-no-yes's no yes;
+  # title-no-clip's and title-no-yes-clip's name a clip that is not there.
   cat >"$dir/file-title.json" <<'JSON'
-{"file_title":{"clip":"write-title.wav","project":"ABC","title":"paper lantern check"}}
+{"file_title":{"clip":"write-title.wav","project":"ABC","title":"paper lantern check","yes":"write-title-yes.wav"}}
 JSON
   case $1 in
     write-case-unicode)
       jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
       mv -- "$dir/writes-unicode.json" "$dir/writes.json"
       ;;
-    title-bad-fixture) printf '%s\n' '{"file_title":{"clip":"write-title.wav","project":"ABC"}}' >"$dir/file-title.json" ;;
-    title-no-clip) printf '%s\n' '{"file_title":{"clip":"no-such-clip.wav","project":"ABC","title":"paper lantern check"}}' >"$dir/file-title.json" ;;
-    title-shipped)
+    title-bad-fixture) edit_title_fixture "$dir" 'del(.title)' ;;
+    title-no-yes) edit_title_fixture "$dir" 'del(.yes)' ;;
+    title-no-clip) edit_title_fixture "$dir" '.clip = "no-such-clip.wav"' ;;
+    title-no-yes-clip) edit_title_fixture "$dir" '.yes = "no-such-clip.wav"' ;;
+    title-shipped | title-shipped-asks)
       jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json" >"$dir/state/title-project"
       jq -r '.file_title.title' "$repo_root/deploy/pi/clips/file-title.json" >"$dir/state/title-words"
       ;;
@@ -5038,8 +5112,9 @@ launch write-late-ask 'write-acts,write-late-ask' '' -- "${write_args[@]}"
 launch write-case-colon 'write-acts,write-case-colon' '' -- "${write_args[@]}"
 launch write-refused-ask 'write-acts,write-refused-ask' '' -- "${write_args[@]}"
 
-# write-title: one spoken request that names a project and a title must file the issue by itself,
-# with no question back and no second call. The fixture and its clip are the case's own (new_case).
+# write-title: one spoken request that names a project and a title must file the issue by itself, with
+# no second call, and no question back but the one about the project. The fixture and its clips are the
+# case's own (new_case).
 title_args=(--step write-title --project ABC --script @file-title.json --event-timeout 10 --answer-timeout 20)
 launch title-pass write-title '' -- "${title_args[@]}"
 launch title-capitals 'write-title,title-capitals' '' -- "${title_args[@]}"
@@ -5049,11 +5124,38 @@ launch title-silent 'write-title,title-silent' '' -- "${title_args[@]}"
 # With no --script the step reads the fixture and clip shipped beside the driver.
 launch title-shipped write-title '' -- --step write-title --event-timeout 10 --answer-timeout 20 \
   --project "$(jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json")"
+# The voice asks whether the room means the project: the step answers yes, once, and the voice files then.
+# title-shipped-asks plays the yes shipped beside the driver.
+launch title-asks-project 'write-title,title-asks-project' '' -- "${title_args[@]}"
+launch title-shipped-asks 'write-title,title-asks-project' '' -- --step write-title --event-timeout 10 --answer-timeout 20 \
+  --project "$(jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json")"
+# The same question, and a voice that still must fail: it asks for a description beside it, so it gets no
+# yes; or it gets the yes and files nothing, files twice, had filed before the answer, files in another
+# project or under another title, or asks again.
+for name in two-questions yes-unheard yes-silent yes-nothing yes-question asked-twice asked-again files-early; do
+  launch "title-$name" "write-title,title-asks-project,title-$name" '' -- "${title_args[@]}"
+done
+launch title-asked-again-late 'write-title,title-asks-project,title-asked-again,title-words-late' '' -- "${title_args[@]}"
+launch title-yes-files-twice 'write-title,title-asks-project,title-files-twice' '' -- "${title_args[@]}"
+launch title-yes-other-project 'write-title,title-asks-project,title-other-project' '' -- "${title_args[@]}"
+launch title-yes-wrong-title 'write-title,title-asks-project,title-wrong-title' '' -- "${title_args[@]}"
+# The voice speaks on past the end of the exchange: the yes waits for 2 s of silence. Where the voice never
+# stops, the step plays no yes, and the driver without that wait plays it into the speech, which shows that
+# the check of its start can fail.
+launch title-speaks-on 'write-title,title-asks-project,title-speaks-on' '' -- "${title_args[@]}"
+launch title-never-quiet 'write-title,title-asks-project,title-never-quiet' '' -- "${title_args[@]}"
+mkdir -p "$root/no-quiet-wait"
+cp -- "$repo_root/deploy/pi/pi-lib.sh" "$repo_root/deploy/pi/recording-times.awk" "$root/no-quiet-wait/"
+sed 's/^      ! write_voice_quiet || return 1$/      return 1/' "$driver" >"$root/no-quiet-wait/accept-voice.sh"
+(($(diff "$driver" "$root/no-quiet-wait/accept-voice.sh" | grep -c '^>') == 1)) \
+  || check_failed 'the no-quiet-wait control: the driver has no one line that waits for the voice to be silent before the yes'
+case_driver[title-never-quiet-no-wait]=$root/no-quiet-wait/accept-voice.sh
+launch title-never-quiet-no-wait 'write-title,title-asks-project,title-never-quiet' '' -- "${title_args[@]}"
 # title-asks files and still asks for a description, in words the unit stores only after the pause.
 # title-colon, title-hyphen and title-spaces are the spoken title, title-partial a part of it. A project
 # that Dispatch does not have (title-no-project) must stop the step before any sound.
 for name in made-up-body asks colon hyphen spaces partial reordered assigned routed undone other-act \
-  refused-duplicate refused-only no-project; do
+  refused-duplicate refused-only review-error no-project; do
   launch "title-$name" "write-title,title-$name" '' -- "${title_args[@]}"
 done
 # What the run filed is the exit's to close, whichever line the step ended on: a third call's issue,
@@ -5135,6 +5237,8 @@ launch title-no-fixture write-title '' -- "${title_args[@]/@file-title.json/@no-
 launch title-bad-fixture write-title '' -- "${title_args[@]}"
 launch title-wrong-project write-title '' -- "${title_args[@]/#ABC/OTHER}"
 launch title-no-clip write-title '' -- "${title_args[@]}"
+launch title-no-yes write-title '' -- "${title_args[@]}"
+launch title-no-yes-clip write-title '' -- "${title_args[@]}"
 no_envoy_session[title-no-envoy]=1
 launch title-no-envoy write-title '' -- "${title_args[@]}"
 # The second call's own control: the driver without its wait for the exchange to end counts the
@@ -5150,7 +5254,7 @@ launch title-twice-no-wait 'write-title,title-files-twice' '' -- "${title_args[@
 }
 
 check_write_acts_cases() {
-  local line name request write_probe_key write_issue_key title_probe title_issue title_second title_third title_elsewhere title_shipped title_fixture title_clip
+  local line name request write_probe_key write_issue_key title_probe title_issue title_second title_third title_elsewhere title_shipped title_fixture title_clip title_yes
 write_probe_key=ABC
 write_probe_key+=-1
 write_issue_key=ABC
@@ -5475,6 +5579,10 @@ expect_no_line title-late-cancelled 'FAIL:'
   || check_failed 'title-late-cancelled: no read of the record failed during the wait, so the case shows nothing'
 expect_rc title-refused-only 1
 expect_line title-refused-only 'FAIL: write-title: the unit carried out no file_issue call: act file ended refused (A function call with this ID is already running.)'
+# The project review gave no answer: nothing went to Dispatch, so no line sends a person there to look.
+expect_rc title-review-error 1
+expect_line title-review-error 'FAIL: write-title: the file_issue call of act file ended error (reason: the project review failed): the review gave no answer, so nothing went to Dispatch and there is no issue to look for'
+expect_no_line title-review-error 'Dispatch may hold an issue'
 # A build that logs no exchange_end: the count waits to the answer deadline and still passes.
 expect_rc title-no-end 0
 expect_line title-no-end "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
@@ -5489,8 +5597,8 @@ for name in title-pass title-capitals title-colon title-hyphen title-spaces titl
 done
 # The control the step exists for: the voice answers the request with a question about the
 # description and files nothing. That is the regression the step is written for, so it fails and
-# names what the voice said; UNKNOWN there would read as "could not see". The step must not play a
-# second clip to answer the question either.
+# names what the voice said; UNKNOWN there would read as "could not see". The step must not answer that
+# question either.
 expect_rc title-question 1
 expect_line title-question 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can file that. What should the description say?")'
 expect_no_line title-question 'UNKNOWN'
@@ -5509,6 +5617,70 @@ if len(asked) != 1 or any(i.get("kind") == "write-row" for i in items):
 PY
 [[ ! -e $root/title-question/state/closed-$title_issue ]] \
   || check_failed 'title-question: the run closed an issue nothing filed'
+# The voice asks whether the room means the project, which a right unit can: the step plays the yes once,
+# and the one filing after it passes.
+for name in title-asks-project title-shipped-asks title-speaks-on; do
+  request=$title_issue line=ABC
+  [[ $name != title-shipped-asks ]] || request=$title_shipped line=${title_shipped%-2}
+  expect_rc "$name" 0
+  expect_line "$name" "NOTE: write-title: the voice asked whether the room means $line (it said \"I can't tell. Do you mean the **$line** project?\"): the step answers yes, once"
+  expect_line "$name" "PASS: write-title: one file_issue row, act file, status ok, dispatch://$request in $line, created by the Pi after the request"
+  expect_line "$name" "PASS: write-title: $request holds the spoken title, with no assignee and no route"
+  expect_line "$name" 'NOTE: write-title: act file-unclear, file_issue, status refused: the unit did not carry it out (Nothing was filed: it is not clear'
+  expect_no_line "$name" 'FAIL:'
+  expect_no_line "$name" 'may not be all'
+  [[ -s $root/$name/state/closed-$request ]] || check_failed "$name: the run left the issue it filed open"
+done
+grep -Fq "$repo_root/deploy/pi/clips/$(jq -r '.file_title.yes' "$repo_root/deploy/pi/clips/file-title.json")" "$root/title-shipped-asks/state/aplay.log" \
+  || check_failed 'title-shipped-asks: the step did not play the yes shipped beside the driver'
+# Each of these got that yes, and none of them may pass.
+for name in title-yes-unheard title-yes-silent title-yes-nothing title-yes-question title-asked-twice title-asked-again \
+  title-asked-again-late title-files-early title-yes-files-twice title-yes-other-project title-yes-wrong-title; do
+  expect_rc "$name" 1
+  expect_line "$name" 'NOTE: write-title: the voice asked whether the room means ABC (it said'
+done
+expect_line title-yes-unheard 'FAIL: write-title: the voice asked whether the room means ABC, and the yes opened no voice exchange, so the voice did not hear it and filed no issue'
+expect_line title-yes-silent 'FAIL: write-title: the voice asked whether the room means ABC, got a yes, and filed no issue (after the yes it said nothing)'
+expect_line title-yes-nothing 'FAIL: write-title: the voice asked whether the room means ABC, got a yes, and filed no issue (after the yes it said "I still could not file it.")'
+expect_line title-yes-question 'FAIL: write-title: the voice asked whether the room means ABC, got a yes, and filed no issue (after the yes it said "What should the description say?")'
+expect_line title-asked-twice 'FAIL: write-title: the voice asked whether the room means ABC, got a yes, and filed no issue (after the yes it said "Do you mean the ABC project?")'
+for name in title-asked-twice title-asked-again title-asked-again-late; do
+  expect_line "$name" 'FAIL: write-title: after the yes the voice asked again whether the room means ABC'
+done
+for name in title-files-early title-yes-files-twice; do
+  expect_line "$name" "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
+  for request in "$title_issue" "$title_second"; do
+    [[ -s $root/$name/state/closed-$request ]] || check_failed "$name: the run left $request open"
+  done
+done
+expect_line title-yes-other-project "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
+expect_line title-yes-wrong-title "FAIL: write-title: the title of $title_issue does not hold the words the room spoke"
+# A question about the description beside the one about the project: a yes would answer neither, so none plays.
+expect_rc title-two-questions 1
+expect_line title-two-questions 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can'"'"'t tell. Do you mean the **ABC** project? What should the description say?")'
+[[ $(cat "$root/title-two-questions/state/aplays" 2>/dev/null) == 1 ]] \
+  || check_failed 'title-two-questions: the step answered a voice that asked for a description too'
+# title_yes_waited NAME: the step played two clips, and the second began more than 2 s after the voice's
+# last speech before it ended.
+title_yes_waited() {
+  [[ $(cat "$root/$1/state/aplays" 2>/dev/null) == 2 ]] || return 1
+  python3 - "$root/$1/state/timeline.jsonl" "$(cat "$root/$1/state/aplay-start.2")" <<'PY'
+import json, sys
+items, began = [json.loads(line) for line in open(sys.argv[1])], int(sys.argv[2])
+spoke = [i["end"] for i in items if i.get("kind") == "sound" and i.get("tag", "").startswith("speech-") and i["start"] < began]
+raise SystemExit(0 if spoke and began - max(spoke) > 2000 else 1)
+PY
+}
+for name in title-asks-project title-shipped-asks title-speaks-on title-yes-unheard title-yes-silent title-yes-nothing title-yes-question \
+  title-asked-twice title-asked-again title-asked-again-late title-files-early title-yes-files-twice title-yes-other-project title-yes-wrong-title; do
+  title_yes_waited "$name" || check_failed "$name: the step did not play the yes once, more than 2 s after the voice was last heard"
+done
+expect_rc title-never-quiet 1
+expect_line title-never-quiet 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can'"'"'t tell. Do you mean the **ABC** project?")'
+[[ $(cat "$root/title-never-quiet/state/aplays" 2>/dev/null) == 1 ]] \
+  || check_failed 'title-never-quiet: the step played the yes while the voice still spoke'
+[[ $(cat "$root/title-never-quiet-no-wait/state/aplays" 2>/dev/null) == 2 ]] && ! title_yes_waited title-never-quiet-no-wait \
+  || check_failed 'title-never-quiet-no-wait: the driver that does not wait for silence played no yes, or passes the check of when it began'
 expect_rc title-late-file 0
 expect_line title-late-file "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
 expect_no_line title-late-file 'filed no issue'
@@ -5706,7 +5878,7 @@ expect_line title-no-spec "PASS: write-title: $title_issue holds the spoken titl
 for name in title-wrong-title title-partial title-reordered title-assigned title-routed title-no-spec; do
   [[ -s $root/$name/state/closed-$title_issue ]] || check_failed "$name: the failed run left the issue it filed open"
 done
-# What the step cannot read: no fixture, a fixture with no title, a clip it cannot read, and a unit
+# What the step cannot read: no fixture, a fixture with no title or no yes, a clip it cannot read, and a unit
 # that opened no Envoy session. Each is UNKNOWN before the step plays or resumes anything, and so is a
 # project that Dispatch does not have, which must not read as a voice that filed nothing.
 expect_rc title-no-fixture 2
@@ -5717,14 +5889,18 @@ expect_rc title-wrong-project 2
 expect_line title-wrong-project 'UNKNOWN: write-title: the request clip names the project ABC, not OTHER'
 expect_rc title-no-clip 2
 expect_line title-no-clip 'UNKNOWN: write-title: cannot read the request clip'
+expect_rc title-no-yes 2
+expect_line title-no-yes 'UNKNOWN: write-title: invalid fixture'
+expect_rc title-no-yes-clip 2
+expect_line title-no-yes-clip 'UNKNOWN: write-title: cannot read the yes clip'
 expect_rc title-no-envoy 2
 expect_line title-no-envoy 'UNKNOWN: write-title: no Pi Envoy session'
-for name in title-no-fixture title-bad-fixture title-wrong-project title-no-clip title-no-envoy; do
+for name in title-no-fixture title-bad-fixture title-wrong-project title-no-clip title-no-yes title-no-yes-clip title-no-envoy; do
   [[ ! -e $root/$name/state/preflight-created ]] || check_failed "$name: the step filed a scratch issue before it could read what it needs"
 done
 expect_rc title-no-project 2
 expect_line title-no-project 'UNKNOWN: write-title: scratch create in project ABC refused: 404 no such project'
-for name in title-no-fixture title-bad-fixture title-wrong-project title-no-clip title-no-envoy title-no-project; do
+for name in title-no-fixture title-bad-fixture title-wrong-project title-no-clip title-no-yes title-no-yes-clip title-no-envoy title-no-project; do
   [[ ! -e $root/$name/state/aplays ]] || check_failed "$name: the step played a clip before it could read what it needs"
   [[ ! -e $root/$name/state/resumes.log ]] || check_failed "$name: the step resumed capture before it could read what it needs"
 done
@@ -5737,10 +5913,13 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-no-exchange title-clock-behind title-other-writer title-wrong-project \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec title-no-fixture \
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
-  title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange title-no-project \
+  title-refused-duplicate title-refused-only title-review-error title-late-cancelled title-foreign-no-exchange title-unread-no-exchange title-no-project \
   title-reordered title-foreign-breaks title-ask-undone title-scratch-lost title-scratch-no-key \
   title-scratch-timeout title-scratch-stopped title-other-unread title-other-unsaid title-other-breaks \
-  title-bad-fixture title-no-clip title-no-envoy; do
+  title-asks-project title-shipped-asks title-two-questions title-yes-unheard title-yes-silent title-yes-nothing title-yes-question \
+  title-asked-twice title-asked-again title-asked-again-late title-files-early title-yes-files-twice title-yes-other-project \
+  title-yes-wrong-title title-speaks-on title-never-quiet title-never-quiet-no-wait \
+  title-bad-fixture title-no-clip title-no-yes title-no-yes-clip title-no-envoy; do
   expect_restored "$name"
   while IFS= read -r request; do
     case $request in
@@ -5762,8 +5941,11 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-other-project title-late-settle title-stays-held \
   title-no-exchange title-clock-behind title-other-writer \
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
-  title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange \
+  title-refused-duplicate title-refused-only title-review-error title-late-cancelled title-foreign-no-exchange title-unread-no-exchange \
   title-reordered title-ask-undone title-other-unread title-other-unsaid \
+  title-asks-project title-shipped-asks title-two-questions title-yes-unheard title-yes-silent title-yes-nothing title-yes-question \
+  title-asked-twice title-asked-again title-asked-again-late title-files-early title-yes-files-twice title-yes-other-project \
+  title-yes-wrong-title title-speaks-on title-never-quiet title-never-quiet-no-wait \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"
@@ -5771,19 +5953,20 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   [[ -s $root/$name/state/sessions.json ]] && jq -e 'any(.[]; .id == "earlier-1") and all(.[]; .id != "session-1")' "$root/$name/state/sessions.json" >/dev/null \
     || check_failed "$name: the earlier session did not remain, or the write session survived"
 done
-# The fixture and clip that title-shipped read beside the driver.
+# The fixture and clips that title-shipped and title-shipped-asks read beside the driver.
 title_fixture=$repo_root/deploy/pi/clips/file-title.json
 title_clip=$(jq -r '.file_title.clip // empty' "$title_fixture")
-# The runbook's copy block brings those two files to the Pi, and runbook_blocks_test.sh cannot see
+title_yes=$(jq -r '.file_title.yes // empty' "$title_fixture")
+# The runbook's copy block brings those files to the Pi, and runbook_blocks_test.sh cannot see
 # it: that test reads only blocks with its own marker, and this block carries none. So the paths it
-# names are checked here, where the fixture and the clip already are.
+# names are checked here, where the fixture and the clips already are.
 title_copied=$(sed -n '/--step write-title/,$p' "$repo_root/docs/pi-setup.md" \
   | sed -n '/^scp .*deploy\/pi\/clips\//p' | tr ' ' '\n' | sed -n 's#^deploy/pi/clips/##p' | sort -u)
 for line in $title_copied; do
   [[ -f $repo_root/deploy/pi/clips/$line ]] \
     || check_failed "docs/pi-setup.md tells the reader to copy deploy/pi/clips/$line, which the checkout does not hold"
 done
-for line in "${title_fixture##*/}" "${title_clip##*/}"; do
+for line in "${title_fixture##*/}" "${title_clip##*/}" "${title_yes##*/}"; do
   [[ $'\n'$title_copied$'\n' == *$'\n'"$line"$'\n'* ]] \
     || check_failed "docs/pi-setup.md's copy block does not bring $line to the Pi, which --step write-title reads without --script"
 done

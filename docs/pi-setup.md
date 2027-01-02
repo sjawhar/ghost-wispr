@@ -2300,14 +2300,14 @@ recording is running; nobody has to agree to it. The Pi's release does not hold 
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
-mode the `.env` has: "The release and its deploy set"), and with the request clip and fixture that
-`--step write-title` reads from a `clips` directory beside the driver:
+mode the `.env` has: "The release and its deploy set"), and with the fixture and the two clips, a
+request and a yes, that `--step write-title` reads from a `clips` directory beside the driver:
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
 scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
 ssh ghost-wispr@ghost-wispr "mkdir -- '$d/clips'" &&
-scp deploy/pi/clips/file-title.wav deploy/pi/clips/file-title.json "ghost-wispr@ghost-wispr:$d/clips/" &&
+scp deploy/pi/clips/file-title.wav deploy/pi/clips/file-title-yes.wav deploy/pi/clips/file-title.json "ghost-wispr@ghost-wispr:$d/clips/" &&
 printf '%s\n' "$d"
 ```
 
@@ -2415,22 +2415,42 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
 
-   `write-title` plays one request that names a project and a title and says nothing more, and never
-   a second clip: the voice must file the issue without asking for a description. The clip,
-   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. As `write-acts` does, it
-   first files a scratch issue in that project and closes it: a project that Dispatch refuses ends the
-   step `UNKNOWN` before it plays anything. Once the exchange has
-   ended, the session's record must hold one `file_issue` row, `ok`, and no second one. The issue,
-   read back from Dispatch, must be the unit's own, hold the spoken title and a description, and
-   have no assignee and no route. A voice that answered the request and filed nothing fails the
-   step, which quotes what it said: that is the regression this step is for. `UNKNOWN` there means
-   the record holds no words of the voice either, which is the rig, the vendor or the unit, not the
-   filing. Before the unit files, it asks `voice.backend_model` whether the room named the project
-   (README, "Meeting voice"). A row that ended in `error` with the reason `the project review ...`
-   means that the model gave no answer: check that the provider of `voice.gptlive.model` serves it.
-   A step that fails and quotes "Do you mean the SMOKE project?" is another case: the recorder wrote no
-   pause after SMOKE, so the words can read as one longer name, and the review was unsure. The step plays
-   no answer. Run it once more; if the question comes again, the check has failed.
+   `write-title` checks that the voice files an issue on one spoken request that names a project and a
+   title and nothing more, without asking for a description. The request clip, `clips/file-title.wav`,
+   says SMOKE, so run the step with `--project SMOKE`. As `write-acts` does, it first files a scratch
+   issue in that project and closes it: a project that Dispatch refuses ends the step `UNKNOWN` before
+   it plays anything.
+
+   The step plays the request, waits for the voice's exchange to end and reads the session's record,
+   where the unit writes what the voice said as the exchange ends. The voice can have asked "Do you mean
+   the SMOKE project?". A right unit does that when the recorder wrote no pause after SMOKE, since the
+   words can then read as one longer name. If the voice asked that and nothing else, the step waits until
+   the voice has been silent for more than 2 s, quotes the question in a `NOTE` line, and plays
+   `clips/file-title-yes.wav`, "Whisper, yes, I do.", which opens a second exchange. It waits for that
+   one to end too. It plays the yes at most once, and answers no other question.
+
+   The record must then hold one `file_issue` row, `ok`, and no second one. The issue, read back from
+   Dispatch, must be the unit's own, hold the spoken title and a description, and have no assignee and
+   no route. These lines say what went wrong:
+
+   - `the voice answered the request and filed no issue (it said "...")`: the voice filed nothing, and
+     what it said is not the question that the step answers. A voice that asks for a description ends
+     here: that is the regression this step is for, and the check has failed.
+   - `the voice asked whether the room means SMOKE, got a yes, and filed no issue`: run the step once
+     more, since the model that reviews the answer can be unsure of a clear yes. If the line comes
+     again, the check has failed.
+   - `the yes opened no voice exchange`: the recorder did not hear the wake word in the yes clip. Run
+     the step once more. If the line comes again, the check has failed: a room's yes would not be heard.
+   - `after the yes the voice asked again whether the room means SMOKE`, and `the session holds N
+     file_issue rows, not one`: the check has failed. So it has when the filed issue is outside SMOKE or
+     does not hold the spoken title.
+   - `the review gave no answer, so nothing went to Dispatch and there is no issue to look for`: before
+     the unit files, it asks `voice.backend_model` whether the room named the project (README, "Meeting
+     voice"), and the model gave no answer. Check that the provider of `voice.gptlive.model` serves that
+     model, then run the step again.
+   - `UNKNOWN: write-title: the session holds no file_issue row and no words of the voice`: the rig, the
+     vendor or the unit failed before the voice answered, so the run says nothing about the filing. Find
+     out which, then run the step again.
 
    Once the test session is open, and whatever the verdict, a `NOTE: write-title: the voice said` line
    quotes the voice's words, at most 2,000 characters, and says so where it cuts them; where the record
@@ -2446,8 +2466,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    far asks for, such as an ask. The exit leaves such an act: its `FAIL` line names it and says how to take
    it back. A call that the unit
    refused, or cancelled before it sent anything, is a `NOTE` line and no filing. A `FAIL` line names each
-   issue it could not close, and tells you where to look when a call ended without one. Where Dispatch did
-   not answer for the scratch issue, a `NOTE` gives its title, to look for in the project. If the exit
+   issue it could not close. It also names each other call that ended without an issue, and says where to
+   look for one, unless the project review gave no answer: nothing went to Dispatch then. For the scratch
+   issue, only an HTTP 4xx other than 408 says that Dispatch made none. After no answer, a 408 or a 5xx,
+   Dispatch can hold it all the same, and a `NOTE` gives its title, to look for in the project. If the exit
    cannot read the record at the end, it goes by the last one it read, keeps the session and prints how
    to finish by hand. It first gives a call that is still out about a minute to settle, and ignores
    Ctrl-C while it does.
@@ -2473,7 +2495,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      clips (`--script FILE`), which may name no other project; `--help` gives the fixture's fields;
    - for `write-title`, the project its clip names, as its fixture says (`--project SMOKE` for the
      clip the copy block brings): with another, the step ends `UNKNOWN` before it plays anything.
-     `--script FILE` takes another fixture, for a clip that names another project.
+     `--script FILE` takes another fixture, for a request clip that names another project; it also gives
+     the path of the yes clip.
 
    `reach` writes nothing on the unit, and `agent-send-state` sends it one message and writes
    nothing; the others restore it as in point 4. `agent-send-state` needs no clip and no rig
