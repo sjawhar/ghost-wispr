@@ -335,6 +335,7 @@ type talk struct {
 	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
 	settled      bool          // its delivery_settled line is queued
 	ended        bool          // its recorder session ended: it joins no saved conversation
+	ending       bool          // and a call or an answer was still to come: it closes once its work is done (checkTalk), and takes no more exchanges
 	paused       bool          // a consent event closed it: a later call reads refused (paused)
 	consent      *consentEvent // the first one after it opened: once it has a reason, no start or sound follows
 	refusal      string        // a later call is refused with this, with no row
@@ -391,6 +392,7 @@ type loopExchange struct {
 	// starts (borrowLocked).
 	unheld *unheldQuiet
 	apart  bool
+	waited bool // it opened after its wake had waited (openWaitingLocked)
 	// saving is the recorder session that was ending at its wake, whose recording had closed
 	// by then: ex gets that one if no start comes (lendLocked). savedAt is when none was
 	// first seen on its way.
@@ -730,14 +732,14 @@ func (l *Loop) SessionEnded(sessionID string) {
 			continue
 		}
 		tk.ended = true
-		if tk.keeps && !behind && (!its || !ex.apart || ex.talk != tk) {
-			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
+		if !tk.keeps || behind || its && ex.apart && ex.talk == tk {
+			continue
 		}
+		l.closeAfterWaitLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
 	}
 	switch {
 	case behind: // it only says what it would have said by now
-		ex.unheldNow().ends = now
-		ex.talk.muteLocked()
+		ex.endsAt(now)
 		l.lookSoonLocked(ex)
 	case its && !ex.apart:
 		l.endExchangeLocked(ex, "its recording session ended")
@@ -1197,6 +1199,9 @@ func (l *Loop) OnTranscript(t *Transcript) {
 			l.waitLocked(l.wake.from, t, m, now)
 		case ex != nil && wake && !ex.hasFinal(t, m) && l.mustWaitLocked(ex, l.sessionOfWords(t), now):
 			l.waitLocked(ex, t, m, now)
+		case ex != nil && !wake && !ex.hasFinal(t, m) && ex.endedBefore(l.sessionOfWords(t), l.sessionNow()):
+			m.Rest = t.Text // a follow-up in the next recording is a question there
+			l.waitLocked(ex, t, m, now)
 		case ex != nil && ex.unheld != nil && !ex.unheld.ends.IsZero() && !ex.hasFinal(t, m):
 			// Its recording's end was told: it goes on only for an answer (SessionEnded).
 		case ex != nil:
@@ -1400,7 +1405,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 			l.noteLocked(ex, EventExchangeStarted)
 			return tk, done
 		}
-		l.closeTalkLocked(tk, closeHow{reason: "another voice or meeting", keep: true, pending: rowDropped})
+		l.closeAfterWaitLocked(tk, closeHow{reason: "another voice or meeting", keep: true, pending: rowDropped})
 	}
 	// The conversations closing now save their turns for this one's seed:
 	// its open waits for them (open).
@@ -1449,7 +1454,7 @@ func (tk *talk) unmuteLocked() <-chan struct{} {
 // keptLocked is the open conversation of a voice that keeps its session.
 func (l *Loop) keptLocked() *talk {
 	for _, tk := range l.talks {
-		if tk.keeps && !tk.closing {
+		if tk.keeps && !tk.closing && !tk.ending {
 			return tk
 		}
 	}
@@ -2976,7 +2981,11 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	tk.idleSince = ex.endedAt
 	l.holdLocked(tk)
 	tk.muteLocked()
-	if why := tk.closeAtEnd; why != "" {
+	why := tk.closeAtEnd
+	if why != "" && l.awaitsLocked(tk) { // it closes after what waits
+		tk.ending, why = true, ""
+	}
+	if why != "" {
 		tk.refusal = why
 		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: why})
 		return
@@ -2998,7 +3007,7 @@ func (l *Loop) armTalkLocked(tk *talk) {
 		tk.timer.Stop()
 	}
 	d := loopCheckEvery
-	if tk.keeps {
+	if tk.keeps && !tk.ending {
 		if idle := tk.idleSince.Add(loopIdleClose).Sub(l.now()); idle > 0 {
 			d = idle
 		}
@@ -3030,21 +3039,28 @@ func (l *Loop) checkTalk(tk *talk) {
 	if l.closed || tk.closing || tk.inExchange {
 		return
 	}
-	if slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return len(ex.waiting) > 0 && l.deleting[ex.sessionID] > 0 }) {
+	if l.awaitsLocked(tk) {
 		tk.idleSince = l.now() // the cap counts from the end of the delete that holds its call
 	}
 	since := l.now().Sub(tk.idleSince)
 	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
+	single := !tk.keeps || tk.ending // it has no exchange after this one
 	switch {
-	case !tk.keeps && since >= loopExchangeCap:
+	case single && since >= loopExchangeCap:
 		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
-	case !tk.keeps && idle:
+	case single && idle:
 		l.closeTalkLocked(tk, closeHow{reason: "its work is done", keep: true, pending: rowDropped})
 	case tk.keeps && idle && since >= loopIdleClose:
 		l.closeTalkLocked(tk, closeHow{reason: "it was idle", keep: true, pending: rowDropped})
 	default:
 		l.armTalkLocked(tk)
 	}
+}
+
+// awaitsLocked reports whether tk has to stay open: a call in it waits for a delete of its
+// recording, which can fail.
+func (l *Loop) awaitsLocked(tk *talk) bool {
+	return slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return len(ex.waiting) > 0 && l.deleting[ex.sessionID] > 0 })
 }
 
 // closeHow says how a conversation closes.

@@ -235,12 +235,27 @@ func wantHeard(t *testing.T, r *loopRig, want []string) {
 	t.Helper()
 	drainRecord(t, r)
 	var heard []string
-	for _, row := range r.rec.rows("heard") {
-		heard = append(heard, row.SessionID+": "+row.Text)
+	rows := r.rec.rows("heard")
+	for i := range rows {
+		heard = append(heard, rows[i].SessionID+": "+rows[i].Text)
 	}
 	if !slices.Equal(heard, want) {
 		t.Errorf("the record heard %q, want %q", heard, want)
 	}
+}
+
+// inRecords are the sessions whose records have words in a row of kind.
+func inRecords(t *testing.T, r *loopRig, kind, words string) []string {
+	t.Helper()
+	drainRecord(t, r)
+	var in []string
+	rows := r.rec.rows(kind)
+	for i := range rows {
+		if strings.Contains(rows[i].Text, words) {
+			in = append(in, rows[i].SessionID)
+		}
+	}
+	return in
 }
 
 // TestAQuestionThatEndsInTheSaveIsInTheSessionThatEnds fails if the exchange of a question
@@ -395,6 +410,246 @@ func TestAWakeAfterTheCloseWaitsForTheDeleteOfTheOpenExchange(t *testing.T) {
 				r.endSession()
 				r.startSession("sess-2")
 				wantRun(t, r, c, "c2", "sess-2")
+			})
+		})
+	}
+}
+
+// afterAWait is a rig whose exchange waited for the delete of sess-1, which succeeded. It is
+// in sess-2, and its call c2 ran. sess-2 has ended, and sess-3 runs, but the loop is not told
+// of that end yet.
+func afterAWait(t *testing.T, keeps bool) *loopRig {
+	t.Helper()
+	r := bubbleRig(t, keeps, nil)
+	r.wake("what is happening?").barrier(t)
+	release := r.l.HoldCalls([]string{"sess-1"})
+	r.setSession("")
+	r.startSession("sess-2")
+	r.hear("Wispr, what is next?", true)
+	passSeconds(r, 2)
+	r.l.SessionsDeleted([]string{"sess-1"})
+	release()
+	c := r.waitOpen()
+	c.call(t, "c2", time.Time{})
+	wantRun(t, r, c, "c2", "sess-2")
+	r.setSession("")
+	r.startSession("sess-3")
+	return r
+}
+
+// TestAQuestionInTheNextRecordingIsNotInTheOneBefore fails if a question goes to the
+// recording before its own, as that one's end is told later: one with the wake word, or a
+// follow-up without it, said in the quiet of the exchange before it or during a delete of
+// that one's recording, which fails. Its function runs for its own recording, and the record
+// has it there, also if a pause comes first.
+func TestAQuestionInTheNextRecordingIsNotInTheOneBefore(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, c := range []struct {
+			name, says     string
+			delete, paused bool // paused: a second after the question
+		}{
+			{"a wake", "Wispr, who is there?", false, false},
+			{"a follow-up", "And who is there?", false, false},
+			{"a wake during a delete that fails", "Wispr, who is there?", true, false},
+			{"a wake, then a pause during a delete", "Wispr, who is there?", true, true},
+		} {
+			t.Run(lc.name+"/"+c.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := afterAWait(t, lc.keeps)
+					release := func() {}
+					if c.delete {
+						release = r.l.HoldCalls([]string{"sess-2"})
+					}
+					r.hear(c.says, true)
+					passSeconds(r, 1)
+					if c.paused {
+						r.closeGate()
+					}
+					release()
+					if !c.paused {
+						passSeconds(r, 10)
+						r.waitOpen().call(t, "c3", time.Time{})
+						synctest.Wait()
+						if runs := r.tools.runsNow(); len(runs) != 2 || runs[1].ID != "c3" || runs[1].SessionID != "sess-3" {
+							t.Fatalf("the functions %+v ran, want c3 for sess-3 as the second", runs)
+						}
+						passSeconds(r, 30)
+					}
+					if in := inRecords(t, r, "heard", "who is there?"); !slices.Equal(in, []string{"sess-3"}) {
+						t.Errorf("the question is in the records of %q, want sess-3 only", in)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAQuestionThatWaitedIsAnsweredBeforeTheNextRecording fails if two questions wait for a
+// delete, each in a recording of its own, and the exchange of the first ends for the second
+// before its voice could answer, also if all of it comes at one moment.
+func TestAQuestionThatWaitedIsAnsweredBeforeTheNextRecording(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, apart := range []int{0, 2} { // the seconds from each to the next
+			t.Run(fmt.Sprintf("%s/%d s apart", lc.name, apart), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					r.wake("what is happening?").barrier(t)
+					release := r.l.HoldCalls([]string{"sess-1"})
+					for i, asks := range []string{"what is next?", "who is there?"} {
+						r.setSession("")
+						r.startSession(fmt.Sprintf("sess-%d", i+2))
+						r.hear("Wispr, "+asks, true)
+						passSeconds(r, apart)
+					}
+					r.l.SessionsDeleted([]string{"sess-1"})
+					release()
+					c := r.waitOpen()
+					c.call(t, "c2", time.Time{})
+					wantRun(t, r, c, "c2", "sess-2")
+					passSeconds(r, 15)
+					r.waitOpen().call(t, "c3", time.Time{})
+					synctest.Wait()
+					if runs := r.tools.runsNow(); len(runs) != 2 || runs[1].ID != "c3" || runs[1].SessionID != "sess-3" {
+						t.Errorf("the functions %+v ran, want c3 for sess-3 as the second", runs)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAQuestionAfterOneThatWaitedOpensAtOnce fails if a question in the next recording waits
+// for the exchange of one that had waited, though the voice of that one is not late: that
+// waited for no time at all.
+func TestAQuestionAfterOneThatWaitedOpensAtOnce(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, lc.keeps, nil)
+				r.wake("what is happening?").barrier(t)
+				release := r.l.HoldCalls([]string{"sess-1"})
+				r.setSession("")
+				r.startSession("sess-2")
+				r.hear("Wispr, what is next?", true)
+				r.l.SessionsDeleted([]string{"sess-1"})
+				release()
+				r.waitOpen().barrier(t)
+				r.setSession("")
+				r.startSession("sess-3")
+				r.wake("who is there?").call(t, "c3", time.Time{})
+				synctest.Wait()
+				if runs := r.tools.runsNow(); len(runs) != 1 || runs[0].SessionID != "sess-3" {
+					t.Errorf("the functions %+v ran, want c3 for sess-3", runs)
+				}
+			})
+		})
+	}
+}
+
+// TestACallHeldAsItsRecordingEndsRunsOnceTheDeleteFails fails if the end of a recording drops
+// a call that a delete of it holds, in a voice that keeps its session: in an open exchange,
+// in one that is over, or in one that ends at the moment of the call, also if lines of the
+// recording were deleted before. So must the next question not, if it comes before the word
+// of that end. The delete fails, so the function runs and its voice gets the result. The next question opens a conversation of
+// its own, at once if the voice before it is not late, and its function runs too. The old
+// conversation closes once its work is done.
+func TestACallHeldAsItsRecordingEndsRunsOnceTheDeleteFails(t *testing.T) {
+	runParallel(t)
+	for _, c := range []struct {
+		name            string
+		called, ended   int // the seconds from the question to the call, and from that to the end
+		open, nextAfter bool
+		next            int // the seconds from the run of the call to the next question, if it comes after
+		lines, untold   bool
+	}{
+		{"in an open exchange", 8, 1, true, true, 15, false, false},
+		{"as its recording ends", 8, 0, true, true, 0, false, false},
+		{"as its recording ends, with lines deleted", 8, 0, true, true, 0, true, false},
+		{"once its exchange is over", 12, 1, false, false, 0, false, false},
+		{"once its exchange is over, and the end is not told", 12, 1, false, false, 0, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, true, nil)
+				first := r.wake("what is happening?")
+				first.barrier(t)
+				passSeconds(r, c.called)
+				if r.exchangeOpen() != c.open {
+					t.Fatalf("control: the exchange is open %v, want %v", !c.open, c.open)
+				}
+				if c.lines {
+					r.l.SegmentsDeleted("sess-1")
+				}
+				release := r.l.HoldCalls([]string{"sess-1"})
+				first.call(t, "c1", time.Time{})
+				passSeconds(r, c.ended)
+				if c.untold {
+					r.setSession("")
+				} else {
+					r.endSession()
+				}
+				var next *fakeTalk
+				if !c.nextAfter {
+					next = r.wake("what is next?")
+				}
+				passSeconds(r, 1)
+				release()
+				wantRun(t, r, first, "c1", "sess-1")
+				if c.nextAfter {
+					passSeconds(r, c.next)
+					next = r.wake("what is next?")
+				}
+				next.call(t, "c2", time.Time{})
+				r.startSession("sess-2")
+				synctest.Wait()
+				if runs := r.tools.runsNow(); len(runs) != 2 || runs[1].ID != "c2" || runs[1].SessionID != "sess-2" {
+					t.Errorf("the functions %+v ran, want c2 for sess-2 as the second", runs)
+				}
+				passSeconds(r, 15)
+				if !first.isClosed() {
+					t.Error("the conversation of the recording that ended is still open")
+				}
+				if next.isClosed() {
+					t.Error("the conversation of the next recording closed with it")
+				}
+			})
+		})
+	}
+}
+
+// TestTheQuietCountsFromTheCheckThatFindsTheWorkDone fails if the end of a function that ran
+// past the quiet makes the loop look at once at an exchange that no delete touched. The 10 s
+// count from the next check, up to a second later, so a follow-up 10.3 s after the answer is
+// in time.
+func TestTheQuietCountsFromTheCheckThatFindsTheWorkDone(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, lc.keeps, func(_ *LoopConfig, r *loopRig) { r.tools.hold = true })
+				done := make(chan tools.Result, 1)
+				r.tools.mu.Lock()
+				r.tools.results["c1"] = done
+				r.tools.mu.Unlock()
+				c := r.wake("what is happening?")
+				c.call(t, "c1", time.Time{})
+				passSeconds(r, 12)
+				r.clock.Advance(300 * time.Millisecond)
+				done <- tools.Result{Output: `{"ok":true}`, Status: tools.StatusOK}
+				synctest.Wait()
+				if len(c.answersNow()) != 1 {
+					t.Fatalf("control: the voice got the answers %+v, want one", c.answersNow())
+				}
+				passSeconds(r, 10)
+				r.clock.Advance(300 * time.Millisecond)
+				synctest.Wait()
+				r.hear("And tomorrow?", true)
+				if r.exchangeWith("And tomorrow?") == nil {
+					t.Error("the exchange was over 10.3 s after the answer, want it open until 10.7 s")
+				}
 			})
 		})
 	}
