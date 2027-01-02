@@ -1978,6 +1978,7 @@ stop_background() {
     watcher_pid=
   fi
   if [[ -n $load_pid ]]; then
+    pkill -P "$load_pid" 2>/dev/null
     kill "$load_pid" 2>/dev/null
     wait "$load_pid" 2>/dev/null
     load_pid=
@@ -2311,14 +2312,16 @@ check_first_sessions() {
 # recorder, internal/audio: ffmpeg -f s16le -ar RATE -ac 1 -i RAW OUT.mp3, else lame), and a test
 # session's end does not, so the two steps that time what follows a pause would time it without
 # that load. At each timed pause the step so runs the same encode on the Pi itself, as the unit's
-# user, of as many samples as the capture span holds by then (from resume_sent, at the unit's
-# microphone rate: GHOST_WISPR_MIC_SAMPLE_RATE in its environment, 16000 by default), random ones,
-# which cost the encoder at least what speech does. It starts the encode as it sends the pause,
-# where the unit's end starts its own once Deepgram's last results are in, so the encode covers the
-# whole window the step times. The refinement and summary an ordinary end starts are requests over
-# the network, which load the Pi little. The step waits for each encode after its window; one that
-# fails is UNKNOWN, since the window was then timed without the load.
+# user, of as many samples as the capture span holds by then (from resume_sent), random ones, which
+# cost the encoder at least what speech does, at 48 kHz, the highest rate the unit records at
+# (internal/config, MicSampleRates), so each encode is at least the size of the unit's. It starts
+# as the step sends the pause and runs one encode after another until the window the step times
+# has ended, since the unit's own encode starts once Deepgram's last results are in, anywhere in
+# that window. The refinement and summary an ordinary end starts are requests over the network,
+# which load the Pi little. An encode that fails is UNKNOWN: the window was then timed without the
+# load.
 
+readonly load_rate=48000
 load_encoder=
 # load_precondition: before any change, the encoder an ordinary session's end runs: ffmpeg, else
 # lame.
@@ -2332,31 +2335,42 @@ load_precondition() {
   fi
 }
 
-# load_encode_start: start the encode of a session's end in the background (load_pid).
+# load_encode_start: start the encodes of a session's end in the background (load_pid), one after
+# another until load_encode_wait stops them; the first one's exit status goes to load.rc.
 load_encode_start() {
-  local rate bytes
-  rate=$(tr '\0' '\n' <"/proc/$unit_pid/environ" 2>/dev/null | sed -n 's/^GHOST_WISPR_MIC_SAMPLE_RATE=//p' | tail -n 1)
-  [[ $rate =~ ^[1-9][0-9]*$ ]] || rate=16000
-  bytes=$((($(now_ms) - resume_sent) * rate * 2 / 1000 / 2 * 2))
-  ((bytes >= rate * 2)) || bytes=$((rate * 2))
+  local bytes
+  bytes=$((($(now_ms) - resume_sent) * load_rate * 2 / 1000 / 2 * 2))
+  ((bytes >= load_rate * 2)) || bytes=$((load_rate * 2))
   head -c "$bytes" /dev/urandom >"$work_dir/load.raw" || unknown "$step: cannot write the load encode's input"
-  rm -f -- "$work_dir/load.mp3"
-  if [[ $load_encoder == ffmpeg ]]; then
-    ffmpeg -nostdin -loglevel error -y -f s16le -ar "$rate" -ac 1 -i "$work_dir/load.raw" "$work_dir/load.mp3" >"$work_dir/load.err" 2>&1 &
-  else
-    lame --quiet -r -s "$(awk -v r="$rate" 'BEGIN { print r / 1000 }')" --bitwidth 16 -m m "$work_dir/load.raw" "$work_dir/load.mp3" >"$work_dir/load.err" 2>&1 &
-  fi
+  rm -f -- "$work_dir/load.mp3" "$work_dir/load.stop" "$work_dir/load.rc" "$work_dir/load.err"
+  (
+    runs=0
+    while ((runs == 0)) || [[ ! -e $work_dir/load.stop ]]; do
+      rc=0
+      if [[ $load_encoder == ffmpeg ]]; then
+        ffmpeg -nostdin -loglevel error -y -f s16le -ar "$load_rate" -ac 1 -i "$work_dir/load.raw" "$work_dir/load.mp3" >>"$work_dir/load.err" 2>&1 || rc=$?
+      else
+        lame --quiet -r -s "$((load_rate / 1000))" --bitwidth 16 -m m "$work_dir/load.raw" "$work_dir/load.mp3" >>"$work_dir/load.err" 2>&1 || rc=$?
+      fi
+      ((runs > 0)) || printf '%s\n' "$rc" >"$work_dir/load.rc"
+      runs=$((runs + 1))
+      ((rc == 0)) || break
+    done
+  ) &
   load_pid=$!
 }
 
-# load_encode_wait PREFIX: wait for the encode load_encode_start started; one that failed is UNKNOWN.
+# load_encode_wait PREFIX: once the window the step times has ended, stop the encodes
+# load_encode_start started, after the one that runs; a first encode that failed is UNKNOWN.
 load_encode_wait() {
-  local rc=0
+  local rc
   [[ -n $load_pid ]] || return 0
-  wait "$load_pid" || rc=$?
+  : >"$work_dir/load.stop"
+  wait "$load_pid" 2>/dev/null
   load_pid=
-  ((rc == 0)) && [[ -s $work_dir/load.mp3 ]] \
-    || unknown "${1}the encode that loads the pause as an ordinary session's end does ($load_encoder) failed (exit $rc): $(head -c 300 "$work_dir/load.err" 2>/dev/null | tr '\n' ' '), so the pause was timed without that load"
+  rc=$(cat "$work_dir/load.rc" 2>/dev/null)
+  [[ $rc == 0 && -s $work_dir/load.mp3 ]] \
+    || unknown "${1}the encode that loads the pause as an ordinary session's end does ($load_encoder) failed (exit ${rc:-none}): $(head -c 300 "$work_dir/load.err" 2>/dev/null | tr '\n' ' '), so the pause was timed without that load"
 }
 
 # test_span_cleanup: the exit of a step that runs the cleanup (session_guard), once the run changed
@@ -2399,7 +2413,17 @@ test_span_cleanup() {
       fi
       printf "FAIL: %s: cleanup: session %s opened during the run, on the pull request's build, which may summarize it, upload it to Drive and announce it on Envoy; with --unit the exit deletes nothing: delete it by hand (curl --request DELETE %s/api/sessions/%s), and its Drive folder if it has one\n" "$step" "$id" "$api" "$id"
     done
-    ((result == 1)) || note "$step: cleanup: /ws named no session of the run"
+    ((result == 1)) || note "$step: cleanup: /ws named no session of the run while it was subscribed; with --unit the exit lists none, so it sees no other"
+    return "$result"
+  fi
+  if ! api_status >/dev/null 2>&1; then
+    for id in "${ids[@]}"; do
+      [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${seen[$id]+x} ]] || continue
+      seen[$id]=1
+      printf "FAIL: %s: cleanup: the unit does not answer (GET /api/status), so the exit paused, listed and deleted nothing, and session %s of the run may remain: delete it by hand once the unit answers (curl --request DELETE %s/api/sessions/%s), and its Drive folder if it has one\n" "$step" "$id" "$api" "$id"
+      result=1
+    done
+    ((result == 1)) || note "$step: cleanup: the unit does not answer (GET /api/status), so whether a session of the run remains is not known; list them by hand once it answers"
     return "$result"
   fi
   if ! api_post /api/pause >/dev/null 2>&1; then
@@ -2497,6 +2521,14 @@ test_span_cleanup() {
   elif new_sessions; then
     for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
       [[ -z ${reported[$id]+x} ]] || continue
+      reported[$id]=1
+      # An ordinary session the run never named may be a person's merge, whose DELETE deletes the
+      # sessions merged into it too: the exit names it and gives no delete.
+      if [[ -z ${step_named[$id]+x} ]] && printf '%s\n' "${new_ordinary[@]}" | grep -Fqx -- "$id"; then
+        printf "FAIL: %s: cleanup: the unit lists session %s, no test session, that started during the run and that the run never named, so the exit leaves it: a person's merge or Drive restore makes one\n" "$step" "$id"
+        result=1
+        continue
+      fi
       printf 'FAIL: %s: cleanup: session %s of the run remains on the unit (GET /api/sessions lists it); delete it by hand: curl --request DELETE %s/api/sessions/%s\n' "$step" "$id" "$api" "$id"
       result=1
     done

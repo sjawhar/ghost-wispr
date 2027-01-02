@@ -1209,7 +1209,7 @@ def voice_session(session, t):
         if "merge-during-run" in SCENARIO:
             # A person's merge on the page as the step runs: an ordinary session, ended, that the
             # unit lists and /ws never names, dated as the earliest of its sources.
-            sessions.append({"id": "merged-1", "started_at": iso(t - 60000), "ends_at": t - 30000,
+            sessions.append({"id": "merged-1", "started_at": iso(t - 1000), "ends_at": t - 30000,
                              "segments": [segment, dict(segment)], "test": False})
         return True
 
@@ -3634,12 +3634,17 @@ done
 # 1.5 s, as the end's work of a slow unit holds the CPU.
 cat >"$root/bin/ffmpeg" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$GW_FAKE_STATE/encodes.log"
+printf '%s %s\n' "${0##*/}" "$*" >>"$GW_FAKE_STATE/encodes.log"
+if [[ ${GW_FAKE_SCENARIO:-} == *encode-fails* ]]; then
+  echo 'fake encoder: cannot encode' >&2
+  exit 1
+fi
 : >"$GW_FAKE_STATE/load-encoding"
 if [[ ${GW_FAKE_SCENARIO:-} == *end-work-slow* ]]; then sleep 1.5; else sleep 0.05; fi
 printf 'fake mp3\n' >"${!#}"
 rm -f -- "$GW_FAKE_STATE/load-encoding"
 EOF
+cp "$root/bin/ffmpeg" "$root/bin/lame"
 # python3 as the Pi runs it, but with clock-replace-*, the driver's clock is the fake's
 # (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
 # real one: the interpreter itself, which python_executable finds through the python3 on PATH, so
@@ -3869,6 +3874,23 @@ printf '\n' >"$root/empty-line-uuid"
 # driver_env DIR SCENARIO: the environment the driver runs in for that case.
 driver_env() {
   local path="$root/bin:$PATH"
+  # no-encoder and lame-only: a PATH of links to each command but ffmpeg (and, with no-encoder,
+  # lame), since the host's own may be on PATH.
+  if [[ $2 == *no-encoder* || $2 == *lame-only* ]]; then
+    local d e dirs=()
+    path="$1/bin-path"
+    if [[ ! -d $path ]]; then
+      mkdir -p "$path"
+      IFS=: read -ra dirs <<<"$root/bin:$PATH"
+      for d in "${dirs[@]}"; do
+        for e in "$d"/*; do
+          [[ -x $e && ! -d $e && ! -e $path/${e##*/} ]] || continue
+          [[ ${e##*/} != ffmpeg && ! (${e##*/} == lame && $2 == *no-encoder*) ]] || continue
+          ln -s "$e" "$path/${e##*/}"
+        done
+      done
+    fi
+  fi
   printf '%s\n' "PATH=$path" "GW_FAKE_STATE=$1/state" "GW_FAKE_DB=$1/ghost-wispr.db" "GW_FAKE_TEST_PID=$$" \
     "GW_FAKE_SCENARIO=$2" "GHOST_WISPR_DEPLOY_DIR=$1/deploy" "GHOST_WISPR_ASOUND_ROOT=$1/asound" "TMPDIR=$1/tmp" \
     "GHOST_WISPR_TIME_SCALE=$(scale_of "${1##*/}")"
@@ -5782,8 +5804,8 @@ expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
 expect_restored vendor-pass
 # Each pause of the pass ran the encode an ordinary session's end runs, as the recorder runs it;
 # a unit whose end's work holds the socket's close under it fails.
-[[ $(grep -c -- '-f s16le -ar 16000 -ac 1 -i ' "$root/vendor-pass/state/encodes.log" 2>/dev/null) == 40 ]] \
-  || check_failed "vendor-pass: the step ran $(grep -c . "$root/vendor-pass/state/encodes.log" 2>/dev/null) encodes of a session's end, want one at each of its 40 pauses"
+[[ $(grep -c -- '^ffmpeg -nostdin -loglevel error -y -f s16le -ar 48000 -ac 1 -i ' "$root/vendor-pass/state/encodes.log" 2>/dev/null) -ge 40 ]] \
+  || check_failed "vendor-pass: the step ran $(grep -c . "$root/vendor-pass/state/encodes.log" 2>/dev/null) encodes of a session's end, want at least one at each of its 40 pauses"
 expect_rc vendor-end-work-slow 1
 expect_line vendor-end-work-slow 'FAIL: pause-closes-vendors gptlive round 1: voice socket '
 expect_line vendor-end-work-slow 'remained open more than 500 ms after pause'
@@ -6298,6 +6320,13 @@ launch cancel-plain-resume long,asound,stop-rounds-2 yes -- $cancel_args
 # step runs at each pause (load_encode_start), the cancel waits 300 ms, which fails.
 # shellcheck disable=SC2086
 launch cancel-end-work-slow long,asound,stop-rounds-2,end-work-slow yes -- $cancel_args
+# The load encode's own paths: lame where the Pi has no ffmpeg; an encode that fails; no encoder.
+# shellcheck disable=SC2086
+launch cancel-lame-only long,asound,stop-rounds-2,lame-only yes -- $cancel_args
+# shellcheck disable=SC2086
+launch cancel-encode-fails long,asound,stop-rounds-2,encode-fails yes -- $cancel_args
+# shellcheck disable=SC2086
+launch cancel-no-encoder long,asound,stop-rounds-2,no-encoder yes -- $cancel_args
 # Exact duplicate output timing lines must still use the stronger chime-relative measurement.
 # shellcheck disable=SC2086
 launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
@@ -7702,10 +7731,20 @@ expect_load_case cancel
 # session for the run, where the unit opens one each time capture resumes.
 expect_test_span cancel playback-cancel 1
 expect_plain_resume cancel-plain-resume playback-cancel 'playback-cancel stop 1: '
-# Each stop ran the encode an ordinary session's end runs; a unit whose end's work holds the cancel
-# under it fails.
-[[ $(grep -c -- '-f s16le -ar 16000 -ac 1 -i ' "$root/cancel/state/encodes.log" 2>/dev/null) == 2 ]] \
-  || check_failed "cancel: the step ran $(grep -c . "$root/cancel/state/encodes.log" 2>/dev/null) encodes of a session's end, want one at each of its 2 stops"
+# Each stop ran the encode an ordinary session's end runs, at 48 kHz, one after another through the
+# window; a unit whose end's work holds the cancel under it fails.
+[[ $(grep -c -- '^ffmpeg -nostdin -loglevel error -y -f s16le -ar 48000 -ac 1 -i ' "$root/cancel/state/encodes.log" 2>/dev/null) -ge 2 ]] \
+  || check_failed "cancel: the step ran $(grep -c . "$root/cancel/state/encodes.log" 2>/dev/null) encodes of a session's end, want at least one at each of its 2 stops"
+expect_rc cancel-lame-only 0
+[[ $(grep -c -- '^lame --quiet -r -s 48 --bitwidth 16 -m m ' "$root/cancel-lame-only/state/encodes.log" 2>/dev/null) -ge 2 ]] \
+  || check_failed "cancel-lame-only: the step ran no lame encode at each of its 2 stops"
+expect_no_line cancel-lame-only 'ffmpeg'
+expect_rc cancel-encode-fails 2
+expect_line cancel-encode-fails "the encode that loads the pause as an ordinary session's end does (ffmpeg) failed (exit 1): fake encoder: cannot encode"
+expect_restored cancel-encode-fails
+expect_rc cancel-no-encoder 1
+expect_line cancel-no-encoder 'playback-cancel needs ffmpeg or lame on the Pi'
+expect_untouched cancel-no-encoder
 expect_rc cancel-end-work-slow 1
 expect_line cancel-end-work-slow "FAIL: playback-cancel: a stop's speech was heard at the rig microphone"
 expect_restored cancel-end-work-slow

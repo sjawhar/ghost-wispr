@@ -2355,9 +2355,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    in a test session, and no step reads a summary. One difference remains: an ordinary session's end
    also encodes its recording to MP3 and starts its refinement and summary, and a test session's end
    does not. So `playback-cancel` and `pause-closes-vendors`, which time what follows a pause, run
-   that encode on the Pi themselves as they send each pause (`ffmpeg -f s16le -ar RATE -ac 1`, or
-   `lame`, on as many samples as the capture span holds, at the unit's microphone rate), and wait
-   for it after the window they time; they refuse to run without `ffmpeg` or `lame`, and an encode
+   that encode on the Pi themselves from each pause until the window they time ends, one after
+   another (`ffmpeg -f s16le -ar 48000 -ac 1`, or `lame`, on as many samples as the capture span
+   holds, at the highest rate the unit records at, so each is at least the unit's own); they refuse to run without `ffmpeg` or `lame`, and an encode
    that fails is `UNKNOWN`. Before it changes anything, the step refuses a build without test sessions
    (`GET /api/openapi.json` lists no `test_session` on `POST /api/resume`). A session of one of the
    step's voice exchanges that is no test session fails the step once the voice first speaks, before
