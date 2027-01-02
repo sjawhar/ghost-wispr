@@ -39,6 +39,7 @@ func (s *solGatedSummary) Summarize(_ context.Context, _ string, text string) (s
 // older summary, superseded, must leave the summary status the newer attempt
 // owns as it is.
 func TestSol2SupersededSummaryDoesNotReleaseNewOwnersStatus(t *testing.T) {
+	runParallel(t)
 	db := openStore(t, "release.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)

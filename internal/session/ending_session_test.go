@@ -34,6 +34,7 @@ func expectPhase(t *testing.T, manager *Manager, what, want string, phase Phase)
 // whose join would end at once, at the close time, before it was made.
 // The end is held in the recorder, which it calls while it holds the claim.
 func TestTheMeetingPhaseNamesTheStateOfTheMeeting(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	recorder := &recorderMock{}
 	entered, release := blockFirstEnd(recorder)
@@ -75,6 +76,7 @@ func TestTheMeetingPhaseNamesTheStateOfTheMeeting(t *testing.T) {
 // asks. Before, one boolean answered both. The retry that writes the end is
 // the control: the meeting is then over.
 func TestAnEndThatFailedAfterTheRecordingClosedIsItsOwnPhase(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	recorder := &recorderMock{endErr: errors.New("encode the recording: no space left on device")}
 	manager := NewManager(store, recorder, nil, &hubMock{}, NewDetector(time.Hour), 0)
@@ -111,6 +113,7 @@ func TestAnEndThatFailedAfterTheRecordingClosedIsItsOwnPhase(t *testing.T) {
 // the support pull request and #347 lands second carries the test that
 // reaches it through ResumeCapture.
 func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
+	runParallel(t)
 	store := newStoreMock()
 	manager := NewManager(store, &recorderMock{}, nil, &hubMock{}, NewDetector(time.Hour), 0)
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
@@ -168,6 +171,7 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 // nor a Phase value, nor a name beginning with Phase. Phase.String, which
 // names them all, is the control: it must pass.
 func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
+	runParallel(t)
 	fset := token.NewFileSet()
 	paths, err := filepath.Glob("*.go")
 	if err != nil {
@@ -734,6 +738,7 @@ func isPhaseValue(values []ast.Expr) bool {
 // id ActiveSession names meanwhile is the control that one is claimed, and
 // the settled start, which MeetingPhase then names, is the control after.
 func TestAMeetingWhoseStartIsUnderWayNamesNoSession(t *testing.T) {
+	runParallel(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	held := false
 	recorder := &recorderMock{startHook: func() {
