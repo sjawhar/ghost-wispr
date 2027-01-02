@@ -60,17 +60,23 @@
 # agent join, and the agent must be in the list within the window; the driver then sends it the
 # leave request, and the list must drop it. The request is a clip the driver synthesizes with COMMAND
 # (--tts, or GHOST_WISPR_JOIN_TTS; espeak-ng --stdout by default), run as COMMAND TEXT, which must
-# print a WAV file: "Wispr, ask TITLE to join this meeting", with TITLE the agent's title in
-# Dispatch. On the Pi, which must have the ALSA loopback loaded (sudo modprobe snd-aloop), the unit
-# must record nothing, with capture paused; else the driver stops as UNKNOWN before any change. The
-# driver saves a copy of .env, writes .env with the microphone and the speaker on the loopback,
-# restarts the unit, and starts an ordinary session with a plain POST /api/resume, as a press of the
-# power button does. It plays the request into the microphone's side of the loopback, and a filler
-# clip that does not say the wake word each GHOST_WISPR_JOIN_FILLER_S seconds (45), so that the
-# unit's silence timeout does not end the meeting. Nothing plays aloud. After, also on a
-# failure, a signal, or the loss of the driver's connection, the Pi's side pauses capture; deletes
-# each session the run started, and its Drive folder, by id; writes .env back byte for byte;
-# restarts the unit; and reads it paused. Each of those steps that fails is a FAIL.
+# print a WAV file: "Whisper, ask TITLE to join this meeting", with TITLE the agent's title in
+# Dispatch. The name is spelt as it sounds: the unit sends Deepgram "Whisper" as the name's keyterm,
+# and its wake matcher takes "Whisper" before a comma or a request word such as "ask". On the Pi,
+# which must have the ALSA loopback loaded (sudo modprobe snd-aloop), the unit must record nothing,
+# with capture off (paused or listening), and the capture state it saved must start it paused; else
+# the driver stops as UNKNOWN before any change. The driver saves a copy of .env, writes .env with
+# the microphone and the speaker on the loopback, restarts the unit, and checks that it runs paused
+# with the meeting voice on. A plain POST /api/resume, as a press of the power button sends, turns
+# capture on; the unit opens an ordinary session once it hears words, so the driver plays a filler
+# clip that does not say the wake word into the microphone's side of the loopback until the unit
+# names the session (GHOST_WISPR_JOIN_OPEN_S seconds at most, 300; else a FAIL), and again each
+# GHOST_WISPR_JOIN_FILLER_S seconds (30), so that the unit's silence timeout does not end the
+# meeting. Then it plays the request. Nothing plays aloud. After, also on a failure, a signal, or
+# the loss of the driver's connection, the Pi's side pauses capture when the unit does not read
+# paused; deletes each session the run started, and its Drive folder, by id; stops the unit; writes
+# .env back byte for byte and the saved capture state as it found it; starts the unit; and reads it
+# paused. Each of those steps that fails is a FAIL.
 #
 # The window is 600 s unless --window says otherwise: it covers a Dispatch delivery, an agent's turn,
 # the unit's pointer interval and the agent's read.
@@ -173,9 +179,13 @@ poll_s=${GHOST_WISPR_JOIN_POLL_S:-5}
 # tell_agent's speech synthesizer, its words split on blanks, and the seconds between filler clips.
 read -r -a tts_command <<<"$tts"
 ((${#tts_command[@]} > 0)) || usage_error '--tts takes a command'
-filler_s=${GHOST_WISPR_JOIN_FILLER_S:-45}
+filler_s=${GHOST_WISPR_JOIN_FILLER_S:-30}
 { whole_number "$filler_s" && ((filler_s >= 1)); } \
   || usage_error "GHOST_WISPR_JOIN_FILLER_S is not a whole number of seconds, 1 or more: $filler_s"
+# The seconds the unit has to open a session on the filler after the resume.
+open_s=${GHOST_WISPR_JOIN_OPEN_S:-300}
+{ whole_number "$open_s" && ((open_s >= 1)); } \
+  || usage_error "GHOST_WISPR_JOIN_OPEN_S is not a whole number of seconds, 1 or more: $open_s"
 
 needed=(tailscale jq dispatch git base64 timeout)
 [[ -z $runs ]] || needed+=(gh)
@@ -544,28 +554,35 @@ stop_probe() {
 # ---- tell_agent's loopback ----
 
 # The Pi's side of tell_agent: the unit on the ALSA loopback, in an ordinary session, with no person.
+# It mirrors deploy/pi/accept-voice.sh's start_unit_run, resume_capture, wait_meeting, play_clip,
+# restore and join_cleanup, as they are on its agent-join step, and does not call them: that file
+# runs its checks when sourced, and those functions read its globals, so this driver cannot use them
+# from another host. It calls pi-lib.sh's durable_rename and google_access_token, the helpers the
+# steps share.
 # Its input: the two clips, each a line "ASK BASE64" and "FILLER BASE64" of a WAV file; then PLAY,
 # which plays the request clip, and END, which ends the run, as the end of the input does. It prints
 # one JSON line a step:
 #   unchanged {error}: it changed nothing, and stops;
 #   recording {session}: the unit runs with the microphone and the speaker on the loopback and
-#     records SESSION, which a plain POST /api/resume started, as a press of the power button does;
+#     records SESSION, which it opened on the filler after a plain POST /api/resume;
 #   played {clip, ms}: it played a clip, ask or filler, into the loopback in MS ms;
-#   error {error}: a step failed, and the cleanup follows;
+#   fail {error}: a check failed, and the cleanup follows;
+#   error {error}: the run cannot say, and the cleanup follows;
 #   cleanup {result, text}: a step of the cleanup, pass, note or fail;
 #   done {ok}: the cleanup ended; ok is false when one of its steps failed.
-# Before any change it reads that the unit records nothing and capture is paused, that the loopback
-# is loaded, the clips, and the sessions the unit lists, and it saves a copy of .env; only then does
-# it arm the EXIT trap that puts the unit back. It writes .env and restarts the unit as
-# deploy/pi/accept-voice.sh's start_unit_run does, through pi-lib.sh's durable_rename, and deletes
-# sessions and their Drive folders as its join_cleanup does. While it waits for PLAY or END it plays
-# the filler clip each FILLER_S seconds; past RUN_S seconds it ends the run itself. A driver that is
-# gone, or a signal, does not stop the cleanup: writes to the driver fail and nothing else, and the
-# end of the input, HUP, INT and TERM each end the run through the trap.
+# Before any change it reads that the unit records nothing and capture is off (paused or
+# listening), that the loopback is loaded, the capture state the unit saved (1 closed or 2
+# listening, both of which start paused), the clips, and the sessions the unit lists, and it saves a
+# copy of .env; only then does it arm the EXIT trap that puts the unit back. A plain resume opens
+# capture, not a session: the unit opens one once it hears words (session.Manager.ResumeCapture), so
+# the run plays the filler until the unit names the session it records. While it waits for PLAY or
+# END it plays the filler each FILLER_S seconds; past RUN_S seconds it ends the run itself. A driver
+# that is gone, or a signal, does not stop the cleanup: writes to the driver fail and nothing else,
+# and the end of the input, HUP, INT and TERM each end the run through the trap.
 read -r -d '' loopback_script <<'EOF'
 set -u -o pipefail
 trap '' PIPE
-filler_s=$1 run_s=$2
+filler_s=$1 run_s=$2 open_s=$3
 deploy_dir=${GHOST_WISPR_DEPLOY_DIR:-/opt/ghost-wispr}
 env_file=$deploy_dir/.env
 api=http://127.0.0.1:8080
@@ -575,13 +592,17 @@ speaker=GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1
 injection=plughw:CARD=Loopback,DEV=1
 drive_api=https://www.googleapis.com/drive/v3
 drive_scope=https://www.googleapis.com/auth/drive.file
-paused_filter='.capture_state == "paused" and .active_session_id == ""'
-capturing_filter='.capture_state == "capturing" and (.active_session_id | type == "string" and length > 0)'
+# accept-voice.sh's restart_seconds, event_timeout and drive_folder_wait_s.
+restart_s=120 event_s=60 drive_wait_s=120
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 say() { jq -cn --arg step "$1" "${@:2}" '$ARGS.named'; }
 unchanged() {
   say unchanged --arg error "$1"
   exit 0
+}
+failed() {
+  say fail --arg error "$1"
+  exit 1
 }
 error() {
   say error --arg error "$1"
@@ -595,37 +616,74 @@ step() {
 api_get() { curl -fsS --max-time 10 "$api$1"; }
 api_post() { curl -fsS --max-time 30 -X POST "$api$1" >/dev/null; }
 service() { systemctl --user "$@" "$unit"; }
-# status_is FILTER: /api/status answers and the jq FILTER is true of it; the session it records in
-# active.
-active=''
-status_is() {
-  local status
-  active=''
-  status=$(api_get /api/status 2>/dev/null) || return 1
-  active=$(jq -r '.active_session_id // "" | strings' <<<"$status" 2>/dev/null)
-  jq -e "$1" >/dev/null 2>&1 <<<"$status"
-}
-# wait_status SECONDS FILTER: until status_is FILTER, for at most SECONDS.
-wait_status() {
+# read_status: GET /api/status in status_json; 1, with status_json empty, when it does not answer.
+status_json=''
+read_status() { status_json=$(api_get /api/status 2>/dev/null); }
+# wait_answer SECONDS: until /api/status answers, for at most SECONDS (accept-voice.sh's
+# wait_for_status).
+wait_answer() {
   local deadline=$((SECONDS + $1))
-  until status_is "$2"; do
+  until read_status; do
     ((SECONDS < deadline)) || return 1
     sleep 0.5
   done
 }
+field() { jq -r "$1" <<<"$status_json" 2>/dev/null; }
+# database_of PID: the one database (*.db) process PID holds open.
+database_of() {
+  local fd target db=''
+  for fd in /proc/"$1"/fd/*; do
+    target=$(readlink -- "$fd" 2>/dev/null) || continue
+    case $target in
+      *.db)
+        [[ -z $db || $db == "$target" ]] || return 1
+        db=$target
+        ;;
+    esac
+  done
+  [[ -n $db ]] && printf '%s\n' "$db"
+}
+# capture_state_in DB [VALUE]: the capture state the unit saved in DB (capture_paused in app_state;
+# missing when it saved none), after it writes VALUE there when given.
+capture_state_in() {
+  python3 - "$@" <<'PY'
+import sqlite3
+import sys
 
-for command in aplay curl systemctl; do
+connection = sqlite3.connect(sys.argv[1], timeout=10)
+with connection:
+    if len(sys.argv) > 2:
+        connection.execute(
+            "INSERT INTO app_state(key, value) VALUES('capture_paused', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (sys.argv[2],),
+        )
+row = connection.execute("SELECT value FROM app_state WHERE key = 'capture_paused'").fetchone()
+connection.close()
+print("missing" if row is None else row[0])
+PY
+}
+
+for command in aplay curl python3 systemctl; do
   command -v "$command" >/dev/null || unchanged "the Pi has no $command"
 done
-status=$(api_get /api/status 2>&1) || unchanged "GET /api/status does not answer: $status"
-active=$(jq -r '.active_session_id // "" | strings' <<<"$status" 2>/dev/null)
-capture=$(jq -r '.capture_state // "" | strings' <<<"$status" 2>/dev/null)
+read_status || unchanged 'GET /api/status does not answer'
+active=$(field '.active_session_id // "" | strings')
+capture=$(field '.capture_state // "" | strings')
 [[ -z $active ]] || unchanged "the unit records $active: the run starts only while the unit records no session"
-[[ $capture == paused ]] || unchanged "capture is ${capture:-in no state}, not paused: the run starts only while it is paused"
+[[ $capture == paused || $capture == listening ]] \
+  || unchanged "capture is ${capture:-in no state}, not paused or listening: the run starts only while capture is off"
 cards=$(aplay -l 2>/dev/null)
 grep -q '^card [0-9]*: Loopback ' <<<"$cards" \
   || unchanged 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
 source "$deploy_dir/pi-lib.sh" 2>/dev/null || unchanged "cannot read $deploy_dir/pi-lib.sh"
+pid=$(service show --property=MainPID --value 2>/dev/null)
+[[ $pid =~ ^[0-9]+$ ]] && ((pid > 0)) || unchanged "$unit runs no main process"
+db=$(database_of "$pid") || unchanged "$unit holds no single database open"
+saved_state=$(capture_state_in "$db" 2>/dev/null) || unchanged "cannot read the saved capture state in $db"
+# 1 is closed, 2 listening: both restart paused. Any other starts the unit recording.
+[[ $saved_state == 1 || $saved_state == 2 ]] \
+  || unchanged "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 dir=$(mktemp -d) || unchanged 'cannot make a private directory'
 trap 'rm -rf -- "$dir"' EXIT
 for clip in ask filler; do
@@ -667,18 +725,23 @@ replace_env() {
   fi
 }
 # folder_of SESSION: the Drive folder the unit synced SESSION into, in folder, read before the
-# session is deleted. A unit that holds the Google identity its sync signs in with is waited on for
-# 120 s. It returns 0 with the folder, or with none when the unit has no identity; 1 when the session
-# cannot be read; 2 when the unit named no folder in that time.
-folder=''
+# session is deleted. A session the unit discarded as short, or a test session, is never synced, and
+# never says which. A unit that holds the Google identity its sync signs in with is waited on for
+# drive_wait_s. It returns 0 with the folder, or with none when the unit has no identity or never
+# syncs the session; 1 when the session cannot be read; 2 when the unit named no folder in that time.
+folder='' never=''
 folder_of() {
-  local deadline=$((SECONDS + 120)) detail
+  local deadline=$((SECONDS + drive_wait_s)) detail
   while :; do
-    folder=''
+    folder='' never=''
     detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
     folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
     valid_drive_id "$folder" && return 0
     folder=''
+    never=$(jq -r 'if .session.test_session == true then "a test session"
+      elif .session.status == "discarded" then "a session the unit discarded as short"
+      else empty end' <<<"$detail" 2>/dev/null)
+    [[ -z $never ]] || return 0
     [[ -r $credentials ]] || return 0
     ((SECONDS < deadline)) || return 2
     sleep 1
@@ -720,21 +783,23 @@ drive_delete() {
   drive_says="DELETE $drive_api/files/$1 answered ${code:-nothing}: $(head -c 200 "$dir/drive.out" 2>/dev/null | tr '\n' ' ')"
   return 1
 }
-# cleanup: pause capture; delete each session the unit lists and did not list before the run, and
-# the one the run recorded, with its Drive folder; read that the unit lists none of them; stop the
-# unit, write the saved .env back, start it, and read it paused, off the loopback's microphone. Each
+# cleanup: pause capture whenever the unit is not paused, which ends a session it records; delete
+# each session the unit lists and did not list before the run, and the one the run recorded, with
+# its Drive folder; read that the unit lists none of them; stop the unit; write the saved .env and
+# the saved capture state back; start it, and read it paused, off the loopback's microphone. Each
 # step prints its line and the next runs whatever happened. A saved copy that could not be written
 # back is kept, and named.
 session=''
 cleanup() {
-  local code=$? id ids=() left=() after folder_read pid environment keep=false
+  local code=$? id ids=() left=() after folder_read environment keep=false stopped=false value
   trap '' HUP INT TERM
-  if status_is true; then
-    if [[ -n $active ]]; then
+  if read_status; then
+    if jq -e '.paused == false' >/dev/null 2>&1 <<<"$status_json"; then
+      active=$(field '.active_session_id // "" | strings')
       if api_post /api/pause; then
-        step pass "capture paused (POST /api/pause), which ends $active"
+        step pass "capture paused (POST /api/pause)${active:+, which ends $active}"
       else
-        step fail 'POST /api/pause failed'
+        step fail 'POST /api/pause failed; the saved capture state written back below still makes the next start paused'
       fi
     fi
   else
@@ -759,7 +824,9 @@ cleanup() {
     if ((folder_read == 1)); then
       step fail "cannot read session $id (GET /api/sessions/$id), so the run does not know the Drive folder it synced into; look for it on Drive and delete it by hand with the Pi's own identity"
     elif ((folder_read == 2)); then
-      step fail "session $id named no Drive folder within 120 s, and the unit holds the Google identity its sync signs in with ($credentials): the sync may have made one since; look for it on Drive and delete it by hand"
+      step fail "session $id named no Drive folder within $drive_wait_s s, and the unit holds the Google identity its sync signs in with ($credentials): the sync may have made one since; look for it on Drive and delete it by hand"
+    elif [[ -z $folder && -n $never ]]; then
+      step note "session $id is $never, which the unit never syncs to Drive, so the run deleted no Drive folder"
     elif [[ -z $folder ]]; then
       step note "the unit holds no Google identity to sync with, and session $id names no Drive folder, so the run deleted none"
     elif drive_delete "$folder"; then
@@ -781,6 +848,7 @@ cleanup() {
     step fail "cannot list the unit's sessions (GET /api/sessions), so what the run left is not known"
   fi
   if service stop; then
+    stopped=true
     step pass "$unit stopped"
   else
     step fail "cannot stop $unit"
@@ -791,15 +859,22 @@ cleanup() {
     keep=true
     step fail "cannot put the saved copy back as $env_file; put back $saved by hand, then run systemctl --user restart $unit"
   fi
+  if [[ $stopped != true ]]; then
+    step fail "the saved capture state was not written back, because $unit did not stop"
+  elif value=$(capture_state_in "$db" "$saved_state" 2>/dev/null) && [[ $value == "$saved_state" ]]; then
+    step pass "the saved capture state is $saved_state again (capture_paused in $db)"
+  else
+    step fail "the saved capture state in $db is ${value:-unreadable}, want $saved_state"
+  fi
   if service start; then
     step pass "$unit started"
   else
     step fail "cannot start $unit"
   fi
-  if wait_status 120 "$paused_filter"; then
-    step pass '/api/status reads paused with no session after the restart'
+  if wait_answer "$restart_s" && jq -e '.paused == true' >/dev/null 2>&1 <<<"$status_json"; then
+    step pass '/api/status reads paused after the restart'
   else
-    step fail '/api/status does not read paused with no session within 120 s of the restart'
+    step fail "/api/status does not read paused after the restart: $(jq -c . <<<"${status_json:-null}" 2>/dev/null || printf 'no answer')"
   fi
   pid=$(service show --property=MainPID --value 2>/dev/null)
   if ! environment=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null); then
@@ -818,30 +893,62 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The unit on the loopback (start_unit_run, start_voice_run): .env with both settings, a restart, the
+# settings in the new process's environment, the voice on, and capture paused.
 {
   awk '$0 !~ /^[[:space:]]*(export[[:space:]]+)?(GHOST_WISPR_MIC_DEVICE|GHOST_WISPR_SPEAKER_DEVICE)=/' "$saved"
   printf '%s\n' "$mic" "$speaker"
-} | replace_env || error "cannot write $env_file"
-service restart || error "cannot restart $unit"
-wait_status 120 "$paused_filter" || error "$unit does not read paused with no session within 120 s of its restart"
+} | replace_env || failed "cannot write $env_file"
+service restart || failed "cannot restart $unit"
+wait_answer "$restart_s" || failed "$unit did not answer within $restart_s s of its restart"
 pid=$(service show --property=MainPID --value 2>/dev/null)
-environment=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null) || error "cannot read the environment of $unit (process ${pid:-none})"
+environment=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null) || failed "cannot read the environment of $unit (process ${pid:-none})"
 for setting in "$mic" "$speaker"; do
-  grep -Fqx -- "$setting" <<<"$environment" || error "$unit does not run with $setting"
+  grep -Fqx -- "$setting" <<<"$environment" || failed "$unit does not run with $setting"
 done
-api_post /api/resume || error 'POST /api/resume failed'
-wait_status 60 "$capturing_filter" || error 'the unit captures no session within 60 s of POST /api/resume'
-session=$active
-say recording --arg session "$session"
+voice_off=$(jq -r '[.warnings[]? | strings | select(startswith("The meeting voice is off: "))][0] // ""
+  | ltrimstr("The meeting voice is off: ")' <<<"$status_json" 2>/dev/null)
+if [[ -n $voice_off ]]; then
+  [[ $voice_off != *'not in this build'* ]] || error "this build refuses the voice: $voice_off"
+  failed "the meeting voice is off: $voice_off"
+fi
+jq -e '.paused == true' >/dev/null 2>&1 <<<"$status_json" || failed "$unit did not start paused"
 
 # play CLIP: play CLIP into the microphone's side of the loopback.
 play() {
   local started
   started=$(date +%s%3N)
   aplay -q -D "$injection" "$dir/$1.wav" 2>"$dir/aplay.err" \
-    || error "aplay could not play the $1 clip into $injection: $(tail -n 1 "$dir/aplay.err")"
+    || failed "aplay could not play the $1 clip into $injection: $(tail -n 1 "$dir/aplay.err")"
   say played --arg clip "$1" --argjson ms "$(($(date +%s%3N) - started))"
 }
+
+# A plain resume (resume_capture) opens capture; the unit opens the session once it hears words, so
+# the filler plays every FILLER_S seconds until it names one (wait_meeting, keep_speaking).
+api_post /api/resume || failed 'POST /api/resume failed'
+deadline=$((SECONDS + event_s))
+until read_status && jq -e '.capture_state == "capturing"' >/dev/null 2>&1 <<<"$status_json"; do
+  ((SECONDS < deadline)) || failed "capture: not capturing within $event_s s of POST /api/resume: $(jq -c . <<<"${status_json:-null}" 2>/dev/null)"
+  sleep 0.2
+done
+play filler
+spoke=$SECONDS
+deadline=$((SECONDS + open_s))
+while :; do
+  if read_status; then
+    session=$(field '.active_session_id // "" | strings')
+    [[ -z $session ]] || break
+  fi
+  ((SECONDS < deadline)) \
+    || failed "the unit opened no recorder session within $open_s s of the run playing the filler into the loopback"
+  if ((SECONDS - spoke >= filler_s)); then
+    play filler
+    spoke=$SECONDS
+  fi
+  sleep 0.5
+done
+say recording --arg session "$session"
+
 end=$((SECONDS + run_s))
 while :; do
   left=$((end - SECONDS))
@@ -881,7 +988,7 @@ loop_ended=false loop_unchanged=false loop_done=false loop_failed=false
 # SIGINT, so that an interrupted driver still reads the cleanup.
 start_loopback() {
   local command rfd wfd
-  command="setsid -w $(pi_bash "$loopback_script" "$filler_s" $((window * 2 + 900)))"
+  command="setsid -w $(pi_bash "$loopback_script" "$filler_s" $((window * 2 + 900)) "$open_s")"
   coproc LOOP {
     trap '' INT
     exec tailscale --socket="$socket" ssh "$pi_login" "$command" 2>"$work/loop.err"
@@ -926,9 +1033,9 @@ loop_next() {
 }
 
 # loop_handle: act on the line in loop_json, one that can come at any time: a filler played is
-# counted, a cleanup step printed, and done ends the Pi's side (loop_done); unchanged and error stop
-# the driver as UNKNOWN. It returns 0 for a line the caller waits for (recording, the request
-# played), 1 for one it took.
+# counted, a cleanup step printed, and done ends the Pi's side (loop_done); fail stops the driver as
+# a FAIL, and unchanged and error as UNKNOWN. It returns 0 for a line the caller waits for
+# (recording, the request played), 1 for one it took.
 loop_handle() {
   local result text
   case $loop_step in
@@ -936,6 +1043,7 @@ loop_handle() {
       loop_unchanged=true
       unknown "tell_agent: on the Pi, $(jq -r '.error' <<<"$loop_json"); the driver changed nothing"
       ;;
+    fail) fail "tell_agent: on the Pi, $(jq -r '.error' <<<"$loop_json")" ;;
     error) unknown "tell_agent: on the Pi, $(jq -r '.error' <<<"$loop_json")" ;;
     played)
       [[ $(jq -r '.clip' <<<"$loop_json") == filler ]] || return 0
@@ -1006,7 +1114,7 @@ stop_loopback() {
         loop_unchanged=true
         note "loopback: on the Pi, $(jq -r '.error' <<<"$loop_json"); the driver changed nothing"
         ;;
-      error)
+      fail | error)
         printf 'FAIL: loopback: on the Pi, %s\n' "$(jq -r '.error' <<<"$loop_json")" >&"$out_fd"
         loop_failed=true
         ;;
@@ -1392,16 +1500,16 @@ run_tell() {
   read_dispatch_agents
   check_dispatch_agent "$tell"
   [[ -n ${title[$tell]} ]] || refuse "agent session $tell has no title in Dispatch, which the request names"
-  make_clip ask "Wispr, ask ${title[$tell]} to join this meeting"
+  make_clip ask "Whisper, ask ${title[$tell]} to join this meeting"
   make_clip filler "$filler_text"
   printf 'MODE: loopback, no person: the driver plays a synthesized request into the ALSA loopback on the Pi, in an ordinary session it starts and deletes after, with a filler clip each %s s\n' "$filler_s"
   start_loopback
-  loop_take recording 600
+  loop_take recording $((open_s + 600))
   meeting=$(jq -r '.session // empty' <<<"$loop_json")
   [[ $meeting =~ $session_re ]] || unknown "tell_agent: the Pi's side names no session id it records: $meeting"
-  pass "loopback: the unit runs with its microphone and speaker on the ALSA loopback, and it records $meeting, which a plain POST /api/resume started"
+  pass "loopback: the unit runs with its microphone and speaker on the ALSA loopback, and it records $meeting, which it opened on the filler after a plain POST /api/resume"
   read_test_flag "$meeting"
-  [[ $test_flag == false ]] || unknown "tell_agent: the unit records $meeting as a test session, though a plain POST /api/resume started it"
+  [[ $test_flag == false ]] || unknown "tell_agent: the unit records $meeting as a test session, though it opened it on the filler after a plain POST /api/resume"
   read_listening || unknown "tell_agent: $list_error"
   ! listening "$tell" \
     || unknown "tell_agent: $tell is in the list of agents that listen to $meeting before the driver played its request, so the list cannot show the request"
