@@ -235,6 +235,17 @@ var bubbles sync.Map
 type bubbleRun struct {
 	unsure atomic.Bool // it kept one only by what the host took
 	near   atomic.Bool // and the bridge came near that one by itself
+	// endWatch ends the watch over how far the goroutines are behind the
+	// bubble's clock (bubbleOnce).
+	endWatch func()
+}
+
+// watchEnds ends that watch in the bubble of t. What a test does after it, it
+// must hold to a limit itself.
+func watchEnds(t testing.TB) {
+	if b, ok := bubbles.Load(t); ok {
+		b.(*bubbleRun).endWatch()
+	}
 }
 
 // judge notes in the run of t's bubble what it says of a limit (unsureOf).
@@ -688,9 +699,10 @@ const (
 	// (moment.after).
 	bubbleLate = 180 * time.Millisecond
 	// beatLate is bubbleLate for a test in which the call mix keeps its beat by
-	// the bubble's clock. The bridge makes up what a beat 100 ms late owes. The
-	// rest is room for the kernel, which wakes a thread late, and for what the
-	// tests compute meanwhile. What a later beat loses, onAMachine counts.
+	// the bubble's clock: one that falls 109 ms behind passes, and one of 110 ms
+	// does not. The bridge makes up what a beat 100 ms late owes. The rest is room
+	// for the kernel, which wakes a thread late, and for what the tests compute
+	// meanwhile. What a later beat loses, onAMachine counts.
 	beatLate    = 110 * time.Millisecond
 	bubbleSlice = 20 * time.Millisecond
 	// bubbleWatched is how far the bubble's clock may go. The watch keeps the
@@ -799,6 +811,20 @@ func keepsLimits(run func() (unsure, near bool)) bool {
 	return came <= bubbleTries/2
 }
 
+// lateSure is how much later than a limit the goroutines must be for one run to
+// show it: under load the kernel wakes a thread late now and then, and a hold of
+// 100 ms came to 119.
+const lateSure = 10 * time.Millisecond
+
+// lateSays tells whether late, how far the goroutines were behind the bubble's
+// clock, breaks limit, or does so by too little for one run to show it. Goroutines
+// that are that late each time fail all the same: no run of theirs is sure
+// (keepsLimits).
+func lateSays(late, limit time.Duration) (wrong, unsure bool) {
+	wrong = late >= limit+lateSure
+	return wrong, late >= limit && !wrong
+}
+
 // bubbleOnce is one run of a bubble. It tells what the run says (bubbleRun).
 func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) (isUnsure, near bool) {
 	t.Helper()
@@ -821,16 +847,21 @@ func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) (isUnsu
 				}
 			}
 		}()
-		// This cleanup is the first, so it runs after all of f's.
-		t.Cleanup(func() {
+		run.endWatch = sync.OnceFunc(func() {
 			close(quit)
 			<-done
 			look()
+		})
+		// This cleanup is the first, so it runs after all of f's.
+		t.Cleanup(func() {
+			run.endWatch()
 			late, at := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
 			all, _ := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return to - from })
 			judge(t, 0, late, all, limit)
+			wrong, unsure := lateSays(late, limit)
+			note(t, func() (bool, bool) { return unsure, unsure })
 			bubbles.Delete(t)
-			if late >= limit {
+			if wrong {
 				t.Errorf("%v into the test, its goroutines were %v behind the bubble's clock, as they computed or were in system calls for longer than it went on; want less than %v",
 					at, late, limit)
 			}
@@ -1180,6 +1211,18 @@ func TestTheHostsShareCountsATimeOnce(t *testing.T) {
 // a bridge that computes or is in a system call: what each beat of 20 ms has
 // for itself adds up, the clock's going on makes up for it after that beat, and
 // the host's share counts for nothing.
+func TestTheWatchIsSureOnlyWellPastItsLimit(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		late          time.Duration
+		wrong, unsure bool
+	}{{109 * ms, false, false}, {110 * ms, false, true}, {119 * ms, false, true}, {120 * ms, true, false}} {
+		if wrong, unsure := lateSays(tc.late, 110*ms); wrong != tc.wrong || unsure != tc.unsure {
+			t.Errorf("%v behind, limit 110ms: wrong %v, unsure %v; want %v, %v", tc.late, wrong, unsure, tc.wrong, tc.unsure)
+		}
+	}
+}
+
 func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
 	type beat struct{ own, host time.Duration }
 	every := func(n, beats int, own time.Duration) []beat {

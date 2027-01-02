@@ -1535,6 +1535,7 @@ func linkNextNotPong(t *testing.T, c *linkConn) call.Control {
 type linkBridge struct {
 	pi       *linkPi
 	md       *linkMetadata
+	relay    *lagRelay // to the Pi; nil on the kernel's sockets
 	link     *linkClient
 	api      *fakeAttendee
 	cal      *fakeCalendar
@@ -1563,6 +1564,7 @@ func newLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *link
 	t.Helper()
 	m := startMemLinkAs(t, linkPiName, hello)
 	r := newLinkBridgeTo(m.pi, m.md, evs...)
+	r.relay = m.relay
 	m.join(r.link)
 	return r
 }

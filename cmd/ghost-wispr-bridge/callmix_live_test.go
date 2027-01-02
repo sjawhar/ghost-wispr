@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -127,6 +128,18 @@ func (p *livePi) mix() []liveEntry {
 	return slices.DeleteFunc(p.entries(), func(e liveEntry) bool { return e.typ != "frame" || e.stream != call.StreamCallMix })
 }
 
+// mixFrames counts the frames of the call mix so far.
+func (p *livePi) mixFrames() (n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.got {
+		if p.got[i].typ == "frame" && p.got[i].stream == call.StreamCallMix {
+			n++
+		}
+	}
+	return n
+}
+
 // longestSilence gives the longest time with no message of the bridge from
 // its message at from until now, as the Pi would measure it (moment.after), and
 // when it began.
@@ -176,8 +189,9 @@ func onAMachine(mix []liveEntry, slack time.Duration, own func(from, to time.Dur
 	}
 	// When each frame was due on the bubble's clock. The bridge sends at once
 	// what a late beat owes, so of several frames that came together the last
-	// was due then, and each before it a beat earlier. The silence and Attendee's
-	// audio each keep a beat of their own.
+	// was due then, or up to half a beat later, and each before it a beat earlier.
+	// The silence and Attendee's audio each keep a beat of their own. A wait that
+	// is the same at each frame does not show here; hurried finds it.
 	due := make([]time.Time, len(mix))
 	for i := len(mix) - 1; i >= 0; i-- {
 		due[i] = mix[i].at
@@ -256,7 +270,8 @@ func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
 
 	// A second of audio, a second of silence and audio again, each on a beat of
 	// its own. The silence starts when the bridge sends its first frame, 50 ms
-	// late here, and a hold of 100 ms in it loses no frame.
+	// late here, and a hold of 100 ms in it loses no frame. At its 40th frame the
+	// bridge waits 120 ms, and starts the beat again itself.
 	start := time.Now()
 	var mix []liveEntry
 	for i := range 50 {
@@ -267,16 +282,19 @@ func TestOnAMachineALateBeatLosesItsFrames(t *testing.T) {
 		if i >= 25 {
 			e.host += 100 * ms
 		}
+		if i >= 40 {
+			e.at = e.at.Add(120 * ms)
+		}
 		mix = append(mix, e)
 	}
 	for i := range 50 {
-		mix = append(mix, liveEntry{moment: moment{at: start.Add(2053*ms + time.Duration(i)*mixBeat), host: 150 * ms}})
+		mix = append(mix, liveEntry{moment: moment{at: start.Add(2173*ms + time.Duration(i)*mixBeat), host: 150 * ms}})
 	}
 	out := onAMachine(mix, mixSlack, itself)
 	for _, tc := range []struct {
 		i    int
 		want time.Duration
-	}{{49, 980 * ms}, {50, 1117 * ms}, {74, 1597 * ms}, {75, 1717 * ms}, {79, 1717 * ms}, {80, 1717 * ms}, {81, 1737 * ms}, {99, 2097 * ms}, {100, 2097 * ms}, {103, 2113 * ms}} {
+	}{{49, 980 * ms}, {50, 1117 * ms}, {74, 1597 * ms}, {75, 1717 * ms}, {79, 1717 * ms}, {80, 1717 * ms}, {81, 1737 * ms}, {89, 1897 * ms}, {90, 2037 * ms}, {99, 2217 * ms}, {100, 2217 * ms}, {103, 2233 * ms}} {
 		if at := out[tc.i].at.Sub(start); at != tc.want {
 			t.Errorf("frame %d of audio, silence and audio came %v after the first, want %v", tc.i, at, tc.want)
 		}
@@ -353,8 +371,8 @@ func judgeMix(t *testing.T, mix []liveEntry, wrong func(mix []liveEntry) string)
 
 // mixSays gives what wrong says of the frames mix, and whether the run says
 // nothing of the bridge: wrong has nothing to say only because of what the host
-// took, or only if a beat may be mixSure too late. The bridge is near a limit if
-// twice its own time (own) would break it.
+// took, or only if a beat may be mixSure too late. It is near a limit in the
+// second case, and in the first if twice its own time (own) would break it.
 func mixSays(mix []liveEntry, own func(from, to time.Duration) time.Duration, wrong func(mix []liveEntry) string) (why string, unsure, near bool) {
 	if why = wrong(onAMachine(mix, mixSlack, own)); why != "" {
 		unsure = wrong(onAMachine(mix, mixSure, own)) == ""
@@ -364,6 +382,139 @@ func mixSays(mix []liveEntry, own func(from, to time.Duration) time.Duration, wr
 		return "", false, false
 	}
 	return "", true, wrong(onAMachine(mix, mixSlack, func(from, to time.Duration) time.Duration { return 2 * own(from, to) })) != ""
+}
+
+// beatClock is the machine's clock, in a bubble the bubble's, with the call mix's
+// beat in the test's hand. The beats come as they do in production until the test
+// gives one (give). From then on they come only so, and the bridge's clock goes on
+// by a beat with each, and not in between: one frame is due for each.
+type beatClock struct {
+	realClock
+	now   atomic.Pointer[time.Time] // nil until the test gives a beat
+	given chan struct{}
+}
+
+func newBeatClock() *beatClock { return &beatClock{given: make(chan struct{})} }
+
+func (c *beatClock) Now() time.Time {
+	if now := c.now.Load(); now != nil {
+		return *now
+	}
+	return time.Now()
+}
+
+func (c *beatClock) ticker(d time.Duration) (beats <-chan time.Time, stop func()) {
+	t, out, quit := time.NewTicker(d), make(chan time.Time), make(chan struct{})
+	go func() {
+		for {
+			var at time.Time
+			select {
+			case <-quit:
+				return
+			case at = <-t.C:
+			case <-c.given:
+				t.Stop()
+				at = c.Now()
+			}
+			select {
+			case <-quit:
+				return
+			case out <- at:
+			}
+		}
+	}()
+	return out, sync.OnceFunc(func() {
+		t.Stop()
+		close(quit)
+	})
+}
+
+// give gives the call mix a beat, once it has taken the last.
+func (c *beatClock) give() {
+	now := c.Now().Add(mixBeat)
+	c.now.Store(&now)
+	c.given <- struct{}{}
+}
+
+// hurried asks for mixHurried frames, hurriedTries times at most.
+const (
+	mixHurried   = 50
+	hurriedTries = 5
+)
+
+// hurried fails the test when the call mix needs limit or more for mixHurried
+// frames that come as fast as it takes them: give gives it what one frame needs,
+// once the last frame is at the Pi, and frames counts those at the Pi. On the
+// machine a bridge that needs longer for a frame than the frame lasts falls
+// behind for good. In a bubble it may not: if it waits 12 ms for each frame and
+// then has 12 ms for itself, the wait is over before the next frame is due, and
+// the clock does not show the rest. Here no time passes between two frames but
+// what the bridge needs, so both show. A bridge that needs too long for a frame
+// does so each time, so when only what the host took keeps the limit (unsureOf),
+// hurried asks again. It is the last of its test: the bubble's clock hardly goes
+// on here, so the watch over how far the bridge is behind it ends (watchEnds),
+// and so does the lag of the relay to the Pi.
+func hurried(t *testing.T, what string, limit time.Duration, relay *lagRelay, frames func() int, give func()) {
+	t.Helper()
+	relay.noLag.Store(true)
+	time.Sleep(200 * time.Millisecond) // the frames on their way come
+	watchEnds(t)
+	one := func() {
+		want, began := frames()+1, time.Now()
+		give()
+		// Nothing sleeps here for a bridge that waits for nothing.
+		for synctest.Wait(); frames() < want; synctest.Wait() {
+			if time.Since(began) > clockWaitLimit {
+				t.Fatalf("%s: no frame came in %v", what, clockWaitLimit)
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	one()
+	for try := 1; ; try++ {
+		from := momentNow()
+		for range mixHurried {
+			one()
+		}
+		now := momentNow()
+		waited, own, host := now.at.Sub(from.at), busyFor(t, from.host, now.host), now.host-from.host
+		if unsure, _ := unsureOf(waited, own, host, limit); unsure && try < hurriedTries {
+			continue
+		}
+		judge(t, waited, own, host, limit)
+		if took := waited + own; took >= limit {
+			t.Fatalf("%s: the call mix needed %v for %d frames that came as fast as it took them, want less than %v: it falls behind a frame every 20 ms",
+				what, took, mixHurried, limit)
+		}
+		return
+	}
+}
+
+// giveFrame gives the call mix Attendee's audio of one frame, two messages of 10 ms
+// received at at.
+func giveFrame(audio chan<- audioIn, nonce string, at time.Time) {
+	for range 2 {
+		audio <- *mixChunk(nonce, 1, callMixSamples/2, at)
+	}
+}
+
+// hurriedSilence is hurried for the silence that the call mix sends on its beat.
+func (r *liveRig) hurriedSilence(t *testing.T) {
+	t.Helper()
+	for range mixCatchUp { // after Attendee's audio the silence starts some beats later
+		r.clk.give()
+	}
+	hurried(t, "silence", mixHurried*mixBeat, r.relay, r.side.mixFrames, r.clk.give)
+}
+
+// hurriedAudio is hurried for Attendee's audio, with the beat beside it.
+func (r *liveRig) hurriedAudio(t *testing.T) {
+	t.Helper()
+	r.clk.give()
+	hurried(t, "Attendee's audio", mixHurried*mixBeat, r.relay, r.side.mixFrames, func() {
+		giveFrame(r.audio, r.nonce, r.clk.Now())
+		r.clk.give()
+	})
 }
 
 // framesIn gives how many of the frames mix came within [from, to], and how many
@@ -403,6 +554,7 @@ type lagRelay struct {
 	pi     *memnet.Listener
 	start  time.Time
 	frozen atomic.Bool
+	noLag  atomic.Bool // what comes from now on passes at once
 	done   chan struct{}
 
 	mu    sync.Mutex
@@ -431,7 +583,12 @@ func startLagRelay(t *testing.T, pi *memnet.Listener) *lagRelay {
 // for a while.
 func (r *lagRelay) freeze() { r.frozen.Store(true) }
 
-func (r *lagRelay) lag() time.Duration { return time.Since(r.start) / 250 }
+func (r *lagRelay) lag() time.Duration {
+	if r.noLag.Load() {
+		return 0
+	}
+	return time.Since(r.start) / 250
+}
 
 func (r *lagRelay) accept() {
 	for {
@@ -503,6 +660,8 @@ type liveRig struct {
 	api      *fakeAttendee
 	webhooks chan webhookEvent
 	audio    chan audioIn
+	clk      *beatClock // this and relay, the relay to the Pi, are nil on the kernel's sockets
+	relay    *lagRelay
 	side     *livePi
 	id       string
 	nonce    string
@@ -531,17 +690,19 @@ func (p *livePi) liveAt() time.Time {
 func startLiveRig(t *testing.T) *liveRig {
 	t.Helper()
 	m := startMemLink(t)
-	return startLiveRigOn(t, m.pi, m.md, m.join, io.Discard, nil)
+	clk := newBeatClock()
+	r := startLiveRigOn(t, clk, m.pi, m.md, m.join, io.Discard, nil)
+	r.clk, r.relay = clk, m.relay
+	return r
 }
 
-// startLiveRigOn starts the rig to the Pi pi, with md as the metadata
+// startLiveRigOn starts the rig on clk to the Pi pi, with md as the metadata
 // server, join to make the bridge's link dial them, and the bridge's log on
 // logTo. side serves the Pi's links; with nil the rig serves the first one
 // itself, as r.side. A rig on the kernel's sockets (callmix_socket_test.go)
 // reads the log and runs on the wall clock, outside a bubble.
-func startLiveRigOn(t *testing.T, pi *linkPi, md *linkMetadata, join func(*linkClient), logTo io.Writer, side piSide) *liveRig {
+func startLiveRigOn(t *testing.T, clk clock, pi *linkPi, md *linkMetadata, join func(*linkClient), logTo io.Writer, side piSide) *liveRig {
 	t.Helper()
-	clk := realClock{}
 	now := time.Now()
 	r := &liveRig{
 		pi: pi, api: newFakeAttendee(clk),
@@ -639,6 +800,9 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 			}
 			return ""
 		})
+
+		r.hurriedAudio(t)
+		r.hurriedSilence(t)
 	})
 }
 
@@ -728,5 +892,6 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 			t.Fatalf("frames of Attendee's audio on the link-up = %d, want 1: the message received before the link-up does not go on it", n)
 		}
 		holds("the audio at the Pi")
+		r.hurriedSilence(t)
 	})
 }

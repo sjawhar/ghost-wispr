@@ -333,13 +333,12 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
 		start := r.clk.Now()
 		held, released := make(chan moment, 1), make(chan moment, 1)
-		r.api.fail(func(a *fakeAttendee) {
-			a.chatHold = func(ctx context.Context) {
-				held <- momentNow()
-				<-ctx.Done()
-				released <- momentNow()
-			}
-		})
+		hold := func(ctx context.Context) {
+			held <- momentNow()
+			<-ctx.Done()
+			released <- momentNow()
+		}
+		r.api.fail(func(a *fakeAttendee) { a.chatHold = hold })
 		r.participant("spaces/s/devices/p1", "Person One")
 		heldAt := clockRecv(t, held, clockWaitLimit, "the join's consent notice")
 
@@ -368,7 +367,7 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 			gap = max(gap, times[i].after(t, times[i-1], 250*time.Millisecond))
 		}
 		judgeMix(t, mix, func(mix []liveEntry) string {
-			if n, _ := framesIn(mix, heldAt.at, releasedAt.at); gap >= 250*time.Millisecond || n < 200 {
+			if n, _ := framesIn(mix, heldAt.at, releasedAt.at.Add(-1)); gap >= 250*time.Millisecond || n < 200 {
 				return fmt.Sprintf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
 					releasedAt.at.Sub(heldAt.at), n, gap)
 			}
@@ -392,6 +391,23 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		if want := []string{"RATE samples_per_second=24000"}; !slices.Equal(rates, want) {
 			t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
 		}
+
+		// The same while the loop waits once more, on the notice of another join. As
+		// above, a fifth of the frames may be lost.
+		r.api.fail(func(a *fakeAttendee) { a.chatHold = nil })
+		r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
+		r.api.fail(func(a *fakeAttendee) { a.chatHold = hold })
+		r.participant("spaces/s/devices/p2", "Person Two")
+		clockRecv(t, held, clockWaitLimit, "the second join's consent notice")
+		next := r.clk.Now()
+		hurried(t, "Attendee's audio", mixHurried*mixBeat*5/4, r.relay, func() int { return r.side.framesOf(call.StreamCallMix) }, func() {
+			giveFrame(r.audio, r.nonce, next)
+			next = next.Add(mixBeat)
+		})
+		if len(released) > 0 {
+			t.Fatal("the second hold ended before its frames came: the test cannot show them during it")
+		}
+		clockRecv(t, released, clockWaitLimit, "the second held post to end")
 	})
 }
 

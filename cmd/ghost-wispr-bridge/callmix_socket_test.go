@@ -533,7 +533,7 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 	// The test serves every link-up, the one the chat check comes on and
 	// each one after a link ends, so the bridge always has a Pi.
 	s := serveSocketPi(t, pi)
-	startLiveRigOn(t, pi, md, func(l *linkClient) {
+	startLiveRigOn(t, realClock{}, pi, md, func(l *linkClient) {
 		l.pi.netDial, l.pi.metadata = sockets.dial, &http.Client{Transport: transport}
 	}, logs, s)
 
