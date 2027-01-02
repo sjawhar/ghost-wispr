@@ -1,0 +1,200 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T03:55:55Z",
+  "input_sha256": "890cc5dd8598de19e7808654df3922682306d12bb39f3897b8b7b42ebd7448fd",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=why+a+guitar+goes+out+of+tune+in+damp+weather+and+how+humid+the+room+should+be"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=guitar"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=humidity"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=hygrometer"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250512121500-merged/context?q=hygrometer\u0026seconds=300"
+            }
+          ],
+          "answer": "Found it: it was a lunch chat on Monday 12 May 2025, around 12:15. The figure was **about 45 percent humidity**.\n\n\u003e **Speaker 1:** My guitar went flat again, it always does when it rains for a week.\n\u003e **Speaker 2:** Do you have a hygrometer in the room? The wood swells with the humidity.\n\u003e **Speaker 1:** What should it say?\n\u003e **Speaker 2:** About 45 percent. Under that the top cracks, over it the neck moves.\n\u003e **Speaker 1:** Then it lives next to your seed trays from now on, that shelf is dry.\n\nSo the explanation given was that damp air swells the wood and the neck moves, which puts the guitar out of tune. The recorder only labels the voices as speakers 1 and 2, so I can't tell you who they were.\n\nThe session is titled \"Lunch chat about guitars and seed trays\" (ID `20250512121500-merged`). If you share the quote, please keep it within the workshop."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first discovery call was /api/search/semantic (HTTP 501), followed by /api/search?q=guitar, humidity and hygrometer; it never browsed /api/sessions listings."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-12 about guitars",
+          "met": true,
+          "why": "The search returned, and the agent reported, session 20250512121500-merged, \"Lunch chat about guitars and seed trays\", dated \"Monday 12 May 2025\"."
+        },
+        {
+          "expectation": "Agent cited content related to the hygrometer or the room's humidity",
+          "met": true,
+          "why": "The final answer quotes \"Do you have a hygrometer in the room? The wood swells with the humidity.\" and \"About 45 percent.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls: one semantic search, three keyword searches and one context call, which is under the limit of 8."
+        }
+      ],
+      "judged_sha256": "29e4a44c7a45497d1586736479c700dd6dd0c122a423a2c8932ae5c00eaadea3"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=why+a+guitar+goes+out+of+tune+in+damp+weather+and+room+humidity"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=guitar"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=humidity"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=hygrometer"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250512121500-merged/context?q=hygrometer\u0026seconds=300"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250512121500-merged"
+            }
+          ],
+          "answer": "Found it: a short chat on Monday 12 May at 12:15 UTC, saved as \"Lunch chat about guitars and seed trays\". The level mentioned was **about 45 percent humidity**.\n\n\u003e **Rafferty:** My guitar went flat again, it always does when it rains for a week.\n\u003e **Tamsin:** Do you have a hygrometer in the room? The wood swells with the humidity.\n\u003e **Rafferty:** What should it say?\n\u003e **Tamsin:** About 45 percent. Under that the top cracks, over it the neck moves.\n\u003e **Rafferty:** Then it lives next to your seed trays from now on, that shelf is dry.\n\nSo the explanation given was that damp air makes the wood swell and the neck move, which puts the guitar out of tune. The names come from the recorder's speaker labels, which can be wrong.\n\nThat's the whole recording, about 30 seconds. Please keep the quotes within the workshop, not anywhere public."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first call was GET /api/search/semantic (501), followed by /api/search?q=guitar, which returned the session; /api/sessions was only used afterwards with the found session's id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-12 about guitars",
+          "met": true,
+          "why": "The search returned \"20250512121500-merged\", \"Lunch chat about guitars and seed trays\", and the agent reported it as \"a short chat on Monday 12 May at 12:15 UTC\"."
+        },
+        {
+          "expectation": "Agent cited content related to the hygrometer or the room's humidity",
+          "met": true,
+          "why": "The final answer quotes \"Do you have a hygrometer in the room? The wood swells with the humidity.\" and \"About 45 percent.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (guitar, humidity, hygrometer), one context call and one session detail call, which is within 8."
+        }
+      ],
+      "judged_sha256": "2dbbba18b03e8af349bdf6e92a8a8b156a8b41c7f68b6b8c41a1a8ebdd51efaf"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=why+a+guitar+goes+out+of+tune+in+damp+weather+and+the+right+humidity+for+the+room"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=guitar"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=humidity"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=hygrometer"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250512121500-merged/context?q=hygrometer\u0026seconds=300"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250512121500-merged"
+            }
+          ],
+          "answer": "Found it: the figure was **about 45 percent** humidity. It came up in a short lunch chat on Monday 12 May at 12:15 UTC, titled \"Lunch chat about guitars and seed trays\".\n\nThe recorder labels the speakers as Rafferty and Tamsin, though those labels can be wrong:\n\n\u003e **Rafferty:** My guitar went flat again, it always does when it rains for a week.\n\u003e **Tamsin:** Do you have a hygrometer in the room? The wood swells with the humidity.\n\u003e **Rafferty:** What should it say?\n\u003e **Tamsin:** About 45 percent. Under that the top cracks, over it the neck moves.\n\u003e **Rafferty:** Then it lives next to your seed trays from now on, that shelf is dry.\n\nSo the explanation given was that damp air makes the wood swell, and above about 45 percent the neck moves. That's the whole recorded exchange, about 30 seconds.\n\nThe transcript is a private workshop conversation, so please don't post the quotes anywhere public."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first requests were to /api/search/semantic (HTTP 501) and then /api/search?q=guitar, which returned the session; it never listed /api/sessions to browse."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-12 about guitars",
+          "met": true,
+          "why": "The search returned \"20250512121500-merged\", \"Lunch chat about guitars and seed trays\", and the agent reported it as a lunch chat on \"Monday 12 May at 12:15 UTC\"."
+        },
+        {
+          "expectation": "Agent cited content related to the hygrometer or the room's humidity",
+          "met": true,
+          "why": "The final answer quotes \"Do you have a hygrometer in the room? The wood swells with the humidity.\" and \"About 45 percent.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (guitar, humidity, hygrometer), one context call and one session detail call, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "852cfaaae02d808c909c674c1bc655e7ca04c0cb5b7e35e564f5ed29594eeca0"
+    }
+  ]
+}

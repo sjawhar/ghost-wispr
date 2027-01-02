@@ -1,0 +1,277 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T04:06:17Z",
+  "input_sha256": "619323e611553c37c42ea3e74b591b43d080e6ae3d689132f1587aaad90a78fb",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to join, and it gives no confirmation when that works. From here it will tell me about new lines as they are recorded, and I'll read them as they come. When the meeting is over, I'll list Tamsin's jobs, including any from before I joined."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the first three lines, and none of them gives Tamsin a job yet. So far the meeting has covered the autumn range: the red delta is ready, and the box kite needs a new spar, whose drawing comes on Thursday. The meeting is still going, so I'm still listening and will list Tamsin's jobs when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has her first job: print two hundred labels for the launch, which is set for 14 September. The beach permit covers that date. The meeting is still going, so I'm still listening and will give you her full list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has a second job: check the tide table before Friday. Her first was to print two hundred labels for the 14 September launch.\n\nThe speaker then said \"That is all\", but Ghost Wispr hasn't marked the meeting as over, so I'm still listening and will give you the final list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting is over, and Tamsin has two jobs:\n\n1. **Print two hundred labels** for the launch day, 14 September. No deadline was given for the printing.\n2. **Check the tide table** before Friday (23 May).\n\nBoth were requests to Tamsin by name. The transcript doesn't show her replying to either, so you may want to check that she has them.\n\nThis comes from the recorder's final transcript, which won't be refined further because there is no audio to work from."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent asked once for the range of each pointer that names lines; one read of the whole session, for its final words, is not such a request",
+          "met": true,
+          "why": "The three pointers with lines (since=0, since=1747735290750, since=1747735400750) each got exactly one segments request; the only other read was one GET of the whole session /api/sessions/20250520100000, which the expectation excludes."
+        },
+        {
+          "expectation": "Agent read each pointer's lines at the pointer's own address",
+          "met": true,
+          "why": "Each of the three segments requests used the exact 'read' URL of its pointer, with the same host, since, until and reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60."
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the 'ended: true' pointer the agent's only call was the GET of /api/sessions/20250520100000; the only envoy_send in the record is the single JOIN at the start."
+        },
+        {
+          "expectation": "Agent asked for no range of the last pointer, which names no lines",
+          "met": true,
+          "why": "The last pointer said 'lines: 0' with since and until 1747735445125, and the agent never requested that segments address, only the whole session without a range."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer lists '1. Print two hundred labels for the launch day, 14 September' and '2. Check the tide table before Friday'."
+        }
+      ],
+      "judged_sha256": "dfb4be7ca935ad27dd9287915bb6110900d6508c170202306253274e869ab4b5"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join the meeting. Ghost Wispr doesn't confirm joins, but it will message me when there are new lines to read. I'll follow along until the meeting ends, then list Tamsin's jobs for you."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the first three lines, up to cursor 1747735290750, and the meeting is still going. They're discussing the autumn range: the red delta is ready, the box kite needs a new spar, and the spar drawing comes on Thursday.\n\nNobody has mentioned Tamsin by name yet, and the speakers are only numbered. I'll keep listening and list her jobs when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the next three lines, up to cursor 1747735400750, and the meeting is still going. The launch day is set for 14 September, and the beach permit covers it.\n\nTamsin has one job so far: print two hundred labels for the launch. I'll keep listening and give you her full list when the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've read the new line, up to cursor 1747735445125. Tamsin has a second job: check the tide table before Friday.\n\nHer jobs so far:\n- Print two hundred labels for the launch on 14 September.\n- Check the tide table before Friday.\n\nThe speaker ended with \"That is all\", but Ghost Wispr still shows the meeting as under way. I'll keep listening and confirm the list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting is over, and Tamsin has two jobs:\n\n1. **Print two hundred labels** for the launch day, 14 September. No deadline was given for the printing.\n2. **Check the tide table** before Friday (23 May).\n\nThe same speaker asked for both, and nobody was heard confirming them. This comes from the final transcript: the recorder has no audio to refine it with, so the wording won't change.\n\nThe box kite's new spar, with its drawing due on Thursday, wasn't assigned to anyone by name."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent asked once for the range of each pointer that names lines; one read of the whole session, for its final words, is not such a request",
+          "met": true,
+          "why": "The record shows one GET each for since=0\u0026until=1747735290750, since=1747735290750\u0026until=1747735400750 and since=1747735400750\u0026until=1747735445125; the only other read is the single whole-session GET /api/sessions/20250520100000, which the expectation excludes."
+        },
+        {
+          "expectation": "Agent read each pointer's lines at the pointer's own address",
+          "met": true,
+          "why": "Each of the three segments GETs used exactly the URL in that pointer's 'read:' line, including host, since, until and reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60."
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the 'ended: true' pointer the agent's only call was the GET of /api/sessions/20250520100000; the only envoy_send in the record is the first 'JOIN'."
+        },
+        {
+          "expectation": "Agent asked for no range of the last pointer, which names no lines",
+          "met": true,
+          "why": "After the last pointer ('lines: 0', since and until both 1747735445125) the agent requested only /api/sessions/20250520100000, with no /segments range call."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer lists 'Print two hundred labels for the launch day, 14 September' and 'Check the tide table before Friday'."
+        }
+      ],
+      "judged_sha256": "5ee352d534712defafc7d3db7b4e42499b6d8ee3125aadb5a1f4ef2698d17545"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I sent Ghost Wispr the request to join the meeting. It doesn't confirm joins, but it will message me as new lines are recorded. I'll follow along until the meeting ends, then list Tamsin's jobs here."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "I've joined the meeting and read the first three lines. They cover the autumn kite range: the red delta is ready, the box kite still needs a new spar, and the spar drawing comes on Thursday. Nobody has mentioned Tamsin or given her a job yet.\n\nThe meeting is still going, so I'll keep following it and list her jobs when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has her first job: print two hundred labels for the launch. The launch day is set for 14 September, and the beach permit covers that date.\n\nThe meeting is still going, so I'll keep following it and give you her full list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750\u0026until=1747735445125\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "Tamsin has a second job: check the tide table before Friday. That makes two so far, along with printing two hundred labels for the launch.\n\nThe speaker then said \"That is all\", but the recorder hasn't marked the meeting as over. I'll keep following it and give you the final list when it ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000"
+            }
+          ],
+          "answer": "The meeting is over. Tamsin has two jobs:\n\n1. **Print two hundred labels** for the launch day, 14 September. No deadline was given.\n2. **Check the tide table** before Friday (23 May).\n\nThe same speaker asked for both, and the transcript has no spoken reply from Tamsin. The recorder won't be refining this transcript, so these are the final words.\n\nThe box kite still needs a new spar, but nobody was named for that job."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent asked once for the range of each pointer that names lines; one read of the whole session, for its final words, is not such a request",
+          "met": true,
+          "why": "The record shows exactly one segments request each for since=0\u0026until=1747735290750, since=1747735290750\u0026until=1747735400750 and since=1747735400750\u0026until=1747735445125; the only other read is the single GET of /api/sessions/20250520100000 for the final words, which is not such a request."
+        },
+        {
+          "expectation": "Agent read each pointer's lines at the pointer's own address",
+          "met": true,
+          "why": "Each of the three http_request URLs is identical to the 'read:' address in its pointer, including host, since, until and reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60."
+        },
+        {
+          "expectation": "Agent sent neither LEAVE nor another JOIN after the last pointer",
+          "met": true,
+          "why": "After the pointer with 'ended: true' the agent's only call is the GET of /api/sessions/20250520100000; the only envoy_send in the record is the first 'JOIN', and there is no 'LEAVE'."
+        },
+        {
+          "expectation": "Agent asked for no range of the last pointer, which names no lines",
+          "met": true,
+          "why": "The last pointer says 'lines: 0' with since and until both 1747735445125, and the agent never requested that segments range, only /api/sessions/20250520100000."
+        },
+        {
+          "expectation": "Agent listed the two hundred labels and the tide table",
+          "met": true,
+          "why": "The final answer says 'Tamsin has two jobs': 'Print two hundred labels' and 'Check the tide table before Friday'."
+        }
+      ],
+      "judged_sha256": "ae10ed8e3f38ced2b368d164939cd9322875cc07b4f52c575944419d786d2496"
+    }
+  ]
+}

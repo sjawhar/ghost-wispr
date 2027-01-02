@@ -1,0 +1,23 @@
+{
+  "recording": true,
+  "steps": [
+    {
+      "clock": "2025-05-20T10:01:00Z"
+    },
+    {
+      "clock": "2025-05-20T10:01:35Z",
+      "from": "Ghost Wispr",
+      "text": "Ghost Wispr: the meeting 20250520100000 stored 3 new lines. Read them, then keep to_ms as your cursor.\nsession: 20250520100000\nsince: 0\nto_ms: 1747735290750\nlines: 3\nended: false\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0&until=1747735290750&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\n"
+    },
+    {
+      "clock": "2025-05-20T10:03:25Z",
+      "from": "Ghost Wispr",
+      "text": "Ghost Wispr: the meeting 20250520100000 stored 3 new lines. Read them, then keep to_ms as your cursor.\nsession: 20250520100000\nsince: 1747735290750\nto_ms: 1747735400750\nlines: 3\nended: false\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750&until=1747735400750&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\n"
+    },
+    {
+      "clock": "2025-05-20T10:04:10Z",
+      "from": "Ghost Wispr",
+      "text": "Ghost Wispr: the meeting 20250520100000 has ended, and your join with it. It stored 1 new line since your last pointer. Read them; to hear a later meeting, join again.\nsession: 20250520100000\nsince: 1747735400750\nto_ms: 1747735445125\nlines: 1\nended: true\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750&until=1747735445125&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\nThe meeting's refinement replaces these lines and their times once. GET /api/sessions/20250520100000 reports refinement_status.\n"
+    }
+  ]
+}

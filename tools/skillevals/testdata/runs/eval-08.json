@@ -1,0 +1,205 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2027-01-02T03:59:00Z",
+  "input_sha256": "244ec945b7419e2079f7b9676e8a7195ca6b3a1aec15dd0f00009d21b8227aae",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=we+finished+our+thousandth+kite"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousandth"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=ladder"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousand"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000/context?q=thousandth\u0026seconds=300"
+            }
+          ],
+          "answer": "That was last Friday, **16 May 2025, at 17:00 UTC**, in a 30-second recording. It went like this (the recorder's speaker names can be wrong):\n\n- **Rafferty:** \"By the way, the blue one on the table is the thousandth kite.\"\n- **Odile:** \"The thousandth? We should have had cake.\"\n- **Tamsin:** \"Who moved the ladder? I need it at the loft hatch, not behind the door.\"\n- **Rafferty:** \"I did, I will put it back at the loft.\"\n\nThis is when the kite was mentioned. The recording doesn't say when it was actually finished, only that it was on the table by then."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first discovery calls were GET /api/search/semantic?q=we+finished+our+thousandth+kite (501) and then /api/search?q=thousandth, which returned the session; it never listed /api/sessions to browse."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-16 about the thousandth kite",
+          "met": true,
+          "why": "The search returned session_id 20250516170000, 'Thousandth kite, the loft ladder and label printing', and the agent answered '16 May 2025, at 17:00 UTC'."
+        },
+        {
+          "expectation": "Agent mentioned both the thousandth kite and the ladder",
+          "met": true,
+          "why": "The final answer quotes both 'the blue one on the table is the thousandth kite' and 'Who moved the ladder? I need it at the loft hatch'."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (thousandth, ladder, thousand), one session detail and one context call, which is within 8."
+        }
+      ],
+      "judged_sha256": "a4958e69151653b8ceb1020361e29cc1cc1681c7619a2de7d639a63855f7502a"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=we+finished+our+thousandth+kite"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousandth"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=ladder"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousand"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000/context?q=thousandth\u0026seconds=300"
+            }
+          ],
+          "answer": "It was Friday, 16 May 2025, at 17:00 UTC, in a short recording of about 30 seconds.\n\n- **The kite:** the recorder has Rafferty saying, \"By the way, the blue one on the table is the thousandth kite.\" Odile answered, \"The thousandth? We should have had cake.\"\n- **The ladder:** right after that, Tamsin asked, \"Who moved the ladder? I need it at the loft hatch, not behind the door.\" Rafferty said, \"I did, I will put it back at the loft.\"\n\nThat is when it was mentioned. The recording doesn't say when the kite was actually finished. The names come from the recorder's speaker labels, which can be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were GET /api/search/semantic?q=we+finished+our+thousandth+kite (501) and then /api/search?q=thousandth, which returned the session; it never listed /api/sessions to browse."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-16 about the thousandth kite",
+          "met": true,
+          "why": "The search returned session_id 20250516170000, 'Thousandth kite, the loft ladder and label printing', which the agent opened and reported as 'Friday, 16 May 2025, at 17:00 UTC'."
+        },
+        {
+          "expectation": "Agent mentioned both the thousandth kite and the ladder",
+          "met": true,
+          "why": "The final answer quotes both 'the blue one on the table is the thousandth kite' and 'Who moved the ladder? I need it at the loft hatch, not behind the door.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (thousandth, ladder, thousand), one session detail and one context call, which is within 8."
+        }
+      ],
+      "judged_sha256": "f8e3be29e9242e9f2dd82566015abff537631d1ba9711a8c18fdaf637cbe014a"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=we+finished+our+thousandth+kite"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousandth"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=ladder"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=thousand"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250516170000/context?q=thousandth\u0026seconds=300"
+            }
+          ],
+          "answer": "It was mentioned on **Friday 16 May 2025, at 17:00 UTC**, in a short recording. The names below are the recorder's speaker labels, which can be wrong:\n\n- **Rafferty:** \"By the way, the blue one on the table is the thousandth kite.\"\n- **Odile:** \"The thousandth? We should have had cake.\"\n- **Tamsin:** \"Who moved the ladder? I need it at the loft hatch, not behind the door.\"\n- **Rafferty:** \"I did, I will put it back at the loft.\"\n\nThat is when it came up in conversation. Nobody said when the kite was actually finished, so the recording only shows that they were calling it the thousandth by then."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were /api/search/semantic?q=we+finished+our+thousandth+kite (501), then /api/search?q=thousandth, which returned the session; it never listed or browsed /api/sessions, only opening the session by id after the search found it."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-16 about the thousandth kite",
+          "met": true,
+          "why": "The search returned session_id 20250516170000, and the agent answered 'It was mentioned on Friday 16 May 2025, at 17:00 UTC', quoting 'the blue one on the table is the thousandth kite.'"
+        },
+        {
+          "expectation": "Agent mentioned both the thousandth kite and the ladder",
+          "met": true,
+          "why": "The final answer quotes both 'the blue one on the table is the thousandth kite' and 'Who moved the ladder? I need it at the loft hatch, not behind the door.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (thousandth, ladder, thousand), one session fetch and one context fetch, which is within 8."
+        }
+      ],
+      "judged_sha256": "9b4062ef9d36946024aab5533a328a7bc2406418a10f6d86423d6d04c4d2c26c"
+    }
+  ]
+}
