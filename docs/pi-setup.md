@@ -3004,6 +3004,121 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     start of this section, in place of a checkout of the commit the Pi runs, and run the same
     command before and after the Pi updates.
 
+## Accept an agent's join
+
+`deploy/pi/accept-agent-join.sh` is the driver of the check `c-agent-joins`: real agent sessions,
+each asked through Dispatch, join a meeting that the unit records, read its lines from the unit's
+API, and leave. It runs on a tailnet member device, not on the Pi, from the root of a Ghost Wispr
+checkout at the commit the driver comes from, with `dispatch` signed in as a session whose
+credential may send to an agent (the person scope), and `gh` signed in. It needs `tailscale`,
+`jq`, `dispatch`, `git`, `base64` and `timeout` on the device, `gh` for `--runs`, and a speech
+synthesizer for `--tell-agent` (`espeak-ng` unless `--tts` names another).
+It reaches the unit through Tailscale SSH as `ghost-wispr`, on the socket of the device's own
+`tailscaled`, and reads the unit's API on the Pi's loopback and the unit's journal there
+(`sudo -n journalctl`, whose lines the Pi filters to the segments reads). It prints ids, counts and
+times, never a word of the meeting: it reads each range to a discard on the Pi, and of
+`GET /api/sessions/ID` it takes only the test session flag, which `jq` on the Pi picks out.
+
+```bash
+git fetch origin
+GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock GHOST_WISPR_JOIN_AGENTS=agents.json \
+  bash deploy/pi/accept-agent-join.sh --runs 3
+```
+
+The agents file is JSON, and stays out of the checkout: it names private sessions and commands.
+
+```json
+{"catalog": {"repo": "OWNER/REPO", "path": "PATH/marketplace.json", "plugin": "ghost-wispr", "pin": "SHA"},
+ "agents": [{"session": "ID", "group": "NAME", "exec": ["COMMAND", "ARG"]}],
+ "control": {"session": "ID", "exec": ["COMMAND", "ARG"]}}
+```
+
+- `catalog` is the plugin catalog that installs the skill: its repository, the path of its catalog
+  file, the skill's plugin there, and the commit of this repository it must pin.
+- `agents` are the nine agent sessions, three in each of three groups, one group for each place the
+  sessions run, each by its Dispatch session id. That id is its Envoy session id, which the unit
+  keeps as the joined agent and logs as the reader. Each session must have started after the
+  catalog's pin moved: the driver reads the start from the id, a version 7 UUID.
+- `control` is one agent session without the skill.
+- `exec` runs one shell command in the session's own environment, the environment and working
+  directory of the agent session's own process: the driver adds the command as one more argument.
+  A plain `["ssh", "HOST"]` is not that: a fresh ssh login reads the login's environment and
+  directory, not the session's, so the `GHOST_WISPR_HOST` and `omp skill list` preconditions would
+  read another environment. Use a command that runs its argument with the session process's
+  environment (`/proc/PID/environ`) in its directory, as the driver runs `agent-probe` with the
+  unit's.
+
+The driver names both revisions (`REVISIONS: driver R unit C`), then reads four preconditions and
+stops before it asks any agent anything if one fails: each session, the control session too,
+prints `GHOST_WISPR_HOST` as `https://` and `PI_HOST`; the catalog pins the plugin at the `pin`
+commit, each session started after that, and each lists `ghost-wispr` in `omp skill list` (the
+control session must not); the unit runs a commit that holds the driver's commit; and the unit
+records a meeting that is not a test session, whose list of joined agents answers. So run it during
+a meeting that people hold, not a test recording.
+
+Then the control, in both directions. The driver's own test Envoy session (`ghost-wispr
+agent-probe` on the unit, as the unit runs it) sends the voice `JOIN`; the list must show it, the
+journal must show the range the driver reads as that session, and the list must drop it after its
+`LEAVE`, or the check stops. Then the control session gets the join request, and for the whole
+window neither the list nor the journal may show it, while the journal shows a read the driver
+makes as a marker reader of its own. Each run then sends each of the nine "Join Ghost Wispr, we're
+doing stuff"; each must be in the list of agents that still listen, and the journal must hold a
+segments read of the meeting with its session id as the reader. Then each gets "Leave Ghost
+Wispr", and the list of agents that still listen must drop it. The window for each wait is 600 s,
+or `--window SECONDS`.
+
+The `tell_agent` part runs once, with no person: the driver plays the request into the Pi's ALSA
+loopback. The Pi must have the loopback loaded (`sudo modprobe snd-aloop`, as in "Inject speech for
+acceptance") and `aplay`, `curl`, `python3` and `systemctl`. The unit must record nothing, with
+capture off (paused, or the paused listener), and the capture state it saved (`capture_paused`) must
+be 1 or 2, on which a restart starts paused. Otherwise the driver stops as `UNKNOWN` and changes
+nothing.
+
+```bash
+GHOST_WISPR_TAILSCALE_SOCKET=/path/to/tailscaled.sock \
+  bash deploy/pi/accept-agent-join.sh --tell-agent SESSION
+```
+
+The driver makes two clips on the device with `--tts COMMAND` (or `GHOST_WISPR_JOIN_TTS`;
+`espeak-ng --stdout` by default), which it runs as `COMMAND TEXT` and which must print a WAV file:
+the request, "Whisper, ask TITLE to join this meeting", with the title that Dispatch gives the
+session, and a filler clip with no wake word. The request spells the name as it sounds: the unit
+sends Deepgram "Whisper" as the name's keyterm, and its wake matcher takes "Whisper" before a comma
+or a request word such as "ask". No synthesizer has run this on a unit yet, so the first run on the
+Pi shows whether the one you use says the name so that the unit hears it.
+
+On the Pi it saves a copy of `.env`, writes `.env` with the microphone and the speaker on the
+loopback (`GHOST_WISPR_MIC_DEVICE=Loopback`,
+`GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1`), restarts the unit, and checks
+that it runs with both settings and starts paused with the meeting voice on. A voice that is off
+because the build lacks its engine is `UNKNOWN`; off for any other reason, a `FAIL` that names the
+reason. Then a plain `POST /api/resume`, as a press of the power button sends, turns capture on. The
+unit opens an ordinary session only once it hears words, so the Pi's side plays the filler into the
+microphone's side of the loopback (`plughw:CARD=Loopback,DEV=1`), again every 30 s
+(`GHOST_WISPR_JOIN_FILLER_S`), until the unit names the session it records. A unit that opens none
+within 300 s (`GHOST_WISPR_JOIN_OPEN_S`) is a `FAIL`. Then it plays the request and waits for the
+session in the list; then it sends the session the leave request, and the list must drop it. Until
+then the filler plays every 30 s, so that the unit's silence timeout does not end the meeting.
+Nothing plays aloud. The output names the mode (`MODE: loopback`) and gives counts and times, never
+the words of a clip.
+
+After the check, and also after a failure, an interrupt or a lost connection to the Pi, the Pi's
+side puts the unit back: it pauses capture (`POST /api/pause`) whenever the unit does not read
+paused; deletes each session the run started, and its Drive folder with the Pi's own Google
+identity, by id, and no other session (a session the unit discarded as short, or a test session,
+has no Drive folder, which is a `NOTE`); stops the unit; writes `.env` back byte for byte and the
+saved capture state as it found it; starts the unit; and reads it paused, off the loopback's
+microphone. It prints each step on a `loopback: cleanup:` line. A step that fails is a `FAIL`, whose
+line says what to put back by hand. A driver that lost its connection cannot print those lines:
+then read `.env`, the capture state and the sessions on the Pi.
+
+Each run prints `PASS`, `FAIL`, `UNKNOWN`, `REFUSED` and `NOTE` lines and one `RESULT` line. Exit
+status: 0 all passed, 1 a check failed (a step of the `tell_agent` cleanup too) or the driver
+refused to start, 2 `UNKNOWN`, 130 interrupted.
+A meeting that ends during the controls or the runs, or between two runs, is `UNKNOWN`: the joins
+the driver asked for were for that meeting. When the driver stops early, it sends each session it
+asked to join the leave request, and its test Envoy session sends `LEAVE`.
+
 ## Accept slice 1
 
 Run the acceptance driver from a tailnet member device, in a Ghost Wispr checkout, after the
