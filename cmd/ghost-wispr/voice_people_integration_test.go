@@ -26,7 +26,7 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 		case "GET /api/v2/users":
 			// Dispatch lists people sorted by email; name is null until a sign-in supplies one.
 			_, _ = w.Write([]byte(`{"items":[{"login":"finch@example.test","name":"Avery Finch"},{"login":"morgan@example.test","name":null},{"login":"stone@example.test","name":"Avery Stone"}],"total":3,"limit":200,"offset":0}`))
-		case "POST /api/v2/issues/ABC-1/asks":
+		case "POST /api/v2/asks":
 			var body struct {
 				AskedOf string `json:"asked_of"`
 			}
@@ -90,7 +90,7 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 					_, _ = w.Write([]byte(`{"items":[{"login":"shah@example.test","name":null}],"total":1,"limit":200,"offset":0}`))
 					return
 				}
-				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/issues/ABC-1/asks" {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/asks" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}
 				w.WriteHeader(http.StatusCreated)

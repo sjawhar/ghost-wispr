@@ -50,6 +50,10 @@ func gone(err error) bool {
 	return errors.As(err, &h) && (h.Code == "POST_DELETED" || h.Status == http.StatusNotFound && strings.HasSuffix(h.Code, "NOT_FOUND"))
 }
 
+// movedOn are the refusals of an act whose words, documents or earlier answer
+// changed after they were read.
+var movedOn = []string{"ASK_EDITED", "ASK_ANSWER_CHANGED", "REVIEW_VERSION_MOVED", "APPROVAL_REQUEST_MOVED"}
+
 type writeCallKey struct{}
 
 // sendWrite repeats a write whose result is unclear under the same key.
@@ -84,7 +88,7 @@ func sendWrite[T any](ctx context.Context, f *Functions, key string, deletes boo
 	case unknown:
 		status = tools.StatusUnknown
 		why = "Dispatch gave no clear answer, so it may or may not have been made: read it back to find out. " + err.Error()
-	case errors.As(err, &h) && h.Status == http.StatusConflict && strings.Contains(h.Code, "EDIT"):
+	case errors.As(err, &h) && h.Route == actRoute && slices.Contains(movedOn, h.Code):
 		why = "Not done: the ask changed since you read it. Call read_ask, tell the caller what it says now, and do what they say then."
 	case h != nil && len(h.Body) > len(h.Message)+100:
 		why += " The whole answer: " + h.Body
@@ -125,6 +129,9 @@ var verdicts = map[string][]string{
 	"Request changes": {"request changes", "changes requested", "changes", "reject", "rejected", "no"},
 }
 
+// outcomes are the outcomes of an approval, each by its option's label.
+var outcomes = map[string]string{"approve": "approved", "request changes": "changes_requested"}
+
 // verdict is the label of approval ask a's option that said names, as the
 // ask lists it, else Dispatch's own.
 func verdict(a *Ask, said string) (string, bool) {
@@ -155,20 +162,11 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if err != nil {
 		return refused(err.Error())
 	}
-	// The answer is bound to the ask as the voice had read it when it
-	// called: Dispatch refuses it if the ask was edited since.
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
 	if err != nil {
 		return failed(err)
 	}
-	editedAt := a.EditedAt
-	if told, ok := f.toldRevision(id, call.At); ok {
-		editedAt = told
-	}
-	var replaces *string
-	if a.State == "answered" && a.Answer != nil {
-		replaces = a.Answer.At
-	}
+	act := Act{Ask: id, Outcome: "answered", ExpectedEditedAt: f.revision(&a, call)}
 	text := strings.TrimSpace(args.Text)
 	var labels []string
 	if label, ok := verdict(&a, args.Option); ok && a.Kind == "approval" {
@@ -179,6 +177,19 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if len(labels) == 0 && text == "" {
 		return refused("Give the option Sami chose, or the answer in words.")
 	}
+	if a.Kind == "approval" {
+		if len(labels) == 1 {
+			act.Outcome = outcomes[norm(labels[0])]
+		}
+		if len(labels) != 1 || act.Outcome == "" || a.Approval == nil {
+			return refused("An approval takes one option, approve or request changes.")
+		}
+	}
+	if a.State == "answered" {
+		if act.Replaces, err = f.cfg.Dispatch.standingAct(ctx, id); err != nil {
+			return failed(err)
+		}
+	}
 	said := strings.Join(labels, " and ")
 	if text != "" {
 		said = strings.TrimSpace(said + ": " + text)
@@ -187,11 +198,19 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	if text != "" {
 		body = f.signed(text)
 	}
+	if a.Kind != "approval" {
+		act.Selected, act.Text = labels, body
+	} else {
+		act.Reason = body
+		if act.Replaces == "" {
+			for _, d := range a.Approval.Docs() {
+				act.Artifacts = append(act.Artifacts, ActDocument{ID: d.ArtifactID, Version: d.Version})
+			}
+		}
+	}
 	return f.write(ctx, call, title, "answered "+strings.TrimPrefix(said, ": "),
 		map[string]any{"ask": title, "answered": labels, "text": text}, false,
-		func(ctx context.Context) error {
-			return f.cfg.Dispatch.Answer(ctx, id, labels, body, editedAt, replaces)
-		})
+		func(ctx context.Context) error { return f.cfg.Dispatch.Decide(ctx, &act) })
 }
 
 func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Result {
@@ -215,8 +234,9 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 		note = f.signed(note)
 	}
 	title := Plain(a.Title())
+	act := Act{Ask: id, Outcome: "declined", Reason: note, ExpectedEditedAt: f.revision(&a, call)}
 	return f.write(ctx, call, title, "declined the ask", map[string]any{"declined": title}, false,
-		func(ctx context.Context) error { return f.cfg.Dispatch.Decline(ctx, id, note) })
+		func(ctx context.Context) error { return f.cfg.Dispatch.Decide(ctx, &act) })
 }
 
 // maxRead is the most of an API answer the voice reads, in characters.

@@ -2962,22 +2962,22 @@ def curl(args):
                     return answer(201, {"key": scratch, "assignee": "owner@example.invalid" if assigned else None, "route": None})
                 if (method, path) in (("POST", "api/v2/issues/%s/comments" % scratch), ("PATCH", "api/v2/issues/" + scratch),
                                       ("POST", "api/v2/issues/ABC" "-2/comments"), ("PATCH", "api/v2/issues/ABC" "-2"),
-                                      ("PUT", "api/v2/asks/ask-1/state")):
+                                      ("PATCH", "api/v2/asks/ask-1")):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if "write-cleanup-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-2":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
                     if "write-close-refusal" in SCENARIO and path == "api/v2/issues/ABC" "-1":
                         return answer(403, {"code": "REFUSED", "error": "refused"})
-                    if method == "PATCH" and not (
-                            "write-cleanup-no-close" in SCENARIO and path == "api/v2/issues/ABC" "-2"
-                            or "scratch-no-close" in SCENARIO and path == "api/v2/issues/" + scratch):
-                        write("closed-" + path.split("/")[3], "1")
-                    if method == "PUT":
+                    if path == "api/v2/asks/ask-1":
                         if data.get("state") != "retracted" or not data.get("reason"):
                             return answer(400, {"code": "INVALID_INPUT", "error": "a retraction gives its state and its reason"})
                         write("ask-retracted", "1")
                         return answer(200, {"id": "ask-1", "state": "resolved", "resolution": {"kind": "retracted"}})
+                    if method == "PATCH" and not (
+                            "write-cleanup-no-close" in SCENARIO and path == "api/v2/issues/ABC" "-2"
+                            or "scratch-no-close" in SCENARIO and path == "api/v2/issues/" + scratch):
+                        write("closed-" + path.split("/")[3], "1")
                     if method == "POST":
                         return answer(201, {"id": "comment-9", "body": data.get("body", "")})
                     return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})

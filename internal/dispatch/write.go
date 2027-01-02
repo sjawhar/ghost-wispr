@@ -181,11 +181,12 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 		ID              string `json:"id"`
 		WaitingOnPerson string `json:"waiting_on_person"`
 	}
-	err = c.write(ctx, http.MethodPost, apiRoot+"issues/"+key+"/asks", struct {
+	err = c.write(ctx, http.MethodPost, apiRoot+"asks", struct {
+		Issue    string     `json:"issue"`
 		Question string     `json:"question"`
 		AskedOf  string     `json:"asked_of"`
 		Actor    writeActor `json:"actor"`
-	}{quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
+	}{key, quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
 	if err != nil {
 		return Created{}, err
 	}
@@ -222,7 +223,7 @@ func (c *Client) RetractAsk(ctx context.Context, id string) error {
 	if !validSlug(id) {
 		return errors.New("dispatch: invalid ask id")
 	}
-	return c.write(ctx, http.MethodPut, apiRoot+"asks/"+id+"/state", struct {
+	return c.write(ctx, http.MethodPatch, apiRoot+"asks/"+id, struct {
 		State  string     `json:"state"`
 		Reason string     `json:"reason"`
 		Actor  writeActor `json:"actor"`

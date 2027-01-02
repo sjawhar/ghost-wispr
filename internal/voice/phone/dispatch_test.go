@@ -3,6 +3,7 @@ package phone
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -251,6 +252,47 @@ func TestAVersionWithoutItsTextIsAnError(t *testing.T) {
 	answer = `{"number":2}`
 	if text, err := d.VersionText(t.Context(), "doc-1", 2); err == nil {
 		t.Errorf("an answer without its text gave %q and no error", text)
+	}
+}
+
+// TestAnActIsDoneOnlyWithItsReceipt fails if an act counts as made on an
+// answer that names another ask, outcome, choice or text than was sent, or
+// none. The control: the whole receipt, and the one of an act that Dispatch
+// holds already.
+func TestAnActIsDoneOnlyWithItsReceipt(t *testing.T) {
+	act := Act{Ask: "ask-1", Outcome: "answered", Selected: []string{"B", "A"}, Text: "Both."}
+	for answer, made := range map[string]bool{
+		`{"id":"4","ask_id":"ask-1","outcome":"answered","selected":["A","B"],"text":"Both."}`: true,
+		`{"id":"4","ask_id":"ask-2","outcome":"answered","selected":["A","B"],"text":"Both."}`: false,
+		`{"id":"4","ask_id":"ask-1","outcome":"declined","selected":["A","B"],"text":"Both."}`: false,
+		`{"id":"4","ask_id":"ask-1","outcome":"answered","selected":["A"],"text":"Both."}`:     false,
+		`{"id":"4","ask_id":"ask-1","outcome":"answered","selected":["A","B"],"text":"One."}`:  false,
+		`{}`: false,
+		``:   false,
+	} {
+		for _, status := range []int{http.StatusCreated, http.StatusOK} {
+			d := dispatchAt(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, answer)
+			})
+			if err := d.Decide(t.Context(), &act); made != (err == nil) || !made && !errors.Is(err, errNoReceipt) {
+				t.Errorf("%d %s = %v, want the act made: %v", status, answer, err, made)
+			}
+		}
+	}
+}
+
+// TestTheActThatStandsIsTheCurrentOne fails if an answer would replace another
+// act than the one that counts, or if a list without one is no error.
+func TestTheActThatStandsIsTheCurrentOne(t *testing.T) {
+	rows := `{"id":"3","ask":{"current":false}},{"id":"2","ask":{"current":true}},{"id":"1","ask":{"current":false}}`
+	d := dispatchAt(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"items":[`+rows+`]}`) })
+	if id, err := d.standingAct(t.Context(), "ask-1"); err != nil || id != "2" {
+		t.Errorf("the act that stands = %q, %v, want 2", id, err)
+	}
+	rows = `{"id":"1","ask":{"current":false}}`
+	if id, err := d.standingAct(t.Context(), "ask-1"); err == nil {
+		t.Errorf("no act stands, and %q was given", id)
 	}
 }
 

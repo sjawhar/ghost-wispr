@@ -98,7 +98,7 @@ func TestAskRequiresTheServerToConfirmTheRequestedRecipient(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, client := newFakeDispatch(t)
 			client.SetActorSource(func() string { return "pi" })
-			fake.routes["/api/v2/issues/ABC-1/asks"] = func(w http.ResponseWriter, r *http.Request) {
+			fake.routes["/api/v2/asks"] = func(w http.ResponseWriter, r *http.Request) {
 				var request map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["asked_of"] != "ada@example.test" {
 					t.Errorf("request = %#v, %v", request, err)
@@ -117,7 +117,7 @@ func TestAskRequiresTheServerToConfirmTheRequestedRecipient(t *testing.T) {
 func TestAskUnknownEmailIsRefusedByDispatch(t *testing.T) {
 	fake, client := newFakeDispatch(t)
 	client.SetActorSource(func() string { return "pi" })
-	fake.routes["/api/v2/issues/ABC-1/asks"] = func(w http.ResponseWriter, r *http.Request) {
+	fake.routes["/api/v2/asks"] = func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			AskedOf string `json:"asked_of"`
 		}

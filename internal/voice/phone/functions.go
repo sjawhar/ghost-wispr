@@ -149,7 +149,7 @@ func (f *Functions) register() {
 			schema(``, ``), false, f.inbox)
 		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks, its thread, the pull requests it names, and for an approval each document with what changed in it.",
 			schema(ask, `"ask"`), false, f.readAsk)
-		add("answer_ask", "Answer an ask as Sami, at once: a question with the option they chose, their own words, or both; an approval with the option \"approve\" or \"request changes\" and, as text, what they want changed. Calling it again on a question replaces the answer.",
+		add("answer_ask", "Answer an ask as Sami, at once: a question with the option they chose, their own words, or both; an approval with the option \"approve\" or \"request changes\" and, as text, what they want changed. Calling it again replaces the answer.",
 			schema(ask+`,"option":{"type":"string","description":"The option's number or label; separate several with |"},"text":{"type":"string","description":"The answer in words, or the reason"}`, `"ask"`), true, f.answerAsk)
 		add("decline_ask", "Decline a question ask as Sami, at once: it closes with no answer, and the asking agent decides alone.",
 			schema(ask+`,"note":{"type":"string"}`, `"ask"`), true, f.declineAsk)
@@ -462,6 +462,15 @@ func (f *Functions) toldRevision(id string, at time.Time) (editedAt *string, ok 
 		}
 	}
 	return nil, false
+}
+
+// revision is the edited_at that an act on ask a is bound to: that of the ask
+// as the voice had read it when it made call, else as it was read now.
+func (f *Functions) revision(a *Ask, call *tools.Call) *string {
+	if told, ok := f.toldRevision(a.ID, call.At); ok {
+		return told
+	}
+	return a.EditedAt
 }
 
 // saw keeps the asks that read call found, for Given.

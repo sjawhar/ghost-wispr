@@ -2906,7 +2906,7 @@ write_cleanup() {
   fi
   if [[ -n $write_ask ]]; then
     body=$(jq -cn --arg id "$write_actor" '{state:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
-    if ! write_request PUT "/api/v2/asks/$write_ask/state" "$body"; then
+    if ! write_request PATCH "/api/v2/asks/$write_ask" "$body"; then
       printf 'FAIL: %s: could not retract this run'"'"'s ask %s: %s\n' "$step" "$write_ask" "$(http_says)"
       result=1
     fi

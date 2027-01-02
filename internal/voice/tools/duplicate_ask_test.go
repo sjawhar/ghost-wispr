@@ -29,7 +29,7 @@ func TestDuplicateAskCallCannotWriteAfterCancellation(t *testing.T) {
 				_, _ = w.Write([]byte(`{"items":[{"login":"sam@example.test","name":null}],"total":1,"limit":200,"offset":0}`))
 			case <-r.Context().Done():
 			}
-		case "POST /api/v2/issues/TEST-1/asks":
+		case "POST /api/v2/asks":
 			var body struct {
 				AskedOf string `json:"asked_of"`
 			}

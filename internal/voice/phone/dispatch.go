@@ -522,71 +522,88 @@ var errNotSent = errors.New("not sent")
 // made: Dispatch may or may not have made it.
 var errNoReceipt = errors.New("the answer does not show the write made")
 
-// Answer answers an ask with option labels and text: a question's choice,
-// or an approval's verdict ("Approve", or "Request changes" with the reason
-// as text). expectedEditedAt is the ask's edited_at when it was read to
-// Sami: Dispatch refuses the answer at once if the ask changed since (409
-// ASK_EDITED; a new version of any document an approval holds moves it) or
-// closed (409 ASK_ANSWERED or ASK_RESOLVED). replaces is the time of the
-// answer this one replaces, nil for the first. The answer must come back as
-// the ask, answered with the labels and the text sent; any other answer is
-// errNoReceipt.
-func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt, replaces *string) error {
-	if !safeID(askID) {
-		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
-	}
-	if selected == nil {
-		selected = []string{}
-	}
-	body := map[string]any{"state": "answered", "selected": selected, "expected_edited_at": expectedEditedAt}
-	if replaces != nil {
-		body["expected_answer_at"] = replaces
-	}
-	if text != "" {
-		body["text"] = text
-	} else {
-		body["text"] = nil
-	}
-	var got Ask
-	if err := d.call(ctx, http.MethodPut, "answer", "/api/v2/asks/"+askID+"/state", body, &got); err != nil {
-		return err
-	}
-	return answered(&got, askID, selected, text)
+// Act is a decision of Sami's on an ask: an answer to a question, a decline,
+// or the verdict on an approval.
+type Act struct {
+	Ask string `json:"ask"`
+	// Outcome is answered, declined, approved or changes_requested.
+	Outcome string `json:"outcome"`
+	// Selected, labels of options, and Text are an answer's.
+	Selected []string `json:"selected,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	// Reason is the words of every other act.
+	Reason string `json:"reason,omitempty"`
+	// Artifacts are all the documents of an approval, each at the version
+	// read. An act that replaces another names none: Dispatch takes those of
+	// the act replaced.
+	Artifacts []ActDocument `json:"artifacts,omitempty"`
+	// ExpectedEditedAt is the ask's edited_at when it was read to Sami, null
+	// for one never edited. Dispatch refuses the act if the ask changed since.
+	ExpectedEditedAt *string `json:"expected_edited_at"`
+	// Replaces is the id of Sami's act that this one corrects.
+	Replaces string `json:"replaces,omitempty"`
 }
 
-// answered checks an answer's receipt: ask askID, answered, with
-// the labels sent and, when it gives the answer's text, the text sent.
-func answered(a *Ask, askID string, selected []string, text string) error {
+// ActDocument is a document at the version that an act decides on.
+type ActDocument struct {
+	ID      string `json:"id"`
+	Version int    `json:"version"`
+}
+
+// actRoute is the name of Decide's calls in an HTTPError.
+const actRoute = "answer"
+
+// Decide records act. Its receipt must name the ask and the outcome, with the
+// labels of an answer and, when it gives them, the words sent; any other
+// answer is errNoReceipt.
+func (d *Dispatch) Decide(ctx context.Context, act *Act) error {
+	if !safeID(act.Ask) {
+		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
+	}
+	var got struct {
+		Ask      string   `json:"ask_id"`
+		Outcome  string   `json:"outcome"`
+		Selected []string `json:"selected"`
+		Text     *string  `json:"text"`
+	}
+	if err := d.call(ctx, http.MethodPost, actRoute, "/api/v2/answers", act, &got); err != nil {
+		return err
+	}
+	slices.Sort(got.Selected)
+	want := slices.Sorted(slices.Values(act.Selected))
 	switch {
-	case a.ID != askID:
-		return fmt.Errorf("%w: it names ask %q", errNoReceipt, a.ID)
-	case a.State != "answered":
-		return fmt.Errorf("%w: the ask is %q, not answered", errNoReceipt, a.State)
-	case a.Answer == nil:
-		return fmt.Errorf("%w: it holds no answer", errNoReceipt)
-	}
-	got, want := slices.Clone(a.Answer.Selected), slices.Clone(selected)
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, a.Answer.Selected, selected)
-	}
-	if a.Answer.Text != nil && *a.Answer.Text != text {
+	case got.Ask != act.Ask:
+		return fmt.Errorf("%w: it names ask %q", errNoReceipt, got.Ask)
+	case got.Outcome != act.Outcome:
+		return fmt.Errorf("%w: the ask is %q, not %s", errNoReceipt, got.Outcome, act.Outcome)
+	case act.Outcome == "answered" && !slices.Equal(got.Selected, want):
+		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, got.Selected, want)
+	case got.Text != nil && *got.Text != act.Text+act.Reason:
 		return fmt.Errorf("%w: it holds other text than was sent", errNoReceipt)
 	}
 	return nil
 }
 
-// Decline closes an ask with no answer, with an optional note.
-func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
-	if !safeID(askID) {
-		return errors.New("an ask id is letters, digits and dashes")
+// standingAct is the id of the act that the answer of ask askID rests on. The
+// ask itself does not name it.
+func (d *Dispatch) standingAct(ctx context.Context, askID string) (string, error) {
+	var got struct {
+		Items []struct {
+			ID  string `json:"id"`
+			Ask struct {
+				Current bool `json:"current"`
+			} `json:"ask"`
+		} `json:"items"`
 	}
-	body := map[string]any{"state": "declined"}
-	if note != "" {
-		body["reason"] = note
+	if err := d.call(ctx, http.MethodGet, "answers", "/api/v2/answers?ask="+url.QueryEscape(askID), nil, &got); err != nil {
+		return "", err
 	}
-	return d.call(ctx, http.MethodPut, "decline", "/api/v2/asks/"+askID+"/state", body, nil)
+	for _, act := range got.Items {
+		if act.Ask.Current && act.ID != "" {
+			return act.ID, nil
+		}
+	}
+	return "", errors.New("GET answers: no answer of the ask stands")
 }
 
 const phoneSessionID = "ghost-wispr-phone"

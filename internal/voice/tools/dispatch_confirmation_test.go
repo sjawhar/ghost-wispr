@@ -18,8 +18,8 @@ func TestCreatedButUnconfirmedWritesKeepTheirLinks(t *testing.T) {
 	}{
 		{"file_issue", "/api/v2/issues", `{"project":"ABC","title":"work","body":"details"}`, `{"key":"ABC-9","assignee":"owner@example.test","route":"session:worker"}`, "dispatch://ABC-9", "dispatch_assigned"},
 		{"file_issue", "/api/v2/issues", `{"project":"ABC","title":"work","body":"details"}`, `{"key":"ABC-9"}`, "dispatch://ABC-9", "dispatch_assigned"},
-		{"ask_person", "/api/v2/issues/ABC-1/asks", `{"issue":"ABC-1","person":"ada@example.test","question":"Check?"}`, `{"id":"a1","waiting_on_person":"owner@example.test"}`, "dispatch://ABC-1/ask/a1", "dispatch: ask created but its recipient was not confirmed"},
-		{"ask_person", "/api/v2/issues/ABC-1/asks", `{"issue":"ABC-1","person":"ada@example.test","question":"Check?"}`, `{"id":"a1"}`, "dispatch://ABC-1/ask/a1", "dispatch: ask created but its recipient was not confirmed"},
+		{"ask_person", "/api/v2/asks", `{"issue":"ABC-1","person":"ada@example.test","question":"Check?"}`, `{"id":"a1","waiting_on_person":"owner@example.test"}`, "dispatch://ABC-1/ask/a1", "dispatch: ask created but its recipient was not confirmed"},
+		{"ask_person", "/api/v2/asks", `{"issue":"ABC-1","person":"ada@example.test","question":"Check?"}`, `{"id":"a1"}`, "dispatch://ABC-1/ask/a1", "dispatch: ask created but its recipient was not confirmed"},
 	} {
 		t.Run(tc.name+"/"+tc.response, func(t *testing.T) {
 			var mu sync.Mutex

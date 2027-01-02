@@ -25,12 +25,16 @@ func TestAWriteIsMadeInItsCall(t *testing.T) {
 		name, function, args, path string
 		body                       map[string]string // fields it must send, as JSON
 	}{
-		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/asks/ask-0001/state", map[string]string{"state": `"answered"`, "selected": `["Cut the hosted query service"]`}},
-		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/asks/ask-0001/state", map[string]string{"text": `"Neither: ask me next week.\n\n(by voice)"`}},
-		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/asks/ask-0002/state", map[string]string{"selected": `["Approve"]`}},
-		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/asks/ask-0002/state",
-			map[string]string{"selected": `["Request changes"]`, "text": `"Add a rollback.\n\n(by voice)"`}},
-		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/asks/ask-0001/state", map[string]string{"state": `"declined"`, "reason": `"Not mine.\n\n(by voice)"`}},
+		{"an option by its number", "answer_ask", `{"ask":"a1","option":"two"}`, "/answers",
+			map[string]string{"ask": `"ask-0001"`, "outcome": `"answered"`, "selected": `["Cut the hosted query service"]`, "expected_edited_at": `"2026-12-30T10:00:00Z"`}},
+		{"an answer in words", "answer_ask", `{"ask":"a1","text":"Neither: ask me next week."}`, "/answers", map[string]string{"text": `"Neither: ask me next week.\n\n(by voice)"`}},
+		{"an approval", "answer_ask", `{"ask":"a2","option":"approve"}`, "/answers",
+			map[string]string{"ask": `"ask-0002"`, "outcome": `"approved"`, "artifacts": `[{"id":"doc-0001","version":3},{"id":"doc-0002","version":1}]`}},
+		{"an approval by the number of its option", "answer_ask", `{"ask":"a2","option":"1"}`, "/answers", map[string]string{"outcome": `"approved"`}},
+		{"changes requested", "answer_ask", `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, "/answers",
+			map[string]string{"outcome": `"changes_requested"`, "reason": `"Add a rollback.\n\n(by voice)"`}},
+		{"an ask declined", "decline_ask", `{"ask":"a1","note":"Not mine."}`, "/answers",
+			map[string]string{"ask": `"ask-0001"`, "outcome": `"declined"`, "reason": `"Not mine.\n\n(by voice)"`, "expected_edited_at": `"2026-12-30T10:00:00Z"`}},
 		{"a comment on an issue", "comment", `{"issue":"work-12","body":"Ship it.\n\nThen tell me."}`, "/issues/WORK-12/comments",
 			map[string]string{"body": `"Ship it.\n\nThen tell me.\n\n(by voice)"`, "actor": sessionActor}},
 		{"a comment under an ask", "comment", `{"ask":"a1","body":"Why?"}`, "/issues/ISSUE-1/comments", map[string]string{"ask_id": `"ask-0001"`, "actor": sessionActor}},
@@ -126,37 +130,83 @@ func TestPhoneCommentRecipients(t *testing.T) {
 	}
 }
 
-// TestAnAnswerToAChangedAskIsNotMade fails if an answer goes to an ask that
-// was edited after the voice read it to Sami, or if the voice is not told
-// to read it again. The control: once read again, the same answer is made.
+// TestAnAnswerToAChangedAskIsNotMade fails if an answer or a decline goes to
+// an ask that was edited after the voice read it to Sami, or if the voice is
+// not told to read it again. The control: once read again, the same call is
+// made.
 func TestAnAnswerToAChangedAskIsNotMade(t *testing.T) {
-	s := newStandIn()
-	f := testFunctions(t, s)
-	call(t, f, "inbox", `{}`)
-	later := "2026-12-30T12:00:00Z"
-	s.mu.Lock()
-	s.asks[1].EditedAt = &later
-	s.mu.Unlock()
-	r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`)
-	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "changed since you read it") || len(s.took()) != 0 {
-		t.Fatalf("the answer to a changed ask = %+v, and Dispatch took %+v", r, s.took())
-	}
-	call(t, f, "read_ask", `{"ask":"a2"}`)
-	if r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`); r.Status != tools.StatusOK || len(s.took()) != 1 {
-		t.Fatalf("control: the answer after the ask was read again = %+v", r)
+	for name, tc := range map[string]struct {
+		ask            int
+		function, args string
+	}{
+		"an approval": {1, "answer_ask", `{"ask":"a2","option":"approve"}`},
+		"a decline":   {0, "decline_ask", `{"ask":"a1"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			call(t, f, "inbox", `{}`)
+			later := "2026-12-30T12:00:00Z"
+			s.mu.Lock()
+			s.asks[tc.ask].EditedAt = &later
+			s.mu.Unlock()
+			r := call(t, f, tc.function, tc.args)
+			if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "changed since you read it") || len(s.took()) != 0 {
+				t.Fatalf("%s on a changed ask = %+v, and Dispatch took %+v", tc.function, r, s.took())
+			}
+			call(t, f, "read_ask", tc.args)
+			if r := call(t, f, tc.function, tc.args); r.Status != tools.StatusOK || len(s.took()) != 1 {
+				t.Fatalf("control: %s after the ask was read again = %+v", tc.function, r)
+			}
+		})
 	}
 }
 
-// TestAnAnswerCanBeChanged fails if a second answer to a question, which
-// Sami gives to change the first, does not replace it.
+// TestARefusalThatTheWordsMovedOnSaysSo fails if the voice is not told to read
+// the ask again where Dispatch says that what it decided on has changed: each
+// refusal after which Sami has to decide again. The control: another refusal
+// is given as it is.
+func TestARefusalThatTheWordsMovedOnSaysSo(t *testing.T) {
+	for code, again := range map[string]bool{"ASK_EDITED": true, "ASK_ANSWER_CHANGED": true, "REVIEW_VERSION_MOVED": true, "APPROVAL_REQUEST_MOVED": true, "ISSUE_CLOSED": false} {
+		s := newStandIn()
+		s.fail = func(w http.ResponseWriter, _ *http.Request) bool { refuse(w, http.StatusConflict, code); return true }
+		f := testFunctions(t, s)
+		call(t, f, "inbox", `{}`)
+		r := call(t, f, "answer_ask", `{"ask":"a2","option":"approve"}`)
+		if r.Status != tools.StatusRefused || strings.Contains(r.Output, "changed since you read it") != again || !again && !strings.Contains(r.Output, code) {
+			t.Errorf("%s: answer_ask = %+v, want it refused, told to read again: %v", code, r, again)
+		}
+	}
+}
+
+// TestAnAnswerCanBeChanged fails if a second answer, which Sami gives to
+// change the first, does not replace it.
 func TestAnAnswerCanBeChanged(t *testing.T) {
+	for name, calls := range map[string][]string{
+		"a question":  {`{"ask":"a1","option":"1"}`, `{"ask":"a1","option":"2"}`, `{"ask":"a1","option":"1"}`},
+		"an approval": {`{"ask":"a2","option":"approve"}`, `{"ask":"a2","option":"request changes","text":"Add a rollback."}`, `{"ask":"a2","option":"approve"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStandIn()
+			f := testFunctions(t, s)
+			call(t, f, "inbox", `{}`)
+			for i, args := range calls {
+				if r := call(t, f, "answer_ask", args); r.Status != tools.StatusOK || len(s.took()) != i+1 {
+					t.Fatalf("answer %d = %+v, want it taken", i+1, r)
+				}
+			}
+		})
+	}
+}
+
+// TestAnApprovalNeedsAVerdict fails if words alone go to an approval, which
+// say neither that Sami approves nor that Sami requests changes.
+func TestAnApprovalNeedsAVerdict(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	call(t, f, "inbox", `{}`)
-	for i, option := range []string{"1", "2", "1"} {
-		if r := call(t, f, "answer_ask", `{"ask":"a1","option":"`+option+`"}`); r.Status != tools.StatusOK || len(s.took()) != i+1 {
-			t.Fatalf("answer %d = %+v, want it taken", i+1, r)
-		}
+	if r := call(t, f, "answer_ask", `{"ask":"a2","text":"Looks fine."}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "request changes") || len(s.took()) != 0 {
+		t.Errorf("answer_ask = %+v, and Dispatch took %+v", r, s.took())
 	}
 }
 

@@ -32,7 +32,7 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 						people = `{"items":[{"login":"sami@example.test","name":null},{"login":"sami@example.test.invalid","name":"Other"}],"total":2,"limit":200,"offset":0}`
 					}
 					_, _ = w.Write([]byte(people))
-				case "POST /api/v2/issues/TEST-1/asks":
+				case "POST /api/v2/asks":
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Errorf("decode ask: %v", err)
