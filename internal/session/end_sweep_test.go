@@ -17,27 +17,28 @@ import (
 
 // TestAWordFinalizedAfterAnyStoreCallOfAnEndReachesItsSession sweeps the
 // store calls a session end makes, from its write of the session's end to
-// its return. Run k finalizes two words once the end's k-th call has
-// returned: "Pre", captured before the recording closed, and "Post",
-// captured after it. Pre must be stored in the ending session once, after
-// the words before it, and Post in the next session once. Every run also
-// finalizes "Mid", from before the close, while the end writes the
-// session's end, which the end stores late, and starts the next session,
-// as Record pressed as the hub announces the end, so the sweep covers the
-// end's late store, its segment count, the next session's start and the
-// discard of a short session. Deepgram finalizes audio in order, so no
-// word from after the close comes before Pre. The runs stop at the first
-// whose end makes fewer than k calls: its words come once the end has
-// returned, and it checks that the sweep reached the return. A session
-// needs one segment to be kept, or, in the short case, three: the end's
-// decision must count Pre when Pre was finalized before its last take,
-// during the segment count included. The discard follows that last take,
-// which seals the session: Pre finalized after the discard reaches no
-// session. In the paused shapes, run k pauses capture
-// instead, and finalizes Pre, then "Paused" and "Held", both captured after
-// the close, with an utterance end between them; no session may start, so
-// all three are the ending session's, and Held, which no utterance end
-// flushes, reaches it at the end's last take, or at a resume.
+// its last take (finishClosing), which seals the session: it comes after the
+// segment count and the hub's announcement of the end. Run k finalizes two
+// words once the end's k-th call has returned: "Pre", captured before the
+// recording closed, and "Post", captured after it. Pre must be stored in the
+// ending session once, after the words before it, and Post in the next
+// session once. Every run also finalizes "Mid", from before the close, while
+// the end writes the session's end, which the end stores late, and starts
+// the next session, as Record pressed as the hub announces the end, so the
+// sweep covers the end's late store, its segment count and the next
+// session's start. Deepgram finalizes audio in order, so no word from after
+// the close comes before Pre. The runs stop at the first whose k-th call
+// comes after the last take (the discard of a short session), or whose end
+// makes fewer than k calls: its words come once the session is sealed, and
+// it checks that the sweep reached the seal, and that Pre then reaches no
+// session (TestAWordFinalizedAfterTheLastTakeReachesNoSessionAndIsLogged
+// checks its line). A session needs one segment to be kept, or, in the
+// short case, three: the end's decision must count Pre when Pre was
+// finalized before the last take. In the paused shapes, run k pauses
+// capture instead, and finalizes Pre, then "Paused" and "Held", both
+// captured after the close, with an utterance end between them; no session
+// may start, so all three are the ending session's, and Held, which no
+// utterance end flushes, reaches it at the end's last take, or at a resume.
 func TestAWordFinalizedAfterAnyStoreCallOfAnEndReachesItsSession(t *testing.T) {
 	for _, shape := range []struct {
 		name    string
@@ -150,42 +151,42 @@ func sweepEndAt(t *testing.T, minSegs int, pause sweepPause, k int) (returned bo
 			status := store.status[id]
 			store.mu.Unlock()
 			wantEnding, wantNext := "Base Mid Pre", "Post"
+			// The end's calls up to its last take: the hub announces the
+			// end, which starts the next session, after the segment count,
+			// and the last take comes after both.
 			wantCalls := []string{"end session", "append Mid", "count segments", "create next session"}
 			if pause != notPaused {
 				wantEnding, wantNext = "Base Mid Pre Paused Held", ""
-				wantCalls = wantCalls[:3]
+				wantCalls = []string{"end session", "append Mid", "count segments"}
 			}
-			if !fired {
+			if !fired || k > len(wantCalls) {
+				// Past the last take: the words come once the session is
+				// sealed.
 				returned = true
-				if minSegs > 1 {
-					wantCalls = append(wantCalls, "discard session")
-				}
-				if len(calls) != k-1 || !slices.Equal(calls, wantCalls) {
-					t.Errorf("coverage: run %d reached the end's return after the calls %v, want the calls %v, one fewer than %d", k, calls, wantCalls, k)
+				if k != len(wantCalls)+1 || len(calls) < len(wantCalls) || !slices.Equal(calls[:len(wantCalls)], wantCalls) {
+					t.Errorf("coverage: run %d came past the last take after the calls %v, want it to follow the calls %v, one fewer than %d", k, calls, wantCalls, k)
 				}
 				if ending != "Base Mid" || nextText != wantNext {
-					t.Errorf("control, the words after the end returned: the ending session holds %q, and the next %q, want %q and %q", ending, nextText, "Base Mid", wantNext)
+					t.Errorf("after the last take: the ending session holds %q, and the next %q, want %q and %q: a word from before the close finalized once the session is sealed reaches no session", ending, nextText, "Base Mid", wantNext)
+				}
+				want := "ended"
+				if minSegs > 1 {
+					want = "discarded"
+				}
+				if status != want {
+					t.Errorf("after the last take: the session is %q, want %q", status, want)
 				}
 				return
 			}
 			after := calls[k-1]
-			want := "ended"
-			if after == "discard session" {
-				// The discard follows the end's last take, which seals the
-				// session: a word from before the close finalized after it
-				// reaches no session, and the session stays discarded.
-				// Before it, the end's decision counts Pre, which the last
-				// take stored, and keeps the session.
-				want, wantEnding = "discarded", "Base Mid"
-			}
 			if ending != wantEnding {
-				t.Errorf("after the end's call %d, %q, of %v: the ending session holds %q, want %q: a word captured before its recording closed, or finalized while capture was paused, and finalized before its end returned must reach it, once, after the words before it", k, after, calls, ending, wantEnding)
+				t.Errorf("after the end's call %d, %q, of %v: the ending session holds %q, want %q: a word captured before its recording closed, or finalized while capture was paused, and finalized before the end's last take must reach it, once, after the words before it", k, after, calls, ending, wantEnding)
 			}
 			if nextText != wantNext {
 				t.Errorf("after the end's call %d, %q, of %v: the next session is %q, holding %q, want a next session holding %q: a word captured after the recording closed, with capture not paused, must reach it, once", k, after, calls, next, nextText, wantNext)
 			}
-			if status != want {
-				t.Errorf("after the end's call %d, %q, of %v: the session is %q, want %q: the end decides on the segments stored, with a word finalized before its last take, during the count included", k, after, calls, status, want)
+			if status != "ended" {
+				t.Errorf("after the end's call %d, %q, of %v: the session is %q, want %q: the end decides on the segments stored, with the words of its last take", k, after, calls, status, "ended")
 			}
 			manager.detector.OnSpeech()
 			if err := manager.StopBackground(context.Background()); err != nil {
@@ -199,8 +200,9 @@ func sweepEndAt(t *testing.T, minSegs int, pause sweepPause, k int) (returned bo
 // TestAWordFinalizedWhileCaptureIsPausedReachesTheEndingSession pauses
 // capture while a session's end counts its segments, and then finalizes a
 // word captured after the stream's 10 s, with an utterance end. No session
-// may start while capture is paused, and the end has not returned, so the
-// word is the ending session's, whether or not a recording has closed.
+// may start while capture is paused, and the end's last take has not run,
+// so the word is the ending session's, whether or not a recording has
+// closed.
 func TestAWordFinalizedWhileCaptureIsPausedReachesTheEndingSession(t *testing.T) {
 	for _, recorder := range []struct {
 		name string
@@ -237,7 +239,7 @@ func TestAWordFinalizedWhileCaptureIsPausedReachesTheEndingSession(t *testing.T)
 					}
 					synctest.Wait()
 					if got := segmentText(t, store.storeMock, id); got != "Base Paused" {
-						t.Errorf("the ending session holds %q, want %q: a word finalized while capture was paused, before the end returned, must reach the ending session, once", got, "Base Paused")
+						t.Errorf("the ending session holds %q, want %q: a word finalized while capture was paused, before the end's last take, must reach the ending session, once", got, "Base Paused")
 					}
 					if err := manager.StopBackground(context.Background()); err != nil {
 						t.Error(err)
@@ -330,6 +332,7 @@ func (s *sweepStore) EndSession(id string, endedAt time.Time, audioPath, queue s
 	return err
 }
 
+//nolint:gocritic // Test double matches the production Store contract.
 func (s *sweepStore) AppendSegment(id string, segment transcribe.Segment) error {
 	err := s.storeMock.AppendSegment(id, segment)
 	if s.note(s.role(id, "append "+segment.Text)) {

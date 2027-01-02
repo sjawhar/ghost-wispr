@@ -80,7 +80,7 @@ func TestWordsFromBeforeAPauseAfterALongOutageDoNotReachTheNextSession(t *testin
 		return ok
 	})
 	manager.PauseCapture()
-	settleCapturePause(ctx, manager, rc, time.Second, testEndRetry, nopLogf)
+	settleCapturePause(ctx, manager, rc, time.Second, testEndRetry, nopLogf)()
 	recorder.DiscardPreroll()
 	manager.ResumeCapture()
 	say(20, 21, 22, 23) // "Seven quiet violins play.", spoken after the resume

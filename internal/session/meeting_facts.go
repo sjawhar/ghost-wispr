@@ -34,6 +34,7 @@ type ResultFact struct {
 	ready bool
 }
 
+//nolint:gocritic // The fact keeps the placement by value, fixed when it is appended.
 func newResultFact(p meeting.Placement, carry any) *ResultFact {
 	return &ResultFact{placement: p, carry: carry, done: make(chan struct{})}
 }

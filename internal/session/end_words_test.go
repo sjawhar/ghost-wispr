@@ -214,7 +214,7 @@ func TestAWordFinalizedWhileAnEndStoresItsLateWordsIsStored(t *testing.T) {
 					}
 					synctest.Wait()
 					if text := segmentText(t, store.storeMock, id); text != "Mid More" {
-						t.Errorf("the ended session %s holds %q, want %q: both words were captured before its recording closed and finalized before its end returned, and the end dropped one", id, text, "Mid More")
+						t.Errorf("the ended session %s holds %q, want %q: both words were captured before its recording closed and finalized before its end's last take, and the end dropped one", id, text, "Mid More")
 					}
 					if text := store.wordsAtCount(id); text != "Mid More" {
 						t.Errorf("session %s held %q when its end counted its segments, want %q: the end stores every word it takes before it counts them", id, text, "Mid More")
@@ -359,6 +359,7 @@ func (s *endWordsStore) EndSession(id string, endedAt time.Time, audioPath, queu
 	return s.storeMock.EndSession(id, endedAt, audioPath, queue, opts...)
 }
 
+//nolint:gocritic // Test double matches the production Store contract.
 func (s *endWordsStore) AppendSegment(id string, segment transcribe.Segment) error {
 	if s.holdText != "" && strings.HasPrefix(segment.Text, s.holdText) {
 		s.appendOnce.Do(func() {

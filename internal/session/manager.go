@@ -64,7 +64,8 @@ type Manager struct {
 	stream           LiveStream    // the live transcription's audio stream (SetLiveStream); nil until set
 	floor            time.Duration // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
 	resumes          int           // capture resumes so far
-	closings         []*closing    // sessions ended whose ends have not returned; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	closings         []*closing    // sessions ended whose last takes have not run; the words from before their close, and those finalized while capture is paused, go to them (keptLocked, givePausedLocked)
+	sealedClose      sealedClose   // the close of the last session whose last take has run: a word from before it that no closing takes is lost, or placed anew after an end that came during its start (keptLocked)
 	pausedWords      []heldWord    // words finalized during a pause that its resume gave to the current session, or to the one ending: the next take takes them (takeWordsLocked)
 
 	// The owner of a word the manager takes (placeLocked, meeting.Owner).
@@ -247,13 +248,14 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse, carr
 	if stream == nil {
 		stream = m.stream
 	}
-	kept := m.keptLocked(stream, mr)
+	kept, late := m.keptLocked(stream, mr)
 	m.mu.Unlock()
+	m.logAfterSeal(late)
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, m.afterMoved(mr, late)
 	}
 	m.holdPreroll(stream, heardFrom(kept, liveWords(kept)))
 
@@ -263,7 +265,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse, carr
 	// hold. The same hold puts the result in the meeting voice's stream, in
 	// its place among the facts the manager appends.
 	m.mu.Lock()
-	kept = m.keptLocked(stream, kept)
+	kept, late = m.keptLocked(stream, kept)
 	resumes := m.resumes
 	var slot *ResultFact
 	if kept != nil {
@@ -281,11 +283,12 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse, carr
 		m.appendFactLocked(slot)
 	}
 	m.mu.Unlock()
+	m.logAfterSeal(late)
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, m.afterMoved(mr, late)
 	}
 	// Every exit but the last hold's withdraws the result: an unfilled slot
 	// would hold up the stream for good. A claim's store write can panic.
@@ -1101,7 +1104,17 @@ func (m *Manager) endCurrentSession(ctx context.Context) error {
 // if another session is current once any end or start under way is done, it
 // ends nothing and returns ErrNoActiveSession.
 func (m *Manager) endSession(ctx context.Context, want string) error {
+	return m.endSessionFrom(ctx, want, false)
+}
+
+// endSessionFrom is endSession for a caller that may have waited for the
+// session's start itself: duringStart says that the caller's request came
+// while the start was under way, with no word of its own for a flush to wait
+// for the start with.
+func (m *Manager) endSessionFrom(ctx context.Context, want string, duringStart bool) error {
 	m.mu.Lock()
+	// An end that comes while the session's start is under way (closing).
+	startWaited := duringStart || m.sessionStarts > 0
 	// Another end of the session (silence timer, pause, stop) is under way:
 	// wait for it, up to ctx's deadline, instead of reporting no session while
 	// one still holds the recorder. Then this end finds the session gone, or
@@ -1286,7 +1299,10 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// seals the session both go to the session instead (closeLocked,
 	// givePausedLocked): the end stores them at its last take, after its
 	// segment count's read, so that its short-session decision counts them,
-	// and only then do they stop going to it (finishClosing). A store that
+	// and only then do they stop going to it (finishClosing). From then the
+	// floor drops them, with a line, or, when this end came while the
+	// session's start was under way, they are placed as words heard then
+	// and go to the next session, with a line (keptLocked). A store that
 	// fails, as every store does once the stop's limit has cut the ends
 	// (cutStore), ends the stores: the words it held and those taken after
 	// it are lost, and logged.
@@ -1296,8 +1312,11 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.currentStartedAt = time.Time{}
 	m.failedEnd = sessionEnd{}
 	m.endManualLocked()
-	// No word captured before the recording closed reaches a later session.
+	// No word captured before the recording closed reaches a later session,
+	// but one that comes after the seal of an end that came while the
+	// session's start was under way (keptLocked).
 	closing := m.closeLocked(sessionID, recordingClosed, retried)
+	closing.startWaited = startWaited
 	m.endingSession = false
 	m.sealedSession = ""
 	m.splitSet = false
@@ -1308,6 +1327,18 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
+	// lastTake is the end's last take (finishClosing), which seals the
+	// session; it runs once. Deferred first, so that an end cut short still
+	// runs it, last.
+	taken := false
+	lastTake := func() (stored int) {
+		if taken {
+			return 0
+		}
+		taken = true
+		return m.finishClosing(ctx, closing, &loss)
+	}
+	defer lastTake()
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession(ctx)
@@ -1331,7 +1362,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// The last take seals the session: every word from before the recording
 	// closed that Deepgram finalized by now is stored in it, and from here
 	// the floor drops them.
-	count += m.finishClosing(ctx, closing, &loss)
+	count += lastTake()
 	// The session's lines are final here: its end is in the store, the
 	// flushes that took words for it stored them before that write (the
 	// sealed wait above), and the end stored those it took since, up to its
@@ -1495,7 +1526,10 @@ func (m *Manager) SetStoredWordsGrace(d time.Duration) {
 // StopBackground stops waiting, at the latest the stored-words grace past its
 // context's deadline, or, made after that, shortly after it is made. Until
 // cancel is called, StopBackground waits for its work past its deadline, up
-// to that limit, so the caller calls cancel as soon as the end has returned.
+// to that limit. The caller calls cancel as soon as the end has returned and
+// the work it runs in (Run, Go) has ended, in that order: a stop past its
+// deadline that finds the end released and its work still running gives up
+// on that work, with its deadline's error, though the work was about to end.
 func (m *Manager) EndContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2652,6 +2686,9 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	// start began meanwhile, the session asked for has ended and the current
 	// one is another, which the stop must not end.
 	begun := m.startsBegun
+	// A stop with no word to flush that waits here for the start is an end
+	// that came while the start was under way (endSessionFrom).
+	duringStart := m.sessionStarts > 0 && m.buffer.Len() == 0
 	m.settleStartsLocked()
 	sessionID = m.currentSessionID
 	again := m.startsBegun != begun
@@ -2666,7 +2703,7 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	// Another end (the silence timer) can end this session while the flush
 	// runs, and the flushed words can then open the next one: the stop ends
 	// only the session it was asked to stop.
-	return m.endSession(ctx, sessionID)
+	return m.endSessionFrom(ctx, sessionID, duringStart)
 }
 
 // endManualLocked ends a manual session's longer silence timeout, restoring
@@ -2915,13 +2952,15 @@ func (m *Manager) raiseFloorToCloseLocked(recordingClosed time.Duration, retried
 // (givePausedLocked). For a retried end, the floor stands at its
 // recording's close, before at (raiseFloorToCloseLocked): aboveFloor says
 // the closing holds the words from the floor to at as the floor would, until
-// the end returns (beforeFloorLocked).
+// the end returns (beforeFloorLocked). startWaited is set when the end came
+// while the session's start was still under way.
 type closing struct {
-	id         string
-	stream     LiveStream
-	from, at   time.Duration
-	aboveFloor bool
-	words      []heldWord
+	id          string
+	stream      LiveStream
+	from, at    time.Duration
+	aboveFloor  bool
+	words       []heldWord
+	startWaited bool
 }
 
 // take returns the words waiting for c and empties it. It must be called
@@ -2975,10 +3014,10 @@ func (m *Manager) keepLocked(stream LiveStream, word transcribe.Word, carry any)
 
 // closeLocked raises the floor to the close of session id's recording
 // (raiseFloorToCloseLocked; recordingClosed, when its end is retried) as its
-// end ends it, and returns the session's closing: until the end returns,
-// the words from before the end's split, and from after the floor it found,
-// go to it, as do those finalized while capture is paused. It must be
-// called with m.mu held.
+// end ends it, and returns the session's closing: until the end's last take
+// (finishClosing), the words from before the end's split, and from after the
+// floor it found, go to it, as do those finalized while capture is paused.
+// It must be called with m.mu held.
 func (m *Manager) closeLocked(id string, recordingClosed time.Duration, retried bool) *closing {
 	c := &closing{id: id, stream: m.stream, from: m.floor}
 	m.closings = append(m.closings, c)
@@ -2996,16 +3035,19 @@ func (m *Manager) closeLocked(id string, recordingClosed time.Duration, retried 
 
 // finishClosing is the last take of the end of c's session, which seals it:
 // it stores the words from before the split that Deepgram finalized since
-// the end ended the session, until a take finds none, and in that hold stops
-// them going to it: from then the floor drops those from before the
-// recording's close, and those of a retried end from after it open the next
-// session. It logs the words the end's stores lost (loss), and returns how
-// many segments it stored or left to the flush ahead of it
-// (storeLateLocked).
+// the end ended the session, and those finalized while capture is paused,
+// until a take finds none, and in that hold stops them going to it: from
+// then the floor drops those from before the recording's close (keptLocked),
+// and those of a retried end from after it open the next session. It logs
+// the words the end's stores lost (loss), and returns how many segments it
+// stored or left to the flush ahead of it (storeLateLocked).
 func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss) (stored int) {
 	m.mu.Lock()
 	stored = m.storeLateLocked(ctx, c.id, m.takeFor(c), loss)
 	m.closings = slices.DeleteFunc(m.closings, func(o *closing) bool { return o == c })
+	if c.at > 0 && (m.sealedClose.stream != c.stream || m.sealedClose.at < c.at) {
+		m.sealedClose = sealedClose{id: c.id, stream: c.stream, at: c.at, startWaited: c.startWaited}
+	}
 	// No word goes to the session from here (givePausedLocked).
 	m.appendFactLocked(meeting.Closed{Session: c.id})
 	m.mu.Unlock()
@@ -3013,6 +3055,25 @@ func (m *Manager) finishClosing(ctx context.Context, c *closing, loss *lateLoss)
 		m.logger.Warn("could not store the words of the session finalized while it ended; they are lost", "operation", "end_session", "session_id", c.id, "segments", loss.segments, "error", loss.err)
 	}
 	return stored
+}
+
+// sealedClose is where the recording of a sealed session closed, on its live
+// stream's count, and whether the session's end came while its start was
+// under way (closing).
+type sealedClose struct {
+	id          string
+	stream      LiveStream
+	at          time.Duration
+	startWaited bool
+}
+
+// afterSeal counts the words of a final result captured before the close of
+// session id, whose last take has run: lost ones, which no session holds,
+// and moved ones, which wait in the buffer for the session a flush stores
+// the buffer's words in.
+type afterSeal struct {
+	id          string
+	lost, moved int
 }
 
 // lateLoss counts the segments whose store an end began and that failed,
@@ -3120,19 +3181,40 @@ func (m *Manager) afterFloorLocked(stream LiveStream, mr *api.MessageResponse) *
 // keptLocked is afterFloorLocked, and gives the words of a final result
 // that it drops, and that a session's end still waits for, to that session
 // (closing): words captured before its recording closed, finalized before
-// its end returns. It must be called with m.mu held.
-func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.MessageResponse {
-	kept := m.afterFloorLocked(stream, mr)
-	if kept == mr || !mr.IsFinal || len(m.closings) == 0 {
-		return kept
+// its last take. Of the dropped words captured before the close of a session
+// whose last take has run (sealedClose), it counts as lost those of an end
+// that found the session's start done, and places those of an end that came
+// while the start was under way as words heard now (placeLocked), in the
+// buffer: such an end, without its wait for the start, found no row to end
+// and left the recording open, and the words went on to the next session,
+// where they still go. It must be called with m.mu held.
+func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, late afterSeal) {
+	late.id = m.sealedClose.id
+	kept = m.afterFloorLocked(stream, mr)
+	if kept == mr || !mr.IsFinal {
+		return kept, late
+	}
+	keep := func(word transcribe.Word) {
+		switch {
+		case m.keepLocked(stream, word, nil):
+		case stream != m.sealedClose.stream || word.CapturedMid >= m.sealedClose.at:
+		case m.sealedClose.startWaited:
+			// The hold that takes the word decides its owner, as it decides
+			// the owner of every word it takes.
+			moved := []transcribe.Word{word}
+			m.buffer.Add(placedWords(moved, m.placeLocked(moved), nil))
+			late.moved++
+		default:
+			late.lost++
+		}
 	}
 	alternative := mr.Channel.Alternatives[0]
 	if len(alternative.Words) == 0 {
 		// No word timings: one word for the whole result, placed by its
 		// start, as afterFloorLocked places it.
 		at := stream.CapturedBefore(time.Duration(mr.Start * float64(time.Second)))
-		m.keepLocked(stream, transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at}, nil)
-		return kept
+		keep(transcribe.Word{PunctuatedWord: strings.TrimSpace(alternative.Transcript), CapturedStart: at, CapturedMid: at})
+		return kept, late
 	}
 	dropped := len(alternative.Words)
 	if kept != nil {
@@ -3144,7 +3226,33 @@ func (m *Manager) keptLocked(stream LiveStream, mr *api.MessageResponse) *api.Me
 	}
 	m.timeCapturedLocked(stream, words)
 	for _, word := range words {
-		m.keepLocked(stream, word, nil)
+		keep(word)
 	}
-	return kept
+	return kept, late
+}
+
+// afterMoved finishes a final result whose only words keptLocked put in the
+// buffer (afterSeal.moved): they are speech, and a speech final flushes them,
+// as it flushes the words a result keeps.
+func (m *Manager) afterMoved(mr *api.MessageResponse, late afterSeal) error {
+	if late.moved == 0 {
+		return nil
+	}
+	m.detector.OnSpeech()
+	if mr.SpeechFinal {
+		return m.flushBuffer(context.Background())
+	}
+	return nil
+}
+
+// logAfterSeal logs the words keptLocked found after the last take of
+// session id, the session whose recording holds them. It runs without m.mu,
+// so a log writer that blocks holds back no flush, pause or end.
+func (m *Manager) logAfterSeal(late afterSeal) {
+	if late.lost > 0 {
+		m.logger.Warn("words captured before a session's recording closed were finalized after its end took its last words; they are lost", "operation", "end_session", "session_id", late.id, "words", late.lost)
+	}
+	if late.moved > 0 {
+		m.logger.Warn("words captured before a session's recording closed came after its seal, and its end came while its start was under way; they go to the next session", "operation", "end_session", "session_id", late.id, "words", late.moved)
+	}
 }
