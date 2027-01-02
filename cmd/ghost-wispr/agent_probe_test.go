@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,4 +79,169 @@ func TestAgentProbeTellIsUnsolicited(t *testing.T) {
 	if len(s.sent) != 1 || s.sent[0].InReplyTo != "" || s.sent[0].Target != "pi" || s.sent[0].Reply != envoy.ReplyNone || s.sent[0].Message != "News" {
 		t.Fatalf("tell = %+v", s.sent)
 	}
+}
+
+// TestAgentProbeListenKeepsOneIdentityForTheWholeStep fails if a listening
+// probe does not send each line of its input from its own session: a step
+// that sends the voice more than one message sends them all from one Envoy
+// session, so each carries one source.
+func TestAgentProbeListenKeepsOneIdentityForTheWholeStep(t *testing.T) {
+	var output bytes.Buffer
+	s := &adapterSession{id: "probe"}
+	p := &agentProbe{session: s, out: &output, print: true, messages: make(chan *envoy.Message, 4), wait: 5 * time.Second}
+	if err := p.listen(context.Background(), "pi", strings.NewReader("JOIN\n\n  LEAVE  \n")); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 2 {
+		t.Fatalf("the probe sent %+v, want JOIN and LEAVE and nothing for the blank line", s.sent)
+	}
+	for i, want := range []string{"JOIN", "LEAVE"} {
+		if s.sent[i].Message != want || s.sent[i].Target != "pi" || s.sent[i].InReplyTo != "" || s.sent[i].Reply != envoy.ReplyNone {
+			t.Errorf("send %d = %+v, want %q to pi, unsolicited", i, s.sent[i], want)
+		}
+	}
+	if s.sent[0].IdempotencyKey == s.sent[1].IdempotencyKey {
+		t.Errorf("both sends carry the key %q, so Envoy would store one of them", s.sent[0].IdempotencyKey)
+	}
+}
+
+// TestAgentProbeListenAnswersNoMessageAndPrintsEach fails if a listening
+// probe replies to a message it receives, or stops printing after the first:
+// a step counts every message the unit sends its test Envoy session, and a
+// reply to one would reach the voice as a message of its own.
+func TestAgentProbeListenAnswersNoMessageAndPrintsEach(t *testing.T) {
+	var output probeOutput
+	s := &adapterSession{id: "probe"}
+	p := &agentProbe{session: s, out: &output, print: true, reply: "Ready", messages: make(chan *envoy.Message, 4), wait: 5 * time.Second}
+	p.messages <- &envoy.Message{EventID: "notice-1", SourceSession: "pi", InReplyTo: "evt-1", Text: "first notice"}
+	p.messages <- &envoy.Message{EventID: "notice-2", SourceSession: "pi", InReplyTo: "evt-1", Text: "second notice"}
+	input, writer := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- p.listen(context.Background(), "pi", input) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(output.String(), "notice-2") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the probe printed no line for the second message in 5 s: %q", output.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 0 {
+		t.Errorf("the probe answered a message with %+v, want no send", s.sent)
+	}
+	for _, want := range []string{"first notice", "second notice"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("no received line holds %q, so the step cannot read that message: %q", want, output.String())
+		}
+	}
+}
+
+// TestAgentProbeReceivedLineNamesTheMessageItReplies fails if a received line
+// does not carry the event the message replies to, or leaves the field out
+// where it replies to none: the unheard-notice step counts the replies to its
+// own message, and a missing field is how it tells a probe that cannot say
+// from a message that replies to nothing.
+func TestAgentProbeReceivedLineNamesTheMessageItReplies(t *testing.T) {
+	for _, c := range []struct{ inReplyTo string }{{"evt-7"}, {""}} {
+		var output bytes.Buffer
+		p := &agentProbe{out: &output}
+		p.emitReceived(&envoy.Message{EventID: "notice-1", SourceSession: "pi", InReplyTo: c.inReplyTo, Text: "a notice"})
+		var line map[string]any
+		if err := json.Unmarshal(output.Bytes(), &line); err != nil {
+			t.Fatalf("%v: %s", err, output.Bytes())
+		}
+		got, present := line["in_reply_to"]
+		if !present || got != c.inReplyTo {
+			t.Errorf("a message that replies to %q gives in_reply_to %v (present %v), want %q: %s", c.inReplyTo, got, present, c.inReplyTo, output.Bytes())
+		}
+		if line["step"] != "received" || line["from"] != "pi" || line["event"] != "notice-1" {
+			t.Errorf("the received line lost its step, sender or event: %s", output.Bytes())
+		}
+		if _, printed := line["text"]; printed {
+			t.Errorf("a probe that does not print wrote the text: %s", output.Bytes())
+		}
+	}
+}
+
+// TestAgentProbeListenReportsAnInputItCannotRead fails if a listening probe
+// ends without an error when its input fails: the step that drives it would
+// read the probe's exit as a clean end of its lines. The send of the first
+// line holds the probe until the input has failed, so the probe finds the end
+// of its input only after the failure.
+func TestAgentProbeListenReportsAnInputItCannotRead(t *testing.T) {
+	readFault := errors.New("read fault")
+	input := &failingInput{lines: strings.NewReader("JOIN\n"), err: readFault, failed: make(chan struct{})}
+	s := &holdingSession{release: input.failed}
+	p := &agentProbe{session: s, out: io.Discard, messages: make(chan *envoy.Message), wait: 5 * time.Second}
+	if err := p.listen(context.Background(), "pi", input); !errors.Is(err, readFault) {
+		t.Fatalf("listen returned %v after its input failed with %q, want that failure", err, readFault)
+	}
+	if sent := s.sends(); len(sent) != 1 || sent[0].Message != "JOIN" {
+		t.Fatalf("the probe sent %+v, want the JOIN before the failure", sent)
+	}
+}
+
+// TestAgentProbeListenNeedsTheSessionItSendsTo fails if the usage lets a
+// listening probe start with no target, or with a reply text it never uses.
+// The usage names --listen, which is how a step tells a release whose probe
+// can listen from one whose probe cannot.
+func TestAgentProbeListenNeedsTheSessionItSendsTo(t *testing.T) {
+	for _, args := range [][]string{
+		{"agent-probe", "--listen"},
+		{"agent-probe", "--listen", "--reply", "Ready", "--tell-to", "pi"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := runAgentProbeCommand(context.Background(), args, "", &out, &errOut); code != 2 {
+			t.Errorf("%v gave %d, want the usage and 2: %s", args[1:], code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "agent-probe --listen --tell-to SESSION") {
+			t.Errorf("%v: the usage does not name the listening form: %s", args[1:], errOut.String())
+		}
+	}
+}
+
+// probeOutput is the buffer the probe's goroutine writes and a test reads.
+type probeOutput struct{ lockedBuffer }
+
+func (b *probeOutput) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// failingInput reads lines and then fails with err where they end, and closes
+// failed when it does.
+type failingInput struct {
+	lines  io.Reader
+	err    error
+	failed chan struct{}
+	once   sync.Once
+}
+
+func (r *failingInput) Read(b []byte) (int, error) {
+	n, err := r.lines.Read(b)
+	if errors.Is(err, io.EOF) {
+		r.once.Do(func() { close(r.failed) })
+		return n, r.err
+	}
+	return n, err
+}
+
+// holdingSession holds each send until release is closed, and 20 ms past it:
+// what the probe's reader does after the input fails waits on nothing, so it
+// is done before the send returns.
+type holdingSession struct {
+	adapterSession
+	release chan struct{}
+}
+
+func (s *holdingSession) Send(ctx context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
+	<-s.release
+	time.Sleep(20 * time.Millisecond)
+	return s.adapterSession.Send(ctx, r)
 }
