@@ -59,6 +59,7 @@ func (f *agentFixture) Publish(_ context.Context, r *envoy.PublishRequest) (envo
 
 type agentStore struct {
 	fakeStore
+	onText  func() // as the text of a message is stored
 	mu      sync.Mutex
 	items   []storage.VoiceItem
 	entered chan struct{}
@@ -78,6 +79,9 @@ func (s *agentStore) SetVoiceItem(id int64, update *storage.VoiceItemUpdate) err
 	if s.entered != nil && update.EventID != "" {
 		close(s.entered)
 		<-s.release
+	}
+	if s.onText != nil && update.Text != "" {
+		s.onText()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -148,6 +152,48 @@ func TestAgentMessageRecordKeepsTheSentText(t *testing.T) {
 	}
 	if len(store.items) != 1 || len(agents.sends) != 1 || store.items[0].Text != agents.sends[0].Message {
 		t.Fatalf("recorded message = %+v, sent messages = %+v; want the sent text in the record", store.items, agents.sends)
+	}
+}
+
+// TestAMessageQuotesNoWordsOfADeletedRecording fails if a message, or its row in the
+// record, quotes words of a recording that was deleted before the send: before the
+// function had begun, or as its row was written.
+func TestAMessageQuotesNoWordsOfADeletedRecording(t *testing.T) {
+	const kept, gone = "Is the build ready?", "The code is four seven."
+	for _, target := range []string{"worker", "role:builder"} {
+		for _, when := range []string{"before it begins", "as its row is written", "never"} {
+			t.Run(target+"/"+when, func(t *testing.T) {
+				deleted := when == "before it begins"
+				agents := &agentFixture{sendState: envoy.StateLive, role: envoy.RoleHolder{Holder: "worker", HolderState: envoy.StateLive}}
+				store := &agentStore{onText: func() { deleted = deleted || when == "as its row is written" }}
+				call := agentCall("tell_agent", target, "Please check the build", 1)
+				call.Heard = kept + " " + gone
+				call.HeardNow = func() string {
+					if deleted {
+						return kept
+					}
+					return kept + " " + gone
+				}
+				if result := New(&Config{Agents: agents, Store: store}).Run(context.Background(), call); result.Status != StatusOK {
+					t.Fatalf("send: %+v", result)
+				}
+				var sent []string
+				for _, r := range agents.sends {
+					sent = append(sent, r.Message)
+				}
+				for _, r := range agents.publishes {
+					sent = append(sent, r.Message)
+				}
+				if len(sent) != 1 || len(store.items) != 1 {
+					t.Fatalf("sent %q and recorded %+v, want one message", sent, store.items)
+				}
+				for where, text := range map[string]string{"message": sent[0], "record": store.items[0].Text} {
+					if !strings.Contains(text, kept) || strings.Contains(text, gone) != (when == "never") {
+						t.Errorf("the %s has %q, want the words of the deleted recording only if it is never deleted", where, text)
+					}
+				}
+			})
+		}
 	}
 }
 

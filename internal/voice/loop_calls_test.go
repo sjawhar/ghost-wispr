@@ -1,15 +1,18 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -872,6 +875,82 @@ func TestNoFunctionBeginsAfterTheStoreDeletedItsRecording(t *testing.T) {
 				if runs := r.tools.runsNow(); atCommit != 1 || len(runs) != 1 {
 					t.Errorf("%d functions had begun as the recording was deleted, and %d at the end, want 1 and 1", atCommit, len(runs))
 				}
+			})
+		}
+	}
+}
+
+// heldTools are the real functions. Each one gets no CPU before it begins until begin closes.
+type heldTools struct {
+	*tools.Set
+	begin chan struct{}
+}
+
+func (h *heldTools) Run(ctx context.Context, call tools.Call) tools.Result { //nolint:gocritic // The Tools interface takes it by value.
+	<-h.begin
+	return h.Set.Run(ctx, call)
+}
+
+// sentMessages are the agents and the record of a message function.
+type sentMessages struct {
+	tools.Agents
+	tools.Store
+	mu             sync.Mutex
+	sent, recorded string
+}
+
+func (s *sentMessages) Send(_ context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent += r.Message
+	return envoy.SendResult{EventID: "event-1", RecipientState: envoy.StateLive}, nil
+}
+
+func (*sentMessages) AddVoiceItem(storage.VoiceItem) (int64, bool, error) { return 1, true, nil } //nolint:gocritic // The Store interface takes it by value.
+
+func (s *sentMessages) SetVoiceItem(_ int64, update *storage.VoiceItemUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if update.Text != "" {
+		s.recorded = update.Text
+	}
+	return nil
+}
+
+// TestAMessageThatBeginsAfterADeleteQuotesNoneOfItsWords fails if a message quotes words
+// of a recording that was deleted before the function began. The call is one of the
+// recording before it, which is kept, so the delete does not hold it: the loop starts it
+// during the delete, and its goroutine gets no CPU until the delete is committed.
+func TestAMessageThatBeginsAfterADeleteQuotesNoneOfItsWords(t *testing.T) {
+	runParallel(t)
+	const asked, secret = "what is happening?", "the code is four seven."
+	for _, lc := range lifecycles {
+		for _, deleted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deleted %v", lc.name, deleted), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					out := &sentMessages{}
+					held := &heldTools{Set: tools.New(&tools.Config{Agents: out, Store: out}), begin: make(chan struct{})}
+					r := bubbleRig(t, lc.keeps, func(cfg *LoopConfig, _ *loopRig) { cfg.Tools = held })
+					c := r.wake(asked)
+					r.setSession("sess-2")
+					r.hear(secret, true)
+					release := r.l.HoldCalls([]string{"sess-2"})
+					c.send(TalkEvent{Kind: Call, Call: tools.Call{ID: "c1", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":"Please look."}`)}})
+					synctest.Wait()
+					if deleted {
+						r.l.SessionsDeleted([]string{"sess-2"})
+					}
+					release()
+					close(held.begin)
+					synctest.Wait()
+					out.mu.Lock()
+					defer out.mu.Unlock()
+					for where, text := range map[string]string{"message": out.sent, "record": out.recorded} {
+						if !strings.Contains(text, asked) || strings.Contains(text, secret) == deleted {
+							t.Errorf("the %s has %q, want the question, and the words of sess-2 only if that is kept", where, text)
+						}
+					}
+				})
 			})
 		}
 	}

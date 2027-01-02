@@ -210,9 +210,14 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	if err := ctx.Err(); err != nil {
 		return Result{Status: StatusCancelled}
 	}
-	body := agentMessage(call, args.Text)
-	if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
-		return errorResult(fmt.Errorf("record the message before sending: %w", err))
+	// The record has the message as it is sent: if a recording of its words is deleted
+	// as the record is written, the record is written again without them.
+	var body string
+	for next := agentMessage(call, args.Text); next != body; next = agentMessage(call, args.Text) {
+		body = next
+		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
+			return errorResult(fmt.Errorf("record the message before sending: %w", err))
+		}
 	}
 	reply := envoy.ReplyOptional
 	if call.Name == "ask_agent" {
@@ -258,7 +263,11 @@ func envoyErrorResult(call string, err error) Result {
 }
 
 func agentMessage(call *Call, text string) string {
-	quote := []rune(call.Heard)
+	words := call.Heard
+	if call.HeardNow != nil {
+		words = call.HeardNow()
+	}
+	quote := []rune(words)
 	if len(quote) > 300 {
 		quote = quote[len(quote)-300:]
 	}

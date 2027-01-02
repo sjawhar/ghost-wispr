@@ -45,6 +45,11 @@ type Call struct {
 	// when ctx ends before the read. Unset, wispr_state reads Config.Store.
 	Record func(context.Context) ([]storage.VoiceItem, error)
 
+	// HeardNow, when set, is Heard without the words of each recorder session that is
+	// deleted by now: a call can have words of another session than its own. What sends
+	// Heard out reads it as its last step before the send.
+	HeardNow func() string
+
 	// Begun, when set, takes the word that the function has begun. Run calls it
 	// before any of the function's work. The voice loop then lets a delete of the
 	// recorder session go on, which waits for that word (voice.Loop.HoldCalls).

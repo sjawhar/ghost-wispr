@@ -162,7 +162,11 @@ func (r *loopRig) exchangeWith(words string) *loopExchange {
 	r.l.mu.Lock()
 	defer r.l.mu.Unlock()
 	if r.l.ex != nil {
-		if heard, _, _ := r.l.ex.heardText(); strings.Contains(heard, words) {
+		var heard []string // those of a deleted recording too
+		for _, w := range r.l.ex.heard() {
+			heard = append(heard, w.text)
+		}
+		if strings.Contains(strings.Join(heard, " "), words) {
 			return r.l.ex
 		}
 	}

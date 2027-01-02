@@ -521,10 +521,9 @@ func afterAWait(t *testing.T, keeps bool) *loopRig {
 }
 
 // TestAQuestionInTheNextRecordingIsNotInTheOneBefore fails if a question goes to the
-// recording before its own, as that one's end is told later: one with the wake word, or a
-// follow-up without it, said in the quiet of the exchange before it or during a delete of
-// that one's recording, which fails. Its function runs for its own recording, and the record
-// has it there, also if a pause comes first.
+// recording before its own, as that one's end is told later: it is said in the quiet of the
+// exchange before it or during a delete of that one's recording, which fails. Its function
+// runs for its own recording, and the record has it there, also if a pause comes first.
 func TestAQuestionInTheNextRecordingIsNotInTheOneBefore(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -533,7 +532,6 @@ func TestAQuestionInTheNextRecordingIsNotInTheOneBefore(t *testing.T) {
 			delete, paused bool // paused: a second after the question
 		}{
 			{"a wake", "Wispr, who is there?", false, false},
-			{"a follow-up", "And who is there?", false, false},
 			{"a wake during a delete that fails", "Wispr, who is there?", true, false},
 			{"a wake, then a pause during a delete", "Wispr, who is there?", true, true},
 		} {
@@ -759,5 +757,407 @@ func TestTheQuietCountsFromTheCheckThatFindsTheWorkDone(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestTheLimitOfAVoiceDoesNotCountItsWaitForTheSave fails if a voice whose exchange is over,
+// and whose call waited 150 s for the save, is closed by the limit of two minutes as its
+// function runs, before it can answer.
+func TestTheLimitOfAVoiceDoesNotCountItsWaitForTheSave(t *testing.T) {
+	runParallel(t)
+	const answer = "Her flight lands at nine."
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, s, c := askAfterTheClose(t, lc.keeps)
+				c.say(t, "One moment.")
+				c.setPending(0)
+				passSeconds(r, 20)
+				if r.exchangeWith("what is next?") != nil {
+					t.Fatal("control: the question's exchange did not end in the save")
+				}
+				c.call(t, "c2", time.Time{})
+				passSeconds(r, 150)
+				c.setPending(1)
+				s.done()
+				r.endSession()
+				r.startSession("sess-2")
+				passSeconds(r, 5)
+				wantRun(t, r, c, "c2", "sess-2")
+				if c.isClosed() {
+					t.Fatal("the limit counted the wait")
+				}
+				c.send(TalkEvent{Kind: Said, Text: answer})
+				c.setPending(0)
+				passSeconds(r, 5)
+				if in := inRecords(t, r, "said", answer); !slices.Equal(in, []string{"sess-2"}) {
+					t.Errorf("the answer is in the records of %q, want sess-2", in)
+				}
+			})
+		})
+	}
+}
+
+// TestAPauseKeepsTheRecordOfAQuestionWhoseExchangeIsOver fails if a pause drops the question
+// of an exchange that ended in the save, its answer or the row of its call that waits, if the
+// function of that call runs, or if the call has two rows. They go to the recording that
+// started, also if the loop is not told of that yet, and if none did, to the one that is saved.
+func TestAPauseKeepsTheRecordOfAQuestionWhoseExchangeIsOver(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, started := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/started %v", lc.name, started), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, s, c := askAfterTheClose(t, lc.keeps)
+					c.say(t, "All is well.")
+					c.setPending(0)
+					passSeconds(r, 20)
+					if r.exchangeWith("what is next?") != nil {
+						t.Fatal("control: the question's exchange did not end in the save")
+					}
+					c.call(t, "c2", time.Time{})
+					synctest.Wait()
+					in := []string{"sess-1"}
+					if started {
+						s.done()
+						r.setSession("sess-2")
+						in = []string{"sess-2"}
+					}
+					r.l.Stop("capture paused")
+					passSeconds(r, 5)
+					if runs := r.tools.runsNow(); len(runs) > 0 {
+						t.Errorf("the functions %+v ran after the pause", runs)
+					}
+					if got := inRecords(t, r, "heard", "what is next?"); !slices.Equal(got, in) {
+						t.Errorf("the question is in the records of %q, want %q", got, in)
+					}
+					if got := inRecords(t, r, "said", "All is well."); !slices.Equal(got, in) {
+						t.Errorf("the answer is in the records of %q, want %q", got, in)
+					}
+					if calls := r.rec.rows("call"); len(calls) != 1 || calls[0].SessionID != in[0] {
+						t.Errorf("the record has the calls %+v, want c2's for %s", calls, in[0])
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestTheCloseOfAConversationStartsNoCallThatWaits fails if a pause, the switch or the end of
+// the voice's session runs the function of a call that waits for the start of its recording,
+// as that one has started and the loop has not looked since. The record says that the call did
+// not run, for a question before a recording and for one that was said in a save.
+func TestTheCloseOfAConversationStartsNoCallThatWaits(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, saving := range []bool{false, true} {
+			for _, cl := range []struct {
+				name, status string
+				close        func(r *loopRig, c *fakeTalk)
+			}{
+				{"a pause", string(tools.StatusRefused), func(r *loopRig, _ *fakeTalk) { r.l.Stop("capture paused") }},
+				{"the voice turned off", rowDropped, func(r *loopRig, _ *fakeTalk) { r.setEnabled(false) }},
+				{"its session ended", rowDropped, func(_ *loopRig, c *fakeTalk) { c.endEvents() }},
+			} {
+				t.Run(fmt.Sprintf("%s/in a save %v/%s", lc.name, saving, cl.name), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						var r *loopRig
+						var c *fakeTalk
+						if saving {
+							var s *endingSessions
+							r, s, c = askAfterTheClose(t, lc.keeps)
+							c.call(t, "c2", time.Time{})
+							synctest.Wait()
+							s.done()
+						} else {
+							r = bubbleRig(t, lc.keeps, nil)
+							r.setSession("")
+							c = r.wake("what is next?")
+							c.call(t, "c2", time.Time{})
+							synctest.Wait()
+						}
+						r.setSession("sess-2")
+						cl.close(r, c)
+						passSeconds(r, 5)
+						if runs := r.tools.runsNow(); len(runs) > 0 {
+							t.Errorf("the functions %+v ran as the conversation closed", runs)
+						}
+						if calls := r.rec.rows("call"); len(calls) != 1 || calls[0].SessionID != "sess-2" || calls[0].Status != cl.status {
+							t.Errorf("the record has the calls %+v, want c2's for sess-2, %s", calls, cl.status)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestAWaitingCallNeverStartsForADeletedRecording fails if a call that waits for a start runs
+// for the recording that starts, if the loop was told before that this one is deleted.
+func TestAWaitingCallNeverStartsForADeletedRecording(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		for _, deleted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deleted %v", lc.name, deleted), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, s, c := askAfterTheClose(t, lc.keeps)
+					c.call(t, "c2", time.Time{})
+					synctest.Wait()
+					if deleted {
+						r.l.SessionsDeleted([]string{"sess-2"})
+					}
+					s.done()
+					r.endSession()
+					r.startSession("sess-2")
+					passSeconds(r, 5)
+					if runs := r.tools.runsNow(); (len(runs) == 0) != deleted {
+						t.Errorf("the functions %+v ran for sess-2, which was deleted: %v", runs, deleted)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAnAnswerThatWaitedForTheSaveIsSaidAfterTheNextEnd fails if the answer to a question
+// that was said as a recording was being saved is cut off by the told end of its own
+// recording: if its call waited 35 s for the start of the next one, if the call came after
+// that start, and if the recording that was being saved goes on, as its end failed. Control:
+// an answer to a question in a running recording is cut off, as at main.
+func TestAnAnswerThatWaitedForTheSaveIsSaidAfterTheNextEnd(t *testing.T) {
+	runParallel(t)
+	const answer = "Her flight lands at nine."
+	starts := func(r *loopRig, s *endingSessions) {
+		s.done()
+		r.endSession()
+		r.startSession("sess-2")
+	}
+	for _, lc := range lifecycles {
+		for _, tc := range []struct {
+			name string
+			run  func(t *testing.T, r *loopRig, s *endingSessions, c *fakeTalk)
+			in   string
+		}{
+			{"its call waited for the start", func(t *testing.T, r *loopRig, s *endingSessions, c *fakeTalk) {
+				c.call(t, "c2", time.Time{})
+				passSeconds(r, 35)
+				starts(r, s)
+			}, "sess-2"},
+			{"its call came after the start", func(t *testing.T, r *loopRig, s *endingSessions, c *fakeTalk) {
+				passSeconds(r, 5)
+				starts(r, s)
+				c.call(t, "c2", time.Time{})
+			}, "sess-2"},
+			{"the saved recording goes on", func(t *testing.T, r *loopRig, s *endingSessions, c *fakeTalk) {
+				c.call(t, "c2", time.Time{})
+				passSeconds(r, 35)
+				s.done()
+				passSeconds(r, 3)
+			}, "sess-1"},
+		} {
+			t.Run(lc.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, s, c := askAfterTheClose(t, lc.keeps)
+					tc.run(t, r, s, c)
+					wantRun(t, r, c, "c2", tc.in)
+					c.setPending(1) // the voice works on its answer
+					passSeconds(r, 4)
+					r.endSession()
+					passSeconds(r, 20)
+					if c.isClosed() || !r.exchangeOpen() {
+						t.Fatal("the end of its recording cut off the late answer")
+					}
+					c.send(TalkEvent{Kind: Said, Text: answer})
+					c.setPending(0)
+					passSeconds(r, 20)
+					if in := inRecords(t, r, "said", answer); !slices.Equal(in, []string{tc.in}) {
+						t.Errorf("the answer is in the records of %q, want %s", in, tc.in)
+					}
+					if !c.isClosed() || r.exchangeOpen() {
+						t.Error("the conversation goes on after the late answer, though its recording ended")
+					}
+				})
+			})
+		}
+	}
+	t.Run("it was said before the end", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, s, c := askAfterTheClose(t, true)
+			c.call(t, "c2", time.Time{})
+			passSeconds(r, 35)
+			s.done()
+			r.endSession()
+			r.startSession("sess-2")
+			wantRun(t, r, c, "c2", "sess-2")
+			c.send(TalkEvent{Kind: Said, Text: answer})
+			c.setPending(0)
+			passSeconds(r, 7)
+			r.endSession()
+			r.startSession("sess-3")
+			r.hear("Wispr, and after that?", true)
+			passSeconds(r, 6) // 13 s after the answer: its quiet is over
+			if !c.isClosed() || r.exchangeWith("and after that?") == nil {
+				t.Error("the next question waits on, though the voice before it did nothing since its answer")
+			}
+		})
+	})
+	t.Run("control: it did not wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := bubbleRig(t, true, nil)
+			c := r.wake("what is happening?")
+			c.call(t, "c1", time.Time{})
+			wantRun(t, r, c, "c1", "sess-1")
+			c.setPending(1)
+			passSeconds(r, 4)
+			r.endSession()
+			synctest.Wait()
+			if !c.isClosed() {
+				t.Error("the end of its recording did not close the conversation")
+			}
+		})
+	})
+}
+
+// TestWordsWithNoWakeWordOpenNoExchange fails if talk in the next recording opens an exchange
+// there, or plays the wake sound, as an exchange that waited for a delete is still open for its
+// answer, or still waits. Until the loop is told that the recording of that one ended, the talk
+// is in that exchange; after that, in none. The control says it with the wake word.
+func TestWordsWithNoWakeWordOpenNoExchange(t *testing.T) {
+	runParallel(t)
+	const talk = "and then we can start."
+	for _, lc := range lifecycles {
+		for _, c := range []struct {
+			name                string
+			waits, told, wakeIt bool
+			in                  []string
+		}{
+			{name: "its answer is to come, the end is told", told: true},
+			{name: "its answer is to come, the end is not told yet", in: []string{"sess-2"}},
+			{name: "it waits, the end is told", waits: true, told: true},
+			{name: "it waits, the end is not told yet", waits: true, in: []string{"sess-2"}},
+			{name: "control: with the wake word", told: true, wakeIt: true, in: []string{"sess-3"}},
+		} {
+			t.Run(lc.name+"/"+c.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					r.wake("what is happening?").barrier(t)
+					release := r.l.HoldCalls([]string{"sess-1"})
+					r.setSession("")
+					r.startSession("sess-2")
+					r.hear("Wispr, what is next?", true)
+					passSeconds(r, 2)
+					deleted := func() *fakeTalk {
+						r.l.SessionsDeleted([]string{"sess-1"})
+						release()
+						return r.waitOpen()
+					}
+					var next *fakeTalk
+					if !c.waits {
+						next = deleted()
+					}
+					if c.told {
+						r.endSession()
+					} else {
+						r.setSession("")
+					}
+					r.startSession("sess-3")
+					passSeconds(r, 1)
+					if c.wakeIt {
+						r.hear("Wispr, "+talk, true)
+					} else {
+						r.hear(talk, true)
+					}
+					passSeconds(r, 1)
+					if c.waits {
+						r.tap.mu.Lock()
+						open := r.tap.out != nil
+						r.tap.mu.Unlock()
+						if open == c.told {
+							t.Errorf("the voice of the question that waits hears the room: %v, want %v", open, !c.told)
+						}
+						next = deleted()
+					}
+					next.call(t, "c2", time.Time{})
+					wantRun(t, r, next, "c2", "sess-2")
+					passSeconds(r, 40)
+					wakes := 2
+					if c.wakeIt {
+						wakes = 3
+						r.waitOpen()
+					}
+					select {
+					case <-r.voice.opened:
+						t.Error("the talk opened a conversation of its own")
+					default:
+					}
+					r.mu.Lock()
+					heard := len(slices.DeleteFunc(slices.Clone(r.notes), func(n string) bool { return !strings.HasPrefix(n, EventWakeHeard+":") }))
+					r.mu.Unlock()
+					if heard != wakes {
+						t.Errorf("the room heard the wake sound %d times, want %d", heard, wakes)
+					}
+					if in := inRecords(t, r, "heard", talk); !slices.Equal(in, c.in) {
+						t.Errorf("the talk is in the records of %q, want %q", in, c.in)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAFunctionGetsNoWordsOfADeletedRecording fails if a function that begins after a
+// recording is deleted gets words of it. They can be in the exchange of the recording
+// before it, as the loop is told late of that one's end.
+func TestAFunctionGetsNoWordsOfADeletedRecording(t *testing.T) {
+	runParallel(t)
+	const asked, secret = "what is happening?", "the code is four seven."
+	for _, lc := range lifecycles {
+		for _, tc := range []struct {
+			name               string
+			before, held, kept bool
+		}{
+			{name: "said in it"},
+			{name: "said before it started", before: true},
+			{name: "the call waited for another delete, which failed", held: true},
+			{name: "control: it is not deleted", kept: true},
+		} {
+			t.Run(lc.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					c := r.wake(asked)
+					if tc.before {
+						r.setSession("")
+						r.hear(secret, true)
+					}
+					r.setSession("sess-2")
+					if !tc.before {
+						r.hear(secret, true)
+					}
+					release := func() {}
+					if tc.held {
+						release = r.l.HoldCalls([]string{"sess-1"})
+						c.call(t, "c1", time.Time{})
+						synctest.Wait()
+					}
+					if !tc.kept {
+						deleted := r.l.HoldCalls([]string{"sess-2"})
+						r.l.SessionsDeleted([]string{"sess-2"})
+						deleted()
+					}
+					release()
+					if !tc.held {
+						c.call(t, "c1", time.Time{})
+					}
+					wantRun(t, r, c, "c1", "sess-1")
+					if heard := r.tools.runsNow()[0].Heard; !strings.Contains(heard, asked) || strings.Contains(heard, secret) != tc.kept {
+						t.Errorf("the function got %q, want the question, and the words of sess-2 only if that is kept: %v", heard, tc.kept)
+					}
+					passSeconds(r, 30)
+					if rows := r.rec.rows("heard"); len(rows) != 1 || strings.Contains(rows[0].Text, secret) != tc.kept {
+						t.Errorf("the record of sess-1 has %+v, want one row, with the words of sess-2 only if that is kept: %v", rows, tc.kept)
+					}
+				})
+			})
+		}
 	}
 }
