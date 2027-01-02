@@ -4548,9 +4548,10 @@ send_control_stop() {
 # state); the control's verdict reads this alone, not any other FAIL of the step.
 send_state_failed=false
 
-# send_control_verdict: the control passes on the check's FAIL line, which names the state Envoy gave
-# the sender while the unit was stopped. A step that passed Envoy's answer there did not fail where
-# it must, so the run does not show that the step reads that state: UNKNOWN.
+# send_control_verdict: the control's reading passes on the check's FAIL line, which names the state
+# Envoy gave the sender while the unit was stopped; the control passes only if each restore: line
+# of the exit is PASS too. A step that passed Envoy's answer there did not fail where it must, so
+# the run does not show that the step reads that state: UNKNOWN.
 send_control_verdict() {
   if [[ $send_state_failed == true ]]; then
     note "agent-send-state: control not-live: the FAIL line above names the state Envoy gave the sender while $unit was stopped, so the step reads that state: this reading passes, and the control passes if each restore: line below is PASS. The step waits for no notice, as no voice runs to send one"
